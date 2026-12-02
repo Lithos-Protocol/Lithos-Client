@@ -370,10 +370,11 @@ object ZcBoxes {
     } yield hex(askId) -> units
   }.toOption.flatten
 
-  /** The trees a `Coll[Coll[Byte]]` context-variable value lists, as zcs1 script disclosure writes it. */
+  /** The trees a `Coll[Coll[Byte]]` context-variable value lists, bounded before hex encoding. */
   def disclosedTrees(serialized: String): Seq[String] =
     Try(ErgoValue.fromHex(serialized)).toOption.filter(_.getType == BytesListType).map(_.getValue).toSeq.flatMap {
-      case c: sigma.Coll[sigma.Coll[Byte] @unchecked] => c.toArray.toSeq.map(t => Hex.toHexString(t.toArray))
+      case c: sigma.Coll[sigma.Coll[Byte] @unchecked] =>
+        c.toArray.take(ZcResolver.MaxDisclosedPerVar).toSeq.map(t => Hex.toHexString(t.toArray))
       case _ => Seq.empty
     }
 }

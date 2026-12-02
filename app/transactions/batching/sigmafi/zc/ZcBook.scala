@@ -18,7 +18,9 @@ import scala.util.Try
  * input and output trees, each at most [[ZcTx.MaxScriptChars]] long.
  */
 final class ZcTx(val id: String, val inputs: IndexedSeq[String], val outputs: Seq[NodeBox],
-                 extensions: () => Seq[Map[String, String]], trees: () => Seq[String]) {
+                 extensions: () => Seq[Map[String, String]], trees: () => Seq[String],
+                 val resolvedFirstMinter: Option[ZcRecord] = None,
+                 val hasResolvedFirstInput: Boolean = false) {
   lazy val carried: Map[String, String] =
     (extensions().flatMap(_.get(ZcTx.DisclosureVar).toSeq.flatMap(ZcBoxes.disclosedTrees)) ++ trees())
       .filter(t => t.length <= ZcTx.MaxScriptChars)
@@ -41,10 +43,14 @@ object ZcTx {
       () => tx.inputs.map(_.spendingProof.extension), () => tx.outputs.map(_.ergoTree))
 
   /** A transaction of an indexed block, with the input boxes the block resolved. */
-  def of(tx: BlockTx, resolved: Map[String, TxOutput]): ZcTx =
+  def of(tx: BlockTx, resolved: Map[String, TxOutput]): ZcTx = {
+    val firstOut = tx.inputs.headOption.flatMap(i => resolved.get(i.id))
+    val firstMinter = firstOut.flatMap(o => ZcBoxes.read(nodeBox(o))).filter(ZcBook.isMinter)
     new ZcTx(tx.id, tx.inputs.map(_.id).toIndexedSeq, tx.outputs.filter(relevantOutput).map(nodeBox),
       () => tx.inputs.flatMap(_.spendingProof.map(_.ext)),
-      () => tx.inputs.flatMap(i => resolved.get(i.id).map(_.ergoTree)) ++ tx.outputs.map(_.ergoTree))
+      () => tx.inputs.flatMap(i => resolved.get(i.id).map(_.ergoTree)) ++ tx.outputs.map(_.ergoTree),
+      resolvedFirstMinter = firstMinter, hasResolvedFirstInput = firstOut.isDefined)
+  }
 
   private val oracleNftBytes = Hex.decode(ZcContracts.OracleNft)
 
@@ -83,19 +89,24 @@ object ZcOrigin {
 /** What applying one block changed, so it can be undone after a fork. Evicted boxes count as removed. */
 final case class ZcApplied(height: Int, headerId: String, parentId: String, removed: Vector[ZcEntry], added: Vector[String],
                            oracleRemoved: Vector[(NodeBox, Int)], oracleAdded: Vector[String],
-                           originsAdded: Vector[String], originsDropped: Vector[ZcOrigin])
+                           originsAdded: Vector[String], originsDropped: Vector[ZcOrigin],
+                           prevCut: Boolean = false, prevStateCut: Boolean = false, prevMinterCut: Boolean = false)
 
 /**
  * Every unspent ZC box as of block `headerId` at `height`, kept from blocks. Boxes are indexed by their first token
- * (a bond's or vault's reserve, an ask's token for sale), by the party hash they name, and by value, which decides
- * what stays when the book is full: a box is admitted past `cap` only by evicting a box holding less nanoERG.
+ * (a bond's or vault's reserve, an ask's token for sale), by the party hash they name, and by eviction score, which
+ * decides what stays when the book is full: state boxes strictly outrank non-state boxes, and SigUSD holdings add a
+ * conservative ERG-equivalent floor so low-ERG SigUSD boxes are not evicted by dust spam.
  * `oracleBoxes` holds every box carrying the oracle NFT; the oracle is read only when exactly one does. `origins`
- * holds the mints seen for tokens whose state box is in the book. `cut` says a box was evicted or left out.
+ * holds the mints seen for tokens whose state box is in the book. `cut` says any box was evicted or left out;
+ * `stateCut` says a state box was evicted or a state-script scan hit the scan limit; `minterCut` says a minter box
+ * (`Order`, `PricedOrder`, `ShareRequest`, `WrapRequest`) was evicted or its scan hit the scan limit.
  */
 final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntry], byToken: Map[String, Set[String]],
                         byParty: Map[String, Set[String]], byValue: TreeSet[(Long, String)],
                         oracleBoxes: Map[String, (NodeBox, Int)], origins: Map[String, ZcOrigin],
-                        history: Vector[ZcApplied], cut: Boolean, scannedAt: Int) extends BlockKept[ZcBook] {
+                        history: Vector[ZcApplied], cut: Boolean, scannedAt: Int,
+                        stateCut: Boolean = false, minterCut: Boolean = false) extends BlockKept[ZcBook] {
 
   import ZcBook._
 
@@ -151,7 +162,8 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
     var minted = Vector.empty[String]
     var emptied = Set.empty[String]
     txs.foreach { tx =>
-      val minter = tx.inputs.headOption.flatMap(b.boxes.get).map(_.record).filter(isMinter)
+      val minter = tx.inputs.headOption.flatMap(b.boxes.get).map(_.record).filter(isMinter).orElse(tx.resolvedFirstMinter)
+      val allowUnseenMinter = b.minterCut && !tx.hasResolvedFirstInput
       // The tokens whose state box this transaction spends: the only way two units or N+1 shares can move
       val moved = tx.inputs.flatMap(b.boxes.get).filter(isState).flatMap(firstToken).toSet
       tx.inputs.foreach { in =>
@@ -167,7 +179,7 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
           b.oracleBoxes += out.boxId -> (out -> blockHeight)
           oracleAdded :+= out.boxId
         }
-        ZcBoxes.read(out).filter(r => admissible(r, moved, minter, b.cut)).foreach { record =>
+        ZcBoxes.read(out).filter(r => admissible(r, moved, minter, tx.inputs.headOption, b.stateCut, allowUnseenMinter)).foreach { record =>
           val entry = ZcEntry(record, blockHeight)
           val admitted = if (b.boxes.contains(record.boxId)) None else b.admit(entry, cap)
           admitted.foreach { evicted =>
@@ -190,7 +202,8 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
     // A token whose state box left the book and was not replaced has nothing left for its origin to prove
     val dropped = emptied.toVector.filter(t => b.origins.contains(t) && !b.holdsState(t)).map(b.origins)
     dropped.foreach(o => b.origins -= o.token)
-    val applied = ZcApplied(blockHeight, blockId, parentId, removed, added, oracleRemoved, oracleAdded, minted, dropped)
+    val applied = ZcApplied(blockHeight, blockId, parentId, removed, added, oracleRemoved, oracleAdded, minted, dropped,
+      prevCut = cut, prevStateCut = stateCut, prevMinterCut = minterCut)
     (b.result(blockHeight, blockId, trimmed(history :+ applied, cap)), found)
   }
 
@@ -206,8 +219,13 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
       val oracleAdded = block.oracleAdded.toSet
       block.oracleAdded.foreach(id => b.oracleBoxes -= id)
       block.oracleRemoved.filterNot(o => oracleAdded.contains(o._1.boxId)).foreach(o => b.oracleBoxes += o._1.boxId -> o)
+      val originsAdded = block.originsAdded.toSet
       block.originsAdded.foreach(t => b.origins -= t)
-      block.originsDropped.foreach(o => b.origins += o.token -> o)
+      // A token both minted and dropped in the same block had no origin before the block
+      block.originsDropped.filterNot(o => originsAdded.contains(o.token)).foreach(o => b.origins += o.token -> o)
+      b.cut = block.prevCut
+      b.stateCut = block.prevStateCut
+      b.minterCut = block.prevMinterCut
       b.result(block.height - 1, block.parentId, state.history.dropRight(1))
     })
 }
@@ -221,6 +239,9 @@ object ZcBook {
   val StateKinds: Set[ZcKind] = Set(ZcKind.Bond, ZcKind.BondVault, ZcKind.FractionalVault, ZcKind.DutchAuctionVault,
     ZcKind.WrapVault)
 
+  val MinterKinds: Set[ZcKind] = Set(ZcKind.Order, ZcKind.PricedOrder, ZcKind.FractionalMint, ZcKind.DutchAuctionMint,
+    ZcKind.WrapMint)
+
   def isState(e: ZcEntry): Boolean = StateKinds.contains(e.record.script.kind)
 
   private def firstToken(e: ZcEntry): Option[String] = e.record.box.assets.headOption.map(_.tokenId)
@@ -233,12 +254,16 @@ object ZcBook {
 
   /**
    * Whether a new box may join the book. A state box's reserve can only come from the token's previous state box
-   * or its mint, so one made any other way is hand-made and proves nothing. Once the book is cut a previous state
-   * box may have been evicted, so a state box then joins on value alone.
+   * or its mint, so one made any other way is hand-made and proves nothing. Once a state box was cut (`stateCut`)
+   * any state box joins on value alone; if only minters were cut (`minterCut`), a fresh EIP-4 mint naming `INPUTS(0)`
+   * is still admitted while forged copies of unrelated existing tokens stay rejected. Downstream consumers
+   * (`ZcMatcher`, `ZcReads`, `ZcCollateralArb`) still verify `resolver.origin` before trusting any state box.
    */
-  private[zc] def admissible(r: ZcRecord, moved: Set[String], minter: Option[ZcRecord], cut: Boolean): Boolean =
-    !StateKinds.contains(r.script.kind) || cut || r.box.assets.headOption.exists { t =>
-      moved.contains(t.tokenId) || minter.exists(_.boxId == t.tokenId)
+  private[zc] def admissible(r: ZcRecord, moved: Set[String], minter: Option[ZcRecord], firstInput: Option[String],
+                             stateCut: Boolean, minterCut: Boolean): Boolean =
+    !StateKinds.contains(r.script.kind) || stateCut || r.box.assets.headOption.exists { t =>
+      moved.contains(t.tokenId) || minter.exists(_.boxId == t.tokenId) ||
+        (minterCut && firstInput.contains(t.tokenId))
     }
 
   /**
@@ -255,13 +280,33 @@ object ZcBook {
     kept
   }
 
+  /** Conservative nanoERG floor per raw SigUSD cent (0.01 ERG/cent = 1 ERG/$1) for cap ranking. */
+  private final val SigUsdRankFloorPerRaw: Long = 10000000L
+  /** Maximum value score within one tier, well below [[StatePriorityOffset]]. */
+  private final val MaxTierValue: Long = 1000000000000000000L
+  /** Offset ensuring state boxes (`Bond`, `BondVault`, `ShareVault`, `WrapVault`) always outrank non-state boxes. */
+  private final val StatePriorityOffset: Long = 2000000000000000000L
+
+  /**
+   * Eviction score for `e`: state boxes always outrank non-state boxes, and SigUSD holdings add a conservative
+   * ERG-equivalent floor so low-ERG SigUSD positions are not evicted by dust spam.
+   */
+  def evictionScore(e: ZcEntry): Long = {
+    val sigUsd = e.record.box.assets.collect {
+      case a if a.tokenId.equalsIgnoreCase(ZcContracts.SigUsdId) => BigInt(a.amount)
+    }.sum
+    val combined = (BigInt(e.value) + sigUsd * SigUsdRankFloorPerRaw).min(BigInt(MaxTierValue)).toLong
+    if (isState(e)) StatePriorityOffset + combined else combined
+  }
+
   /**
    * A book read from a scan at `height`, with no history. `found` is already within the cap; a box seen twice
    * (one tree scanned across a moving page) is kept once.
    */
-  def seeded(height: Int, headerId: String, found: Seq[ZcEntry], oracle: Seq[(NodeBox, Int)], cut: Boolean): ZcBook = {
+  def seeded(height: Int, headerId: String, found: Seq[ZcEntry], oracle: Seq[(NodeBox, Int)], cut: Boolean,
+             stateCut: Option[Boolean] = None, minterCut: Option[Boolean] = None): ZcBook = {
     val b = new Builder(ZcBook(height, headerId, Map.empty, Map.empty, Map.empty, TreeSet.empty, Map.empty, Map.empty,
-      Vector.empty, cut, height))
+      Vector.empty, cut, height, stateCut.getOrElse(cut), minterCut.getOrElse(cut)))
     found.foreach(e => if (!b.boxes.contains(e.boxId)) b.add(e))
     oracle.foreach(o => b.oracleBoxes += o._1.boxId -> o)
     b.result(height, headerId, Vector.empty)
@@ -276,11 +321,13 @@ object ZcBook {
     var oracleBoxes: Map[String, (NodeBox, Int)] = from.oracleBoxes
     var origins: Map[String, ZcOrigin] = from.origins
     var cut: Boolean = from.cut
+    var stateCut: Boolean = from.stateCut
+    var minterCut: Boolean = from.minterCut
 
     def add(e: ZcEntry): Unit = {
       val id = e.boxId
       boxes += id -> e
-      byValue += e.value -> id
+      byValue += evictionScore(e) -> id
       firstToken(e).foreach(t => byToken = plus(byToken, t, id))
       e.record.namedHash.foreach(p => byParty = plus(byParty, p, id))
     }
@@ -288,30 +335,40 @@ object ZcBook {
     def remove(e: ZcEntry): Unit = {
       val id = e.boxId
       boxes -= id
-      byValue -= e.value -> id
+      byValue -= evictionScore(e) -> id
       firstToken(e).foreach(t => byToken = minus(byToken, t, id))
       e.record.namedHash.foreach(p => byParty = minus(byParty, p, id))
     }
 
     /**
-     * Adds `e` while the book is under `cap`, or in place of the box holding least nanoERG when `e` holds more.
-     * Returns None when `e` was left out, else the box evicted for it, if any. Either way past the cap sets `cut`.
+     * Adds `e` while the book is under `cap`, or in place of the lowest-ranked box when `e` outranks it.
+     * Returns None when `e` was left out, else the box evicted for it, if any. Sets `stateCut` when a state
+     * box is evicted/dropped and `minterCut` when a minter box is evicted/dropped.
      */
     def admit(e: ZcEntry, cap: Int): Option[Option[ZcEntry]] =
       if (boxes.size < cap) { add(e); Some(None) }
       else {
         cut = true
-        byValue.headOption.filter(_._1 < e.value).flatMap(least => boxes.get(least._2)).map { evicted =>
-          remove(evicted)
-          add(e)
-          Some(evicted)
+        val score = evictionScore(e)
+        byValue.headOption.filter(_._1 < score).flatMap(least => boxes.get(least._2)) match {
+          case Some(evicted) =>
+            if (isState(evicted)) stateCut = true
+            if (isMinter(evicted.record)) minterCut = true
+            remove(evicted)
+            add(e)
+            Some(Some(evicted))
+          case None =>
+            if (isState(e)) stateCut = true
+            if (isMinter(e.record)) minterCut = true
+            None
         }
       }
 
     def holdsState(token: String): Boolean = byToken.getOrElse(token, Set.empty).exists(id => boxes.get(id).exists(isState))
 
     def result(height: Int, headerId: String, history: Vector[ZcApplied]): ZcBook =
-      ZcBook(height, headerId, boxes, byToken, byParty, byValue, oracleBoxes, origins, history, cut, from.scannedAt)
+      ZcBook(height, headerId, boxes, byToken, byParty, byValue, oracleBoxes, origins, history, cut, from.scannedAt,
+        stateCut, minterCut)
   }
 
   private def plus(m: Map[String, Set[String]], key: String, id: String): Map[String, Set[String]] =
@@ -426,16 +483,32 @@ object ZcMempool {
       })
       val (oracleSpends, refreshes) = ZcRefresh.of(txs, book.oracle.map(_.box.boxId), snapshot.observedAt,
         seen ++ previous.toSeq.flatMap(_.refreshes))
-      // Every ZC box the mempool creates, chained ones included, so a mint of a pending request is still seen
-      val read: Map[String, ZcPending] = txs.flatMap { tx =>
-        val minter = tx.inputs.headOption.flatMap(in => book.boxes.get(in.boxId)).map(_.record)
-        val moved = tx.inputs.flatMap(in => book.boxes.get(in.boxId)).filter(ZcBook.isState)
-          .flatMap(_.record.box.assets.headOption.map(_.tokenId)).toSet
-        tx.outputs.flatMap { o =>
-          seenBoxes.get(o.boxId).orElse(ZcBoxes.read(o).map(ZcPending(_, tx.id)))
-            .filter(p => ZcBook.admissible(p.record, moved, minter, book.cut)).map(o.boxId -> _)
+      // Every ZC box the mempool creates, chained ones included, so a mint or state move of a pending box is still seen.
+      // Pre-parse ZC outputs once before the fixpoint loop so reverse-ordered chains do not re-parse non-ZC outputs.
+      val parsedTxs = txs.map { tx =>
+        val zcOuts = tx.outputs.flatMap(o => seenBoxes.get(o.boxId).orElse(ZcBoxes.read(o).map(ZcPending(_, tx.id))))
+        (tx, zcOuts)
+      }.filter(_._2.nonEmpty)
+      var read = Map.empty[String, ZcPending]
+      var grew = true
+      while (grew) {
+        grew = false
+        parsedTxs.foreach { case (tx, zcOuts) =>
+          val minter = tx.inputs.headOption
+            .flatMap(in => book.boxes.get(in.boxId).map(_.record).orElse(read.get(in.boxId).map(_.record)))
+            .filter(ZcBook.isMinter)
+          val moved = tx.inputs.flatMap(in => book.boxes.get(in.boxId).map(_.record).orElse(read.get(in.boxId).map(_.record)))
+            .filter(r => ZcBook.StateKinds.contains(r.script.kind))
+            .flatMap(_.box.assets.headOption.map(_.tokenId)).toSet
+          zcOuts.foreach { p =>
+            if (!read.contains(p.record.boxId) &&
+              ZcBook.admissible(p.record, moved, minter, tx.inputs.headOption.map(_.boxId), book.stateCut, book.minterCut)) {
+              read += p.record.boxId -> p
+              grew = true
+            }
+          }
         }
-      }.toMap
+      }
       val pending = read.filter { case (id, _) => !snapshot.spent.contains(id) && !book.boxes.contains(id) }
       val origins = txs.flatMap { tx =>
         tx.inputs.headOption.map(_.boxId).flatMap(id => book.boxes.get(id).map(_.record).orElse(read.get(id).map(_.record)))

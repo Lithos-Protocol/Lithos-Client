@@ -93,4 +93,92 @@ class AuditZcHardeningSpec extends AnyFlatSpec with Matchers with Eventually {
     an[ArithmeticException] should be thrownBy ZcUserTransactions.shareRequestBox(
       id(1), ZcMarket.Erg, Seq(1000L, Long.MaxValue, 5000000L), auction = false, Seq("n", "d", "0"), "aa" * 32)
   }
+
+  "ZcResolver" should "resolve all named scripts from a multi-output pending tx in one fetch and cap Var(64) decoding" in {
+    val packSize = (1 to ZcBatchTransactions.PackLimit).map(i => party(400 + i))
+    ZcBoxes.disclosedTrees(bytesList(packSize: _*).toHex).size shouldBe ZcBatchTransactions.PackLimit
+    val many = (1 to (ZcResolver.MaxDisclosedPerVar + 10)).map(i => party(500 + i))
+    ZcBoxes.disclosedTrees(bytesList(many: _*).toHex).size shouldBe ZcResolver.MaxDisclosedPerVar
+
+    val c = new ScriptedChain
+    c.extend(H - 40, H)
+    c.indexed = H
+    c.scans()
+    val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
+    t.poke()
+    eventually(t.view.isDefined shouldBe true)
+    val r = new ZcResolver(() => c.api, t)
+
+    val txId = "ab" * 32
+    val offerBox = offer(id(601), owner = 11)
+    val bondBox = bond(id(602), id(600), borrower = 12)
+    val pendingTx = nodeTx(txId, Seq(id(600)), Seq(offerBox, bondBox), disclose = Seq(party(11), party(12)))
+    org.mockito.Mockito.when(c.api.unconfirmedTransactionById(txId)).thenReturn(scala.util.Success(Some(pendingTx)))
+
+    val offerRec = ZcBoxes.read(pendingTx.outputs(0)).get
+    val bondRec = ZcBoxes.read(pendingTx.outputs(1)).get
+    val budget = new ZcBudget(4)
+
+    r.script(offerRec, pending = true, budget) shouldBe Some(party(11))
+    r.script(bondRec, pending = true, budget) shouldBe Some(party(12))
+    r.reads.get() shouldBe 1L
+  }
+
+  it should "cache unsettled origins pinned to the canonical block and invalidate them on a shallow reorg" in {
+    val c = new ScriptedChain
+    c.extend(H - 40, H - 1)
+    c.indexed = H - 1
+    c.scans()
+    val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
+    t.poke()
+    eventually(t.view.map(_.book.height) shouldBe Some(H - 1))
+    // Extend canonical block H so book.base == H - 1 and a fork at H rolls back cleanly
+    c.extend(H, H)
+    c.block(H)
+    val h0 = c.header(H)
+    t.offer(state.messages.BlockInfo(h0.id, H, Seq.empty, h0.parentId))
+    eventually(t.view.map(_.book.height) shouldBe Some(H))
+    val r = new ZcResolver(() => c.api, t)
+
+    val mintBox = order(id(701), borrower = 15)
+    val spentMint = LDNodeFixtures.indexed(mintBox, H - 5).copy(
+      spentTransactionId = Some("cd" * 32), spendingHeight = Some(H - 2))
+    org.mockito.Mockito.when(c.api.indexedBoxById(id(701))).thenReturn(scala.util.Success(Some(spentMint)))
+
+    // First lookup hits the node once and populates unsettledOrigins pinned to (H, headerId(H))
+    val orig = r.origin(id(701), new ZcBudget(2))
+    orig.map(_.txId) shouldBe Some("cd" * 32)
+    r.reads.get() shouldBe 1L
+    r.knownOrigin(id(701)) shouldBe orig
+
+    // Extending the canonical chain preserves the unsettled origin without re-reading
+    c.extend(H + 1, H + 1)
+    c.block(H + 1)
+    val h1 = c.header(H + 1)
+    t.offer(state.messages.BlockInfo(h1.id, H + 1, Seq.empty, h1.parentId))
+    eventually(t.view.map(_.book.height) shouldBe Some(H + 1))
+    r.knownOrigin(id(701)) shouldBe orig
+
+    // Reorging H onto a competing branch invalidates the pinned unsettled origin
+    c.extend(H, H, branch = 1)
+    c.block(H)
+    val alt0 = c.header(H)
+    t.offer(state.messages.BlockInfo(alt0.id, H, Seq.empty, alt0.parentId))
+    eventually(t.view.map(_.book.headerId) shouldBe Some(alt0.id))
+    r.knownOrigin(id(701)) shouldBe None
+
+    // A concurrent reorg occurring DURING indexedBoxById must NOT cache the old-branch origin under the replacement tip
+    val staleMint = LDNodeFixtures.indexed(order(id(702), borrower = 16), H - 5).copy(
+      spentTransactionId = Some("ef" * 32), spendingHeight = Some(H - 1))
+    org.mockito.Mockito.when(c.api.indexedBoxById(id(702))).thenAnswer { _ =>
+      c.extend(H, H, branch = 2)
+      c.block(H)
+      val alt2 = c.header(H)
+      t.offer(state.messages.BlockInfo(alt2.id, H, Seq.empty, alt2.parentId))
+      eventually(t.view.map(_.book.headerId) shouldBe Some(alt2.id))
+      scala.util.Success(Some(staleMint))
+    }
+    r.origin(id(702), new ZcBudget(2)).map(_.txId) shouldBe Some("ef" * 32)
+    r.knownOrigin(id(702)) shouldBe None
+  }
 }

@@ -218,7 +218,7 @@ class ZcTracker(api: () => NodeApi, io: ExecutionContext, settings: ZcConfig,
     val next = checked(moved, known)
     if (next.cut && !warnedCut)
       logger.warn(s"ZC tracking holds its cap of ${settings.maxBoxes} boxes; a new box joins only in place of one " +
-        "holding less ERG (sigmafi.zc.maxBoxes)")
+        "with a lower eviction score (sigmafi.zc.maxBoxes)")
     warnedCut = next.cut
     confirmed = Some(next)
     val previous = published.filter(_.book.headerId == next.headerId).flatMap(_.mempool)
@@ -423,11 +423,15 @@ object ZcTracker {
     val base = source.headerAt(indexed).get
     val best = new Richest(cap)
     var cut = false
+    var stateCut = false
+    var minterCut = false
     ZcContracts.scripts.foreach { script =>
       val exhausted = scan(p => api.unspentBoxesByErgoTree(script.ergoTreeHex, p, SortDirection.Desc,
         MempoolOptions.ConfirmedOnly))(b => ZcBoxes.read(b.box, script).foreach(r => best.offer(ZcEntry(r, b.inclusionHeight))))
       if (!exhausted) {
         cut = true
+        if (ZcBook.StateKinds.contains(script.kind)) stateCut = true
+        if (ZcBook.MinterKinds.contains(script.kind)) minterCut = true
         logger.warn(s"ZC tracking stopped the ${script.label} scan after $MaxScanned boxes; boxes past it are not tracked")
       }
     }
@@ -438,9 +442,10 @@ object ZcTracker {
     val after = api.indexedHeight().get.indexedHeight
     require(after == indexed && source.headerAt(indexed).get.id == base.id,
       s"the node's index moved from $indexed while the ZC trees were scanned")
-    val seeded = ZcBook.seeded(indexed, base.id, best.result, oracle, cut || best.dropped)
+    val seeded = ZcBook.seeded(indexed, base.id, best.result, oracle, cut || best.dropped,
+      Some(stateCut || best.stateDropped), Some(minterCut || best.minterDropped))
     logger.info(s"ZC tracking scanned ${seeded.boxes.size} box(es) at $indexed" +
-      (if (best.dropped) s", keeping the $cap holding most ERG" else ""))
+      (if (best.dropped) s", keeping the $cap highest-priority boxes" else ""))
     if (height < 0 || height == seeded.height) seeded -> Map.empty
     else {
       var found = Map.empty[String, String]
@@ -459,20 +464,29 @@ object ZcTracker {
   /** Boxes carrying the oracle NFT kept from a scan; one is expected, and more than one leaves no oracle. */
   final val MaxOracleBoxes = 8
 
-  /** The `cap` entries holding most nanoERG offered to it, kept in a min-heap so a scan never holds more. */
+  /** The `cap` highest-priority entries offered to it, using [[ZcBook.evictionScore]] so state and SigUSD boxes stay protected. */
   private final class Richest(cap: Int) {
-    private val heap = mutable.PriorityQueue.empty[ZcEntry](Ordering.by[ZcEntry, (Long, String)](e => (e.value, e.boxId)).reverse)
+    private val heap = mutable.PriorityQueue.empty[ZcEntry](
+      Ordering.by[ZcEntry, (Long, String)](e => (ZcBook.evictionScore(e), e.boxId)).reverse)
     private val ids = mutable.HashSet.empty[String]
     var dropped = false
+    var stateDropped = false
+    var minterDropped = false
 
     def offer(e: ZcEntry): Unit = if (!ids.contains(e.boxId)) {
       if (heap.size < cap) { heap.enqueue(e); ids += e.boxId }
       else {
         dropped = true
-        if (heap.head.value < e.value) {
-          ids -= heap.dequeue().boxId
+        if (ZcBook.evictionScore(heap.head) < ZcBook.evictionScore(e)) {
+          val evicted = heap.dequeue()
+          if (ZcBook.isState(evicted)) stateDropped = true
+          if (ZcBook.isMinter(evicted.record)) minterDropped = true
+          ids -= evicted.boxId
           heap.enqueue(e)
           ids += e.boxId
+        } else {
+          if (ZcBook.isState(e)) stateDropped = true
+          if (ZcBook.isMinter(e.record)) minterDropped = true
         }
       }
     }

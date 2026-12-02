@@ -42,6 +42,8 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
   import ZcResolver._
 
   private val origins = new ConcurrentHashMap[String, ZcOrigin]()
+  /** Origins younger than [[Settled]] blocks, tagged with the book block `(height, headerId)` they were read at. */
+  private val unsettledOrigins = new ConcurrentHashMap[String, (Int, String, ZcOrigin)]()
   private val scripts = new ConcurrentHashMap[String, String]()
   private val scriptChars = new AtomicLong(0L)
   private val scriptLock = new Object
@@ -92,7 +94,14 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
 
   /** The mint of `token` from the tracker or the cache, with no read. */
   def knownOrigin(token: String): Option[ZcOrigin] =
-    tracker.view.flatMap(_.origin(token)).orElse(Option(origins.get(token)))
+    tracker.view.flatMap(_.origin(token))
+      .orElse(Option(origins.get(token)))
+      .orElse {
+        Option(unsettledOrigins.get(token)).flatMap { case entry @ (atHeight, atHeaderId, o) =>
+          if (tracker.view.exists(_.book.idAt(atHeight).contains(atHeaderId))) Some(o)
+          else { unsettledOrigins.remove(token, entry); None }
+        }
+      }
 
   /**
    * The mint of `token`: the box whose id it is, spent under an `Order`, `PricedOrder`, share mint request or
@@ -103,17 +112,39 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
     knownOrigin(token).orElse {
       val key = "o:" + token
       if (tried(key)) None
-      else read(budget)(_.indexedBoxById(token)) match {
-        case None => None
-        case Some(found) => found.flatMap(minted) match {
-          case Some(o) =>
-            // Kept at any depth: a fork undoing the mint also undoes the fill that made the state box it proves
-            bound(origins)
-            if (origins.put(token, o) == null) learned.incrementAndGet()
-            Some(o)
-          case None =>
-            miss(key)
-            None
+      else {
+        // Snapshot the canonical tip BEFORE querying the node index so a concurrent reorg during the HTTP read
+        // can never tag an orphaned branch's origin with the replacement branch's canonical header.
+        val viewBefore = tracker.view
+        read(budget)(_.indexedBoxById(token)) match {
+          case None => None
+          case Some(found) => found.flatMap(minted) match {
+            case Some(o) =>
+              val settled = o.height.exists { oh =>
+                viewBefore.exists(vb => vb.book.height - oh >= Settled &&
+                  tracker.view.exists(_.book.idAt(vb.book.height).contains(vb.book.headerId)))
+              }
+              if (settled) {
+                bound(origins)
+                unsettledOrigins.remove(token)
+                if (origins.put(token, o) == null) learned.incrementAndGet()
+              } else {
+                for {
+                  vb <- viewBefore
+                  va <- tracker.view
+                  if va.book.height == vb.book.height && va.book.headerId == vb.book.headerId &&
+                    o.height.exists(_ <= vb.book.height)
+                } {
+                  bound(unsettledOrigins)
+                  if (unsettledOrigins.put(token, (vb.book.height, vb.book.headerId, o)) == null)
+                    learned.incrementAndGet()
+                }
+              }
+              Some(o)
+            case None =>
+              miss(key)
+              None
+          }
         }
       }
     }
@@ -146,14 +177,13 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
         val key = "s:" + record.boxId
         if (tried(key)) None
         else carried(record.box.transactionId, pending, budget).flatMap { fromBox =>
-          remember(fromBox)
           val fromFill = record match {
             case b: ZcBond if !fromBox.contains(hash) =>
               knownOrigin(b.asset).flatMap(o => carried(o.txId, o.height.isEmpty, budget))
             case _ => Some(Map.empty[String, String])
           }
-          fromFill.foreach(remember)
           val found = fromBox.get(hash).orElse(fromFill.flatMap(_.get(hash)))
+          found.foreach(tree => remember(Map(hash -> tree)))
           // Only a confirmed lookup that read everything it needed proves the script undisclosed
           if (!pending && found.isEmpty && fromFill.isDefined) miss(key)
           found
@@ -175,17 +205,23 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
     val pendingKey = "pt:" + txId
     if (pending && tried(pendingKey)) Some(Map.empty)
     else {
-      val answered: Option[(Seq[Map[String, String]], Seq[String])] =
-        if (pending) read(budget)(_.unconfirmedTransactionById(txId)).flatten
-          .map(tx => (tx.inputs.map(_.spendingProof.extension), tx.outputs.map(_.ergoTree)))
+      val answered: Option[(Seq[Map[String, String]], Seq[String], Set[String])] =
+        if (pending) read(budget)(_.unconfirmedTransactionById(txId)).flatten.map { tx =>
+          val needed = tx.outputs.flatMap(b => ZcBoxes.read(b)).flatMap(_.namedHash).toSet
+          (tx.inputs.map(_.spendingProof.extension), tx.outputs.map(_.ergoTree), needed)
+        }
         else read(budget)(_.indexedTransactionById(txId)).flatten
-          .map(tx => (tx.inputs.flatMap(_.spendingProof.map(_.extension)), (tx.inputs ++ tx.outputs).map(_.box.ergoTree)))
-      answered.map { case (exts, trees) =>
-        val found = (exts.flatMap(_.get(ZcTx.DisclosureVar).toSeq.flatMap(ZcBoxes.disclosedTrees)) ++ trees)
+          .map(tx => (tx.inputs.flatMap(_.spendingProof.map(_.extension)),
+            (tx.inputs ++ tx.outputs).map(_.box.ergoTree), Set.empty[String]))
+      answered.map { case (exts, trees, pendingNeeded) =>
+        val disclosed = exts.flatMap(_.get(ZcTx.DisclosureVar).toSeq.flatMap(ZcBoxes.disclosedTrees))
+        val found = (disclosed ++ trees)
           .filter(_.length <= ZcTx.MaxScriptChars)
           .flatMap(t => Try(Hex.toHexString(Blake2b256.hash(Hex.decode(t)))).toOption.map(_ -> t.toLowerCase)).toMap
         if (pending) {
-          remember(found)
+          // Cache every script named by a ZC box this pending tx creates before marking pt:txId tried,
+          // so multi-output pending txs (e.g. partial offer fill creating offer continuation + bond) resolve all boxes.
+          remember(found.filter { case (h, _) => pendingNeeded.contains(h) })
           miss(pendingKey)
         }
         found
@@ -348,6 +384,11 @@ object ZcResolver {
 
   /** Blocks deep before an origin is kept for good: a fork can still undo a mint shallower than this. */
   final val Settled = 30
+  /**
+   * Cap on trees unpacked from a single Var(64) disclosure vector to bound hashing/memory per tx.
+   * Must stay >= [[ZcBatchTransactions.PackLimit]] (20) so full packed bond-refresh transactions are not truncated.
+   */
+  final val MaxDisclosedPerVar = 32
 
   /** Blocks before a lookup that found nothing is tried again. */
   final val RetryBlocks = 30

@@ -94,7 +94,48 @@ class ZcBookSpec extends AnyFlatSpec with Matchers {
     val richer = applyCapped(full, 2, zcTx("b2" * 32, Seq(id(902)), Seq(order(id(13), value = 3 * Erg))))
     richer.boxes.keySet shouldBe Set(id(11), id(13))
     richer.byValue.map(_._2) shouldBe Set(id(11), id(13))
-    richer.rolledBackTo(full.height).get.boxes.keySet shouldBe Set(id(10), id(11))
+    val undone = richer.rolledBackTo(full.height).get
+    undone.boxes.keySet shouldBe Set(id(10), id(11))
+    undone.cut shouldBe false
+  }
+
+  it should "protect state boxes and SigUSD positions from low-ERG eviction and preserve state provenance" in {
+    val live = filled() // holds live bond id(3) (state box) with low ERG
+    val withOrder = applyCapped(live, 2, zcTx("b3" * 32, Seq(id(903)), Seq(order(id(14), value = 2 * Erg))))
+    withOrder.boxes.keySet shouldBe Set(id(3), id(14))
+    // A richer non-state order evicts order id(14), never the state bond id(3), and does not set stateCut
+    val spam = applyCapped(withOrder, 2, zcTx("b4" * 32, Seq(id(904)), Seq(order(id(15), value = 10 * Erg))))
+    spam.boxes.keySet shouldBe Set(id(3), id(15))
+    spam.cut shouldBe true
+    spam.stateCut shouldBe false
+    // Forged state boxes remain rejected even while non-state cut == true
+    val forged = applyCapped(spam, 2, zcTx("b5" * 32, Seq(id(905)), Seq(bond(id(16), id(99), value = 100 * Erg))))
+    forged.entry(id(16)) shouldBe None
+    // Because order id(14) (a minter) was evicted, minterCut == true: a real EIP-4 mint spending evicted order id(14)
+    // as INPUTS(0) still admits the newly minted bond while forged copies of unrelated tokens remain rejected.
+    spam.minterCut shouldBe true
+    val realMint = applyCapped(spam, 3, zcTx("b5a" * 21 + "aa", Seq(id(14), id(906)),
+      Seq(wallet(id(160), assets = Seq(id(14) -> 1L)), bond(id(161), id(14), value = 2 * Erg))))
+    realMint.entry(id(161)) shouldBe defined
+    realMint.rolledBackTo(withOrder.height).get.minterCut shouldBe false
+    // Low-ERG SigUSD offer holding 1000 raw SigUSD ($10 -> 10 ERG conservative floor) outranks a 5 ERG spam order
+    val sigOffer = offer(id(162), value = ZcBoxes.MinBox).copy(
+      ergoTree = tree(sigmafi.zc.ZcKind.LendOffer, sigmafi.zc.ZcMarket.SigUsd),
+      assets = Seq(node.model.NodeAsset(sigmafi.zc.ZcContracts.SigUsdId, 1000L)))
+    val withSig = applyCapped(emptyBook(h0), 1, zcTx("b5b" * 21 + "bb", Seq(id(907)), Seq(sigOffer)))
+    val vsErgSpam = applyCapped(withSig, 1, zcTx("b5c" * 21 + "cc", Seq(id(908)), Seq(order(id(163), value = 5 * Erg))))
+    vsErgSpam.boxes.keySet shouldBe Set(id(162))
+  }
+
+  it should "not resurrect a phantom origin when a bond is minted and extinguished in the same block then rolled back" in {
+    val posted = apply(emptyBook(h0), zcTx("b6" * 32, Seq(id(900)), Seq(order(id(17)))))
+    val sameBlock = apply(posted,
+      zcTx("b7" * 32, Seq(id(17), id(901)), Seq(wallet(id(18), assets = Seq(id(17) -> 1L)), bond(id(19), id(17)))),
+      zcTx("b8" * 32, Seq(id(19), id(18)), Seq(wallet(id(20)))))
+    sameBlock.origins shouldBe empty
+    val undone = sameBlock.rolledBackTo(posted.height).get
+    undone.origins shouldBe empty
+    undone.entry(id(17)).map(_.boxId) shouldBe Some(id(17))
   }
 
   it should "keep fewer blocks of history when they hold more boxes than the cap" in {
@@ -154,14 +195,22 @@ class ZcBookSpec extends AnyFlatSpec with Matchers {
     val fill = nodeTx("11" * 32, Seq(id(60), id(901)), Seq(wallet(id(62), assets = Seq(id(60) -> 1L)), bond(id(63), id(60))))
     val refresh = nodeTx("12" * 32, Seq(id(61)), Seq(oracleBox(id(64))))
     val forged = nodeTx("13" * 32, Seq(id(902)), Seq(bond(id(65), id(78))))
-    val first = ZcMempool.over(b, snapshot(b.headerId, fill, refresh, forged), None).get
-    first.pending.keySet shouldBe Set(id(63))
+    // Cancelling a non-minter ZC box (e.g. an offer) as INPUTS(0) must NOT admit a forged state box in mempool
+    val bWithOffer = apply(b, zcTx("14" * 32, Seq(id(903)), Seq(offer(id(66)))))
+    val forgedFromOffer = nodeTx("15" * 32, Seq(id(66)), Seq(bond(id(67), id(66))))
+    // Chained mempool order -> bond must be admitted cleanly
+    val pendingOrder = nodeTx("16" * 32, Seq(id(904)), Seq(order(id(68))))
+    val pendingFill = nodeTx("17" * 32, Seq(id(68), id(905)), Seq(wallet(id(69), assets = Seq(id(68) -> 1L)), bond(id(70), id(68))))
+    val first = ZcMempool.over(bWithOffer, snapshot(bWithOffer.headerId, fill, refresh, forged, forgedFromOffer,
+      pendingOrder, pendingFill), None).get
+    first.pending.keySet shouldBe Set(id(63), id(70))
+    first.origins.keySet shouldBe Set(id(60), id(68))
     first.origins.get(id(60)).map(o => (o.kind, o.height)) shouldBe Some(ZcKind.Order -> None)
     first.oracleSpentBy shouldBe Some(refresh.id)
-    val second = ZcMempool.over(b, snapshot(b.headerId, fill, refresh), Some(first)).get
+    val second = ZcMempool.over(bWithOffer, snapshot(bWithOffer.headerId, fill, refresh), Some(first)).get
     (second.pending(id(63)).record eq first.pending(id(63)).record) shouldBe true
     second.refresh.map(_.firstSeen) shouldBe first.refresh.map(_.firstSeen)
-    val view = ZcView(b, Some(second), 0L)
+    val view = ZcView(bWithOffer, Some(second), 0L)
     view.refreshPending shouldBe false
     view.pendingOracle.map(_.box.boxId) shouldBe Some(id(64))
     view.oracle.map(_.box.boxId) shouldBe Some(id(64))
