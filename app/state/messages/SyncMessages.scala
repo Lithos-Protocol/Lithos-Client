@@ -41,7 +41,9 @@ object SyncMessages {
   case object MarkReady
   case class MarkStale(reason: String)
   case class RestoreCommittedState(state: _root_.state.synchronization.CommittedSyncState,
-                                   recentCursors: Vector[SyncCursor] = Vector.empty)
+                                   recentCursors: Vector[SyncCursor] = Vector.empty,
+                                   discoveredPropositions: Map[String, Array[Byte]] = Map.empty,
+                                   markPropositionsBackfilled: Boolean = false)
   case object GetCommittedState
   case class CommittedState(state: _root_.state.synchronization.CommittedSyncState)
   case object GetMinerDictionary
@@ -64,7 +66,9 @@ object SyncMessages {
   case class RepairMinerDictionary(atCursor: SyncCursor,
                                     minerTree: lfsm.states.MinerDictionary,
                                     dataBoxToken: Option[org.ergoplatform.sdk.ErgoId],
-                                    repairPermit: String)
+                                    repairPermit: String,
+                                    discoveredPropositions: Map[String, Array[Byte]] = Map.empty,
+                                    markPropositionsBackfilled: Boolean = false)
   case object GetMinerDictionaryRepairPermit
   case class MinerDictionaryRepairPermit(committedCursor: SyncCursor, repairPermit: String)
 

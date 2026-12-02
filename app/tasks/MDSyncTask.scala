@@ -7,6 +7,7 @@ import org.slf4j.{Logger, LoggerFactory}
 import play.api.Configuration
 import state.messages.SyncView
 import state.messages.SyncMessages.{CurrentMinerDictionary, GetMinerDictionary}
+import state.synchronization.{MinerDictionaryBootstrap, SyncProtocolContext}
 import akka.pattern.ask
 import akka.util.Timeout
 import transactions.engine.{EngineBroadcast, TransactionEngine}
@@ -34,12 +35,14 @@ import scala.util.{Failure, Success, Try}
 class MDSyncTask @Inject()(system: ActorSystem,
                            config: Configuration,
                            nodeContext: NodeContext,
+                           protocol: SyncProtocolContext,
                            @Named("sync-handler") syncHandler: ActorRef,
                            @Named("transaction-engine") walletManager: ActorRef,
                            sends: CommitmentSends) {
 
   private val logger: Logger = LoggerFactory.getLogger("MDSyncTask")
   private val taskConfig = new TasksConfig(config).dictionarySyncTask
+  private val syncConfig = new SyncConfig(config)
   private val contexts = new Contexts(system)
   private val stratumConfig = new StratumConfig(config)
   private val stateConfig = new StateConfig(config)
@@ -66,6 +69,9 @@ class MDSyncTask @Inject()(system: ActorSystem,
    * while the expiry is still unknown, so a successful read costs nothing further.
    */
   private val expiryReads = new java.util.concurrent.atomic.AtomicInteger(0)
+  /** Cached flag for the one-time upgrade backfill of miner payout propositions. */
+  private var propositionsBackfilled: Boolean = false
+  private var lastBackfillAttemptMs: Long = 0L
 
   if (taskConfig.enabled) {
     logAutoCommit()
@@ -84,8 +90,44 @@ class MDSyncTask @Inject()(system: ActorSystem,
     val view = Globals.syncView
     val trusted = view.canonical.available && view.minerDictionary.available &&
       view.minerDictionaryMetadata.isDefined
-    if (trusted) warnIfExpiring(view)
+    if (trusted) {
+      backfillMinerPropositions()
+      warnIfExpiring(view)
+    }
     if (autoCommit && !settled) autoCommitPass(view, trusted)
+  }
+
+  /**
+   * One-time upgrade backfill: nodes restoring an existing snapshot from before proposition
+   * persistence will not yet have preimages for previously registered miners. Walk the verified
+   * Miner Dictionary chain once on the polling dispatcher and mark completion in `MDDatabase`.
+   */
+  private def backfillMinerPropositions(): Unit = {
+    if (!propositionsBackfilled && syncConfig.minerDictionaryBootstrap) {
+      if (Globals.mdDB.isMinerPropsBackfilled) {
+        propositionsBackfilled = true
+      } else {
+        val now = System.currentTimeMillis()
+        if (now - lastBackfillAttemptMs >= syncConfig.dictionaryRepairInterval.toMillis) {
+          lastBackfillAttemptMs = now
+          logger.info("Backfilling miner payout propositions from Miner Dictionary history")
+          Try(new MinerDictionaryBootstrap(nodeApi, protocol,
+            syncConfig.minerDictionaryMaxTransforms).collectPropositions()) match {
+            case Success(Right(propositions)) =>
+              if (Globals.mdDB.putMinerPropositions(propositions) && Globals.mdDB.markMinerPropsBackfilled()) {
+                propositionsBackfilled = true
+                logger.info(s"Backfilled ${propositions.size} miner payout proposition(s) for batched payouts")
+              } else {
+                logger.warn("Could not persist backfilled miner payout propositions; will retry")
+              }
+            case Success(Left(reason)) =>
+              logger.warn(s"Miner payout proposition backfill failed: $reason; will retry")
+            case Failure(ex) =>
+              logger.warn(s"Miner payout proposition backfill threw: ${Option(ex.getMessage).getOrElse(ex.getClass.getSimpleName)}; will retry")
+          }
+        }
+      }
+    }
   }
 
   /** Says once, at startup, whether this client registers and commits on its own and what that means. */

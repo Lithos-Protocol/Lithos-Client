@@ -90,6 +90,29 @@ class ConfigsSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "bound rollup payout withholding, jitter, and batch size settings" in {
+    def withSetting(key: String, value: Int): Configuration = Configuration(ConfigFactory.parseString(
+      s"stratum.candidate.sources.rollups.$key = $value").withFallback(shipped.underlying).resolve())
+
+    Seq(0, 32, 720).foreach(v => noException should be thrownBy Configs.validateAll(withSetting("payoutBroadcastAfterBlocks", v)))
+    Seq(-1, 721).foreach { v =>
+      val thrown = the[ConfigValidationException] thrownBy Configs.validateAll(withSetting("payoutBroadcastAfterBlocks", v))
+      thrown.getMessage should include("stratum.candidate.sources.rollups.payoutBroadcastAfterBlocks")
+    }
+
+    Seq(0, 8, 64).foreach(v => noException should be thrownBy Configs.validateAll(withSetting("payoutBroadcastJitterBlocks", v)))
+    Seq(-1, 65).foreach { v =>
+      val thrown = the[ConfigValidationException] thrownBy Configs.validateAll(withSetting("payoutBroadcastJitterBlocks", v))
+      thrown.getMessage should include("stratum.candidate.sources.rollups.payoutBroadcastJitterBlocks")
+    }
+
+    Seq(1, 128, 256).foreach(v => noException should be thrownBy Configs.validateAll(withSetting("payoutMaxBatchSize", v)))
+    Seq(0, 257).foreach { v =>
+      val thrown = the[ConfigValidationException] thrownBy Configs.validateAll(withSetting("payoutMaxBatchSize", v))
+      thrown.getMessage should include("stratum.candidate.sources.rollups.payoutMaxBatchSize")
+    }
+  }
+
   it should "refuse an enabled rent source with room for the sweep but not its merge" in {
     def withRent(enabled: Boolean, maxTxs: Int): Configuration = Configuration(ConfigFactory.parseString(
       s"stratum.candidate.sources.rent { enabled = $enabled, maxTxs = $maxTxs }")

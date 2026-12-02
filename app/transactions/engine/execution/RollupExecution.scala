@@ -41,7 +41,8 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
                       rollupNodeApi: node.NodeApi, alive: () => Boolean,
                       worker: ExecutionContext,
                       discardStubs: (String, String) => Unit = (_, _) => (),
-                      fraudSubmitted: (RollupTxStub, String) => Unit = (_, _) => ())(implicit ec: ExecutionContext) {
+                      fraudSubmitted: (RollupTxStub, String) => Unit = (_, _) => (),
+                      propositions: MinerPropositionSource = MinerPropositionSource.Stored)(implicit ec: ExecutionContext) {
   private implicit val timeout: Timeout = Timeout(30.seconds)
   private val criticalFunding = EngineFunding(walletManager, EngineFunding.askTimeout(config), ec, critical = true)
   private val optionalFunding = EngineFunding(walletManager, EngineFunding.askTimeout(config), ec)
@@ -54,7 +55,18 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
   private val nodeConfig = nodeContext
   private val client = nodeContext.getClient
   private val wallet = nodeContext.getNodeWallet
-  private val maxAncestorTxs = configs.RollupSourceConfig(config).maxAncestorTxs
+  private val rollupSourceConfig = configs.RollupSourceConfig(config)
+  private val maxAncestorTxs = rollupSourceConfig.maxAncestorTxs
+  private val payoutMaxBatchSize = rollupSourceConfig.payoutMaxBatchSize
+  private val rollupsCandidateBudget =
+    configs.CandidateSourceConfig(config, configs.CandidateSourceConfig.Rollups)
+  private val candidateMaxPayoutBytes: Int =
+    if (rollupsCandidateBudget.maxBytes > 0L)
+      math.min(RollupTransactions.DefaultMaxPayoutTxBytes.toLong, rollupsCandidateBudget.maxBytes).toInt
+    else RollupTransactions.DefaultMaxPayoutTxBytes
+  private val candidateMaxPayoutCost: Long =
+    if (rollupsCandidateBudget.maxCost > 0L) rollupsCandidateBudget.maxCost
+    else Long.MaxValue
   private val pinnedInputs = configs.CandidateConfig(config).pinnedInputs
   private var feeAllocations = Map.empty[String, InputUTXO]
   private var feeAllocationReservations = Map.empty[String, FundingAllocation]
@@ -107,7 +119,7 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
               work.ancestorIds.lastOption.map(BlockTxMessages.ChainFromMempool(_)).toSeq ++
                 work.ancestorIds.map(BlockTxMessages.IncludeExisting) ++
                 Some(work.supersedes).filter(_.nonEmpty).map(BlockTxMessages.Supersede))
-            if (work.tx.kind == CandidateTx.NispSubmission)
+            if (work.usesCandidateLease)
               walletManager ! CandidateSubmissionHeld(height, stub.rollupBlockId, fresh)
             Some(fresh -> work.chain)
           }
@@ -199,6 +211,7 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
     var ancestorIds = Seq.empty[String]
     var superseding = Option.empty[Superseding]
     var chain = Option.empty[Int]
+    var usesCandidateLease = false
     val built: Try[Either[CandidateBundle, CandidateTx]] = if (stub.txType == NISPEvaluation) {
       // A fraud proof's context variables ride on a wallet input, which in a block of this miner's
       // own is a pinned box or the change of one. Refused before any state is read when none is
@@ -235,7 +248,11 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
         Right(candidateTx(signed,
           if (stub.txType == HoldingTransform) CandidateTx.HoldingTransform else CandidateTx.EvalTransform))
       }
-    } else Try(if (stub.txType == NISPSubmission) submissionShortcut(stub, held) else None).flatMap {
+    } else Try {
+      if (stub.txType == NISPSubmission) submissionShortcut(stub, held)
+      else if (stub.txType == Payout) payoutShortcut(stub, held)
+      else None
+    }.flatMap {
       case Some(reused) => Success(Left(reused))
       case None =>
         val state =
@@ -272,6 +289,7 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
                         case Success(tx) =>
                           reservation.holdForCandidate()
                           walletManager ! CandidateLeaseTaken(blockHeight, reservation.reservationId)
+                          usesCandidateLease = true
                           tx
                         case Failure(ex) =>
                           reservation.release()
@@ -285,16 +303,36 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
                 case HoldingTransform | EvalTransform => throw new IllegalArgumentException("expected a dictionary operation")
 
                 case Payout =>
-                  // Skipped here and left to the funded copy. A final payout with LIT left over needs
-                  // an ERG-bearing change output, which a fee-less transaction balancing on the rollup
-                  // box alone cannot fund. The stub stays queued, so the payout still happens.
-                  if (RollupTransactions.planPayout(wallet, latest.inputUTXO, latest).needsChangeOutput)
-                    throw StubInvalidException(
-                      s"final payout for rollup ${stub.rollupBlockId} leaves LIT change and cannot be " +
-                        "built fee-less")
-                  candidateTx(
-                    RollupTransactions.genPayout(ctx, wallet, latest.inputUTXO, none, latest, noFee),
-                    CandidateTx.Payout)
+                  val plan = RollupTransactions.planBatchPayout(wallet, latest.inputUTXO, latest,
+                    propositions, payoutMaxBatchSize, Some(ctx))
+                  if (!plan.needsChangeOutput) {
+                    val sTx = RollupTransactions.genBatchPayout(ctx, wallet, latest.inputUTXO, none,
+                      latest, noFee, propositions, payoutMaxBatchSize, candidateMaxPayoutBytes,
+                      candidateMaxPayoutCost, planned = Some(plan))
+                    candidateTx(sTx, CandidateTx.Payout)
+                  } else {
+                    // A final payout with LIT flooring residue needs an ERG-bearing change output so
+                    // no nanoLIT is burned. Reserve one confirmed wallet box (tokenless >= 0.001 ERG
+                    // preferred, or token-bearing >= 0.002 ERG) and hold it for this block height; it
+                    // returns whole to this wallet together with the residual LIT and any ERG dust.
+                    val reservation = optionalFunding.reserveCoveringConfirmed(UTXO.MIN_CHANGE)
+                    val built = Try {
+                      val sTx = RollupTransactions.genBatchPayout(ctx, wallet, latest.inputUTXO,
+                        reservation.inputs, latest, noFee, propositions, payoutMaxBatchSize,
+                        candidateMaxPayoutBytes, candidateMaxPayoutCost, planned = Some(plan))
+                      candidateTx(sTx, CandidateTx.Payout)
+                    }
+                    built match {
+                      case Success(tx) =>
+                        reservation.holdForCandidate()
+                        walletManager ! CandidateLeaseTaken(blockHeight, reservation.reservationId)
+                        usesCandidateLease = true
+                        tx
+                      case Failure(ex) =>
+                        reservation.release()
+                        throw ex
+                    }
+                  }
 
                 case NISPEvaluation => throw new IllegalArgumentException("fraud proofs are built above")
               })
@@ -305,7 +343,7 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
     built match {
       case Success(Left(reused)) => Some(Left(reused))
       case Success(Right(tx)) => Some(Right(Feeless(tx, ancestorIds, superseding.map(_.tx).toSeq,
-        superseding.map(_.replaced).toSet, chain)))
+        superseding.map(_.replaced).toSet, chain, usesCandidateLease)))
       case Failure(ex) =>
         logger.info(s"Skipping [${stub.txType}] for rollup ${stub.rollupBlockId} " +
           s"in the block package: ${ex.getMessage}")
@@ -465,7 +503,8 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
    * transactions that go between them and it, and the pinned chain it extends, if any.
    */
   private final case class Feeless(tx: CandidateTx, ancestorIds: Seq[String], leading: Seq[CandidateTx],
-                                   supersedes: Set[String], chain: Option[Int])
+                                   supersedes: Set[String], chain: Option[Int],
+                                   usesCandidateLease: Boolean = false)
 
   /** Refused before anything is signed or reserved, so a skipped submission holds no bond box. */
   private def withinAncestorCap(ancestors: Seq[String]): Unit =
@@ -487,6 +526,20 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
       None
     }
   }
+
+  /**
+   * Reuses a wallet-funded candidate payout already built for this height when the rollup tip it
+   * spends (or the sole pending EvalTransform it superseded) has not moved, avoiding a second
+   * wallet reservation and dictionary materialization on mid-block refreshes.
+   */
+  private def payoutShortcut(stub: RollupTxStub, held: Map[String, CandidateBundle]): Option[CandidateBundle] =
+    held.get(stub.rollupBlockId).flatMap { existing =>
+      val (input, _, ancestorIds) = currentInput(stub, lapsing = None)
+      val spendsCurrentTip = existing.members.lastOption.exists(_.inputIds.contains(input.id.toString))
+      val supersedesSameTransform = ancestorIds.size == 1 &&
+        existing.interactions.contains(BlockTxMessages.Supersede(Set(ancestorIds.head)))
+      if (spendsCurrentTip || supersedesSameTransform) Some(existing) else None
+    }
 
   private def candidateTx(sTx: SignedTransaction, kind: String): CandidateTx = CandidateTx.signed(sTx, kind)
 
@@ -827,13 +880,28 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
           checkRollupStubValidity(ctx, stub, latestState)
           val initOutputs = initialTxInfo.map(initialTxOutputs(stub, _))
           val feeOutputs = mkFeeOutputs(stub, initOutputs)
-          val sTx = RollupTransactions.genPayout(ctx, wallet, latestState.inputUTXO,
-            rollupWalletInputs(stub, initialTxInfo), latestState, feeOutputs)
-          if (initOutputs.isDefined)
-            updateFeeMap(sTx, initOutputs.get._2)
-          val txId = submitSigned(ctx, sTx, initialTxInfo.isDefined, stub.rollupBlockId,
-            latestState.inputUTXO.id.toString)
-          logger.info(s"Sent transaction ${txId} to payout local miner for rollup ${stub.rollupBlockId}")
+          val plan = RollupTransactions.planBatchPayout(wallet, latestState.inputUTXO, latestState,
+            propositions, payoutMaxBatchSize, Some(ctx))
+          val base = rollupWalletInputs(stub, initialTxInfo)
+          val shortfall = RollupExecution.payoutShortfall(base, feeOutputs.map(_.value).sum,
+            plan.needsChangeOutput)
+          val topUp = if (shortfall == 0L) None else Some(walletSelector.reserveCovering(shortfall))
+          val txId = try {
+            val sTx = RollupTransactions.genBatchPayout(ctx, wallet, latestState.inputUTXO,
+              base ++ topUp.toSeq.flatMap(_.inputs), latestState, feeOutputs, propositions,
+              payoutMaxBatchSize, planned = Some(plan))
+            if (initOutputs.isDefined)
+              updateFeeMap(sTx, initOutputs.get._2)
+            submitSigned(ctx, sTx, initialTxInfo.isDefined, stub.rollupBlockId,
+              latestState.inputUTXO.id.toString, topUp.toSeq)
+          } catch {
+            case NonFatal(ex) =>
+              topUp.foreach(r => Try(r.release()))
+              throw ex
+          }
+          logger.info(s"Sent transaction $txId to pay out ${plan.recipients.size} miner(s) for " +
+            s"rollup ${stub.rollupBlockId}" +
+            (if (plan.isFinal) " (final)" else s" (partial, ${plan.unmatchedMiners} remaining)"))
           txId
       }
     }
@@ -1055,6 +1123,16 @@ object RollupExecution {
    */
   private[transactions] def submissionShortfall(base: Seq[InputUTXO], fees: Long, bond: Long): Long = {
     val required = fees + bond + (if (base.exists(_.tokens.nonEmpty)) UTXO.MIN_CHANGE else 0L)
+    math.max(0L, required - base.foldLeft(0L)(_ + _.value))
+  }
+
+  /**
+   * Extra ERG a funded payout needs beyond `base` when a LIT residue change output or wallet-input
+   * tokens require an ERG-bearing change box alongside the fee outputs.
+   */
+  private[transactions] def payoutShortfall(base: Seq[InputUTXO], fees: Long, needsChange: Boolean): Long = {
+    val needChangeBox = needsChange || base.exists(_.tokens.nonEmpty)
+    val required = fees + (if (needChangeBox) UTXO.MIN_CHANGE else 0L)
     math.max(0L, required - base.foldLeft(0L)(_ + _.value))
   }
 

@@ -394,4 +394,44 @@ class RollupProcessorSpec extends TestKit(ActorSystem("tx-processor-spec", Rollu
       f.submission.expectMsgType[RollupBatch](500.millis).stubs shouldEqual Seq(undone)
     }, 15.seconds, 200.millis)
   }
+
+  "A payout within its withholding window" should "be offered to consecutive candidates and broadcast only after the window" in {
+    val (ctx, _, _) = FakeNodeContext()
+    val sync = TestProbe()
+    val submission = TestProbe()
+    val evaluator = TestProbe()
+    val probe = TestProbe()
+    val cfg = Configuration.from(Map(
+      "state.disableTransforms" -> true,
+      "stratum.candidate.sources.rollups.payoutBroadcastAfterBlocks" -> 32,
+      "stratum.candidate.sources.rollups.payoutBroadcastJitterBlocks" -> 1
+    ))
+    val processor = system.actorOf(Props(new RollupProcessor(
+      cfg, ctx, new FakeCache, sync.ref, evaluator.ref, submission.ref)))
+
+    val older = RollupTxStub("11" * 32, None, Payout, payoutHeight = Some(1000))
+    val newer = RollupTxStub("22" * 32, None, Payout, payoutHeight = Some(1010))
+    processor ! FraudBatch(Seq(newer, older))
+    Thread.sleep(200)
+
+    // Block 1005: both withheld from mempool, both offered to candidate oldest-first
+    probe.send(processor, RequestBlockTxs(1005, 5))
+    val firstOffer = submission.expectMsgType[BuildBlockTxs]
+    firstOffer.stubs.map(_.rollupBlockId) shouldEqual Seq(older.rollupBlockId, newer.rollupBlockId)
+    processor ! CandidateStubsBuilt(1005, firstOffer.stubs, firstOffer.stubs)
+
+    processor ! ProcessTransactions
+    submission.expectNoMessage(300.millis)
+
+    // Block 1006: STILL offered to candidate (not locked out after one carried block!)
+    probe.send(processor, RequestBlockTxs(1006, 5))
+    val secondOffer = submission.expectMsgType[BuildBlockTxs]
+    secondOffer.stubs.map(_.rollupBlockId) shouldEqual Seq(older.rollupBlockId, newer.rollupBlockId)
+
+    // Block 1032: older (1000 + 32) becomes eligible for mempool broadcast; newer (1010 + 32 = 1042) stays withheld
+    processor ! RequestBlockTxs(1032, 0)
+    processor ! ProcessTransactions
+    val batch = submission.expectMsgType[RollupBatch]
+    batch.stubs.map(_.rollupBlockId) shouldEqual Seq(older.rollupBlockId)
+  }
 }

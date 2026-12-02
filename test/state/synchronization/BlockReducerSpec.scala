@@ -339,6 +339,91 @@ class BlockReducerSpec extends AnyFlatSpec with Matchers with OptionValues {
     assertTreeInvariant(afterPayout, "the payout transform")
   }
 
+  it should "record payoutHeight on EVAL->PAYOUT, preserve it on partial payouts, and extract verified propositions" in {
+    val (_, _, wallet) = support.FakeNodeContext(numAddresses = 2)
+    val localContract = work.lithos.mutations.Contract.fromAddress(wallet.prover.getEip3Addresses.get(0))
+    val remoteContract = work.lithos.mutations.Contract.fromAddress(wallet.prover.getEip3Addresses.get(1))
+    val localProto = protocol.copy(localMinerHash = localContract.hashedPropBytes)
+
+    val rollupId = SyncFixtures.id(950001)
+    val baseUtxo = SyncFixtures.id(950002)
+    val base = ReducerFixtures.stateWithRollup(99, SyncFixtures.id(99), rollupId, baseUtxo, PlasmaDictionary.empty())
+
+    // 1. MinerDictionary registration extracts remoteContract proposition from ext("1")
+    val regTx = ReducerFixtures.minerAdd(base.minerTree, remoteContract, localProto.minerDictionaryToken,
+      SyncFixtures.id(950010), SyncFixtures.id(950011), height = 100)
+    // 2. Submission with CTX_SIGNER in ext("0") extracts localContract proposition
+    val localNisp = Longs.toByteArray(100L) ++ Array.fill[Byte](8)(1)
+    val remoteNisp = Longs.toByteArray(100L) ++ Array.fill[Byte](8)(2)
+    val tracked = PlasmaDictionary.empty()
+    val insLocal = tracked.insert(localContract.hashedPropBytes -> _root_.nisp.NispCommitment.fromPayload(localNisp).bytes)
+    val subLocalBase = ReducerFixtures.submissionTx(70, baseUtxo, SyncFixtures.id(950003), 100,
+      localContract.hashedPropBytes, localNisp, insLocal.proof.ergoValue.toHex, tracked,
+      numMiners = 1, totalScore = BigInt(100), period = 99L)
+    val subLocal = subLocalBase.copy(inputs = subLocalBase.inputs.map(in =>
+      in.copy(spendingProof = in.spendingProof.map(p =>
+        p.copy(ext = p.ext + ("0" -> ReducerFixtures.collBytes(localContract.valueBytes).toHex))))))
+
+    val bond1 = ReducerFixtures.bondFor(localNisp)
+    val insRemote = tracked.insert(remoteContract.hashedPropBytes -> _root_.nisp.NispCommitment.fromPayload(remoteNisp).bytes)
+    val subRemote = ReducerFixtures.submissionTx(71, SyncFixtures.id(950003), SyncFixtures.id(950004), 100,
+      remoteContract.hashedPropBytes, remoteNisp, insRemote.proof.ergoValue.toHex, tracked,
+      numMiners = 2, totalScore = BigInt(200), period = 99L,
+      inputValue = ReducerFixtures.RollupValue + bond1, inputBond = bond1)
+
+    val t100 = BlockReducer.applyBlock(base,
+      BlockInfo(SyncFixtures.id(100), 100, Seq(regTx, subLocal, subRemote), base.cursor.blockId),
+      localProto).toOption.value
+
+    t100.discoveredPropositions.get(remoteContract.hashedPropBytesHex).value should
+      contain theSameElementsInOrderAs remoteContract.propBytes
+    t100.discoveredPropositions.get(localContract.hashedPropBytesHex).value should
+      contain theSameElementsInOrderAs localContract.propBytes
+
+    // 3. Holding -> Eval -> Payout at block 102 records payoutHeight = Some(102)
+    val totalBond = bond1 + ReducerFixtures.bondFor(remoteNisp)
+    val totalBoxValue = ReducerFixtures.RollupValue + totalBond
+    val toEval = ReducerFixtures.holdingToEvaluationTx(72, SyncFixtures.id(950004), SyncFixtures.id(950005),
+      101, tracked, numMiners = 2, totalScore = BigInt(200), period = 99L + 360L, nispBlock = 99L,
+      bond = totalBond, value = totalBoxValue)
+    val s101 = BlockReducer.applyBlock(t100.state,
+      BlockInfo(SyncFixtures.id(101), 101, Seq(toEval), SyncFixtures.id(100)), localProto).toOption.value.state
+    s101.rollups(rollupId).payoutHeight shouldBe None
+
+    val toPayout = ReducerFixtures.evaluationToPayoutTx(73, SyncFixtures.id(950005), SyncFixtures.id(950006),
+      102, tracked, numMiners = 2, totalScore = BigInt(200), totalReward = ReducerFixtures.RollupValue,
+      bond = totalBond, value = totalBoxValue)
+    val s102 = BlockReducer.applyBlock(s101,
+      BlockInfo(SyncFixtures.id(102), 102, Seq(toPayout), SyncFixtures.id(101)), localProto).toOption.value.state
+    s102.rollups(rollupId).payoutHeight shouldEqual Some(102)
+
+    // 4. Partial payout paying only remote miner preserves payoutHeight = Some(102)
+    val afterRemote = tracked.copy()
+    val lu = afterRemote.lookUp(remoteContract.hashedPropBytes)
+    val del = afterRemote.delete(remoteContract.hashedPropBytes)
+    val remoteShare = (BigInt(ReducerFixtures.RollupValue) * BigInt(100)) / BigInt(200)
+    val remoteBond = ReducerFixtures.bondFor(remoteNisp)
+    val partialTxId = SyncFixtures.id(360074)
+    val keysHex = org.ergoplatform.appkit.ErgoValue.of(
+      Array(sigma.Colls.fromArray(remoteContract.hashedPropBytes)),
+      org.ergoplatform.appkit.ErgoType.collType(org.ergoplatform.appkit.scalaapi.scalaByteType)).toHex
+    val partialProof = state.messages.InputSpendingProof(Map(
+      "0" -> keysHex,
+      "1" -> lu.proof.ergoValue.toHex,
+      "2" -> del.proof.ergoValue.toHex))
+    val successorOut = ReducerFixtures.phaseOutput(
+      SyncFixtures.id(950007), partialTxId, 103, ReducerFixtures.PayoutTree, afterRemote,
+      numMiners = 2, totalScore = BigInt(200),
+      state = lfsm.states.RollupInfoState.payout(ReducerFixtures.RollupValue, 0L, totalBond - remoteBond),
+      value = totalBoxValue - (remoteShare.toLong + remoteBond))
+    val partialTx = BlockTx(partialTxId,
+      Seq(state.messages.TxInput(SyncFixtures.id(950006), Some(partialProof))),
+      Seq.empty, Seq(successorOut))
+    val s103 = BlockReducer.applyBlock(s102,
+      BlockInfo(SyncFixtures.id(103), 103, Seq(partialTx), SyncFixtures.id(102)), localProto).toOption.value.state
+    s103.rollups(rollupId).payoutHeight shouldEqual Some(102)
+  }
+
   private def assertBaseUnchanged(base: CommittedSyncState,
                                   height: Int,
                                   version: Long,

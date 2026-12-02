@@ -87,6 +87,25 @@ class MinerDictionaryBootstrapSpec extends AnyFlatSpec with Matchers with Mockit
 
     seed.dataBoxToken shouldBe empty
     seed.minerTree.hasMiner shouldBe false
+    // Propositions are reorg-invariant hash preimages, so bootstrap collects every registration in the walk
+    seed.propositions.get(local.hashedPropBytesHex).value should
+      contain theSameElementsInOrderAs local.propBytes
+  }
+
+  it should "collect all registered miner propositions via collectPropositions for upgrade backfill" in {
+    val (_, _, wallet) = FakeNodeContext(numAddresses = 3)
+    val miners = (0 until 3).map(i => Contract.fromAddress(wallet.addresses(i)))
+    val chain = registrationChain(count = 3, firstHeight = 200, miners = miners)
+    val nodeApi = indexerFor(chain)
+
+    val collected = new MinerDictionaryBootstrap(nodeApi, protocol, maxTransforms = 100)
+      .collectPropositions().value
+
+    collected.size shouldEqual 3
+    miners.foreach { miner =>
+      collected.get(miner.hashedPropBytesHex).value should
+        contain theSameElementsInOrderAs miner.propBytes
+    }
   }
 
   // A reconstructed tip must match the live dictionary digest before publication.

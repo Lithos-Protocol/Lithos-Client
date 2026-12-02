@@ -15,7 +15,7 @@ import transactions.batching.lithosdex.DexContracts
 import transactions.rollups.TransactionMessages.{LatestRollup, StubInvalidException}
 import utils.Globals
 import utils.Helpers.{evalContract, holdingLogicContract, payoutContract}
-import work.lithos.mutations.{InputUTXO, Token, TxBuilder, UTXO}
+import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 object RollupTransactions {
 
@@ -254,14 +254,28 @@ object RollupTransactions {
     wallet.sign(uTx)
   }
 
+  /** One resolved recipient in a batched payout transaction. */
+  final case class PayoutRecipient(minerHash: Array[Byte],
+                                   contract: Contract,
+                                   score: Long,
+                                   ergAmount: Long,
+                                   bondRefund: Long,
+                                   litAmount: Long)
+
   /**
-   * What paying one miner out of this rollup will need, decided before anything is built.
+   * What paying a batch of miners out of this rollup will need, decided before anything is built.
    *
    * `isFinal` is the spend that empties the box, and the one carrying the LIT residue left by
-   * flooring every earlier share against the original R7 snapshot.
+   * flooring every share against the original R7 snapshot.
    */
-  final case class PayoutPlan(isFinal: Boolean, amountToPay: Long, amountTokens: Long,
-                              litResidue: Long) {
+  final case class PayoutPlan(isFinal: Boolean,
+                              amountToPay: Long,
+                              amountTokens: Long,
+                              litResidue: Long,
+                              recipients: Vector[PayoutRecipient] = Vector.empty,
+                              totalBondRefund: Long = 0L,
+                              ergDust: Long = 0L,
+                              unmatchedMiners: Int = 0) {
     def needsChangeOutput: Boolean = isFinal && litResidue > 0
   }
 
@@ -271,24 +285,112 @@ object RollupTransactions {
    */
   private final val MinSuccessorValue: Long = UTXO.MIN_CHANGE
 
+  /** Target serialized transaction byte cap when auto-shrinking a batched payout (below Ergo's 98,304 B cap). */
+  final val DefaultMaxPayoutTxBytes: Int = 90000
+
   def planPayout(wallet: NodeWallet,
                  payInput: InputUTXO,
-                 latestState: LatestRollup): PayoutPlan = {
-    val lookUp = latestState.rollup.dictionary.copy().lookUp(wallet.contract.hashedPropBytes)
-    val score = NispCommitment.decode(lookUp.response.head.get).score
+                 latestState: LatestRollup): PayoutPlan =
+    planBatchPayout(wallet, payInput, latestState, MinerPropositionSource.Empty, maxBatchSize = 1)
+
+  /**
+   * Materializes remaining `(minerHash, score)` entries from the rollup dictionary, resolves known
+   * miner propositions, and plans a payout batch of up to `maxBatchSize` miners with the local miner
+   * placed first and remote miners sorted lexicographically by hash.
+   */
+  def planBatchPayout(wallet: NodeWallet,
+                      payInput: InputUTXO,
+                      latestState: LatestRollup,
+                      propositions: MinerPropositionSource,
+                      maxBatchSize: Int = configs.RollupSourceConfig.DefaultPayoutMaxBatchSize,
+                      ctx: Option[BlockchainContext] = None): PayoutPlan = {
+    require(maxBatchSize >= 1, s"maxBatchSize must be >= 1, got $maxBatchSize")
     val totalScore = payInput.registers(2).getValue.asInstanceOf[CBigInt].wrappedValue
     val state = stateOf(payInput, LFSMPhase.PAYOUT)
+    val litHeldOpt = RollupProtocol.litToken(payInput.tokens)
+    val litHeld = litHeldOpt.map(_.amount).getOrElse(0L)
+    val localHash = wallet.contract.hashedPropBytes
 
-    val bondRefund = RollupProtocol.bondForScore(score)
-    val amountToPay =
-      LFSMHelpers.paymentFromScore(score, totalScore, state.totalErgReward) + bondRefund
-    val amountTokens = LFSMHelpers.paymentFromScore(score, totalScore, state.totalLitReward)
-    val isFinal =
-      !(amountToPay < payInput.value && payInput.value - amountToPay > MinSuccessorValue)
-    val residue = RollupProtocol.litToken(payInput.tokens)
-      .map(_.amount - amountTokens).getOrElse(0L)
+    val rateOpt = ctx.map(utils.BoxMinimum.perByte)
+    def fitsBoxMinimum(r: PayoutRecipient): Boolean = (ctx, rateOpt) match {
+      case (Some(blockchainCtx), Some(rate)) =>
+        val toks = if (litHeldOpt.isDefined && r.litAmount > 0)
+          Seq(Token(litHeldOpt.get.id, r.litAmount)) else Seq.empty
+        try {
+          val size = utils.BoxMinimum.bytes(blockchainCtx, UTXO(r.contract, r.ergAmount, toks))
+          size <= utils.BoxMinimum.MaxBoxBytes && Math.multiplyExact(size.toLong, rate) <= r.ergAmount
+        } catch {
+          case scala.util.control.NonFatal(_) => false
+        }
+      case _ => true
+    }
 
-    PayoutPlan(isFinal, amountToPay, amountTokens, math.max(residue, 0L))
+    def toRecipient(key: Array[Byte], entryBytes: Array[Byte], contract: Contract): PayoutRecipient = {
+      val score = NispCommitment.decode(entryBytes).score
+      val bondRefund = RollupProtocol.bondForScore(score)
+      val ergAmount =
+        LFSMHelpers.paymentFromScore(score, totalScore, state.totalErgReward) + bondRefund
+      val litAmount = LFSMHelpers.paymentFromScore(score, totalScore, state.totalLitReward)
+      PayoutRecipient(key, contract, score, ergAmount, bondRefund, litAmount)
+    }
+
+    var localRecipient = Option.empty[PayoutRecipient]
+    val remoteRecipients = Vector.newBuilder[PayoutRecipient]
+    var unmatched = 0
+
+    if (maxBatchSize == 1) {
+      val lookUp = latestState.rollup.dictionary.copy().lookUp(localHash)
+      lookUp.response.headOption.flatMap(_.tryOp.toOption.flatten).foreach { entryBytes =>
+        localRecipient = Some(toRecipient(localHash.clone(), entryBytes, wallet.contract))
+      }
+    } else {
+      latestState.rollup.dictionary.foreachEntry { (key, entryBytes) =>
+        if (java.util.Arrays.equals(key, localHash)) {
+          localRecipient = Some(toRecipient(key, entryBytes, wallet.contract))
+        } else {
+          propositions.contractFor(key) match {
+            case Some(contract) =>
+              val candidate = toRecipient(key, entryBytes, contract)
+              if (fitsBoxMinimum(candidate)) remoteRecipients += candidate
+              else unmatched += 1
+            case None =>
+              unmatched += 1
+          }
+        }
+      }
+    }
+
+    val local = localRecipient.getOrElse(
+      throw StubInvalidException("local miner is absent from the payout dictionary"))
+    val sortedRemotes = remoteRecipients.result().sortWith((a, b) =>
+      storage.KeyValueStore.compareUnsigned(a.minerHash, b.minerHash) < 0)
+    val selected = (local +: sortedRemotes).take(maxBatchSize)
+    val deferred = unmatched + math.max(0, 1 + sortedRemotes.size - selected.size)
+
+    buildPayoutPlan(payInput, state, litHeld, selected, deferred)
+  }
+
+  private def buildPayoutPlan(payInput: InputUTXO,
+                              state: RollupInfoState,
+                              litHeld: Long,
+                              selected: Vector[PayoutRecipient],
+                              remainingInTree: Int): PayoutPlan = {
+    val totalErg = selected.foldLeft(0L)((sum, r) => Math.addExact(sum, r.ergAmount))
+    val totalTokens = selected.foldLeft(0L)((sum, r) => Math.addExact(sum, r.litAmount))
+    val totalBondRefund = selected.foldLeft(0L)((sum, r) => Math.addExact(sum, r.bondRefund))
+    val remainder = payInput.value - totalErg
+    val isFinal = !(totalErg < payInput.value && remainder > MinSuccessorValue)
+    val ergDust = if (isFinal) math.max(0L, remainder) else 0L
+    val residue = if (isFinal) math.max(0L, litHeld - totalTokens) else 0L
+    PayoutPlan(
+      isFinal = isFinal,
+      amountToPay = totalErg,
+      amountTokens = totalTokens,
+      litResidue = residue,
+      recipients = selected,
+      totalBondRefund = totalBondRefund,
+      ergDust = ergDust,
+      unmatchedMiners = remainingInTree)
   }
 
   def genPayout(ctx: BlockchainContext,
@@ -296,72 +398,153 @@ object RollupTransactions {
                 payInput: InputUTXO,
                 walletInputs: Seq[InputUTXO],
                 latestState: LatestRollup,
-                feeOutputs: Seq[UTXO]
-               ): SignedTransaction = {
+                feeOutputs: Seq[UTXO]): SignedTransaction =
+    genBatchPayout(ctx, wallet, payInput, walletInputs, latestState, feeOutputs,
+      MinerPropositionSource.Empty, maxBatchSize = 1)
+
+  /**
+   * Builds and signs a payout transaction covering up to `maxBatchSize` resolved miners from the
+   * rollup dictionary. If the signed transaction exceeds `maxTxBytes` or `maxTxCost`, the batch
+   * size is adaptively halved down to 1 (always keeping the local miner at index 0).
+   */
+  def genBatchPayout(ctx: BlockchainContext,
+                     wallet: NodeWallet,
+                     payInput: InputUTXO,
+                     walletInputs: Seq[InputUTXO],
+                     latestState: LatestRollup,
+                     feeOutputs: Seq[UTXO],
+                     propositions: MinerPropositionSource,
+                     maxBatchSize: Int = configs.RollupSourceConfig.DefaultPayoutMaxBatchSize,
+                     maxTxBytes: Int = DefaultMaxPayoutTxBytes,
+                     maxTxCost: Long = Long.MaxValue,
+                     planned: Option[PayoutPlan] = None): SignedTransaction = {
+    val fullPlan = planned.getOrElse(
+      planBatchPayout(wallet, payInput, latestState, propositions, maxBatchSize, Some(ctx)))
+    val state = stateOf(payInput, LFSMPhase.PAYOUT)
+    val litHeld = RollupProtocol.litToken(payInput.tokens).map(_.amount).getOrElse(0L)
+
+    def isCostLimitFailure(ex: Throwable): Boolean = {
+      var cur = ex
+      while (cur != null) {
+        if (cur.isInstanceOf[sigma.exceptions.CostLimitException] ||
+          (cur.isInstanceOf[sigma.exceptions.InterpreterException] &&
+            Option(cur.getMessage).exists(_.toLowerCase(java.util.Locale.ROOT).contains("cost")))) {
+          return true
+        }
+        cur = cur.getCause
+      }
+      false
+    }
+
+    @scala.annotation.tailrec
+    def buildWithinLimits(limit: Int): SignedTransaction = {
+      val plan =
+        if (limit >= fullPlan.recipients.size) fullPlan
+        else buildPayoutPlan(payInput, state, litHeld, fullPlan.recipients.take(limit),
+          fullPlan.unmatchedMiners + (fullPlan.recipients.size - limit))
+      scala.util.Try(buildPayoutTx(ctx, wallet, payInput, walletInputs, latestState, feeOutputs, plan)) match {
+        case scala.util.Success(signed) =>
+          val sizeBytes = signed.toBytes.length
+          val txCost = signed.getCost.toLong
+          if ((sizeBytes <= maxTxBytes && txCost <= maxTxCost) || limit <= 1) signed
+          else buildWithinLimits(math.max(1, limit / 2))
+        case scala.util.Failure(ex) if limit > 1 && isCostLimitFailure(ex) =>
+          buildWithinLimits(math.max(1, limit / 2))
+        case scala.util.Failure(ex) =>
+          throw ex
+      }
+    }
+
+    buildWithinLimits(fullPlan.recipients.size)
+  }
+
+  private def buildPayoutTx(ctx: BlockchainContext,
+                            wallet: NodeWallet,
+                            payInput: InputUTXO,
+                            walletInputs: Seq[InputUTXO],
+                            latestState: LatestRollup,
+                            feeOutputs: Seq[UTXO],
+                            plan: PayoutPlan): SignedTransaction = {
     val payout = payoutContract(ctx)
-
     val otherInputs = walletInputs
-    val tree = latestState.rollup.dictionary
-    val copiedTree = tree.copy()
+    val copiedTree = latestState.rollup.dictionary.copy()
+    val keys = plan.recipients.map(_.minerHash)
 
-    val lookUp = copiedTree.lookUp(wallet.contract.hashedPropBytes)
-    val delete = copiedTree.delete(wallet.contract.hashedPropBytes)
-    val score = NispCommitment.decode(lookUp.response.head.get).score
+    val lookUp = copiedTree.lookUp(keys: _*)
+    val delete = copiedTree.delete(keys: _*)
+    require(lookUp.response.size == keys.size && lookUp.response.forall(_.tryOp.toOption.flatten.isDefined),
+      "batched payout lookup did not resolve every planned recipient")
+
     val state = stateOf(payInput, LFSMPhase.PAYOUT)
     val nftToken = RollupProtocol.rollupNFT(payInput.tokens)
     val litHeld = RollupProtocol.litToken(payInput.tokens)
 
-    // Every decision this build turns on. Taken from the plan rather than repeated here, so a caller
-    // that asked what the payout needs and the builder that makes it cannot answer differently.
-    val plan = planPayout(wallet, payInput, latestState)
-    val bondRefund = RollupProtocol.bondForScore(score)
-    val amountToPay = plan.amountToPay
-    val amountTokens = plan.amountTokens
     val inputWithContext = payInput.setCtxVars(
       ContextVar.of(0.toByte,
-        ErgoValue.of(Array(Colls.fromArray(wallet.contract.hashedPropBytes)),
-          ErgoType.collType(scalaByteType))),
+        ErgoValue.of(keys.map(k => Colls.fromArray(k)).toArray, ErgoType.collType(scalaByteType))),
       ContextVar.of(1.toByte, lookUp.proof.ergoValue),
       ContextVar.of(2.toByte, delete.proof.ergoValue)
     )
-    val tokensOutputted =
-      if (litHeld.isDefined && amountTokens > 0) Seq(Token(litHeld.get.id, amountTokens))
+
+    def tokensFor(r: PayoutRecipient): Seq[Token] =
+      if (litHeld.isDefined && r.litAmount > 0) Seq(Token(litHeld.get.id, r.litAmount))
       else Seq.empty[Token]
 
     if (!plan.isFinal) {
-      // The NFT stays with the successor; only the LIT paid out leaves it.
+      // Path 2: partial payout. The NFT stays with the successor; only the LIT paid out leaves it.
       val nextTokens = Seq(nftToken) ++
-        litHeld.filter(_.amount > amountTokens).map(_ - amountTokens).toSeq
-      val nextState = state.withBond(RollupProtocol.releaseBond(state.totalBond, bondRefund))
-      val output = UTXO(payout, payInput.value - amountToPay, nextTokens,
+        litHeld.filter(_.amount > plan.amountTokens).map(_ - plan.amountTokens).toSeq
+      val nextState = state.withBond(RollupProtocol.releaseBond(state.totalBond, plan.totalBondRefund))
+      val successor = UTXO(payout, payInput.value - plan.amountToPay, nextTokens,
         registers = payInput.registers)
         .withReg(0, copiedTree.ergoValue)
         .withReg(3, nextState.ergoValue)
-      val minerOutput = UTXO(wallet.contract, amountToPay, tokensOutputted)
-      val totalOutputs = Seq(output, minerOutput) ++ feeOutputs
+      val minerOutputs = plan.recipients.map(r => UTXO(r.contract, r.ergAmount, tokensFor(r)))
+      val totalOutputs = Seq(successor) ++ minerOutputs ++ feeOutputs
       val uTx = TxBuilder(ctx)
         .setInputs((Seq(inputWithContext) ++ otherInputs): _*)
         .setOutputs(totalOutputs: _*)
         .buildTx(0, wallet.p2pk)
       wallet.sign(uTx)
     } else {
-      // The final spend. It carries the LIT the floored shares left behind, which has to leave in an
-      // output of its own: the box is being consumed and only the NFT is burned.
-      val residue = litHeld.filter(_ => plan.litResidue > 0)
-        .map(t => Token(t.id, plan.litResidue))
-      if (residue.isDefined && feeOutputs.isEmpty)
+      // Path 3: final spend. Only the rollup NFT is burned; any LIT flooring residue is never
+      // burned and must leave in an ERG-bearing output to this wallet (funded by a wallet input).
+      val walletSum = otherInputs.foldLeft(0L)((sum, box) => Math.addExact(sum, box.value))
+      val feeSum = feeOutputs.foldLeft(0L)((sum, box) => Math.addExact(sum, box.value))
+      val ergDust = payInput.value - plan.amountToPay
+      val extraErg = walletSum + ergDust - feeSum
+      val walletHasTokens = otherInputs.exists(_.tokens.nonEmpty)
+
+      if (plan.litResidue > 0 && extraErg < UTXO.MIN_CHANGE) {
         throw new IllegalArgumentException(
-          s"final payout leaves ${residue.get.amount} LIT, which needs an ERG-bearing output this " +
-            "transaction cannot fund without a fee box")
-      val residueOutput = residue.map(t => UTXO(wallet.contract, UTXO.MIN_CHANGE, Seq(t))).toSeq
+          s"final payout leaves ${plan.litResidue} LIT, which needs an ERG-bearing change output " +
+            s"of at least ${UTXO.MIN_CHANGE} nanoERG (available: $extraErg)")
+      }
+
+      // Emit an explicit residue output only for the exact tokenless 2*MIN_FEE funded shape (where
+      // sub-minimum ERG dust folds cleanly into the fee box); in all other cases (including
+      // wallet-funded fee-less candidates and token-bearing wallet inputs) let TxBuilder emit one
+      // unified change box carrying remaining ERG, any wallet tokens, and the LIT residue.
+      val useExplicitResidue =
+        plan.litResidue > 0 && feeOutputs.nonEmpty && !walletHasTokens &&
+          walletSum - feeSum == UTXO.MIN_CHANGE && ergDust < UTXO.MIN_CHANGE
+      val residueOutput =
+        if (useExplicitResidue)
+          litHeld.map(t => UTXO(wallet.contract, UTXO.MIN_CHANGE, Seq(Token(t.id, plan.litResidue)))).toSeq
+        else Seq.empty[UTXO]
 
       // TxBuilder folds a below-minimum remainder into the fee output; with no fee output and no
-      // wallet input there is nothing to fold into and the fold throws. Payout.ergo checks the miner
-      // output with `>=` rather than `==` for exactly this reason, so the remainder goes there.
-      val feeless = feeOutputs.isEmpty && otherInputs.isEmpty
-      val minerValue = if (feeless && payInput.value > amountToPay) payInput.value else amountToPay
-      val minerOutput = UTXO(wallet.contract, minerValue, tokensOutputted)
-      val totalOutputs = Seq(minerOutput) ++ residueOutput ++ feeOutputs
+      // wallet input there is nothing to fold into. Payout.ergo checks miner ERG with `>=` on Path 3
+      // for this reason, so the remainder goes to the first miner output (the local miner).
+      val feelessNoWallet = feeOutputs.isEmpty && otherInputs.isEmpty
+      val minerOutputs = plan.recipients.zipWithIndex.map { case (r, idx) =>
+        val value = if (idx == 0 && feelessNoWallet && ergDust > 0 && plan.litResidue == 0)
+          r.ergAmount + ergDust
+        else r.ergAmount
+        UTXO(r.contract, value, tokensFor(r))
+      }
+
+      val totalOutputs = minerOutputs ++ residueOutput ++ feeOutputs
       val uTx = TxBuilder(ctx)
         .setInputs((Seq(inputWithContext) ++ otherInputs): _*)
         .setOutputs(totalOutputs: _*)

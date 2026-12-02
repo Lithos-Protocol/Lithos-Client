@@ -81,7 +81,9 @@ class TransactionEngine @Inject()(node: NodeContext,
   protected val cacheApi: play.api.cache.SyncCacheApi,
   protected val config: play.api.Configuration,
   protected val dataBoxes: transactions.rollups.DataBoxSource,
-  arbStakes: transactions.batching.arb.ArbStake)
+  arbStakes: transactions.batching.arb.ArbStake,
+  protected val propositions: transactions.rollups.MinerPropositionSource =
+    transactions.rollups.MinerPropositionSource.Stored)
   extends EngineWalletState(node, configs.WalletConfig(config), configs.CandidateConfig.pinTarget(config))
     with EngineRollupCandidates with transactions.emissions.EmissionsCore {
   import TransactionEngine._
@@ -128,7 +130,7 @@ class TransactionEngine @Inject()(node: NodeContext,
           fraudObserver ! stats.FraudSubmissionObserved(stub.rollupBlockId,
             org.bouncycastle.util.encoders.Hex.toHexString(miner), proof, txId)
         }
-      })
+      }, propositions)
 
   override protected def candidateExecution(eligible: () => Boolean): RollupExecution = newRollupExecution(eligible)
   private def newCommitmentExecution(eligible: () => Boolean): CommitmentExecution =

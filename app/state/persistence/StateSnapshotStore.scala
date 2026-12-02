@@ -475,10 +475,12 @@ object StateSnapshotCodec {
   private val MetaMagic = 0x4c53534d
   private val DictionaryMagic = 0x4c535344
   private val SubtreeMagic = 0x4c535353
-  // A rollup's R7 became three longs and its boxes gained an NFT, so nothing written before this
-  // version can be decoded into a state whose fields still mean what they say. Loading one fails and
-  // the caller resynchronizes rather than guessing.
-  private val SchemaVersion = 5
+  // Schema 5 introduced three-long R7 and rollup NFTs; schema 6 adds optional rollup `payoutHeight`
+  // while remaining backward-compatible with v5 metadata and shared dictionary blobs.
+  private val SchemaVersion = 6
+  private val LegacySchemaVersion = 5
+  private def isSupportedSchema(version: Int): Boolean =
+    version == SchemaVersion || version == LegacySchemaVersion
   private val MaxBlobBytes = 512 * 1024 * 1024
   private val MaxEntries = 1000000
 
@@ -521,7 +523,8 @@ object StateSnapshotCodec {
                  expectedIdentity: StateSnapshotIdentity): Either[String, SnapshotMeta] = attempt {
     val in = openEntry(encoded)
     require(in.readInt() == MetaMagic, "invalid metadata magic")
-    require(in.readInt() == SchemaVersion, "unsupported snapshot schema version")
+    val schemaVersion = in.readInt()
+    require(isSupportedSchema(schemaVersion), "unsupported snapshot schema version")
     require(readIdentity(in) == expectedIdentity,
       "snapshot network, wallet, start height, or protocol identity does not match this client")
     val cursor = readCursor(in)
@@ -535,7 +538,7 @@ object StateSnapshotCodec {
     val miner = readMinerMetadata(in)
     val token = if (in.readBoolean()) Some(ErgoId.create(readString(in))) else None
     val rollups = readCount(in, "rollup metadata count") { _ =>
-      readString(in) -> readRollupMetadata(in)
+      readString(in) -> readRollupMetadata(in, schemaVersion)
     }.toMap
     requireDictionaryDigest(miner.dictionaryDigest, "Miner Dictionary")
     rollups.foreach { case (id, rollup) =>
@@ -554,7 +557,7 @@ object StateSnapshotCodec {
     attempt {
       val in = openEntry(encoded)
       require(in.readInt() == MetaMagic, "invalid metadata magic")
-      if (in.readInt() != SchemaVersion) None else Some(readIdentity(in))
+      if (!isSupportedSchema(in.readInt())) None else Some(readIdentity(in))
     }.flatMap {
       case None => Right(Set.empty[String])
       case Some(identity) => decodeMeta(encoded, identity).map(_.dictionaryDigests)
@@ -580,7 +583,7 @@ object StateSnapshotCodec {
   def decodeDictionaryHeader(encoded: Array[Byte]): Either[String, DictionaryManifestHeader] = attempt {
     val in = openEntry(encoded)
     require(in.readInt() == DictionaryMagic, "invalid dictionary header magic")
-    require(in.readInt() == SchemaVersion, "unsupported dictionary header version")
+    require(isSupportedSchema(in.readInt()), "unsupported dictionary header version")
     val flags = AvlTreeFlags(in.readByte())
     val keySize = in.readInt()
     val valueSize = if (in.readBoolean()) Some(in.readInt()) else None
@@ -606,7 +609,7 @@ object StateSnapshotCodec {
   def decodeDictionarySubtree(encoded: Array[Byte], expectedIndex: Int): Either[String, Array[Byte]] = attempt {
     val in = openEntry(encoded)
     require(in.readInt() == SubtreeMagic, "invalid dictionary subtree magic")
-    require(in.readInt() == SchemaVersion, "unsupported dictionary subtree version")
+    require(isSupportedSchema(in.readInt()), "unsupported dictionary subtree version")
     require(in.readInt() == expectedIndex, s"dictionary subtree does not name index $expectedIndex")
     val bytes = readByteArray(in)
     require(in.available() == 0, "trailing bytes after dictionary subtree")
@@ -632,9 +635,11 @@ object StateSnapshotCodec {
     writeString(out, rollup.blockId)
     writeString(out, rollup.utxoId)
     writeString(out, rollup.dictionaryDigest)
+    out.writeBoolean(rollup.payoutHeight.isDefined)
+    rollup.payoutHeight.foreach(out.writeInt)
   }
 
-  private def readRollupMetadata(in: DataInputStream): RollupMetadata = {
+  private def readRollupMetadata(in: DataInputStream, schemaVersion: Int): RollupMetadata = {
     val numMiners = in.readInt()
     val totalScore = readBigInt(in)
     val phase = readPhase(in.readByte())
@@ -642,8 +647,17 @@ object StateSnapshotCodec {
     val second = in.readLong()
     val bond = in.readLong()
     val state = RollupInfoState.fromValues(phase, Vector(first, second, bond))
-    RollupMetadata(numMiners, totalScore, state, in.readLong(), in.readInt(), in.readBoolean(),
-      in.readBoolean(), readString(in), readString(in), readString(in))
+    val value = in.readLong()
+    val startHeight = in.readInt()
+    val hasMiner = in.readBoolean()
+    val evaluated = in.readBoolean()
+    val blockId = readString(in)
+    val utxoId = readString(in)
+    val dictionaryDigest = readString(in)
+    val payoutHeight =
+      if (schemaVersion >= SchemaVersion && in.readBoolean()) Some(in.readInt()) else None
+    RollupMetadata(numMiners, totalScore, state, value, startHeight, hasMiner, evaluated,
+      blockId, utxoId, dictionaryDigest, payoutHeight)
   }
 
   private def writeMinerMetadata(out: DataOutputStream, miner: MinerDictionaryMetadata): Unit = {

@@ -151,8 +151,8 @@ class SyncHandler @Inject()(config: Configuration,
         case Left(reason) => sender() ! BlockRejected(committed.map(_.cursor), "", reason)
       }
 
-    case RestoreCommittedState(state, cursors) =>
-      restore(state, cursors) match {
+    case RestoreCommittedState(state, cursors, discoveredPropositions, markPropositionsBackfilled) =>
+      restore(state, cursors, discoveredPropositions, markPropositionsBackfilled) match {
         case Right(_) => sender() ! BlockCommitted(state.cursor, state.version, 0, 0)
         case Left(reason) => sender() ! BlockRejected(committed.map(_.cursor), state.cursor.blockId, reason)
       }
@@ -307,7 +307,8 @@ class SyncHandler @Inject()(config: Configuration,
 
     // Replaces dictionary state rebuilt at the committed cursor and clears its fault. A commit or
     // same-height reorg that landed while it ran makes the result stale, so the cursor must match.
-    case RepairMinerDictionary(atCursor, minerTree, dataBoxToken, repairPermit) =>
+    case RepairMinerDictionary(atCursor, minerTree, dataBoxToken, repairPermit,
+                               discoveredPropositions, markPropositionsBackfilled) =>
       val requester = sender()
       consumeRepairPermit(repairPermit, atCursor, None, minerDictionary = true) match {
         case Left(reason) => requester ! BlockRejected(committed.map(_.cursor), "", reason)
@@ -333,6 +334,7 @@ class SyncHandler @Inject()(config: Configuration,
                   requester ! BlockRejected(committed.map(_.cursor), "", failed)
                 case Right(_) => publishTransition(committed, repaired) match {
                   case Right(_) =>
+                    persistPropositions(discoveredPropositions, markPropositionsBackfilled)
                     updateJournalTipMetadata(repaired)
                     dictionaryOverrides = replacements
                     remember(keyFor(DictionaryId.Miner, minerTree.dictionary), minerTree.dictionary)
@@ -410,7 +412,7 @@ class SyncHandler @Inject()(config: Configuration,
                           outcome: RollupRepairResult): Either[String, CommittedSyncState] =
     committed.toRight("no committed state to repair").flatMap { state =>
       val (next, forceSnapshot, report) = outcome match {
-        case RollupRepairResult.Rebuilt(tree) =>
+        case RollupRepairResult.Rebuilt(tree, _) =>
           (state.copy(rollups = state.rollups + (fault.rollupId -> tree),
             routes = state.routes + (tree.utxoId -> fault.rollupId),
             rollupOrigins = state.rollupOrigins + (fault.rollupId -> fault.collateralBoxId),
@@ -438,7 +440,7 @@ class SyncHandler @Inject()(config: Configuration,
             false, log)
       }
       val replacements = outcome match {
-        case RollupRepairResult.Rebuilt(tree) =>
+        case RollupRepairResult.Rebuilt(tree, _) =>
           dictionaryOverrides + (DictionaryId.Rollup(fault.rollupId) ->
             DictionaryOverride(next.cursor, tree.dictionary))
         case _ => dictionaryOverrides
@@ -451,7 +453,8 @@ class SyncHandler @Inject()(config: Configuration,
         case Right(_) => publishTransition(committed, next) match {
           case Right(_) =>
           outcome match {
-            case RollupRepairResult.Rebuilt(tree) =>
+            case RollupRepairResult.Rebuilt(tree, discoveredPropositions) =>
+              persistPropositions(discoveredPropositions)
               updateJournalTipMetadata(next)
               dictionaryOverrides = replacements
               remember(keyFor(DictionaryId.Rollup(fault.rollupId), tree.dictionary), tree.dictionary)
@@ -961,6 +964,7 @@ class SyncHandler @Inject()(config: Configuration,
                 logger.error(s"Failed to publish block ${block.id}: $reason")
                 requester ! BlockRejected(committed.map(_.cursor), block.id, reason)
               case Right(_) =>
+                persistPropositions(maintained.discoveredPropositions)
                 journal = Some(candidateJournal)
                 if (minerDictionaryChanged(committed, maintained.state) ||
                   maintained.minerDictionaryMoved) minerDictionaryEpoch += 1L
@@ -1203,8 +1207,11 @@ class SyncHandler @Inject()(config: Configuration,
   }
 
   private def restore(state: CommittedSyncState,
-                      cursors: Vector[SyncCursor]): Either[String, Unit] = {
+                      cursors: Vector[SyncCursor],
+                      discoveredPropositions: Map[String, Array[Byte]] = Map.empty,
+                      markPropositionsBackfilled: Boolean = false): Either[String, Unit] = {
     publishTransition(committed, state).map { _ =>
+      persistPropositions(discoveredPropositions, markPropositionsBackfilled)
       abandonOperations("synchronization state was replaced by a restore")
       loadsByKey = Map.empty
       loadsByToken = Map.empty
@@ -1270,6 +1277,14 @@ class SyncHandler @Inject()(config: Configuration,
   private def publishTransition(previous: Option[CommittedSyncState],
                                 next: CommittedSyncState): Either[String, Unit] =
     repository.publish(previous, next)
+
+  private def persistPropositions(propositions: Map[String, Array[Byte]],
+                                  markBackfilled: Boolean = false): Unit =
+    if (propositions.nonEmpty || markBackfilled) {
+      repository.recordPropositions(propositions, markBackfilled).left.foreach { reason =>
+        logger.warn(s"Could not persist miner payout propositions: $reason")
+      }
+    }
 
   private def updateJournalTipMetadata(state: CommittedSyncState): Unit = journal match {
     case Some(active) if active.entries.nonEmpty && active.entries.last.cursor == state.cursor =>

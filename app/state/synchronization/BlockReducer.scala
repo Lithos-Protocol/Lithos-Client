@@ -1,7 +1,7 @@
 package state.synchronization
 
 import lfsm.states.{AuthenticatedDictionary, AuthenticatedDictionaryView, MinerDictionary, PlasmaDictionary, Rollup, RollupInfoState}
-import lfsm.{LFSMHelpers, LFSMPhase, RollupProtocol}
+import lfsm.{LFSMHelpers, LFSMPhase, MinerProposition, RollupProtocol}
 import nisp.NispCommitment
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit.{ErgoValue, NetworkType}
@@ -104,7 +104,9 @@ final case class BlockTransition(state: CommittedSyncState,
                                  unauthenticatedGenesis: Seq[(String, String)] = Seq.empty,
                                  dictionaryTransforms: Vector[DictionaryTransform] = Vector.empty,
                                  /** The chain moved the dictionary while its state was faulted. */
-                                 minerDictionaryMoved: Boolean = false)
+                                 minerDictionaryMoved: Boolean = false,
+                                 /** Verified `minerHashHex -> propBytes` preimages discovered in this block. */
+                                 discoveredPropositions: Map[String, Array[Byte]] = Map.empty)
 
 /**
  *  Applies a block deterministically to private dictionary copies without mutating the base state.
@@ -146,7 +148,7 @@ object BlockReducer {
         BlockTransition(next, staged.relevantEvents, staged.dictionaryCopies, staged.quarantined,
           if (base.minerDictionaryFault.isEmpty) staged.minerDictionaryFault else None,
           staged.unrecognizedGenesis, staged.unauthenticatedGenesis, staged.dictionaryTransforms,
-          staged.minerDictionaryMoved)
+          staged.minerDictionaryMoved, staged.discoveredPropositions)
       }
     }
   }
@@ -177,18 +179,21 @@ object BlockReducer {
   final class RollupReplay(protocol: SyncProtocolContext, retainUnownedRollups: Boolean = false) {
     private var state = CommittedSyncState(SyncCursor(0, "", ""), 0L, Map.empty, Map.empty, Map.empty,
       MinerDictionary.initialState(protocol.networkType), None)
+    private var propositions = Map.empty[String, Array[Byte]]
 
     /** Applies one transaction, reporting whether it changed rollup state. */
     def apply(block: BlockInfo, tx: BlockTx): Either[SyncApplyError, Boolean] = {
       val staged = new StagedState(state, protocol, retainUnownedRollups)
       staged.applyTransaction(block, tx).left.map(_.error).map { _ =>
         state = staged.result
+        if (staged.discoveredPropositions.nonEmpty) propositions ++= staged.discoveredPropositions
         staged.relevantEvents > 0
       }
     }
 
     def rollup(rollupId: String): Option[Rollup] = state.rollups.get(rollupId)
     def origin(rollupId: String): Option[String] = state.rollupOrigins.get(rollupId)
+    def discoveredPropositions: Map[String, Array[Byte]] = propositions
   }
 
   /**
@@ -219,6 +224,9 @@ object BlockReducer {
       val state = staged.result
       state.copy(minerTree = state.minerTree.copy(dictionary = state.minerTree.dictionary.copy()))
     }
+
+    /** Verified `minerHashHex -> propBytes` preimages observed across replayed registrations. */
+    def discoveredPropositions: Map[String, Array[Byte]] = staged.discoveredPropositions
   }
 
   private final class StagedState(base: CommittedSyncState, protocol: SyncProtocolContext,
@@ -242,6 +250,7 @@ object BlockReducer {
     var unauthenticatedGenesis: Seq[(String, String)] = Seq.empty
     /** Set when a block spends the dictionary singleton while its state is faulted. */
     var minerDictionaryMoved: Boolean = false
+    var discoveredPropositions: Map[String, Array[Byte]] = Map.empty
 
     /** The quarantined rollup whose current UTXO this input spends, if any. */
     private def quarantinedUtxo(inputId: String): Option[String] =
@@ -580,6 +589,7 @@ object BlockReducer {
           hasMiner = tree.hasMiner || sameBytes(keyValue._1, protocol.localMinerHash),
           utxoId = output.id)
         replaceRollup(rollupId, next)
+        recordProposition(proof, "0", keyValue._1)
       }
     }
 
@@ -613,7 +623,8 @@ object BlockReducer {
               s"evaluation-to-payout declared $litHeld LIT as ${state.totalLitReward}")
             _ <- requireNFT(tx.id, rollupId, output)
           } yield {
-            if (tree.hasMiner) replaceRollup(rollupId, tree.copy(state = state, utxoId = output.id))
+            if (tree.hasMiner) replaceRollup(rollupId, tree.copy(state = state, utxoId = output.id,
+              payoutHeight = Some(block.height)))
             else removeRollup(rollupId)
           }
         } else Left(StateInvariant(tx.id, s"unexpected output contract for evaluation phase: ${output.ergoTree}"))
@@ -831,6 +842,7 @@ object BlockReducer {
           hasMiner = minerTree.hasMiner || isLocal, utxoId = output.id,
           syncHeight = block.height, savedHeight = block.height)
         if (isLocal) dataBoxToken = Some(dataToken.id)
+        recordProposition(proof, "1", identity)
       }
     }
 
@@ -909,6 +921,15 @@ object BlockReducer {
 
     private def record(dictionaryId: DictionaryId, operation: DictionaryOperation): Unit =
       stagedOperations += dictionaryId -> (stagedOperations.getOrElse(dictionaryId, Vector.empty) :+ operation)
+
+    private def recordProposition(proof: InputSpendingProof,
+                                  contextKey: String,
+                                  expectedHash: Array[Byte]): Unit =
+      proof.ext.get(contextKey).foreach { hex =>
+        MinerProposition.extractFromContextHex(hex, expectedHash).foreach { propBytes =>
+          discoveredPropositions += Hex.toHexString(expectedHash) -> propBytes
+        }
+      }
   }
 
   private final case class RollupRegisters(digest: Array[Byte],

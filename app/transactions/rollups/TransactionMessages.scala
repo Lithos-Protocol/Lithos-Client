@@ -63,10 +63,12 @@ object TransactionMessages {
                           txType: RollupTxType,
                           fee: Long = RollupTxStub.ROLLUP_FEE,
                           fpInfo: Option[(Array[Byte], String)] = None,
-                          resolvedNisps: Option[ResolvedNisps] = None) extends TxStub{
+                          resolvedNisps: Option[ResolvedNisps] = None,
+                          payoutHeight: Option[Int] = None) extends TxStub{
     override def toString: String = {
       s"RollupTxStub($rollupBlockId, $txType, $currentPeriod, $fee," +
-        s" ${fpInfo.map(i => Hex.toHexString(i._1) -> i._2)})"
+        s" ${fpInfo.map(i => Hex.toHexString(i._1) -> i._2)}" +
+        s"${payoutHeight.map(h => s", payoutHeight=$h").getOrElse("")})"
     }
 
     /**

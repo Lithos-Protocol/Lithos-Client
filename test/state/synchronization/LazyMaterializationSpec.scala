@@ -345,6 +345,7 @@ class LazyMaterializationSpec extends TestKit(ActorSystem("lazy-materialization"
     override def estimatedHeapBytes: Long = weight
     override def copy(): AuthenticatedDictionary = delegate.copy()
     override def foreachKey(visit: Array[Byte] => Unit): Unit = delegate.foreachKey(visit)
+    override def foreachEntry(visit: (Array[Byte], Array[Byte]) => Unit): Unit = delegate.foreachEntry(visit)
     override def getManifest(): Manifest = delegate.getManifest()
     override def writeManifest(subtreeDepth: Int)
                               (writeSubtree: (Int, Array[Byte]) => Unit): DictionaryManifestHeader =

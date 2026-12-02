@@ -3,9 +3,12 @@ package transactions.rollups
 import lfsm.LFSMHelpers
 import org.bouncycastle.util.encoders.Hex
 import org.slf4j.Logger
+import scorex.crypto.hash.Blake2b256
 import transactions.rollups.TransactionMessages.RollupTxStub
 import transactions.rollups.TransactionMessages.RollupTxType
-import transactions.rollups.TransactionMessages.RollupTxType.{NISPEvaluation, NISPSubmission}
+import transactions.rollups.TransactionMessages.RollupTxType.{NISPEvaluation, NISPSubmission, Payout}
+
+import java.nio.charset.StandardCharsets
 
 /**
  * Which queued rollup stubs the funded path leaves to this miner's own block for now.
@@ -15,12 +18,24 @@ import transactions.rollups.TransactionMessages.RollupTxType.{NISPEvaluation, NI
  * held until a build tries it or its block ends. Submissions and fraud proofs within
  * [[CandidateFirst.NearDeadlineBlocks]] of the end of their window are never held.
  *
+ * Payout stubs additionally obey a longer mempool-broadcast hold (`payoutBroadcastAfterBlocks` plus
+ * deterministic per-(rollup, miner) jitter up to `payoutBroadcastJitterBlocks - 1`): while inside
+ * that window, they are withheld from mempool broadcast and continuously offered fee-less in Lithos
+ * candidate blocks on every block rather than being released after one candidate miss.
+ *
  * Belongs to one actor's thread.
  *
- * @param holdArrivals whether a build later in the block can bring a new stub into the served job.
- *                     Without one, holding an arrival only delays its funded copy.
+ * @param holdArrivals                whether a build later in the block can bring a new stub into the served job.
+ *                                    Without one, holding an arrival only delays its funded copy.
+ * @param payoutBroadcastAfterBlocks  blocks after entering PAYOUT before broadcasting a funded payout; 0 disables.
+ * @param payoutBroadcastJitterBlocks deterministic spread (`0 until N` blocks) added to payout broadcast delay.
+ * @param localMinerHash              local miner's 32-byte `hashedPropBytes` used to compute deterministic jitter.
  */
-private[transactions] final class CandidateFirst(logger: Logger, holdArrivals: Boolean = true) {
+private[transactions] final class CandidateFirst(logger: Logger,
+                                                 holdArrivals: Boolean = true,
+                                                 payoutBroadcastAfterBlocks: Int = 0,
+                                                 payoutBroadcastJitterBlocks: Int = 0,
+                                                 localMinerHash: Array[Byte] = Array.emptyByteArray) {
   import CandidateFirst._
 
   /** The block the candidate path last asked about; 0 until it asks. */
@@ -33,13 +48,35 @@ private[transactions] final class CandidateFirst(logger: Logger, holdArrivals: B
   def height: Int = math.max(candidateHeight, checkedHeight)
 
   /**
+   * The height at which a payout stub becomes eligible for funded mempool broadcast, or `None` if
+   * payout broadcast withholding does not apply to `stub`.
+   */
+  def payoutBroadcastHeight(stub: RollupTxStub): Option[Int] =
+    if (stub.txType != Payout || payoutBroadcastAfterBlocks <= 0) None
+    else stub.payoutHeight.map { enteredAt =>
+      enteredAt + payoutBroadcastAfterBlocks +
+        CandidateFirst.payoutJitter(stub.rollupBlockId, localMinerHash, payoutBroadcastJitterBlocks)
+    }
+
+  /** Whether `stub` is currently inside its payout mempool-withholding window at `atHeight`. */
+  def payoutWithheld(stub: RollupTxStub, atHeight: Int): Boolean =
+    payoutBroadcastHeight(stub).exists(broadcastAt => atHeight < broadcastAt)
+
+  /**
    * A stub newly queued. Held for the candidate only while the candidate path asked about this block
    * or the one before; otherwise nothing is building candidates and the funded path takes it.
+   * Withheld payouts already stay out of the funded path across the whole hold window.
    */
   def arrived(stub: RollupTxStub): Unit =
-    if (holdArrivals && candidateWork(stub) && candidateHeight > 0 && candidateHeight + 1 >= height &&
-      !nearDeadline(stub, height))
-      offers += StubKey.of(stub) -> Pending(height)
+    payoutBroadcastHeight(stub) match {
+      case Some(broadcastAt) if height < broadcastAt =>
+        logger.info(s"Withholding payout broadcast for rollup ${stub.rollupBlockId.take(8)} until " +
+          s"height $broadcastAt (now $height); offering fee-less in Lithos candidate blocks")
+      case _ =>
+        if (holdArrivals && candidateWork(stub) && candidateHeight > 0 && candidateHeight + 1 >= height &&
+          !nearDeadline(stub, height))
+          offers += StubKey.of(stub) -> Pending(height)
+    }
 
   /** The candidate path asked about `blockHeight`. A stub no build tried before it is released. */
   def candidateAsked(blockHeight: Int): Unit =
@@ -61,6 +98,8 @@ private[transactions] final class CandidateFirst(logger: Logger, holdArrivals: B
   /**
    * One candidate build for `blockHeight` finished. What it built is held through that block; a
    * waiting stub it did not build is released, since this block will not carry it.
+   * Payouts still inside their broadcast-withholding window are not transitioned to Carried/Released
+   * so they continue to be offered on every block until a Lithos block includes them or the window ends.
    */
   def built(blockHeight: Int, tried: Seq[RollupTxStub], built: Seq[RollupTxStub],
             queued: StubKey => Boolean): Unit =
@@ -69,13 +108,14 @@ private[transactions] final class CandidateFirst(logger: Logger, holdArrivals: B
       var held = Vector.empty[StubKey]
       tried.foreach { stub =>
         val key = StubKey.of(stub)
-        if (queued(key) && !nearDeadline(stub, blockHeight)) offers.get(key) match {
-          case None | Some(Pending(_)) if builtKeys(key) =>
-            offers += key -> Carried(blockHeight)
-            held :+= key
-          case Some(Pending(_)) => offers += key -> Released
-          case _ => ()
-        }
+        if (queued(key) && !nearDeadline(stub, blockHeight) && !payoutWithheld(stub, blockHeight))
+          offers.get(key) match {
+            case None | Some(Pending(_)) if builtKeys(key) =>
+              offers += key -> Carried(blockHeight)
+              held :+= key
+            case Some(Pending(_)) => offers += key -> Released
+            case _ => ()
+          }
       }
       if (held.nonEmpty)
         logger.info(s"Holding ${held.size} rollup stub(s) back from the funded path while the candidate " +
@@ -89,19 +129,23 @@ private[transactions] final class CandidateFirst(logger: Logger, holdArrivals: B
 
   /** Whether the funded path may send this stub now. */
   def fundable(stub: RollupTxStub): Boolean =
-    nearDeadline(stub, height) || offers.get(StubKey.of(stub)).forall(_ == Released)
+    if (payoutWithheld(stub, height)) false
+    else nearDeadline(stub, height) || offers.get(StubKey.of(stub)).forall(_ == Released)
 
   /**
-   * Whether a candidate build for `blockHeight` may offer this stub. Not once the block it was
-   * carried for has passed: the chain check decides whether it landed, and the funded copy is next.
+   * Whether a candidate build for `blockHeight` may offer this stub. Withheld payouts remain
+   * offerable on every block throughout their hold window; other stubs stop once carried for an
+   * earlier block or released to the funded path.
    */
-  def offerable(stub: RollupTxStub, blockHeight: Int): Boolean = offers.get(StubKey.of(stub)) match {
-    case Some(Carried(carriedFor)) => carriedFor >= blockHeight
-    // The node drops a pooled transaction its own candidate double-spends, so work the funded path
-    // owns stays out of the candidate
-    case Some(Released) => false
-    case _ => true
-  }
+  def offerable(stub: RollupTxStub, blockHeight: Int): Boolean =
+    if (payoutWithheld(stub, blockHeight)) true
+    else offers.get(StubKey.of(stub)) match {
+      case Some(Carried(carriedFor)) => carriedFor >= blockHeight
+      // The node drops a pooled transaction its own candidate double-spends, so work the funded path
+      // owns stays out of the candidate
+      case Some(Released) => false
+      case _ => true
+    }
 
   private def settle(): Unit = {
     var released = Vector.empty[StubKey]
@@ -127,6 +171,22 @@ private[transactions] object CandidateFirst {
 
   /** Blocks left in a submission's or fraud proof's window at which it goes to the funded path at once. */
   final val NearDeadlineBlocks = 10
+
+  /**
+   * Deterministic per-(rollup, miner) jitter in `[0, jitterBlocks)` so miners do not all broadcast
+   * funded fallback payouts on the exact same block when the withholding window expires.
+   */
+  def payoutJitter(rollupBlockId: String, localMinerHash: Array[Byte], jitterBlocks: Int): Int =
+    if (jitterBlocks <= 1) 0
+    else {
+      val idBytes = rollupBlockId.getBytes(StandardCharsets.UTF_8)
+      val input = new Array[Byte](idBytes.length + localMinerHash.length)
+      System.arraycopy(idBytes, 0, input, 0, idBytes.length)
+      System.arraycopy(localMinerHash, 0, input, idBytes.length, localMinerHash.length)
+      val digest = Blake2b256.hash(input)
+      val sample = ((digest(0) & 0xff) << 8) | (digest(1) & 0xff)
+      sample % jitterBlocks
+    }
 
   /**
    * Whether `stub`'s window closes within [[NearDeadlineBlocks]] blocks of `height`, counting

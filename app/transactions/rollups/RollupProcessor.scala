@@ -56,8 +56,19 @@ class RollupProcessor @Inject()(config: Configuration, nodeContext: NodeContext,
     candidate.mempoolRefreshMs > 0 && (candidate.refreshForProtocolTxs || candidate.minCandidateChangeRevenue == 0L)
   }
 
+  private val rollupSourceConfig = configs.RollupSourceConfig(config)
+
+  private val localMinerHash: Array[Byte] =
+    try nodeConfig.getNodeWallet.contract.hashedPropBytes
+    catch { case _: Throwable => Array.emptyByteArray }
+
   /** Which queued stubs the funded path leaves to this miner's own block for now. */
-  private val candidateFirst = new CandidateFirst(logger, holdArrivals = refreshesCarryRollups)
+  private val candidateFirst = new CandidateFirst(
+    logger,
+    holdArrivals = refreshesCarryRollups,
+    payoutBroadcastAfterBlocks = rollupSourceConfig.payoutBroadcastAfterBlocks,
+    payoutBroadcastJitterBlocks = rollupSourceConfig.payoutBroadcastJitterBlocks,
+    localMinerHash = localMinerHash)
 
   private var ticker: Option[Cancellable] = None
 
@@ -93,6 +104,7 @@ class RollupProcessor @Inject()(config: Configuration, nodeContext: NodeContext,
       val transforms = headStubs.filter(s => s.txType == HoldingTransform || s.txType == EvalTransform)
         .sortBy(_.currentPeriod)
       val payouts         = headStubs.filter(_.txType == Payout)
+        .sortBy(s => (s.payoutHeight.getOrElse(Int.MaxValue), s.rollupBlockId))
       val evaluations     = headStubs.filter(e => e.txType == NISPEvaluation && e.fpInfo.isEmpty).sortBy(_.currentPeriod)
       val fraudProofs     = fpHeads.sortBy(_.currentPeriod)
       // Priority order for the batch: submissions, fraud proofs, transforms, payouts
@@ -240,6 +252,7 @@ class RollupProcessor @Inject()(config: Configuration, nodeContext: NodeContext,
     val fraudProofs = stubs.filter(s => s.txType == NISPEvaluation && s.fpInfo.isDefined).sortBy(_.currentPeriod)
     val transforms  = stubs.filter(s => s.txType == HoldingTransform || s.txType == EvalTransform).sortBy(_.currentPeriod)
     val payouts     = stubs.filter(_.txType == Payout)
+      .sortBy(s => (s.payoutHeight.getOrElse(Int.MaxValue), s.rollupBlockId))
     submissions ++ fraudProofs ++ transforms ++ payouts
   }
 
@@ -304,17 +317,26 @@ class RollupProcessor @Inject()(config: Configuration, nodeContext: NodeContext,
   /** Merges new stubs by rollup while suppressing duplicate transaction types. */
   private def addRollupStubs(newEntries: Map[String, RollupTxStub]): Unit = {
     newEntries.foreach { case (blockId, stub) =>
-      val added = pendingRollupTxs.get(blockId) match {
+      pendingRollupTxs.get(blockId) match {
         case Some(existing) =>
-          !existing.exists(_.txType == stub.txType) ||
-            // A fraud proof is new when no queued proof names the same miner
-            (stub.txType == RollupTxType.NISPEvaluation && stub.fpInfo.isDefined &&
+          val isDuplicate = existing.exists(_.txType == stub.txType) &&
+            !(stub.txType == RollupTxType.NISPEvaluation && stub.fpInfo.isDefined &&
               !existing.exists(_.fpInfo.exists(_._1 sameElements stub.fpInfo.get._1)))
-        case None => true
-      }
-      if (added) {
-        pendingRollupTxs = pendingRollupTxs + (blockId -> (pendingRollupTxs.getOrElse(blockId, Seq.empty) :+ stub))
-        candidateFirst.arrived(stub)
+          if (!isDuplicate) {
+            pendingRollupTxs = pendingRollupTxs + (blockId -> (existing :+ stub))
+            candidateFirst.arrived(stub)
+          } else if (stub.txType == Payout && stub.payoutHeight.isDefined) {
+            // Refresh payoutHeight if the rollup's EvalTransform confirmed after a mempool projection.
+            val refreshed = existing.map { current =>
+              if (current.txType == Payout && current.payoutHeight != stub.payoutHeight)
+                current.copy(payoutHeight = stub.payoutHeight)
+              else current
+            }
+            if (refreshed != existing) pendingRollupTxs = pendingRollupTxs + (blockId -> refreshed)
+          }
+        case None =>
+          pendingRollupTxs = pendingRollupTxs + (blockId -> Seq(stub))
+          candidateFirst.arrived(stub)
       }
     }
   }

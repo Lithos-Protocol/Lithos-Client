@@ -24,6 +24,16 @@ final class SyncStateRepository(dataBox: MDDatabase) {
       }
     }
 
+  /** Persists verified `minerHashHex -> propBytes` preimages discovered during sync or bootstrap. */
+  def recordPropositions(propositions: Map[String, Array[Byte]],
+                         markBackfilled: Boolean = false): Either[String, Unit] =
+    guard("miner proposition persistence") {
+      if (propositions.nonEmpty && !dataBox.putMinerPropositions(propositions))
+        throw new IllegalStateException("Miner proposition batch write was rejected")
+      if (markBackfilled && !dataBox.markMinerPropsBackfilled())
+        throw new IllegalStateException("Miner proposition backfill marker write was rejected")
+    }
+
   /** Drops durable state, for a full rescan. */
   def clear(): Either[String, Unit] =
     guard("state reset") {

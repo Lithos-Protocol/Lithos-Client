@@ -39,6 +39,12 @@ trait AuthenticatedDictionaryView {
    */
   def foreachKey(visit: Array[Byte] => Unit): Unit
 
+  /**
+   * Visits authenticated user `(key, value)` entries without exposing mutable prover nodes.
+   * Implementations must omit the AVL infinity sentinels and provide defensive copies.
+   */
+  def foreachEntry(visit: (Array[Byte], Array[Byte]) => Unit): Unit
+
   final def foldKeys[A](initial: A)(fold: (A, Array[Byte]) => A): A = {
     var result = initial
     foreachKey(key => result = fold(result, key))
@@ -79,6 +85,7 @@ final class DeferredDictionary private (private val ownedDigest: Array[Byte],
   override def ergoValue: ErgoValue[AvlTree] = unavailable()
   override def copy(): AuthenticatedDictionary = unavailable()
   override def foreachKey(visit: Array[Byte] => Unit): Unit = unavailable()
+  override def foreachEntry(visit: (Array[Byte], Array[Byte]) => Unit): Unit = unavailable()
   override def getManifest(): Manifest = unavailable()
   override def writeManifest(subtreeDepth: Int)
                             (writeSubtree: (Int, Array[Byte]) => Unit): DictionaryManifestHeader = unavailable()
@@ -151,7 +158,13 @@ final class PlasmaDictionary private (private val map: PlasmaMap[Array[Byte], Ar
   override def copy(): AuthenticatedDictionary =
     new PlasmaDictionary(map.copy(), retainedHeapEstimate)
 
-  override def foreachKey(visit: Array[Byte] => Unit): Unit = {
+  override def foreachKey(visit: Array[Byte] => Unit): Unit =
+    foreachLeaf(leaf => visit(leaf.key.clone()))
+
+  override def foreachEntry(visit: (Array[Byte], Array[Byte]) => Unit): Unit =
+    foreachLeaf(leaf => visit(leaf.key.clone(), leaf.value.clone()))
+
+  private def foreachLeaf(visit: ProverLeaf[Digest32] => Unit): Unit = {
     implicit val hash: Blake2b256.type = Blake2b256
     implicit val logger: Logger = Logger.Default
     val serializer = new BatchAVLProverSerializer[Digest32, Blake2b256.type]()
@@ -163,7 +176,7 @@ final class PlasmaDictionary private (private val map: PlasmaMap[Array[Byte], Ar
       case leaf: ProverLeaf[Digest32] =>
         val key = leaf.key
         if (!java.util.Arrays.equals(key, negativeInfinity) &&
-          !java.util.Arrays.equals(key, positiveInfinity)) visit(key.clone())
+          !java.util.Arrays.equals(key, positiveInfinity)) visit(leaf)
       case proxy: ProxyInternalNode[Digest32] if proxy.isEmpty =>
       case internal: InternalProverNode[Digest32] =>
         walk(internal.left)

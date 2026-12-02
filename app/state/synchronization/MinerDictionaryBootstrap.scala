@@ -11,8 +11,10 @@ import state.messages.{BlockTx, NodeSync}
 import scala.annotation.tailrec
 import scala.util.{Failure, Success, Try}
 
-/** Miner Dictionary state and local data-box token at the synchronization seed height. */
-final case class MinerDictionarySeed(minerTree: MinerDictionary, dataBoxToken: Option[ErgoId])
+/** Miner Dictionary state, local data-box token, and verified miner propositions from its history. */
+final case class MinerDictionarySeed(minerTree: MinerDictionary,
+                                     dataBoxToken: Option[ErgoId],
+                                     propositions: Map[String, Array[Byte]] = Map.empty)
 
 object MinerDictionaryBootstrap {
   /**
@@ -51,6 +53,10 @@ final class MinerDictionaryBootstrap(nodeApi: NodeApi,
       resumes = 0, started)
   }
 
+  /** Walks the verified dictionary chain to collect all registered miner payout propositions. */
+  def collectPropositions(): Either[String, Map[String, Array[Byte]]] =
+    run(Int.MaxValue).map(_.propositions)
+
   /**
    * Walks to the tip, and on finding the chain moved on continues from the box already reached.
    *
@@ -72,11 +78,12 @@ final class MinerDictionaryBootstrap(nodeApi: NodeApi,
           val elapsed = System.currentTimeMillis() - started
           // Every transform landed at or below the seed height, so the walk's end is also the seed.
           val frozen = result.seed.getOrElse(replay.frozen)
-          val value = MinerDictionarySeed(frozen.minerTree, frozen.dataBoxToken)
+          val value = MinerDictionarySeed(frozen.minerTree, frozen.dataBoxToken,
+            replay.discoveredPropositions)
           val segments = if (resumes > 0) s" across ${resumes + 1} walk segment(s)" else ""
           logger.info(s"Miner Dictionary bootstrap replayed ${result.applied} transform(s) in " +
             s"${elapsed}ms$segments; ${value.minerTree.numMiners} miner(s) registered at height " +
-            s"$seedHeight" +
+            s"$seedHeight, ${value.propositions.size} proposition(s) extracted" +
             value.dataBoxToken.map(token => s"; this miner's data box is $token").getOrElse(""))
           Right(value)
 

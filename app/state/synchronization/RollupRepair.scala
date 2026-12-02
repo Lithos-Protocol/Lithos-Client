@@ -12,7 +12,8 @@ import scala.util.{Failure, Success}
 /** A quarantined rollup rebuilt to a committed height, or the reason it stays quarantined. */
 sealed trait RollupRepairResult
 object RollupRepairResult {
-  final case class Rebuilt(tree: Rollup) extends RollupRepairResult
+  final case class Rebuilt(tree: Rollup,
+                           discoveredPropositions: Map[String, Array[Byte]] = Map.empty) extends RollupRepairResult
   /** The rollup ended on chain at or below the committed height, so nothing needs tracking. */
   case object Terminated extends RollupRepairResult
   final case class Failed(reason: String, retryable: Boolean) extends RollupRepairResult
@@ -45,7 +46,7 @@ final class RollupRepair(nodeApi: NodeApi, protocol: SyncProtocolContext, maxTra
             logger.info(s"Rebuilt rollup ${fault.rollupId} from height ${fault.genesisHeight} in " +
               s"${System.currentTimeMillis() - started}ms: $applied transform(s), ${tree.numMiners} " +
               s"miner(s), phase ${tree.phase}")
-            RollupRepairResult.Rebuilt(tree)
+            RollupRepairResult.Rebuilt(tree, replay.discoveredPropositions)
         }
       }
     }

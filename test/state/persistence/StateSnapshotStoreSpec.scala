@@ -105,6 +105,57 @@ class StateSnapshotStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     }
   }
 
+  it should "round-trip rollup payoutHeight and remain backward-compatible with schema v5 metadata and dictionary blobs" in {
+    val base = populatedSnapshot(height = 100, version = 8L)
+    val id = base.state.rollups.keys.head
+    val payoutTree = base.state.rollups(id).copy(
+      state = RollupInfoState.payout(2994000000L, 750L, 6000000L),
+      value = 3000000000L,
+      payoutHeight = Some(987))
+    val snapshot = base.copy(state = base.state.copy(rollups = base.state.rollups.updated(id, payoutTree)))
+    val checkpoint = plan(snapshot)
+
+    // v6 round-trip preserves payoutHeight
+    val encodedV6 = StateSnapshotCodec.encodeMeta(checkpoint, identity, MaxEntry).toOption.get
+    val restoredV6 = StateSnapshotCodec.decodeMeta(encodedV6, identity).toOption.get
+    restoredV6.metadata.rollups(id).payoutHeight shouldEqual Some(987)
+
+    // Simulate a legacy v5 metadata payload (schema=5, without the trailing boolean+int payoutHeight
+    // for the single rollup where payoutHeight = None had a 1-byte false boolean in v6)
+    val noPayoutTree = payoutTree.copy(payoutHeight = None)
+    val encodedNoneV6 = StateSnapshotCodec.encodeMeta(
+      plan(base.copy(state = base.state.copy(rollups = base.state.rollups.updated(id, noPayoutTree)))),
+      identity, MaxEntry).toOption.get
+    val payloadLen = java.nio.ByteBuffer.wrap(encodedNoneV6, 4, 4).getInt
+    // Strip the trailing 1-byte `payoutHeight.isDefined = false` written for the single rollup and set version = 5
+    val v5Payload = encodedNoneV6.slice(8, 8 + payloadLen - 1)
+    java.nio.ByteBuffer.wrap(v5Payload, 4, 4).putInt(5)
+    val checksum = scorex.crypto.hash.Blake2b256.hash(v5Payload)
+    val v5Buf = java.nio.ByteBuffer.allocate(4 + 4 + v5Payload.length + 4 + checksum.length)
+    v5Buf.putInt(java.nio.ByteBuffer.wrap(encodedNoneV6, 0, 4).getInt)
+    v5Buf.putInt(v5Payload.length)
+    v5Buf.put(v5Payload)
+    v5Buf.putInt(checksum.length)
+    v5Buf.put(checksum)
+    val encodedV5 = v5Buf.array()
+
+    val restoredV5 = StateSnapshotCodec.decodeMeta(encodedV5, identity).toOption.get
+    restoredV5.metadata.rollups(id).payoutHeight shouldBe None
+    restoredV5.metadata.rollups(id).state shouldEqual noPayoutTree.state
+
+    // Legacy v5 dictionary header and subtree blobs still decode cleanly
+    val header = base.state.minerTree.dictionary.writeManifest(0)((_, _) => ())
+    val headerV6 = StateSnapshotCodec.encodeDictionaryHeader(header, MaxEntry).toOption.get
+    val headerV5 = withSchemaVersion(headerV6, 5)
+    StateSnapshotCodec.decodeDictionaryHeader(headerV5).toOption.get.digest should
+      contain theSameElementsInOrderAs header.digest
+
+    val subtreeV6 = StateSnapshotCodec.encodeDictionarySubtree(Array[Byte](1, 2, 3), MaxEntry, 0).toOption.get
+    val subtreeV5 = withSchemaVersion(subtreeV6, 5)
+    StateSnapshotCodec.decodeDictionarySubtree(subtreeV5, 0).toOption.get should
+      contain theSameElementsInOrderAs Array[Byte](1, 2, 3)
+  }
+
   /**
    * A rollup box's registers and tokens both changed, so nothing written before this schema can be
    * decoded into fields that still mean what they say. Failing sends the caller to a rebuild.
@@ -592,6 +643,7 @@ class StateSnapshotStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     override def ergoValue: ErgoValue[AvlTree] = unsupported()
     override def copy(): AuthenticatedDictionary = unsupported()
     override def foreachKey(visit: Array[Byte] => Unit): Unit = unsupported()
+    override def foreachEntry(visit: (Array[Byte], Array[Byte]) => Unit): Unit = unsupported()
     override def getManifest(): Manifest = unsupported()
     override def writeManifest(subtreeDepth: Int)
                               (writeSubtree: (Int, Array[Byte]) => Unit): DictionaryManifestHeader = {

@@ -197,7 +197,8 @@ private[synchronization] object JournalAccounting {
   def metadata(value: CommittedSyncMetadata): Long = {
     val rollups = value.rollups.foldLeft(64L) { case (size, (id, rollup)) =>
       add(size, 64L, string(id), 96L, rollup.totalScore.toByteArray.length.toLong,
-        string(rollup.blockId), string(rollup.utxoId), string(rollup.dictionaryDigest))
+        string(rollup.blockId), string(rollup.utxoId), string(rollup.dictionaryDigest),
+        rollup.payoutHeight.fold(0L)(_ => 16L))
     }
     val routes = stringMap(value.routes)
     val origins = stringMap(value.rollupOrigins)

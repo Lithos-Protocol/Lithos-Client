@@ -15,14 +15,15 @@ private[rollups] abstract class EmptyRollupActor extends Actor {
 
 /** Exercises execution and candidate messages with deterministic wallet and synchronization probes. */
 class RollupEngineHarness(config: Configuration, node: NodeContext, cacheApi: SyncCacheApi,
-                         dataBoxes: DataBoxSource, sync: ActorRef, mempool: ActorRef, wallet: ActorRef)
+                         dataBoxes: DataBoxSource, sync: ActorRef, mempool: ActorRef, wallet: ActorRef,
+                         propositions: MinerPropositionSource = MinerPropositionSource.Empty)
   extends EmptyRollupActor with EngineRollupCandidates {
   private implicit val ec: ExecutionContext = context.dispatcher
   private val worker = context.system.dispatchers.lookup("lithos-contexts.critical-tx-dispatcher")
   private var busy = false
   private case object BatchDone
   private def execution() = new RollupExecution(node, wallet, sync, mempool, config, dataBoxes,
-    node.getNodeApi, () => true, worker)
+    node.getNodeApi, () => true, worker, propositions = propositions)
   private lazy val fundingFixture = execution()
   def initialTxInputs(info: RollupExecution.InitialTxInfo, isFPTx: Boolean) =
     fundingFixture.initialTxInputs(info, isFPTx)

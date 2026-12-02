@@ -1,11 +1,12 @@
 package lfsm
 
-import lfsm.MDDatabase.{DATA_BOX_TOKEN, MD_DIR, SCHEMA_VERSION, Schema}
+import lfsm.MDDatabase.{DATA_BOX_TOKEN, MD_DIR, MINER_PROPS_BACKFILLED, MINER_PROP_PREFIX, SCHEMA_VERSION, Schema}
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.sdk.ErgoId
 import scorex.crypto.hash.Blake2b256
-import storage.KeyValueStore
+import storage.{KeyValueMutation, KeyValueStore}
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.Paths
 
 class MDDatabase(private val kvstore: KeyValueStore) {
@@ -25,6 +26,54 @@ class MDDatabase(private val kvstore: KeyValueStore) {
 
   def delDataBoxToken: Boolean =
     kvstore.delete(DATA_BOX_TOKEN).isRight
+
+  /**
+   * Stores a verified `minerHash -> propBytes` preimage used to build batched payouts.
+   * Rejects entries that exceed [[MinerProposition.MaxPropBytes]] or do not hash to `minerHash`.
+   */
+  def putMinerProposition(minerHash: Array[Byte], propBytes: Array[Byte]): Boolean = {
+    if (minerHash == null || minerHash.length != 32 ||
+      propBytes == null || propBytes.isEmpty || propBytes.length > MinerProposition.MaxPropBytes ||
+      !MinerProposition.matchesHash(propBytes, minerHash)) {
+      false
+    } else {
+      kvstore.put(MDDatabase.minerPropKey(minerHash), propBytes).isRight
+    }
+  }
+
+  /**
+   * Persists a batch of verified hex-keyed `minerHash -> propBytes` entries atomically.
+   * Malformed or hash-mismatched entries are ignored rather than corrupting storage.
+   */
+  def putMinerPropositions(propositions: Map[String, Array[Byte]]): Boolean = {
+    val mutations = propositions.iterator.flatMap { case (hashHex, propBytes) =>
+      val hashOpt =
+        try Some(Hex.decode(hashHex))
+        catch { case _: Throwable => None }
+      hashOpt.filter(hash =>
+        hash.length == 32 &&
+          propBytes != null && propBytes.nonEmpty && propBytes.length <= MinerProposition.MaxPropBytes &&
+          MinerProposition.matchesHash(propBytes, hash)
+      ).map(hash => KeyValueMutation.Put(MDDatabase.minerPropKey(hash), propBytes))
+    }.toVector
+    if (mutations.isEmpty) true
+    else kvstore.write(mutations).isRight
+  }
+
+  /** Reads a stored proposition by its 32-byte `blake2b256(propBytes)` key, re-verifying the hash. */
+  def getMinerProposition(minerHash: Array[Byte]): Option[Array[Byte]] = {
+    if (minerHash == null || minerHash.length != 32) None
+    else KeyValueStore.orThrow(kvstore.get(MDDatabase.minerPropKey(minerHash)))
+      .filter(propBytes =>
+        propBytes.nonEmpty && propBytes.length <= MinerProposition.MaxPropBytes &&
+          MinerProposition.matchesHash(propBytes, minerHash))
+  }
+
+  def isMinerPropsBackfilled: Boolean =
+    KeyValueStore.orThrow(kvstore.get(MINER_PROPS_BACKFILLED)).isDefined
+
+  def markMinerPropsBackfilled(): Boolean =
+    kvstore.put(MINER_PROPS_BACKFILLED, Array[Byte](1)).isRight
 
   def getSchemaVersion: Option[Int] =
     KeyValueStore.orThrow(kvstore.get(SCHEMA_VERSION))
@@ -61,6 +110,15 @@ object MDDatabase {
   private final val MD_DIR = ".lithos/md"
   private final val DATA_BOX_TOKEN = Blake2b256.hash("DATA_BOX_TOKEN")
   private final val SCHEMA_VERSION = Blake2b256.hash("SCHEMA_VERSION")
+  private final val MINER_PROPS_BACKFILLED = Blake2b256.hash("MINER_PROPS_BACKFILLED")
+  private final val MINER_PROP_PREFIX = "miner-prop/".getBytes(StandardCharsets.UTF_8)
+
+  private def minerPropKey(minerHash: Array[Byte]): Array[Byte] = {
+    val key = new Array[Byte](MINER_PROP_PREFIX.length + minerHash.length)
+    System.arraycopy(MINER_PROP_PREFIX, 0, key, 0, MINER_PROP_PREFIX.length)
+    System.arraycopy(minerHash, 0, key, MINER_PROP_PREFIX.length, minerHash.length)
+    key
+  }
 
   /** Bump whenever a key's meaning or encoding changes or when the MinerDictionary is reset
    *  Anything below it is discarded, not read. */

@@ -200,7 +200,10 @@ class RollupPublisher @Inject()(config: Configuration, nodeContext: NodeContext,
       // ── PAYOUT phase ──────────────────────────────────────────────────────
 
       transformableTrees.filter(_._2.phase == PAYOUT).foreach { case (_, tree) =>
-        entries(tree.blockId) = RollupTxStub(tree.blockId, tree.currentPeriod, Payout)
+        val enteredAt = tree.payoutHeight.orElse(
+          Some((tree.startHeight.toLong + LFSMHelpers.HOLDING_PERIOD + LFSMHelpers.EVAL_PERIOD).toInt))
+        entries(tree.blockId) = RollupTxStub(tree.blockId, tree.currentPeriod, Payout,
+          payoutHeight = enteredAt)
       }
 
       entries.toMap

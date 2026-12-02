@@ -7,7 +7,7 @@ import play.libs.akka.AkkaGuiceSupport
 import state.synchronization._
 import state.persistence.StateSnapshotActor
 import tasks.{MDSyncTask, RollupSyncTask, StartMiningServer, StartupTasks}
-import transactions.rollups.{CommitmentSends, DataBoxSource, RollupEvaluator, RollupProcessor, RollupPublisher}
+import transactions.rollups.{CommitmentSends, DataBoxSource, MinerPropositionSource, RollupEvaluator, RollupProcessor, RollupPublisher}
 import utils.Globals
 
 import java.lang.management.ManagementFactory
@@ -38,8 +38,9 @@ class Module(environment: Environment, configuration: Configuration) extends Abs
         nodeContext.getNodeWallet.contract.hashedPropBytes)
     }
 
-    // Bind the disk-backed data-box source so consumers can substitute it in tests.
+    // Bind the disk-backed data-box and miner-proposition sources so consumers can substitute them in tests.
     bind(classOf[DataBoxSource]).toInstance(DataBoxSource.Stored)
+    bind(classOf[MinerPropositionSource]).toInstance(MinerPropositionSource.Stored)
     // The engine records every registration and commitment change here; the loop and the API read it.
     bind(classOf[CommitmentSends]).toInstance(CommitmentSends.Shared)
 

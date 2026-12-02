@@ -228,6 +228,15 @@ object Configs {
     v.range("stratum.candidate.sources.rollups.maxAncestorTxs",
       v.int("stratum.candidate.sources.rollups.maxAncestorTxs"), 0, 64,
       "unconfirmed transactions one rollup transaction may carry into the block")
+    v.range("stratum.candidate.sources.rollups.payoutBroadcastAfterBlocks",
+      v.int("stratum.candidate.sources.rollups.payoutBroadcastAfterBlocks"), 0, 720,
+      "blocks after entering payout before broadcasting a funded payout to the mempool")
+    v.range("stratum.candidate.sources.rollups.payoutBroadcastJitterBlocks",
+      v.int("stratum.candidate.sources.rollups.payoutBroadcastJitterBlocks"), 0, 64,
+      "deterministic block spread added per rollup and miner to payout broadcast delay")
+    v.range("stratum.candidate.sources.rollups.payoutMaxBatchSize",
+      v.int("stratum.candidate.sources.rollups.payoutMaxBatchSize"), 1, 256,
+      "maximum number of miners paid in a single payout transaction")
     v.range("stratum.candidate.sources.rent.blocksPerScan",
       v.int("stratum.candidate.sources.rent.blocksPerScan"), 1, 10000, "blocks read per scan pass")
     v.range("stratum.candidate.sources.rent.lookaheadBlocks",

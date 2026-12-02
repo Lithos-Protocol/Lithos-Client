@@ -168,4 +168,65 @@ class CandidateFirstSpec extends AnyFlatSpec with Matchers {
     r.fundable(first) shouldBe false
     r.fundable(second) shouldBe true
   }
+
+  "A payout within the 32-block withholding window" should "be withheld from mempool broadcast and offered on every candidate block" in {
+    val r = new CandidateFirst(NOPLogger.NOP_LOGGER, holdArrivals = true,
+      payoutBroadcastAfterBlocks = 32, payoutBroadcastJitterBlocks = 1,
+      localMinerHash = Array.fill[Byte](32)(7))
+    val payout = RollupTxStub("d" * 64, None, Payout, payoutHeight = Some(1000))
+
+    r.checked(1001, all)
+    r.arrived(payout)
+
+    // Across every block from 1001 through 1031: never fundable, ALWAYS offerable even after built()
+    (1001 to 1031).foreach { h =>
+      r.candidateAsked(h)
+      r.offerable(payout, h) shouldBe true
+      r.fundable(payout) shouldBe false
+      r.built(h, Seq(payout), Seq(payout), all)
+      r.checked(h, all)
+      r.fundable(payout) shouldBe false
+    }
+
+    // At height 1032 (payoutHeight + 32): window has expired!
+    r.checked(1032, all)
+    r.fundable(payout) shouldBe true
+  }
+
+  it should "respect deterministic per-(rollup, miner) jitter and work on non-mining nodes too" in {
+    val minerHashA = Array.fill[Byte](32)(1)
+    val minerHashB = Array.fill[Byte](32)(2)
+    val rollupId = "e" * 64
+    val jitterA = CandidateFirst.payoutJitter(rollupId, minerHashA, 8)
+    val jitterB = CandidateFirst.payoutJitter(rollupId, minerHashB, 8)
+    jitterA should (be >= 0 and be < 8)
+    jitterB should (be >= 0 and be < 8)
+    CandidateFirst.payoutJitter(rollupId, minerHashA, 1) shouldEqual 0
+    CandidateFirst.payoutJitter(rollupId, minerHashA, 0) shouldEqual 0
+
+    // Non-mining node: candidateAsked is never called; only checked() advances height
+    val r = new CandidateFirst(NOPLogger.NOP_LOGGER, holdArrivals = true,
+      payoutBroadcastAfterBlocks = 32, payoutBroadcastJitterBlocks = 8,
+      localMinerHash = minerHashA)
+    val payout = RollupTxStub(rollupId, None, Payout, payoutHeight = Some(2000))
+    val broadcastAt = 2000 + 32 + jitterA
+
+    r.payoutBroadcastHeight(payout) shouldEqual Some(broadcastAt)
+    r.checked(broadcastAt - 1, all)
+    r.arrived(payout)
+    r.fundable(payout) shouldBe false
+
+    r.checked(broadcastAt, all)
+    r.fundable(payout) shouldBe true
+  }
+
+  it should "not be withheld when payoutBroadcastAfterBlocks is 0" in {
+    val r = new CandidateFirst(NOPLogger.NOP_LOGGER, holdArrivals = false,
+      payoutBroadcastAfterBlocks = 0, payoutBroadcastJitterBlocks = 8,
+      localMinerHash = Array.fill[Byte](32)(1))
+    val payout = RollupTxStub("f" * 64, None, Payout, payoutHeight = Some(1000))
+    r.checked(1001, all)
+    r.arrived(payout)
+    r.fundable(payout) shouldBe true
+  }
 }

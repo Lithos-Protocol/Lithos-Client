@@ -381,7 +381,8 @@ class StateFrame @Inject()(config: Configuration,
     case DictionaryRepaired(token, _, _, _) if token != incarnation => ()
 
     case DictionaryRepaired(_, at, permit, Success(Right(seed))) =>
-      (syncHandler ? RepairMinerDictionary(at, seed.minerTree, seed.dataBoxToken, permit))
+      (syncHandler ? RepairMinerDictionary(at, seed.minerTree, seed.dataBoxToken, permit,
+        seed.propositions, markPropositionsBackfilled = true))
         .map(result => DictionaryRepairPublished(incarnation, Success(result)))
         .recover { case ex => DictionaryRepairPublished(incarnation, Failure(ex)) }
         .pipeTo(self)
@@ -699,7 +700,9 @@ class StateFrame @Inject()(config: Configuration,
         val seed = CommittedSyncState(cursor, 0L, Map.empty, Map.empty, Map.empty,
           rebuilt.map(_.minerTree).getOrElse(lfsm.states.MinerDictionary.initialState(protocol.networkType)),
           rebuilt.toOption.flatMap(_.dataBoxToken), rebuilt.left.toOption)
-        (syncHandler ? RestoreCommittedState(seed, Vector(cursor))).map {
+        (syncHandler ? RestoreCommittedState(seed, Vector(cursor),
+          rebuilt.toOption.map(_.propositions).getOrElse(Map.empty),
+          markPropositionsBackfilled = rebuilt.isRight)).map {
           case _: BlockCommitted => RestoreOutcome.Restored(seed)
           case rejected: BlockRejected => throw new IllegalStateException(rejected.reason)
           case other => throw new IllegalStateException(s"Unexpected seed restore response $other")

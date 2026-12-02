@@ -41,12 +41,13 @@ final case class RollupMetadata(numMiners: Int,
                                 evaluated: Boolean,
                                 blockId: String,
                                 utxoId: String,
-                                dictionaryDigest: String) extends UTXOState with RollupStateView {
+                                dictionaryDigest: String,
+                                payoutHeight: Option[Int] = None) extends UTXOState with RollupStateView {
   def materialize(dictionary: AuthenticatedDictionaryView): Rollup = {
     require(Hex.toHexString(dictionary.digest) == dictionaryDigest,
       s"Rollup $blockId dictionary digest does not match its metadata")
     Rollup(dictionary, numMiners, totalScore, state, value, startHeight, hasMiner, evaluated,
-      blockId, utxoId)
+      blockId, utxoId, payoutHeight)
   }
 }
 
@@ -60,9 +61,10 @@ final case class Rollup(dictionary: AuthenticatedDictionaryView,
                         hasMiner: Boolean,
                         evaluated: Boolean = false,
                         blockId: String,
-                        utxoId: String) extends UTXOState with RollupStateView {
+                        utxoId: String,
+                        payoutHeight: Option[Int] = None) extends UTXOState with RollupStateView {
 
   def metadata: RollupMetadata =
     RollupMetadata(numMiners, totalScore, state, value, startHeight, hasMiner, evaluated, blockId,
-      utxoId, Hex.toHexString(dictionary.digest))
+      utxoId, Hex.toHexString(dictionary.digest), payoutHeight)
 }
