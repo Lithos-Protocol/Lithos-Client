@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">ZC Standard contracts | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/sigmafi/contracts"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="ZC Standard contracts | Lithos Client"><meta data-rh="true" name="description" content="The SigmaFi ZC Standard contract set for developers, with its design rules, box registers, spend paths, verification recipe and exits."><meta data-rh="true" property="og:description" content="The SigmaFi ZC Standard contract set for developers, with its design rules, box registers, spend paths, verification recipe and exits."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/sigmafi/contracts"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/contracts" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/contracts" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.5a277bc5.css">
-<script src="/assets/js/runtime~main.f7c9ecda.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.95c45495.js" defer="defer"></script>
 <script src="/assets/js/main.f43c8ef4.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -17,7 +17,7 @@ Sigma-Finance-V2 repository, is the authoritative schema. This page explains how
 What clients write on top of the contracts is on <a href="/assets/docs/sigmafi/offchain-standard">The zcs1 off-chain standard</a>,
 and the pricing formulas are on <a href="/assets/docs/sigmafi/pricing">Pricing</a>.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="where-the-trees-come-from">Where the trees come from<a href="#where-the-trees-come-from" class="hash-link" aria-label="Direct link to Where the trees come from" title="Direct link to Where the trees come from">​</a></h2>
-<p>The Lithos client pins the compiled ErgoTrees of Sigma-Finance-V2 commit <code>adce8ac</code> and never compiles
+<p>The Lithos client pins the compiled ErgoTrees of Sigma-Finance-V2 commit <code>4790a7d</code> and never compiles
 them itself. <code>GET /sigmafi/zc/info</code> returns, for both markets, each contract&#x27;s tree hash, template hash
 and address, each expression&#x27;s hash, and the zcs1 defaults. Read trees from there or from the pinned
 reference rather than compiling the source: a different compiler version can produce different bytes.</p>
@@ -99,6 +99,10 @@ existing unit it checks the origin from the order&#x27;s serialized box and requ
 input. For shares it also checks the mint request&#x27;s serialized box. Each offer tags its delivery and its
 continuation with its own input id, so independent secondary purchases can share one transaction. New
 bonds still need one transaction each, because the mint uses <code>INPUTS(0)</code>.</p>
+<p>Commit <code>4790a7d</code> upgraded <code>LendOffer</code>. Because <code>LendOffer</code> is an edge contract, the Lithos client keeps
+pre-upgrade <code>LendOffer</code> boxes compatible for reading, matching/batching (preserving their tree across
+chained partial fills), expiry refunds, and cancellation, marking them <code>legacy: true</code> in the API; all
+newly created offers target the upgraded <code>LendOffer</code> tree.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="asks">Asks<a href="#asks" class="hash-link" aria-label="Direct link to Asks" title="Direct link to Asks">​</a></h2>
 <p>Every ask follows one convention, so any lend offer can buy from any ask. An ask sells its <code>tokens(0)</code>. R4
 is the seller&#x27;s script hash. A purchase pays one payout box at the seller&#x27;s script with R4 equal to the

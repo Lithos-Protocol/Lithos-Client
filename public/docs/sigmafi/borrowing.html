@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Borrowing on SigmaFi | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/sigmafi/borrowing"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Borrowing on SigmaFi | Lithos Client"><meta data-rh="true" name="description" content="Posting a SigmaFi borrow order, choosing its terms, and repaying, adding collateral or closing the loan early."><meta data-rh="true" property="og:description" content="Posting a SigmaFi borrow order, choosing its terms, and repaying, adding collateral or closing the loan early."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/sigmafi/borrowing"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/borrowing" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/borrowing" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.5a277bc5.css">
-<script src="/assets/js/runtime~main.f7c9ecda.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.95c45495.js" defer="defer"></script>
 <script src="/assets/js/main.f43c8ef4.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -97,8 +97,10 @@ its start can never take more collateral, so add margin before you post.</p>
 after maturity: <strong>Portfolio &gt; Extinguish</strong>, or <code>POST /sigmafi/zc/bonds/{assetId}/extinguish</code>. All three
 units of the bond token burn, and the collateral and the fee reserve come back to you. You pay no
 repayment.</p>
-<p>You get the unit by buying it, for example at a discount from an ask. Listings that sell a claim on your
-own loan carry <code>borrowedByMe</code> in the API and <strong>Your loan</strong> in the panel, with a <strong>Buy back</strong> action:</p>
+<p>You get the unit by buying it, for example at a discount from an ask. On public market reads, passing the
+<code>api_key</code> header populates <code>mine</code> and <code>borrowedByMe</code> (the panel attaches it automatically once your API key
+is set in Settings), marking listings that sell a claim on your own loan as <strong>Your loan</strong> with a <strong>Buy back</strong>
+action:</p>
 <ul>
 <li>Buy the unit first, then extinguish from <strong>Portfolio</strong> or the bond&#x27;s page.</li>
 <li>A yield-priced ask reads the live bond while you buy, so the purchase and the extinguish are always
