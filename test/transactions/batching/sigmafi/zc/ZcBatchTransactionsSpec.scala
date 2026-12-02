@@ -70,9 +70,9 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
     read[ZcOrder](nodeOf(in)) -> in
   }
 
-  /** An ERG lend offer, optionally delivering into a Selective DutchAuctionMint. */
+  /** An ERG lend offer, optionally delivering into a Selective DutchAuctionMint or using the legacy script. */
   private def ergOffer(ctx: BlockchainContext, h: Int, capital: Long = 10 * Erg, delivers: Boolean = false,
-                       buysShares: Boolean = false): (ZcOffer, InputUTXO) = {
+                       buysShares: Boolean = false, legacy: Boolean = false): (ZcOffer, InputUTXO) = {
     val terms = Seq(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L,
       if (buysShares) 8000L else 0L, if (buysShares) 5000L else 0L)
     val (frac, meta, mint) = if (!delivers) (Seq.empty[Long], Seq.empty[Array[Byte]], Array.empty[Byte])
@@ -82,7 +82,9 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
         ZcMetadata.shares(ZcMarket.Erg, Some(a), None).map(_.getBytes("UTF-8")),
         Hex.decode(ZcContracts.script(ZcKind.DutchAuctionMint, Some(ZcMarket.Erg)).treeHash))
     }
-    val in = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract, capital, Seq.empty,
+    val offerScript = if (legacy) ZcContracts.legacyScript(ZcKind.LendOffer, Some(ZcMarket.Erg)).get
+      else ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg))
+    val in = seeded(ctx, UTXO(offerScript.contract, capital, Seq.empty,
       Seq(bytes(lenderHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
         longs(frac: _*), ZcUserTransactions.bytesList(meta), ErgoValue.of(sigma.Colls.fromArray(mint),
           org.ergoplatform.appkit.scalaapi.scalaByteType)), Some(h - 10)))
@@ -123,6 +125,27 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
         borrower, lender, order2.terms(3), order2.principal, oracle, feeTo, minerFee = Parameters.MinFee, height = h)
       second.tx.feeBox.value shouldBe Fee - Parameters.MinFee
       second.nextOffer.predecessor shouldBe Some(first.nextOffer.boxId)
+    }
+  }
+
+  it should "match legacy LendOffer boxes and preserve their legacy tree across chained partial fills" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val oracle = oracleBox(ctx, 500000000L, h - 5)
+      val (offer, offerIn) = ergOffer(ctx, h, capital = 10 * Erg, legacy = true)
+      offer.script.legacy shouldBe true
+      val (order1, order1In) = ergOrder(ctx, h)
+      val (order2, order2In) = ergOrder(ctx, h)
+
+      val first = ZcBatchTransactions.matchOrder(ctx, wallet, offer, offerIn, order1, order1In, borrower, lender,
+        order1.terms(3), order1.principal, oracle, feeTo, minerFee = 0L, height = h)
+      first.nextOffer.script shouldBe offer.script
+      first.nextOffer.script.legacy shouldBe true
+
+      val second = ZcBatchTransactions.matchOrder(ctx, wallet, first.nextOffer, first.nextOfferInput, order2, order2In,
+        borrower, lender, order2.terms(3), order2.principal, oracle, feeTo, minerFee = Parameters.MinFee, height = h)
+      second.nextOffer.script shouldBe offer.script
+      second.nextOffer.script.legacy shouldBe true
     }
   }
 

@@ -394,7 +394,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         val ys = (Seq(a, b) ++ r.curve.map(_._2).filter(d => d >= a && d <= b)).map(c.bpsAt)
         val atY = c.bpsAt(math.min(b, math.max(a, anchor)))
         (atY, Json.obj("boxId" -> o.boxId, "bps" -> atY, "minBps" -> ys.min, "maxBps" -> ys.max,
-          "size" -> r.capital.toString, "range" -> Seq(a, b), "ok" -> st.ok, "reason" -> st.reasons.headOption))
+          "size" -> r.capital.toString, "range" -> Seq(a, b), "ok" -> st.ok, "reason" -> st.reasons.headOption) ++
+          (if (r.script.legacy) Json.obj("legacy" -> true) else Json.obj()))
       }.sortBy { case (y, j) => (y, (j \ "boxId").as[String]) }.take(MaxBookRows).map(_._2)
 
       val anchorBid = bidAt(anchor)

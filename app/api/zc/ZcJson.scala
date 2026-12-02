@@ -148,7 +148,9 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       rewardBudget(o) >= spendBudget(o) || minFillBps(o) < 100L || minFillBps(o) > 10000L ||
       BigInt(s.value) < BigInt(ZcBoxes.MinBox) + BigInt(batcherFee(o)) + BigInt(MinBatchingFee)))
     val checks = Seq(
-      ZcCheck("origin", Some(true), "LendOffer script, standard"),
+      ZcCheck("origin", Some(true),
+        if (o.script.legacy) "LendOffer script, legacy (cancel and recreate on upgraded contract)"
+        else "LendOffer script, standard"),
       ZcCheck("expression", Some(policy), if (policy) "the market's collateral policy" else "an unknown collateral policy"),
       ZcCheck("curve", Some(curveOk), "points strictly increasing"),
       disc)
@@ -275,7 +277,8 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
         "totalErgBudget" -> str(o.terms(12)), "minFillBps" -> o.terms(13), "rewardBudget" -> str(o.terms(14)))) else None),
       "rewardNowNanoErg" -> str(fillFee(st, st.capital)),
       "delivery" -> delivery,
-      "originalCapital" -> (if (token(o)) Some(str(o.terms(11))) else chain.map(c => str(c._2)))) ++ standingJson(s)
+      "originalCapital" -> (if (token(o)) Some(str(o.terms(11))) else chain.map(c => str(c._2)))) ++
+      (if (o.script.legacy) Json.obj("legacy" -> true) else Json.obj()) ++ standingJson(s)
   }
 
   private def deliveryKind(o: ZcOffer): String = {

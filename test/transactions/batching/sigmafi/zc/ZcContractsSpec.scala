@@ -22,7 +22,7 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcKind.WrapMint, None, "95dd499a9ea4c10c14ce474a5ee916f60236b1eec379ae04f170d22b2a651a47", "9972a876f976da80074b4e0d81fc4cc1b731df11ca5f0128f8d072883b48dcba"),
     (ZcKind.Bond, Some(Erg), "319a66e05ae32391584bb6f649e1c91dfb2eead2c496768c53de0a101c1114c5", "1a4cf42f39a1cfd057d3914effeffb71d059be5581393f6e6037bf1d31a4c20b"),
     (ZcKind.Order, Some(Erg), "802a89eb52be746700099523bbba257e51805ea8fbc4c795a19c45b1d650b4fe", "2bd49c8c8602085776b854e106f27115387a8f0020ba6c0332211ea5a222f69a"),
-    (ZcKind.LendOffer, Some(Erg), "5fac97abf7d708d6e83b0600404fbd0b0ff33466afb134fb09713f08bdbd1844", "73daef976f7574a8fd350bd804f593eea14577faa6747959aad6efdf3f00b686"),
+    (ZcKind.LendOffer, Some(Erg), "3ac2ab0bf48640f8904be7cadc549d78618f4d021cc5815796560b63bcbfc52c", "c2e0b38e5889a3230b662cd9efb7ba5b7e8053e38d83f1f07f346716c5068e50"),
     (ZcKind.SaleOrder, Some(Erg), "0c110c3f7566607dc6a05864904b2de7eeee5336c7b63f5164bd7e51361567be", "fffc798bf6a2ff9d42edde434a74230837dfefa6398a061f3b4e03d20df4bee9"),
     (ZcKind.PricedAsk, Some(Erg), "740b7956e8e398e2e65ec5656eefc20124a3c7621dd27bbb35c9ee2bdf76db81", "b73cef9ea01cb21153b36ba353139fd5975821f02320dfc609f019067e8ff310"),
     (ZcKind.DutchAuctionMint, Some(Erg), "e0f3e8f3b69a2906800e43adc86fd72192ed979f2a58c9addf5d3c6585aaa66b", "ebe63a2ac4a1e47ff61772392b6f07de7c86970e9730dbc4e83909c1ec5aaf01"),
@@ -30,7 +30,7 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcKind.LotAuction, Some(Erg), "40f05633d284007d788afaff8e59ffc41dd3ae4e865310cc7277047d8b84313d", "5dbab7cde52f40ba7254646d45523019a7b7e96688ad17ee08751afeae441bc0"),
     (ZcKind.Bond, Some(SigUsd), "3abc94884bb5697e62d07e5f7d762294367475e476e11b20e5a9ee73290afc8c", "1a4cf42f39a1cfd057d3914effeffb71d059be5581393f6e6037bf1d31a4c20b"),
     (ZcKind.Order, Some(SigUsd), "cfe2ecbb0aa6d441ca6d88a5891c6bae04de9700f402adc10a25d8f47cc2dd99", "2bd49c8c8602085776b854e106f27115387a8f0020ba6c0332211ea5a222f69a"),
-    (ZcKind.LendOffer, Some(SigUsd), "314a145830e112d22cc1dc58a5cef3f59a2a771138324e23f8f2ce908b71437e", "73daef976f7574a8fd350bd804f593eea14577faa6747959aad6efdf3f00b686"),
+    (ZcKind.LendOffer, Some(SigUsd), "91e77984150ef96afce82a4f3fd8413f7e127aae4d8f0293dd4ad7b81683bc6e", "c2e0b38e5889a3230b662cd9efb7ba5b7e8053e38d83f1f07f346716c5068e50"),
     (ZcKind.SaleOrder, Some(SigUsd), "651bd9f9a3b1a2599f551e809e48ce35b0bb411909b371ffadeefb1ca2aabcb3", "fffc798bf6a2ff9d42edde434a74230837dfefa6398a061f3b4e03d20df4bee9"),
     (ZcKind.PricedAsk, Some(SigUsd), "a85a8dc57738c1a1d7c8b68b91829c0c5e541b3acfa9d1fc2aad1d548a0b2525", "b73cef9ea01cb21153b36ba353139fd5975821f02320dfc609f019067e8ff310"),
     (ZcKind.DutchAuctionMint, Some(SigUsd), "7b4773322075a8ac735974e0abddabceb04b0d7ee82f55f48503020e1a74900a", "ebe63a2ac4a1e47ff61772392b6f07de7c86970e9730dbc4e83909c1ec5aaf01"),
@@ -81,9 +81,28 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
   }
 
   "classify" should "name each box contract by its exact tree, in either case" in {
-    ZcContracts.scripts.foreach { s =>
+    ZcContracts.allScripts.foreach { s =>
       ZcContracts.classify(s.ergoTreeHex) shouldBe Some(s)
       ZcContracts.classify(s.ergoTreeHex.toUpperCase) shouldBe Some(s)
+    }
+  }
+
+  it should "classify pre-upgrade legacy LendOffer trees while keeping canonical script() on the new trees" in {
+    val legacyPins = Seq(
+      (Some(Erg), "5fac97abf7d708d6e83b0600404fbd0b0ff33466afb134fb09713f08bdbd1844", "73daef976f7574a8fd350bd804f593eea14577faa6747959aad6efdf3f00b686"),
+      (Some(SigUsd), "314a145830e112d22cc1dc58a5cef3f59a2a771138324e23f8f2ce908b71437e", "73daef976f7574a8fd350bd804f593eea14577faa6747959aad6efdf3f00b686")
+    )
+    ZcContracts.legacyScripts should have size 2
+    ZcContracts.allScripts should have size 24
+    legacyPins.foreach { case (market, treeHash, templateHash) =>
+      val leg = ZcContracts.legacyScript(ZcKind.LendOffer, market).get
+      leg.legacy shouldBe true
+      leg.treeHash shouldBe treeHash
+      leg.templateHash shouldBe templateHash
+      ZcContracts.classify(leg.ergoTreeHex) shouldBe Some(leg)
+      val canonical = ZcContracts.script(ZcKind.LendOffer, market)
+      canonical.legacy shouldBe false
+      canonical.ergoTreeHex should not be leg.ergoTreeHex
     }
   }
 

@@ -425,7 +425,7 @@ object ZcTracker {
     var cut = false
     var stateCut = false
     var minterCut = false
-    ZcContracts.scripts.foreach { script =>
+    ZcContracts.allScripts.foreach { script =>
       val exhausted = scan(p => api.unspentBoxesByErgoTree(script.ergoTreeHex, p, SortDirection.Desc,
         MempoolOptions.ConfirmedOnly))(b => ZcBoxes.read(b.box, script).foreach(r => best.offer(ZcEntry(r, b.inclusionHeight))))
       if (!exhausted) {

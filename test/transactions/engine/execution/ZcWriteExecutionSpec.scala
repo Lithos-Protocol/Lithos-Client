@@ -428,4 +428,68 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually {
     authedRoles should not contain ("principal")
     (authedDisclosed \ "paysNanoErgs").as[String].toLong should be < Erg
   }
+
+  "LendOffer upgrade" should "create offers only on the new contract while still scanning, viewing, and cancelling legacy offers" in {
+    val c = new ScriptedChain
+    val (ctx0, _, wallet) = FakeNodeContext(c.api)
+    val ownHash = Hex.toHexString(wallet.contract.hashedPropBytes)
+    val h = ctx0.getClient.execute(_.getHeight)
+    val legacyScript = ZcContracts.legacyScript(ZcKind.LendOffer, Some(ZcMarket.Erg)).get
+    val canonicalScript = ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg))
+
+    // 1. Draft creation always targets the new canonical LendOffer tree, never legacy
+    val createBody = Json.obj("market" -> "ERG", "capital" -> (5 * Erg).toString, "minYieldBps" -> 500,
+      "floorBps" -> 13000, "oracleAge" -> 30, "minBlocks" -> 720, "maxBlocks" -> 262800,
+      "curve" -> Json.arr(Json.obj("blocks" -> 720, "bps" -> 500)),
+      "erg" -> Json.obj("batcherFeeNanoErg" -> "10000000"),
+      "reserveNanoErg" -> "20000000", "expiry" -> (h + 5000))
+    val draft = ZcDrafts.offerOf(createBody, h.toLong)
+    draft.script shouldBe canonicalScript
+    draft.script.legacy shouldBe false
+    ZcUserTransactions.offerBox(draft, ownHash).contract.ergoTreeHex shouldBe canonicalScript.ergoTreeHex
+
+    // 2. A live legacy LendOffer box is scanned by ZcTracker, rendered with legacy=true and status=ok, and cancellable
+    val (legacyBox, freshOracle, authBox) = ctx0.getClient.execute { ctx: BlockchainContext =>
+      val legacyDraft = draft.copy(script = legacyScript, box = draft.box.copy(ergoTree = legacyScript.ergoTreeHex))
+      val funding = UTXO(wallet.contract, 6 * Erg).toInput(ctx, ErgoId.create("f1" * 32), 0)
+      val posted = Batcher.withNodeMinimums(ctx, wallet.sign(ZcUserTransactions.post(ctx, wallet,
+        ZcUserTransactions.offerBox(legacyDraft, ownHash), wallet.contract).build(Seq(funding))))
+      val oracleIn = UTXO(work.lithos.mutations.Contract.SIGMA_TRUE, ZcBoxes.MinBox,
+        Seq(Token(ErgoId.create(ZcContracts.OracleNft), 1L)),
+        Seq(org.ergoplatform.appkit.ErgoValue.of(465116279L), org.ergoplatform.appkit.ErgoValue.of(1)), Some(h - 2))
+        .toInput(ctx, ErgoId.create("f2" * 32), 0)
+      val ob = oracleIn.input
+      val oNode = NodeBox(ob.getId.toString, "f2" * 32, ob.getValue, 0, ob.getCreationHeight, Hex.toHexString(ob.getErgoTree.bytes),
+        ob.getTokens.asScala.map(t => NodeAsset(t.getId.toString, t.getValue)),
+        NodeRegisters(ob.getRegisters.asScala.zipWithIndex.map { case (v, k) => s"R${k + 4}" -> v.toHex }.toMap))
+      val authIn = UTXO(wallet.contract, ZcBoxes.MinBox).toInput(ctx, ErgoId.create("f3" * 32), 0).input
+      val authNode = NodeBox(authIn.getId.toString, "f3" * 32, authIn.getValue, 0, authIn.getCreationHeight,
+        Hex.toHexString(authIn.getErgoTree.bytes), Seq.empty, NodeRegisters.empty)
+      (nodeOf(posted, 0), oNode, authNode)
+    }
+    legacyBox.ergoTree shouldBe legacyScript.ergoTreeHex
+    c.extend(h - 40, h)
+    c.indexed = h
+    c.scans(LDNodeFixtures.indexed(legacyBox, h - 5), LDNodeFixtures.indexed(freshOracle, h - 2), LDNodeFixtures.indexed(authBox, h - 2))
+    val byId = Seq(legacyBox, freshOracle, authBox).map(b => b.boxId -> b).toMap
+    when(c.api.boxesWithPoolByIds(any[Seq[String]])).thenAnswer(inv =>
+      Success(inv.getArgument[Seq[String]](0).flatMap(byId.get)))
+    when(c.api.walletBalancesWithUnconfirmed()).thenReturn(Success(WalletBalances(h, 5 * Erg, Seq.empty)))
+    val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
+    t.poke()
+    eventually(t.view.map(_.book.boxes.keySet) shouldBe Some(Set(legacyBox.boxId)))
+    val r = new ZcResolver(() => c.api, t)
+    val reads = new api.zc.ZcReads(t, r, () => c.api, () => Set(ownHash), () => (0L, Seq.empty), org.ergoplatform.appkit.NetworkType.MAINNET)
+    val looked = reads.lookup(legacyBox.boxId, includeOwn = true)
+    (looked \ "record" \ "legacy").asOpt[Boolean] shouldBe Some(true)
+    (looked \ "record" \ "status").as[String] shouldBe "ok"
+    val offersPage = reads.offers("ERG", api.zc.ZcFilters(), None, None, None, None, None, includeOwn = true)
+    ((offersPage \ "items").as[Seq[JsObject]].head \ "legacy").asOpt[Boolean] shouldBe Some(true)
+    val obPage = reads.orderbook("ERG", api.zc.ZcFilters(), Some(262800L), None, None, includeOwn = true)
+    ((obPage \ "bids").as[Seq[JsObject]].head \ "legacy").asOpt[Boolean] shouldBe Some(true)
+
+    val exec = new ZcWriteExecution(ctx0, EngineFunding(null, 1.second, ExecutionContext.global), t, r)
+    val cancelQuote = exec.cancel(legacyBox.boxId, send = false)
+    (cancelQuote \ "refusals").as[Seq[String]] shouldBe empty
+  }
 }

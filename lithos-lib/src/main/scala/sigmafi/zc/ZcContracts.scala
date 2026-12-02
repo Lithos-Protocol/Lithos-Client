@@ -74,14 +74,14 @@ object ZcExpression {
   def named(name: String): Option[ZcExpression] = all.find(_.name == name)
 }
 
-/** One pinned box contract: its kind, its market (None when shared) and its tree. */
-final case class ZcScript(kind: ZcKind, market: Option[ZcMarket], contract: Contract) {
+/** One pinned box contract: its kind, its market (None when shared), its tree, and whether it is a legacy pin. */
+final case class ZcScript(kind: ZcKind, market: Option[ZcMarket], contract: Contract, legacy: Boolean = false) {
   val ergoTreeHex: String = contract.ergoTreeHex
   /** What another contract pins, and what a box's script-hash register holds for a script. */
   val treeHash: String = Hex.toHexString(Blake2b256.hash(contract.propBytes))
   /** The node index's template hash: every market of one kind shares it. */
   val templateHash: String = Hex.toHexString(Blake2b256.hash(contract.ergoTree.template))
-  def label: String = market.fold(kind.name)(m => s"${kind.name} $m")
+  def label: String = market.fold(kind.name)(m => s"${kind.name} $m") + (if (legacy) " (legacy)" else "")
 }
 
 /** One pinned expression: `bytes` go in the spender's context variable, `hash` is what a host box commits to. */
@@ -98,7 +98,8 @@ final case class ZcExpr(expression: ZcExpression, market: Option[ZcMarket], byte
 object ZcContracts {
 
   final val Resource = "sigmafi/zc/contracts.tsv"
-  final val PinnedCommit = "adce8ac"
+  final val LegacyResource = "sigmafi/zc/legacy-offers.tsv"
+  final val PinnedCommit = "4790a7d"
 
   /** The SigUSD token: the SigUSD market's repayment asset. */
   final val SigUsdId = "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04"
@@ -113,9 +114,9 @@ object ZcContracts {
       ErgoTree.fromHex(hex)
     }
 
-  private lazy val lines: Seq[Line] = {
-    val in = Option(getClass.getClassLoader.getResourceAsStream(Resource))
-      .getOrElse(throw new IllegalStateException(s"missing classpath resource $Resource"))
+  private def parseLines(resource: String): Seq[Line] = {
+    val in = Option(getClass.getClassLoader.getResourceAsStream(resource))
+      .getOrElse(throw new IllegalStateException(s"missing classpath resource $resource"))
     val text = try new String(in.readAllBytes(), UTF_8) finally in.close()
     text.replace("\r\n", "\n").split("\n").toSeq.filter(l => l.nonEmpty && !l.startsWith("#")).map { line =>
       line.split("\t") match {
@@ -128,8 +129,20 @@ object ZcContracts {
     }
   }
 
-  /** Every pinned box contract: six shared, then eight per market. */
+  private lazy val lines: Seq[Line] = parseLines(Resource)
+
+  private lazy val legacyLines: Seq[Line] = parseLines(LegacyResource)
+
+  /** Every canonical pinned box contract: six shared, then eight per market. New creation always targets these. */
   lazy val scripts: Seq[ZcScript] = lines.flatMap(l => ZcKind.named(l.name).map(k => ZcScript(k, l.market, Contract(l.tree))))
+
+  /** Pre-upgrade box contracts still scanned, viewed, matched, batched, refunded, and cancelled, never created. */
+  lazy val legacyScripts: Seq[ZcScript] = legacyLines.flatMap { l =>
+    ZcKind.named(l.name).map(k => ZcScript(k, l.market, Contract(l.tree), legacy = true))
+  }
+
+  /** Every tracked box contract (canonical + legacy), for scanning and classification. */
+  lazy val allScripts: Seq[ZcScript] = scripts ++ legacyScripts
 
   /** Every pinned expression: one shared, then seven per market. */
   lazy val expressions: Seq[ZcExpr] = lines.flatMap { l =>
@@ -139,7 +152,9 @@ object ZcContracts {
   private lazy val byTree: Map[String, ZcScript] = {
     require(lines.forall(l => ZcKind.named(l.name).isDefined || ZcExpression.named(l.name).isDefined),
       "the ZC pins name a script this client does not know")
-    val all = scripts.map(s => s.ergoTreeHex -> s)
+    require(legacyLines.forall(l => ZcKind.named(l.name).isDefined),
+      "the legacy ZC pins name a script this client does not know")
+    val all = allScripts.map(s => s.ergoTreeHex -> s)
     require(all.map(_._1).distinct.size == all.size, "two ZC pins share a tree")
     all.toMap
   }
@@ -149,7 +164,7 @@ object ZcContracts {
 
   private lazy val byExpressionHash: Map[String, ZcExpr] = expressions.map(e => e.hash -> e).toMap
 
-  /** The box contract `ergoTreeHex` is, when it is exactly one of the pinned trees. */
+  /** The box contract `ergoTreeHex` is, when it is exactly one of the pinned (canonical or legacy) trees. */
   def classify(ergoTreeHex: String): Option[ZcScript] =
     if (!lengths.contains(ergoTreeHex.length)) None
     else byTree.get(ergoTreeHex).orElse(byTree.get(ergoTreeHex.toLowerCase))
@@ -158,6 +173,9 @@ object ZcContracts {
     scripts.find(s => s.kind == kind && s.market == (if (kind.perMarket) market else None))
       .getOrElse(throw new NoSuchElementException(s"no pinned ZC $kind for ${market.getOrElse("all markets")}"))
 
+  def legacyScript(kind: ZcKind, market: Option[ZcMarket]): Option[ZcScript] =
+    legacyScripts.find(s => s.kind == kind && s.market == (if (kind.perMarket) market else None))
+
   def expression(e: ZcExpression, market: Option[ZcMarket]): ZcExpr =
     expressions.find(x => x.expression == e && x.market == (if (e.perMarket) market else None))
       .getOrElse(throw new NoSuchElementException(s"no pinned ZC $e for ${market.getOrElse("all markets")}"))
@@ -165,6 +183,6 @@ object ZcContracts {
   /** The pinned expression whose bytes hash to `hashHex`. */
   def expressionByHash(hashHex: String): Option[ZcExpr] = byExpressionHash.get(hashHex.toLowerCase)
 
-  /** Each box contract's tree, for scans. */
-  def trees: Seq[String] = scripts.map(_.ergoTreeHex)
+  /** Each tracked box contract's tree (canonical + legacy), for scans. */
+  def trees: Seq[String] = allScripts.map(_.ergoTreeHex)
 }
