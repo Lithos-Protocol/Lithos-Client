@@ -535,4 +535,35 @@ class ZcCollateralArbSpec extends AnyFlatSpec with Matchers {
         ZcAssetPricer.Default) shouldBe defined
     }
   }
+
+  it should "reconcile exact sweep box ERG against estimated sweepErgCost when a lot carries 64 unpriced NFTs" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val pA = poolEntry(nativePool(ctx, arbId(14), TokenA, 1000 * Erg, 1000000L))
+      val pools = Map(pA.nft -> pA.pool)
+      val poolBoxes = Map(pA.nft -> SigmaFiBoxes.input(pA.box, ctx).get)
+      val stake = SigmaFiBoxes.input(arbStakeBox(ctx, wallet, 10 * Erg), ctx).get
+
+      // 64 unpriced NFTs trigger sweepErgCost = (120 + 64 * 42) * 360 = 1,010,880 > MinBox, while actual serialized
+      // P2PK sweep box is ~2,191 bytes (< 2,777 bytes) so ZcSizing.sized outputs exactly MinBox (1,000,000).
+      val nfts = (1 to 64).map(i => tok(f"ff${i}%062x", 1L))
+      val lotIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LotAuction, Some(ZcMarket.Erg)).contract, 3000000L,
+        Seq(tok(TokenA, 5000L)) ++ nfts,
+        Seq(bytes(sellerHash), longs(2 * Erg, 2 * Erg, h.toLong - 10, h.toLong + 100, h.toLong + 500, 2000000L)),
+        Some(h - 10)))
+      val lot = read[ZcLot](nodeOf(lotIn))
+
+      val plan = ZcCollateralArb.evaluateLot(lot, pools, _ => Some(seller), h.toLong, 8 * Erg, 6, 100000L, ZcAssetPricer.Default).get
+      plan.valuation.unpriced.size shouldBe 64
+      plan.valuation.sweepErgCost should be > MinBox
+
+      val (legs, _, nextCarry, profitOut) = ZcCollateralArb.sign(ctx, wallet, plan, poolBoxes, stake, h, profitTo, MinBox).get
+      legs.size shouldBe 2
+      nextCarry.value shouldBe stake.value
+      nextCarry.tokens shouldBe empty
+      val sweep = legs.head.getOutputsToSpend.get(1)
+      sweep.getTokens.size() shouldBe 64
+      profitOut.value shouldBe (plan.netProfit + plan.valuation.sweepErgCost - sweep.getValue)
+    }
+  }
 }

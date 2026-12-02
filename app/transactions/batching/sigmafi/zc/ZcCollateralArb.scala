@@ -622,8 +622,8 @@ object ZcCollateralArb {
     val zcInput = SigmaFiBoxes.input(plan.target.box, ctx)
       .filter(_.id.toString == plan.target.boxId)
       .getOrElse(throw new IllegalStateException(s"ZC target box ${plan.target.boxId} does not read back"))
-    val (purchaseTx, nextCarry, directProfit) = buildPurchaseLeg(ctx, wallet, plan, zcInput, carry, stake,
-      blockHeight, profitTo, isFinalOnPurchase)
+    val (purchaseTx, nextCarry, directProfit, actualProfit) = buildPurchaseLeg(ctx, wallet, plan, zcInput, carry, stake,
+      blockHeight, profitTo, isFinalOnPurchase, minProfit)
     legs += purchaseTx
     carry = nextCarry
 
@@ -636,7 +636,7 @@ object ZcCollateralArb {
         .filter(_.amountOut == planned.amountOut)
         .getOrElse(throw new IllegalStateException(s"pool ${planned.pool.nft} no longer liquidates token as priced"))
       val tx = ArbLeg.build(ctx, wallet, swap, poolBox, Seq(carry), stake.contract, blockHeight,
-        profit = if (last) Some(profitTo -> plan.netProfit) else None)
+        profit = if (last) Some(profitTo -> actualProfit) else None)
       val id = CandidateTx.txId(tx)
       val succ = InputUTXO(tx.getOutputsToSpend.get(0))
       ArbPool.keys(swap.after).foreach(k => localPools += k -> succ)
@@ -661,7 +661,7 @@ object ZcCollateralArb {
   /** Builds and signs the ZC purchase transaction spending `[zcInput, carry]`. */
   private def buildPurchaseLeg(ctx: BlockchainContext, wallet: NodeWallet, plan: ZcArbPlan, zcInput: InputUTXO,
                                carry: InputUTXO, stake: InputUTXO, blockHeight: Int, profitTo: Contract,
-                               emitProfitNow: Boolean): (SignedTransaction, InputUTXO, Option[InputUTXO]) = {
+                               emitProfitNow: Boolean, minProfit: Long): (SignedTransaction, InputUTXO, Option[InputUTXO], Long) = {
     val (spentZc, protoOutputs): (InputUTXO, Seq[UTXO]) = plan.target match {
       case ZcLotTarget(lot, seller, price) =>
         val tag = Seq(bytes(lot.boxId))
@@ -712,9 +712,12 @@ object ZcCollateralArb {
     val carryTokens = plan.valuation.liquidations.map(l => token(l.tokenId, l.amount))
 
     val sweepOut = if (sweepTokens.isEmpty) None
-      else Some(UTXO(wallet.contract, MinBox, sweepTokens).setCreationHeight(height))
+      else Some(ZcSizing.sized(ctx, UTXO(wallet.contract, MinBox, sweepTokens), MinBox).setCreationHeight(height))
     val sweepErg = sweepOut.fold(0L)(_.value)
-    val splitProfit = if (emitProfitNow) plan.netProfit else 0L
+    val actualProfit = Math.addExact(plan.netProfit, plan.valuation.sweepErgCost - sweepErg)
+    require(actualProfit >= minProfit,
+      s"ZC arb profit $actualProfit after exact sweep box sizing ($sweepErg) is below floor $minProfit")
+    val splitProfit = if (emitProfitNow) actualProfit else 0L
     val carryErg = inErg - protoErg - sweepErg - splitProfit
     require(carryErg >= ArbLeg.MinCarryValue,
       s"ZC purchase carry holds $carryErg nanoERG, under floor ${ArbLeg.MinCarryValue}")
@@ -732,7 +735,7 @@ object ZcCollateralArb {
     val signed = Batcher.withNodeMinimums(ctx, wallet.sign(unsigned))
     val signedCarry = InputUTXO(signed.getOutputsToSpend.get(carryIndex))
     val signedProfit = profitOut.map(_ => InputUTXO(signed.getOutputsToSpend.get(carryIndex + 1)))
-    (signed, signedCarry, signedProfit)
+    (signed, signedCarry, signedProfit, actualProfit)
   }
 
   /**

@@ -289,7 +289,7 @@ object ArbCycles {
    */
   private def standing(ctx: BlockchainContext, pools: Map[String, ArbPoolEntry], basis: ArbBasis,
                        pending: ArbPending): (Map[String, ArbPool], Map[String, At]) = {
-    def carried(entry: ArbPoolEntry): Option[(ArbPool, At)] = pending.chains.get(entry.nft)
+    def carried(entry: ArbPoolEntry): Option[(ArbPool, At)] = pending.chains.get(entry.pool.holder)
       .filter(c => c.confirmedId == entry.box.boxId &&
         !c.members.exists(tx => !basis.txIds.contains(tx.id) && tx.inputIds.exists(basis.spent.contains)))
       .flatMap(c => entry.read(ctx, c.tip).map(state => state -> At(Left(c.tip), Some(c.tipTx), c.members)))

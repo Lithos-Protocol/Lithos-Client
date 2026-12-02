@@ -28,11 +28,12 @@ final case class ZcMempoolPlan(plan: ZcArbPlan, swap: ArbSwap, poolBox: NodeBox,
 }
 
 /**
- * ZC collateral arb in one broadcast transaction: `[pool, ZC box, wallet...] -> [pool successor, ZC outputs, wallet,
- * miner fee]`. The pool sits at input 0 with its successor at output 0, as every pool kind requires; the ZC box
- * follows with its payout index in context variable 0 (and a sale order's continuation index in variable 1), and the
- * wallet funds the purchase last. The wallet output takes everything left, unpriced tokens included, so the pool's
- * ERG pays the wallet back inside the same transaction.
+ * ZC collateral arb in one broadcast transaction: `[pool, ZC box, wallet...] -> [pool successor, ZC outputs,
+ * optional unpriced-token sweep box, wallet, miner fee]`. The pool sits at input 0 with its successor at output 0,
+ * as every pool kind requires; the ZC box follows with its payout index in context variable 0 (and a sale order's
+ * continuation index in variable 1), and the wallet funds the purchase last. Unpriced tokens from the ZC box are
+ * isolated into a separate dust sweep box so the wallet ERG output stays token-clean, and the pool's ERG pays the
+ * wallet back inside the same transaction.
  *
  * Only plans that fit one transaction qualify: an ERG market, no currency to acquire, and exactly one swap selling
  * one token for ERG through an ErgoDEX or LithosDex ERG pool. Everything else stays with the in-block path.
@@ -43,6 +44,9 @@ object ZcMempoolArb {
 
   /** Most transactions one background tick sends. */
   final val MaxPerPass = 4
+
+  /** Most unpriced tokens swept into the dedicated dust box on one broadcast collateral arb. */
+  final val MaxUnpricedTokens = ZcSizing.MaxCollateralTokens
 
   /** The pool kinds whose swap reads only input 0 and output 0 and pays ERG. */
   def sellsForErg(pool: ArbPool): Boolean =
@@ -55,7 +59,8 @@ object ZcMempoolArb {
   /** Whether `plan` is built as one transaction: ERG market, nothing acquired, one token sold through one ERG pool. */
   def fits(plan: ZcArbPlan): Boolean =
     plan.target.market.tokenId.isEmpty && plan.acquireSwap.isEmpty && plan.allSwaps.size == 1 &&
-      plan.valuation.ergInBasket == 0L && plan.allSwaps.forall(s => s.assetOut.isErg && sellsForErg(s.pool))
+      plan.valuation.ergInBasket == 0L && plan.valuation.unpriced.size <= MaxUnpricedTokens &&
+      plan.allSwaps.forall(s => s.assetOut.isErg && sellsForErg(s.pool))
 
   /** `net` is at least `percent` of `paid`, exactly; a transaction paying nothing out passes on `net` alone. */
   def returns(net: Long, paid: Long, percent: Int): Boolean =
@@ -131,15 +136,28 @@ object ZcMempoolArb {
     val ergOut = Math.addExact(outsSoFar.map(_.value).foldLeft(0L)(Math.addExact), TxFee)
     val left = tally(inputs.flatMap(_.tokens))
     val used = tally(outsSoFar.flatMap(_.tokens))
-    val toWallet = (left.keySet ++ used.keySet).toVector.sorted.flatMap { id =>
+    val fundingTokens = tally(funding.flatMap(_.tokens))
+    val walletTokens = Vector.newBuilder[Token]
+    val sweepTokens = Vector.newBuilder[Token]
+    (left.keySet ++ used.keySet).toVector.sorted.foreach { id =>
       val n = left.getOrElse(id, 0L) - used.getOrElse(id, 0L)
       require(n >= 0L, s"the collateral arb lacks ${-n} of $id")
-      if (n > 0L) Some(token(id, n)) else None
+      if (n > 0L) {
+        val fromFunding = math.min(n, fundingTokens.getOrElse(id, 0L))
+        val unpriced = n - fromFunding
+        if (fromFunding > 0L) walletTokens += token(id, fromFunding)
+        if (unpriced > 0L) sweepTokens += token(id, unpriced)
+      }
     }
-    val walletOut = UTXO(wallet.contract, ergIn - ergOut, toWallet)
+    val swept = sweepTokens.result()
+    require(swept.size <= MaxUnpricedTokens, s"the collateral arb carries ${swept.size} unpriced tokens, over $MaxUnpricedTokens")
+    val sweepOut = if (swept.isEmpty) None
+      else Some(ZcSizing.sized(ctx, UTXO(wallet.contract, ZcBoxes.MinBox, swept), ZcBoxes.MinBox))
+    val totalErgOut = Math.addExact(ergOut, sweepOut.fold(0L)(_.value))
+    val walletOut = UTXO(wallet.contract, ergIn - totalErgOut, walletTokens.result())
     val unsigned = TxBuilder(ctx)
       .setInputs(inputs: _*)
-      .setOutputs((outsSoFar :+ walletOut :+ UTXO.feeBox(TxFee)).map(_.setCreationHeight(height)): _*)
+      .setOutputs((outsSoFar ++ sweepOut.toSeq :+ walletOut :+ UTXO.feeBox(TxFee)).map(_.setCreationHeight(height)): _*)
       .setPreHeader(ctx.createPreHeader().height(height).build())
       .buildTx(0L, wallet.p2pk)
     val signed = Batcher.withNodeMinimums(ctx, wallet.sign(unsigned))
@@ -149,22 +167,38 @@ object ZcMempoolArb {
 
   /**
    * What the signed transaction does to this wallet, refused unless it is what the plan meant: one wallet output
-   * second to last, at the wallet's script, a 0.001 ERG fee last, and a net gain of at least `minProfitNanoErg` and
-   * `minReturnPercent` of the ERG paid out. Paid is everything the ZC outputs hold beyond the ZC box, plus the fee.
+   * second to last, at the wallet's script carrying only funding tokens (unpriced ZC tokens isolated in a dedicated
+   * sweep box before it when present), a 0.001 ERG fee last, and a net gain of at least `minProfitNanoErg` and
+   * `minReturnPercent` of the ERG paid out. Paid is everything the ZC outputs and sweep box hold beyond the ZC box,
+   * plus the fee.
    */
   def checked(signed: SignedTransaction, planned: ZcMempoolPlan, zcValue: Long, funding: Seq[InputUTXO],
               wallet: Contract, settings: ZcCollateralArbConfig): Either[String, (Long, Long)] = {
     val outs = signed.getOutputsToSpend.asScala.toVector
     val fundingIn = funding.map(_.value).foldLeft(0L)(Math.addExact)
-    if (outs.size < 4) Left(s"${outs.size} outputs where a collateral arb has at least four")
+    val expectedFundingTokens = tally(funding.flatMap(_.tokens))
+    val hasSweep = planned.plan.valuation.unpriced.nonEmpty
+    val minOuts = if (hasSweep) 5 else 4
+    if (outs.size < minOuts) Left(s"${outs.size} outputs where this collateral arb needs at least $minOuts")
     else {
       val walletOut = outs(outs.size - 2)
       val fee = outs.last
-      val zcOuts = outs.slice(1, outs.size - 2)
-      val paid = Math.addExact(zcOuts.map(_.getValue.longValue).foldLeft(0L)(Math.addExact) - zcValue, fee.getValue)
+      val sweepOut = if (hasSweep) Some(outs(outs.size - 3)) else None
+      val zcEnd = outs.size - (if (hasSweep) 3 else 2)
+      val zcOuts = outs.slice(1, zcEnd)
+      val sweepErg = sweepOut.fold(0L)(_.getValue.longValue)
+      val paid = Math.addExact(Math.addExact(zcOuts.map(_.getValue.longValue).foldLeft(0L)(Math.addExact) - zcValue,
+        sweepErg), fee.getValue)
       val net = walletOut.getValue - fundingIn
+      val walletOutTokens = walletOut.getTokens.asScala.map(t => t.getId.toString -> t.getValue.longValue).toMap
       if (InputUTXO(walletOut).contract.ergoTreeHex != wallet.ergoTreeHex)
         Left("the second-to-last output is not at this wallet")
+      else if (walletOutTokens != expectedFundingTokens)
+        Left("the wallet output carries unpriced tokens instead of isolating them in the sweep box")
+      else if (sweepOut.exists(o => InputUTXO(o).contract.ergoTreeHex != wallet.ergoTreeHex))
+        Left("the unpriced token sweep output is not at this wallet")
+      else if (sweepOut.exists(_.getTokens.size > MaxUnpricedTokens))
+        Left(s"the unpriced token sweep holds more than $MaxUnpricedTokens tokens")
       else if (InputUTXO(fee).contract.ergoTreeHex != Contract.FEE.ergoTreeHex || fee.getValue != TxFee)
         Left("the last output is not the 0.001 ERG miner fee")
       else if (zcOuts.exists(o => InputUTXO(o).contract.ergoTreeHex == wallet.ergoTreeHex))

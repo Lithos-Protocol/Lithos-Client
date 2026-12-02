@@ -68,24 +68,38 @@ class ZcMempoolArbSpec extends AnyFlatSpec with Matchers {
       settings), funding)
   }
 
-  "ZcMempoolArb" should "buy an ERG lot and sell its token through one pool in one transaction, the NFT to the wallet" in {
+  "ZcMempoolArb" should "buy an ERG lot and sell its token through one pool in one transaction, isolating the NFT in a sweep box" in {
     client.execute { ctx =>
       val h = ctx.getHeight + 1
       val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
       val lotIn = lot(ctx, h, 2 * Erg, tok(TokenA, 5000L), tok(UnpricedNft, 1L))
       val (planned, tx, funding) = signed(ctx, h, pA, lotIn)
       val outs = outputs(tx)
-      outs.size shouldBe 4
+      outs.size shouldBe 5
       tree(outs(0)) shouldBe pA.box.ergoTree
       tree(outs(1)) shouldBe seller.ergoTreeHex
       outs(1).getValue shouldBe lotIn.value + 2 * Erg
+      // Unpriced token is isolated in its own dust sweep box so the main wallet ERG UTXO stays tokenless
       tree(outs(2)) shouldBe wallet.contract.ergoTreeHex
+      outs(2).getValue shouldBe MinBox
       outs(2).getTokens.asScala.map(_.getId.toString) shouldBe Seq(UnpricedNft)
-      tree(outs(3)) shouldBe Contract.FEE.ergoTreeHex
-      outs(3).getValue shouldBe Fee
-      // The plan counts the NFT's box minimum as spent; the wallet output keeps it
-      outs(2).getValue - funding.value shouldBe planned.net + MinBox
+      tree(outs(3)) shouldBe wallet.contract.ergoTreeHex
+      outs(3).getTokens.asScala shouldBe empty
+      tree(outs(4)) shouldBe Contract.FEE.ergoTreeHex
+      outs(4).getValue shouldBe Fee
+      outs(3).getValue - funding.value shouldBe planned.net
       planned.paid shouldBe 2 * Erg + MinBox + Fee
+    }
+  }
+
+  it should "refuse plans carrying more than MaxUnpricedTokens unpriced tokens" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
+      val junk = (1 to ZcMempoolArb.MaxUnpricedTokens + 1).map(i => tok(f"dd$i%062x", 1L))
+      val spamLot = lot(ctx, h, 2 * Erg, tok(TokenA, 5000L) +: junk: _*)
+      ZcMempoolArb.best(bookOf(h - 1, nodeOf(spamLot)), Map(pA.nft -> pA.pool), Map(pA.nft -> pA.box),
+        _ => Some(seller), h, Settings, 100000L, Set.empty) shouldBe None
     }
   }
 

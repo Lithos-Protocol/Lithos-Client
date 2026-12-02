@@ -78,7 +78,7 @@ object ArbPending {
   def of(snapshot: CompleteMempool.Snapshot, revision: Long, pools: Map[String, NodeBox],
          read: Seq[String] => Map[String, NodeBox], known: Map[String, NodeBox] = Map.empty,
          paid: Set[String] = Set.empty, avoidBoxes: Set[String] = Set.empty,
-         avoidTrees: Set[String] = Set.empty): ArbPending = {
+         avoidTrees: Set[String] = Set.empty, bankNfts: Set[String] = Set.empty): ArbPending = {
     val txs = snapshot.transactions
     val spenders = BatchingMempool.spenders(snapshot)
     val creators = BatchingMempool.creators(snapshot)
@@ -86,8 +86,11 @@ object ArbPending {
     val poolIds = pools.valuesIterator.map(_.boxId).toSet
     val trees = pools.map { case (nft, box) => nft -> box.ergoTree.toLowerCase }
 
+    def poolNftOf(box: NodeBox): Option[String] =
+      box.assets.lift(2).map(_.tokenId).filter(bankNfts.contains)
+        .orElse(box.assets.headOption.map(_.tokenId))
     def isPool(box: NodeBox): Boolean =
-      box.assets.headOption.exists(a => trees.get(a.tokenId).contains(box.ergoTree.toLowerCase))
+      poolNftOf(box).exists(id => trees.get(id).contains(box.ergoTree.toLowerCase))
     def poolInput(id: String): Boolean = poolIds.contains(id) || outputs.get(id).exists(isPool)
     def spendsPool(tx: CompleteMempool.MempoolTx): Boolean = tx.body.inputs.exists(i => poolInput(i.boxId))
     val paidTrees = paid.map(_.toLowerCase)
@@ -224,7 +227,7 @@ object ArbPending {
           else {
             val room = MaxCarried - carried.size - 1
             val parents = if (room < 0) None else ancestors(swap, carried.map(_.id).toSet, room)
-            val next = swap.body.outputs.find(o => o.assets.headOption.exists(_.tokenId == nft) &&
+            val next = swap.body.outputs.find(o => poolNftOf(o).contains(nft) &&
               o.ergoTree.equalsIgnoreCase(confirmed.ergoTree))
             (parents, next) match {
               case (Some(ps), Some(box)) =>

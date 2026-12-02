@@ -20,13 +20,17 @@ final case class ArbPoolEntry(pool: ArbPool, box: NodeBox) {
 
   /** `candidate` as this pool's state, or None when it is not this pool's box or does not parse as one. */
   def read(ctx: BlockchainContext, candidate: NodeBox): Option[ArbPool] =
-    if (!candidate.ergoTree.equalsIgnoreCase(box.ergoTree) || !candidate.assets.headOption.exists(_.tokenId == nft)) None
+    if (!candidate.ergoTree.equalsIgnoreCase(box.ergoTree)) None
     else Try(pool match {
+      case p: SigmaUsdArbPool =>
+        if (candidate.assets.lift(2).exists(_.tokenId == p.holder))
+          SigmaUsdArbPool.read(candidate, p.oracle).find(_.sc == p.sc)
+        else None
+      case _ if !candidate.assets.headOption.exists(_.tokenId == nft) => None
       case _: ErgoDexArbPool => ErgoDexPool.parse(candidate).map(ErgoDexArbPool)
       case p: LithosDexArbPool => Some(LithosDexArbPool(candidate.toInputUTXO(ctx), p.contracts))
       case p: LithosDexT2TArbPool => Some(LithosDexT2TArbPool(candidate.toInputUTXO(ctx), p.contracts))
       case p: ErgoDexClArbPool => ErgoDexClArbPool.read(candidate, p.config)
-      case _: SigmaUsdArbPool => None
     }).toOption.flatten.filter(_.boxId == candidate.boxId)
 }
 

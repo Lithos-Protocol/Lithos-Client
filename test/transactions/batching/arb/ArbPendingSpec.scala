@@ -5,6 +5,7 @@ import node.rest.NodeCodecs
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.scalatestplus.mockito.MockitoSugar
+import sigmausd.SigmaUsdContracts
 import state.synchronization.CompleteMempool
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage, IncludeExisting, Supersede}
 import transactions.candidate.CandidateBundle
@@ -98,6 +99,44 @@ class ArbPendingSpec extends AnyFlatSpec with Matchers with MockitoSugar {
     val pending = view(Seq(swap))
     pending.chains(canonicalNft).members.map(_.id) shouldBe Vector(swap.id)
     pending.superseded shouldBe empty
+  }
+
+  "A SigmaUSD bank mint/redeem" should "be carried when bankNfts identifies the bank NFT at assets(2)" in {
+    val bankTree = SigmaUsdContracts.BankErgoTree
+    val sigUsdId = SigmaUsdContracts.SigUsd
+    val sigRsvId = SigmaUsdContracts.SigRsv
+    val bankNft = SigmaUsdContracts.BankNft
+    val oracleBox = NodeBox("0a" * 32, "0b" * 32, 1000000L, 0, height - 2, "10010101",
+      Seq(NodeAsset(SigmaUsdContracts.OracleNft, 1L)),
+      node.model.NodeRegisters(Map("R4" -> org.ergoplatform.appkit.ErgoValue.of(500000000L).toHex)))
+    val bankIn = NodeBox("ba" * 32, "b0" * 32, 10000000000000L, 0, height - 5, bankTree,
+      Seq(NodeAsset(sigUsdId, 100000000L), NodeAsset(sigRsvId, 100000000L), NodeAsset(bankNft, 1L)),
+      node.model.NodeRegisters(Map(
+        "R4" -> org.ergoplatform.appkit.ErgoValue.of(100000L).toHex,
+        "R5" -> org.ergoplatform.appkit.ErgoValue.of(1000000L).toHex)))
+    val bankOut = bankIn.copy(boxId = "bb" * 32, transactionId = "bc" * 32, value = 10001000000000L,
+      assets = Seq(NodeAsset(sigUsdId, 99999900L), NodeAsset(sigRsvId, 100000000L), NodeAsset(bankNft, 1L)),
+      additionalRegisters = node.model.NodeRegisters(Map(
+        "R4" -> org.ergoplatform.appkit.ErgoValue.of(100100L).toHex,
+        "R5" -> org.ergoplatform.appkit.ErgoValue.of(1000000L).toHex)))
+    val userOut = NodeBox("bd" * 32, "bc" * 32, 1000000L, 1, height, "0008cd" + "11" * 33, Seq(NodeAsset(sigUsdId, 100L)))
+    val mintTx = NodeTransaction("bc" * 32,
+      Seq(node.model.NodeInput(bankIn.boxId, node.model.NodeSpendingProof("", Map.empty)),
+        node.model.NodeInput("be" * 32, node.model.NodeSpendingProof("", Map.empty))),
+      Seq.empty, Seq(bankOut, userOut))
+    val pending = ArbPending.of(snapshot(Seq(mintTx)), 1L, Map(bankNft -> bankIn), reader(Seq.empty),
+      bankNfts = Set(bankNft))
+    pending.chains.keySet shouldBe Set(bankNft)
+    pending.chains(bankNft).tip.boxId shouldBe bankOut.boxId
+    // End-to-end check: ArbPoolEntry.read re-parses the carried SigmaUsdBank tip via holder lookup
+    val bankPools = SigmaUsdArbPool.read(bankIn, oracleBox)
+    bankPools should have size 2
+    nodeContext.getClient.execute { ctx =>
+      bankPools.foreach { bp =>
+        val entry = ArbPoolEntry(bp, bankIn)
+        pending.chains.get(entry.pool.holder).flatMap(c => entry.read(ctx, c.tip)).map(_.boxId) shouldBe Some(bankOut.boxId)
+      }
+    }
   }
 
   "A cycle whose funding box cannot be read" should "be carried, and its pool-spending ancestors leave the pools confirmed" in {

@@ -352,7 +352,8 @@ object ZcCollateralPricing {
     unpriced ++= untraded
 
     val unpricedVec = unpriced.result()
-    val sweepCost = if (unpricedVec.isEmpty) 0L else ZcBoxes.MinBox
+    val sweepCost = if (unpricedVec.isEmpty) 0L
+      else math.max(ZcBoxes.MinBox, (120L + unpricedVec.size.toLong * 42L) * ZcSizing.DefaultPerByte)
     ZcBasketValuation(ergInBasket, liquidations.result(), unpricedVec, recovered, sweepCost, curPools)
   }
 }
