@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Block packages | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/configuration/candidate"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Block packages | Lithos Client"><meta data-rh="true" name="description" content="How the client assembles the blocks it mines, and what each transaction source may contribute."><meta data-rh="true" property="og:description" content="How the client assembles the blocks it mines, and what each transaction source may contribute."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/configuration/candidate"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/configuration/candidate" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/configuration/candidate" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.5a277bc5.css">
-<script src="/assets/js/runtime~main.95c45495.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.afef0475.js" defer="defer"></script>
 <script src="/assets/js/main.f43c8ef4.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -141,30 +141,49 @@ which is what the shipped counts rely on. Although fees do not directly pay Lith
 include fee-paying transactions can lower the priority fees lenders bid on collateral boxes, which may
 reduce your total reward over time. If your blocks start to fill, lower the counts.</p></div></div>
 <h3 class="anchor anchorWithStickyNavbar_LWe7" id="rollup-work">Rollup work<a href="#rollup-work" class="hash-link" aria-label="Direct link to Rollup work" title="Direct link to Rollup work">​</a></h3>
-<p>The <code>rollups</code> source takes one extra key:</p>
-<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>stratum.candidate.sources.rollups.maxAncestorTxs</code></td><td>4</td><td>0 to 64</td><td>Unconfirmed transactions one rollup transaction may carry into your block ahead of itself</td></tr></tbody></table>
+<p>The <code>rollups</code> source takes four extra keys:</p>
+<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>stratum.candidate.sources.rollups.maxAncestorTxs</code></td><td>4</td><td>0 to 64</td><td>Unconfirmed transactions one rollup transaction may carry into your block ahead of itself</td></tr><tr><td><code>stratum.candidate.sources.rollups.payoutBroadcastAfterBlocks</code></td><td>32</td><td>0 to 720</td><td>Blocks after a rollup enters payout during which payouts wait for a Lithos block rather than broadcasting with a fee. <code>0</code> disables withholding</td></tr><tr><td><code>stratum.candidate.sources.rollups.payoutBroadcastJitterBlocks</code></td><td>8</td><td>0 to 64</td><td>Deterministic spread (<code>0</code> to <code>N - 1</code> blocks, per rollup and miner) added on top of <code>payoutBroadcastAfterBlocks</code> so miners do not all broadcast fallback payouts on the same block. <code>0</code> or <code>1</code> disables jitter</td></tr><tr><td><code>stratum.candidate.sources.rollups.payoutMaxBatchSize</code></td><td>128</td><td>1 to 256</td><td>Maximum number of miners paid in a single batched payout transaction</td></tr></tbody></table>
 <p>A rollup transaction often spends a box created by a transaction still in the mempool, usually another
 miner&#x27;s NISP submission to the same rollup. Your block has to carry that parent too, and every parent
 counts towards <code>maxTxs</code>. Work that needs more parents than <code>maxAncestorTxs</code> stays out of your block
 until they confirm, and still reaches the mempool as usual. <code>0</code> offers only work that spends a confirmed
 rollup box.</p>
+<p><strong>Payouts are batched across miners.</strong> The client learns each miner&#x27;s payout proposition from Miner
+Dictionary registrations and NISP submissions (verifying <code>blake2b256(propositionBytes)</code> against the
+dictionary key, and backfilling Miner Dictionary history once on upgrade). When paying a rollup out,
+it pays your own miner plus up to <code>payoutMaxBatchSize - 1</code> other miners in a single transaction,
+halving the batch size automatically if a batch would exceed the serialized byte cap, candidate cost
+budget, or prover execution cost limit. Any miner whose proposition is not yet known stays on the
+payout successor box.</p>
 <p><strong>Rollup work your block carries is not also sent with a fee while that block is mined.</strong> Unless a
 block lands the work first, the client sends every rollup transaction to the mempool with a fee. The
 following rules decide when:</p>
 <ul>
-<li>If your block carries the transaction, the fee-paying copy waits while that block is mined.</li>
-<li>If that block passes without the work landing, the fee-paying copy goes out at the client&#x27;s next
-chain check. Checks run once a minute, so this is about one block later.</li>
+<li>For NISP submissions, phase transforms, and fraud proofs: if your block carries the transaction, the
+fee-paying copy waits while that block is mined. If that block passes without the work landing, the
+fee-paying copy goes out at the client&#x27;s next chain check (checks run once a minute, so about one
+block later).</li>
 <li>A rollup transaction that appears mid-block waits up to <code>mempoolRefreshMs</code> for the next rebuild, so
 your block gets it first.</li>
 <li>NISP submissions and fraud proofs with 10 blocks or fewer left in their window are always sent at
 once. That is about 20 minutes at Ergo&#x27;s 2-minute block time.</li>
+<li><strong>Payouts wait longer so one Lithos block can settle everyone for free.</strong> After a rollup enters the
+payout phase, the client withholds funded mempool broadcasts for <code>payoutBroadcastAfterBlocks</code> plus a
+deterministic per-(rollup, miner) jitter of <code>0</code> to <code>payoutBroadcastJitterBlocks - 1</code> blocks (32 to 39
+blocks at the defaults, roughly 64 to 78 minutes). Throughout that window, mining clients keep
+offering the fee-less batched payout on every block rather than releasing it after a single miss.
+If no Lithos block settles the rollup before the window ends, the funded fallback broadcasts to the
+mempool. Setting <code>payoutBroadcastAfterBlocks</code> to <code>0</code> disables withholding.</li>
 </ul>
 <p>A transaction that appears mid-block waits only if a rebuild can still bring it into the job. That needs
 <code>mempoolRefreshMs</code> above <code>0</code>, and either <code>refreshForProtocolTxs</code> on or <code>minCandidateChangeRevenue</code> at
-<code>0</code>. While your client is not building candidates, nothing waits.</p>
+<code>0</code>. While your client is not building candidates, non-payout work does not wait; payouts still wait out
+<code>payoutBroadcastAfterBlocks</code> so another Lithos miner&#x27;s block can batch-pay you without a fee.</p>
 <p>A NISP submission in your block posts its bond from one confirmed wallet box worth at least the bond
-plus 0.001 ERG. If no such box is free, the submission is left to the mempool for that block.</p>
+plus 0.001 ERG. A final payout in your block that leaves LIT flooring residue likewise reserves one
+confirmed wallet box (tokenless <code>&gt;= 0.001 ERG</code> preferred, or token-bearing <code>&gt;= 0.002 ERG</code>), which
+returns whole to your wallet carrying the residual LIT so zero nanoLIT is burned. If no qualifying box
+is free, that transaction is left out of the block for that height.</p>
 <div class="theme-admonition theme-admonition-note admonition_xJq3 alert alert--secondary"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 14 16"><path fill-rule="evenodd" d="M6.3 5.69a.942.942 0 0 1-.28-.7c0-.28.09-.52.28-.7.19-.18.42-.28.7-.28.28 0 .52.09.7.28.18.19.28.42.28.7 0 .28-.09.52-.28.7a1 1 0 0 1-.7.3c-.28 0-.52-.11-.7-.3zM8 7.99c-.02-.25-.11-.48-.31-.69-.2-.19-.42-.3-.69-.31H6c-.27.02-.48.13-.69.31-.2.2-.3.44-.31.69h1v3c.02.27.11.5.31.69.2.2.42.31.69.31h1c.27 0 .48-.11.69-.31.2-.19.3-.42.31-.69H8V7.98v.01zM7 2.3c-3.14 0-5.7 2.54-5.7 5.68 0 3.14 2.56 5.7 5.7 5.7s5.7-2.55 5.7-5.7c0-3.15-2.56-5.69-5.7-5.69v.01zM7 .98c3.86 0 7 3.14 7 7s-3.14 7-7 7-7-3.12-7-7 3.14-7 7-7z"></path></svg></span>The wait costs one block when you do not find the block</div><div class="admonitionContent_BuS1"><p>Whenever someone else finds the block, the fee-paying copy goes out about one block later than it
 otherwise would. With the stratum running and no mining software connected, every rollup transaction
 waits that block for nothing.</p></div></div>

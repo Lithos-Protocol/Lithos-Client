@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Rollups | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/tutorial-basics/rollups"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Rollups | Lithos Client"><meta data-rh="true" name="description" content="How a rollup is opened by the genesis transaction, collects NISPs, survives fraud proofs, and pays its miners."><meta data-rh="true" property="og:description" content="How a rollup is opened by the genesis transaction, collects NISPs, survives fraud proofs, and pays its miners."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/tutorial-basics/rollups"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/tutorial-basics/rollups" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/tutorial-basics/rollups" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.5a277bc5.css">
-<script src="/assets/js/runtime~main.95c45495.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.afef0475.js" defer="defer"></script>
 <script src="/assets/js/main.f43c8ef4.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -268,13 +268,18 @@ rollup does, and a box carrying it is always a live rollup.</p>
 refunded exactly what they posted, and the bond total always equals the sum of the bonds owed to the
 entries still in the tree.</p>
 <h3 class="anchor anchorWithStickyNavbar_LWe7" id="paying-many-miners-in-one-transaction">Paying many miners in one transaction<a href="#paying-many-miners-in-one-transaction" class="hash-link" aria-label="Direct link to Paying many miners in one transaction" title="Direct link to Paying many miners in one transaction">​</a></h3>
-<p><strong>The payout contract supports batches.</strong> <code>CTX_KEY_DATA</code> is a collection, the lookup and removal are
-batch proofs, and every condition folds over the whole batch. Because the tree holds 40-byte commitments
-rather than NISPs, batch proofs stay small: batches of 1, 2, 8, 32, 128 and 256 keys all serialize
-inside the 65,535-byte context variable limit.</p>
-<div class="theme-admonition theme-admonition-info admonition_xJq3 alert alert--info"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 14 16"><path fill-rule="evenodd" d="M7 2.3c3.14 0 5.7 2.56 5.7 5.7s-2.56 5.7-5.7 5.7A5.71 5.71 0 0 1 1.3 8c0-3.14 2.56-5.7 5.7-5.7zM7 1C3.14 1 0 4.14 0 8s3.14 7 7 7 7-3.14 7-7-3.14-7-7-7zm1 3H6v5h2V4zm0 6H6v2h2v-2z"></path></svg></span>The client currently pays one miner per transaction</div><div class="admonitionContent_BuS1"><p>The Lithos client builds a payout for its own miner only, naming a single key. The batch capacity is
-available in the contract and unused off-chain. A client that paid many miners at once, including other
-people&#x27;s, would settle a rollup in far fewer transactions. This may be added in future client versions.</p></div></div>
+<p><strong>The payout contract supports batches, and the Lithos client uses them.</strong> <code>CTX_KEY_DATA</code> is a
+collection, the lookup and removal are batch proofs, and every condition folds over the whole batch.
+Because the tree holds 40-byte commitments rather than NISPs, batch proofs stay small: batches of 1, 2,
+8, 32, 128 and 256 keys all serialize inside the 65,535-byte context variable limit.</p>
+<p>While syncing blocks and bootstrapping the Miner Dictionary, the client extracts and stores verified
+payout propositions from Miner Dictionary registrations (<code>CTX_SIGNER</code> var 1) and NISP submissions
+(<code>CTX_SIGNER</code> var 0), checking <code>blake2b256(propositionBytes) == minerHash</code> on both write and read.
+When building a payout transaction, the client pays its own miner first and packs up to
+<code>stratum.candidate.sources.rollups.payoutMaxBatchSize</code> miners (<code>128</code> by default) into one transaction,
+adaptively halving the batch size down to <code>1</code> if the transaction exceeds byte or execution cost limits.
+Paired with <a href="/assets/docs/configuration/candidate#rollup-work">payout broadcast withholding</a>, a single Lithos
+block can settle an entire rollup for every miner in one fee-less transaction.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="next-steps">Next steps<a href="#next-steps" class="hash-link" aria-label="Direct link to Next steps" title="Direct link to Next steps">​</a></h2>
 <ul>
 <li><a href="/assets/docs/tutorial-basics/NISPs">NISPs</a>: what the submissions this page describes contain, and the commitment check.</li>
