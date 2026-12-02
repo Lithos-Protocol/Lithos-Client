@@ -138,7 +138,7 @@ class ForwardsApiController @Inject()(cc: ControllerComponents,
     }
 
   /** Read once at construction, so a missing hash fails the client at startup rather than every request. */
-  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash")
+  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash").trim.toLowerCase(java.util.Locale.ROOT)
 
   private def withApiKey[A](action: Action[A]) = Action.async(action.parser) { request =>
     request.headers

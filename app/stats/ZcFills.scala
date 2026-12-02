@@ -161,11 +161,12 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
     var bonds = Map.empty[String, BondFacts]
     var shares = Map.empty[String, (String, Long)]
     def bondFacts(asset: String) = bonds.get(asset).orElse(db.bond(asset))
-    def minter(boxId: String): Option[ZcRecord] =
-      Try(node.indexedBoxById(boxId).get).toOption.flatten.flatMap(b => ZcBoxes.read(b.box))
     def oracleCover(tx: NodeTransaction, bond: ZcBondTerms): Option[Long] =
-      tx.dataInputs.headOption.flatMap(d => Try(node.indexedBoxById(d.boxId).get).toOption.flatten)
+      tx.dataInputs.headOption.flatMap(d => node.indexedBoxById(d.boxId).get)
         .flatMap(b => ZcBoxes.oracle(b.box)).flatMap(o => ZcRules.cover(bond, o.price)).map(ZcPricing.ratioBps)
+    def scriptHash(ergoTree: String): Option[String] =
+      Try(org.bouncycastle.util.encoders.Hex.toHexString(
+        scorex.crypto.hash.Blake2b256.hash(org.bouncycastle.util.encoders.Hex.decode(ergoTree)))).toOption
     def viaOffer(tx: NodeTransaction): Option[String] = {
       val inputs = tx.inputs.map(_.boxId).toSet
       tx.outputs.iterator.flatMap(o => ZcBoxes.read(o)).collectFirst {
@@ -174,14 +175,20 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
     }
     txs.foreach { tx =>
       val first = tx.inputs.headOption.map(_.boxId)
+      val offerMatch = viaOffer(tx)
+      val inputBoxCache = scala.collection.mutable.HashMap.empty[String, Option[_root_.node.model.NodeBox]]
+      def lookupInputBox(boxId: String): Option[_root_.node.model.NodeBox] =
+        inputBoxCache.getOrElseUpdate(boxId, node.indexedBoxById(boxId).get.map(_.box))
+      def txMinter(boxId: String): Option[ZcRecord] =
+        lookupInputBox(boxId).flatMap(ZcBoxes.read)
       // A new bond: OUTPUTS(1) holds two units of INPUTS(0)'s id, and INPUTS(0) was an order
       tx.outputs.lift(1).flatMap(o => ZcBoxes.read(o)).collect { case b: ZcBond if first.contains(b.asset) => b }.foreach { b =>
-        if (minter(b.asset).exists(_.isInstanceOf[ZcOrder])) {
+        if (txMinter(b.asset).exists(_.isInstanceOf[ZcOrder])) {
           val principal = if (b.market.tokenId.isEmpty) b.terms(1) else b.principalTokens.headOption.fold(0L)(_.amount)
           val left = b.maturity - h.height
           bonds += b.asset -> BondFacts(b.market.name, b.repayment, b.maturity)
           fills :+= ZcFill(s"${tx.id}:0", tx.id, h.height, h.timestamp, b.market.name, "new",
-            if (viaOffer(tx).isDefined) "offer" else "wallet", viaOffer(tx), b.asset, b.asset, left, principal,
+            if (offerMatch.isDefined) "offer" else "wallet", offerMatch, b.asset, b.asset, left, principal,
             b.repayment, ZcPricing.yieldBps(BigInt(b.repayment), BigInt(principal), left), b.maturity,
             oracleCover(tx, ZcBondTerms.of(b)))
         }
@@ -189,27 +196,69 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
       // A share mint: a share vault holding N+1 of INPUTS(0)'s id
       tx.outputs.iterator.flatMap(o => ZcBoxes.read(o)).collect { case v: ZcShareVault if first.contains(v.shareId) => v }
         .foreach { v =>
-          if (minter(v.shareId).exists(_.isInstanceOf[ZcShareRequest])) shares += v.shareId -> (v.bondAsset -> v.shares)
+          if (txMinter(v.shareId).exists(_.isInstanceOf[ZcShareRequest])) shares += v.shareId -> (v.bondAsset -> v.shares)
         }
-      // Ask purchases: a payout tagged with a spent input's id and the units bought
+      // Ask purchases: a payout tagged with a spent ask's id and the units bought, verified against ask expiry,
+      // seller hash, ask buy-branch payout index (when var 0 is present), ask price floor, non-zero payment,
+      // ask token transfer delta, non-seller token delivery, and absence of seller-cancel co-spend.
       val inputIndex = tx.inputs.map(_.boxId).zipWithIndex.toMap
-      tx.outputs.flatMap(o => ZcBoxes.payoutTag(o).map(o -> _)).foreach { case (payout, (askId, units)) =>
-        inputIndex.get(askId).foreach { index =>
-          minter(askId).collect { case a: ZcAsk => a }.foreach { a =>
-            val token = a.token.tokenId
-            val claim = bondFacts(token).map(f => (token, 1L, f)).orElse((shares.get(token).orElse(db.share(token)))
-              .flatMap { case (asset, n) => bondFacts(asset).map(f => (asset, n, f)) })
-            claim.foreach { case (asset, whole, facts) =>
+      var seenAsks = Set.empty[String]
+      tx.outputs.zipWithIndex.flatMap { case (o, outIdx) => ZcBoxes.payoutTag(o).map(t => (o, outIdx, t)) }
+        .foreach { case (payout, outIdx, (askId, units)) =>
+          if (!seenAsks.contains(askId)) inputIndex.get(askId).foreach { index =>
+            txMinter(askId).collect { case a: ZcAsk => a }.foreach { a =>
+              val token = a.token.tokenId
+              val askInput = tx.inputs(index)
+              val var0Ok = askInput.spendingProof.extension.get("0") match {
+                case None => true
+                case Some(hex) =>
+                  Try(org.ergoplatform.appkit.ErgoValue.fromHex(hex).getValue).toOption.collect {
+                    case i: java.lang.Integer => i.intValue
+                    case i: Int => i
+                  }.contains(outIdx)
+              }
+              val contUnits = tx.outputs.flatMap(o => ZcBoxes.read(o)).collect {
+                case c: ZcAsk if c.predecessor.contains(askId) && c.token.tokenId == token => c.token.amount
+              }.sum
+              val soldDelta = a.token.amount - contUnits
+              val deliveredOutsideSeller = tx.outputs
+                .filterNot(o => scriptHash(o.ergoTree).contains(a.sellerHash) ||
+                  ZcBoxes.read(o).exists { case c: ZcAsk => c.predecessor.contains(askId); case _ => false })
+                .flatMap(_.assets).filter(_.tokenId == token).map(_.amount).sum
               val paid = a.market.tokenId.fold(payout.value)(id => payout.assets.filter(_.tokenId == id).map(_.amount).sum)
-              val face = (BigInt(facts.repayment) * units / whole).toLong
-              val left = facts.maturity - h.height
-              fills :+= ZcFill(s"${tx.id}:$index", tx.id, h.height, h.timestamp, a.market.name,
-                if (whole > 1L) "shares" else "resale", if (viaOffer(tx).isDefined) "offer" else "wallet", viaOffer(tx),
-                askId, asset, left, paid, face, ZcPricing.yieldBps(BigInt(face), BigInt(paid), left), facts.maturity, None)
+              val minRequired = if (units >= 1L && a.terms.size >= 2 && a.terms(0) > 0L && a.terms(1) > 0L)
+                ZcRules.fixedPrice(a, units) else BigInt(1)
+              // Local checks first (including HEIGHT < expiry and payout not carrying ask tokens back to seller) so
+              // expired ask refunds are rejected and sellerCancel RPC lookups only run for otherwise-valid fills.
+              val localValid =
+                h.height.toLong < a.expiry &&
+                var0Ok &&
+                units >= 1L && units <= a.token.amount && units == soldDelta &&
+                paid > 0L && BigInt(paid) >= minRequired &&
+                scriptHash(payout.ergoTree).contains(a.sellerHash) &&
+                !payout.assets.exists(_.tokenId == token) &&
+                deliveredOutsideSeller >= units
+              // Both SaleOrder and PricedAsk evaluate `if (sellerAuth) sigmaProp(true)` BEFORE reading var 0, so
+              // any tx co-spending another seller-script input takes the unconstrained cancel branch unconditionally.
+              val validPayout = localValid && !tx.inputs.exists { in =>
+                in.boxId != askId &&
+                  lookupInputBox(in.boxId).exists(b => scriptHash(b.ergoTree).contains(a.sellerHash))
+              }
+              if (validPayout) {
+                val claim = bondFacts(token).map(f => (token, 1L, f)).orElse((shares.get(token).orElse(db.share(token)))
+                  .flatMap { case (asset, n) => bondFacts(asset).map(f => (asset, n, f)) })
+                claim.foreach { case (asset, whole, facts) =>
+                  seenAsks += askId
+                  val face = (BigInt(facts.repayment) * units / whole).toLong
+                  val left = facts.maturity - h.height
+                  fills :+= ZcFill(s"${tx.id}:$index", tx.id, h.height, h.timestamp, a.market.name,
+                    if (whole > 1L) "shares" else "resale", if (offerMatch.isDefined) "offer" else "wallet", offerMatch,
+                    askId, asset, left, paid, face, ZcPricing.yieldBps(BigInt(face), BigInt(paid), left), facts.maturity, None)
+                }
+              }
             }
           }
         }
-      }
     }
     BlockFills(fills, bonds, shares)
   }

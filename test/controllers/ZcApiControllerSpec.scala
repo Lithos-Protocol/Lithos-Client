@@ -144,9 +144,9 @@ class ZcApiControllerSpec
     val r = new ZcResolver(() => c.api, t)
     val blockingReads = new ZcReads(t, r, () => c.api, () => Set.empty, () => (0L, Seq.empty), warmer = None) {
       override def orderbook(marketName: String, f: api.zc.ZcFilters, to: Option[Long], around: Option[Long],
-                             band: Option[Long]): play.api.libs.json.JsObject = {
+                             band: Option[Long], includeOwn: Boolean): play.api.libs.json.JsObject = {
         latch.await(10, java.util.concurrent.TimeUnit.SECONDS)
-        super.orderbook(marketName, f, to, around, band)
+        super.orderbook(marketName, f, to, around, band, includeOwn)
       }
     }
     val fills = new stats.ZcFills(ZcConfig(enabled = true, 1000), () => stats.ZcFillStore.inMemory(ZcConfig(enabled = true, 1000)),
@@ -186,5 +186,112 @@ class ZcApiControllerSpec
     status(c.checkExtinguish("not-a-hex-id").apply(FakeRequest(POST, "/").withJsonBody(play.api.libs.json.Json.obj()))) shouldBe FORBIDDEN
     status(c.checkExtinguish("not-a-hex-id").apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey)
       .withJsonBody(play.api.libs.json.Json.obj()))) shouldBe BAD_REQUEST
+  }
+
+  "Public GET /sigmafi/zc reads" should "hide wallet ownership without the API key and reveal it with the key" in {
+    val c = new ScriptedChain
+    c.extend(H - 40, H)
+    c.indexed = H
+    val myOrder = oracleOrder(id(1))
+    val myOffer = ergOffer(id(20))
+    c.scans(Seq(myOffer, myOrder, oracle()).map(b => LDNodeFixtures.indexed(b, H - 10)): _*)
+    val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
+    t.poke()
+    eventually(t.view.isDefined shouldBe true)
+    val r = new ZcResolver(() => c.api, t)
+    val ownHash = hashOf(party(1))
+    val ownOfferHash = hashOf(party(2))
+    val built = new ZcReads(t, r, () => c.api, () => Set(ownHash, ownOfferHash), () => (0L, Seq.empty), warmer = None)
+    val fills = new stats.ZcFills(ZcConfig(enabled = true, 1000), () => stats.ZcFillStore.inMemory(ZcConfig(enabled = true, 1000)),
+      () => c.api, ExecutionContext.global, enabled = false)
+    val upperCfg = Configuration(ConfigFactory.parseString(
+      s"""lithos.apiKeyHash = "${org.bouncycastle.util.encoders.Hex.toHexString(Blake2b256.hash(apiKey)).toUpperCase}""""))
+    val ctl = new ZcApiController(Helpers.stubControllerComponents(), t, r, mock[NodeContext], upperCfg, system, fills,
+      new api.zc.ZcWrites(mock[NodeContext], system.deadLetters, t, r, upperCfg, system),
+      new api.zc.ZcHistory(() => c.api, () => Set.empty[String], t, 0)) {
+      override protected lazy val reads: ZcReads = built
+    }
+    val anonAsks = contentAsJson(ctl.asks("ERG", None, None, Some(false), None, None, None, None, None, None, None).apply(FakeRequest()))
+    ((anonAsks \ "items")(0) \ "mine").as[Boolean] shouldBe false
+    val authedAsks = contentAsJson(ctl.asks("ERG", None, None, Some(false), None, None, None, None, None, None, None)
+      .apply(FakeRequest().withHeaders("api_key" -> apiKey)))
+    ((authedAsks \ "items")(0) \ "mine").as[Boolean] shouldBe true
+    val anonOffers = contentAsJson(ctl.offers("ERG", None, None, Some(false), None, None, None, None, None, None, None).apply(FakeRequest()))
+    ((anonOffers \ "items")(0) \ "mine").as[Boolean] shouldBe false
+    val authedOffers = contentAsJson(ctl.offers("ERG", None, None, Some(false), None, None, None, None, None, None, None)
+      .apply(FakeRequest().withHeaders("api_key" -> apiKey)))
+    ((authedOffers \ "items")(0) \ "mine").as[Boolean] shouldBe true
+    // POST /sigmafi/zc/assets must also hide wallet ownership without api_key
+    val bondId = id(31)
+    val bondAsset = id(30)
+    val spentMint = LDNodeFixtures.indexed(oracleOrder(bondAsset), H - 15).copy(
+      spentTransactionId = Some("ab" * 32), spendingHeight = Some(H - 10))
+    org.mockito.Mockito.when(c.api.indexedBoxById(bondAsset)).thenReturn(scala.util.Success(Some(spentMint)))
+    c.scans(Seq(myOffer, myOrder, oracleBond(bondId, bondAsset), oracle()).map(b => LDNodeFixtures.indexed(b, H - 10)): _*)
+    val t2 = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
+    t2.poke()
+    eventually(t2.view.isDefined shouldBe true)
+    val r2 = new ZcResolver(() => c.api, t2)
+    val built2 = new ZcReads(t2, r2, () => c.api, () => Set(ownHash), () => (0L, Seq.empty), warmer = None)
+    val ctl2 = new ZcApiController(Helpers.stubControllerComponents(), t2, r2, mock[NodeContext], upperCfg, system, fills,
+      new api.zc.ZcWrites(mock[NodeContext], system.deadLetters, t2, r2, upperCfg, system),
+      new api.zc.ZcHistory(() => c.api, () => Set.empty[String], t2, 0)) {
+      override protected lazy val reads: ZcReads = built2
+    }
+    val anonAssets = contentAsJson(ctl2.assets().apply(FakeRequest(POST, "/").withJsonBody(Json.obj("tokenIds" -> Seq(bondAsset)))))
+    ((anonAssets \ "tokens" \ bondAsset \ "bond" \ "borrowedByMe").asOpt[Boolean]) shouldBe Some(false)
+    val authedAssets = contentAsJson(ctl2.assets().apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey)
+      .withJsonBody(Json.obj("tokenIds" -> Seq(bondAsset)))))
+    ((authedAssets \ "tokens" \ bondAsset \ "bond" \ "borrowedByMe").asOpt[Boolean]) shouldBe Some(true)
+  }
+
+  "Unauthenticated checks" should "be rate-limited per IP and isolated from authenticated wallet checks" in {
+    val latch = new java.util.concurrent.CountDownLatch(1)
+    val (c, _) = controller(Some(latch))
+    val held = (1 to ZcApiController.MaxPreviews).map(_ => c.checkCreateOrder().apply(FakeRequest(POST, "/").withJsonBody(Json.obj())))
+    // Authenticated wallet check uses authedPreviews and is NOT starved by saturated publicPreviews
+    status(c.checkClaim("not-a-hex-id").apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey)
+      .withJsonBody(Json.obj()))) shouldBe BAD_REQUEST
+    latch.countDown()
+    held.map(status(_)).toSet shouldBe Set(OK)
+    val (c2, _) = controller()
+    val burst = (1 to ZcApiController.CheckBurst + 4).map(_ =>
+      status(c2.checkCreateOrder().apply(FakeRequest(POST, "/").withJsonBody(Json.obj()))))
+    burst.take(ZcApiController.CheckBurst).toSet shouldBe Set(OK)
+    burst.drop(ZcApiController.CheckBurst) should contain(TOO_MANY_REQUESTS)
+  }
+
+  it should "pass includeOwn = false on unauthenticated open checks and true when authenticated" in {
+    val c = new ScriptedChain
+    c.extend(H - 40, H)
+    c.indexed = H
+    c.scans(Seq(ergOffer(id(20)), oracleOrder(id(1)), oracle()).map(b => LDNodeFixtures.indexed(b, H - 10)): _*)
+    val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
+    t.poke()
+    eventually(t.view.isDefined shouldBe true)
+    val r = new ZcResolver(() => c.api, t)
+    val seen = scala.collection.mutable.ArrayBuffer.empty[(String, Boolean)]
+    val spyWrites = new api.zc.ZcWrites(mock[NodeContext], system.deadLetters, t, r, config, system) {
+      override def write(action: String, id: Option[String], b: Option[play.api.libs.json.JsValue], send: Boolean,
+                         includeOwn: Boolean): play.api.libs.json.JsObject = {
+        seen += (action -> includeOwn)
+        Json.obj("action" -> action, "includeOwn" -> includeOwn)
+      }
+    }
+    val fills = new stats.ZcFills(ZcConfig(enabled = true, 1000), () => stats.ZcFillStore.inMemory(ZcConfig(enabled = true, 1000)),
+      () => c.api, ExecutionContext.global, enabled = false)
+    val ctl = new ZcApiController(Helpers.stubControllerComponents(), t, r, mock[NodeContext], config, system, fills,
+      spyWrites, new api.zc.ZcHistory(() => c.api, () => Set.empty[String], t, 0))
+    val x = id(1)
+    Seq(ctl.checkFillOrder(x), ctl.checkBuyAsk(x), ctl.checkBuyLot(x), ctl.checkMint(x)).foreach { act =>
+      val anon = act.apply(FakeRequest(POST, "/").withJsonBody(Json.obj()))
+      status(anon) shouldBe OK
+      (contentAsJson(anon) \ "includeOwn").as[Boolean] shouldBe false
+      val authed = act.apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey).withJsonBody(Json.obj()))
+      status(authed) shouldBe OK
+      (contentAsJson(authed) \ "includeOwn").as[Boolean] shouldBe true
+    }
+    seen.toSeq shouldBe Seq("fillOrder" -> false, "fillOrder" -> true, "buyAsk" -> false, "buyAsk" -> true,
+      "buyLot" -> false, "buyLot" -> true, "mint" -> false, "mint" -> true)
   }
 }

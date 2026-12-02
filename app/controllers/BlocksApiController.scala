@@ -144,7 +144,7 @@ class BlocksApiController @Inject()(cc: ControllerComponents, api: BlocksApi, ca
       Ok(json)
   }
 
-  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash")
+  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash").trim.toLowerCase(java.util.Locale.ROOT)
 
   private def withApiKey[A](action: Action[A]) = Action.async(action.parser) { request =>
     request.headers

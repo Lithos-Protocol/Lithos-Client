@@ -128,7 +128,7 @@ class MiningApiController @Inject()(cc: ControllerComponents, api: MiningApi, co
       case Failure(e) => InternalServerError(ApiHelper.makeError(500, "Internal error occurred", e.getMessage))
     }
 
-  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash")
+  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash").trim.toLowerCase(java.util.Locale.ROOT)
 
   private def withApiKey[A](action: Action[A]) = Action.async(action.parser) { request =>
     request.headers

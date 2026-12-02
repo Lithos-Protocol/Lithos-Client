@@ -84,7 +84,7 @@ class WalletApiController @Inject()(cc: ControllerComponents,
 
   // Read once at construction, not per request: `config.get` throws when the key is absent, and
   // inside the action that is a raw 500 with a stack trace on every authenticated request.
-  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash")
+  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash").trim.toLowerCase(java.util.Locale.ROOT)
 
   private def withApiKey[A](action: Action[A]) = Action.async(action.parser) { request =>
     request.headers

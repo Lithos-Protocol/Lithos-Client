@@ -69,6 +69,99 @@ class ZcFillsSpec extends AnyFlatSpec with Matchers {
     f.fills(ZcMarket.Erg, 0, None, None, None, 50).fills shouldBe empty
   }
 
+  it should "reject a spoofed ask fill created by a seller cancelling their own ask to themselves" in {
+    val c = new ScriptedChain
+    c.extend(H - 5, H + 3)
+    c.indexed = H + 3
+    c.block(H + 1, nodeTx("f1" * 32, Seq(asset, id(900)),
+      Seq(wallet(id(33), assets = Seq(asset -> 1L)), oracleBond(id(31), asset, start = H + 1L), wallet(id(34)))))
+    // 1. Seller (party(3)) cancels askId directly to themselves while emitting a fake payout tag (askId, 1L)
+    c.block(H + 2, nodeTx("f9" * 32, Seq(askId, id(909)),
+      Seq(box(id(35), party(3), 5000000000L, Seq(asset -> 1L), regs(bytes(askId), long(1L))))))
+    // 2. Seller co-spends a seller-script box (cancel branch), EVEN WITH var 0 = 0 AND full ask price paid,
+    //    routing the ask token to another wallet (party(8)) — must still be rejected as a seller cancel!
+    val ask2 = id(37)
+    val sellerAuthBox = box(id(910), party(3), Erg, Seq.empty, node.model.NodeRegisters.empty)
+    val var0Zero = Map("0" -> int(0).toHex)
+    val spoofWithVar0 = node.model.NodeTransaction("fa" * 32,
+      Seq(node.model.NodeInput(ask2, node.model.NodeSpendingProof("", var0Zero)),
+        node.model.NodeInput(sellerAuthBox.boxId, node.model.NodeSpendingProof("", Map.empty))),
+      Seq.empty,
+      Seq(box(id(38), party(3), Erg, Seq.empty, regs(bytes(ask2), long(1L)), txId = "fa" * 32, index = 0),
+        wallet(id(39), n = 8, assets = Seq(asset -> 1L)).copy(transactionId = "fa" * 32, index = 1)))
+    c.block(H + 3, spoofWithVar0)
+    val boxes = Map(asset -> oracleOrder(asset), askId -> ask(askId, asset, 1L, Erg, 1L),
+      ask2 -> ask(ask2, asset, 1L, Erg, 1L), sellerAuthBox.boxId -> sellerAuthBox)
+    doAnswer(inv => Success(boxes.get(inv.getArgument[String](0)).map(b =>
+      IndexedBox(b, "x", H, 1L, Some("aa" * 32), Some(H + 1)))))
+      .when(c.api).indexedBoxById(anyString())
+    val f = index(c)
+    f.tick()
+    f.fills(ZcMarket.Erg, 0, None, None, None, 50).fills.map(_.kind) shouldBe Seq("new")
+  }
+
+  it should "reject an expired ask refund tagged with R5 and memoize per-tx box lookups" in {
+    val c = new ScriptedChain
+    c.extend(H - 5, H + 5)
+    c.indexed = H + 5
+    c.block(H + 1, nodeTx("f1" * 32, Seq(asset, id(900)),
+      Seq(wallet(id(33), assets = Seq(asset -> 1L)), oracleBond(id(31), asset, start = H + 1L), wallet(id(34)))))
+    // Expired ask (expiry = H + 2): spent at height H + 3 on the permissionless expiry-refund branch with R5 = 1L,
+    // returning tokens to seller while a parallel input transfers 1 unit of `asset` outside the seller script.
+    val expiredAskId = id(38)
+    val expiredAsk = box(expiredAskId, tree(sigmafi.zc.ZcKind.SaleOrder), 3000000L, Seq(asset -> 1L),
+      regs(bytes(hashOf(party(3))), longs(1000000L, 1L, 1L, H + 2L)))
+    val parallelIn = box(id(911), party(7), Erg, Seq(asset -> 1L), node.model.NodeRegisters.empty)
+    val var0Zero = Map("0" -> int(0).toHex)
+    val expiredRefundSpoof = node.model.NodeTransaction("fb" * 32,
+      Seq(node.model.NodeInput(expiredAskId, node.model.NodeSpendingProof("", var0Zero)),
+        node.model.NodeInput(parallelIn.boxId, node.model.NodeSpendingProof("", Map.empty))),
+      Seq.empty,
+      Seq(
+        box(id(39), party(3), 1000000L, Seq(asset -> 1L), regs(bytes(expiredAskId), long(1L)), txId = "fb" * 32, index = 0),
+        wallet(id(40), n = 8, assets = Seq(asset -> 1L)).copy(transactionId = "fb" * 32, index = 1)))
+    c.block(H + 3, expiredRefundSpoof)
+    // Repeated tagged outputs for the same ask in a single tx must look up the ask box at most once (memoized).
+    val multiTagAskId = id(41)
+    val multiTagAsk = ask(multiTagAskId, asset, 1L, Erg, 1L)
+    val fillerIn = box(id(912), party(7), Erg, Seq.empty, node.model.NodeRegisters.empty)
+    val multiTagTx = node.model.NodeTransaction("fc" * 32,
+      Seq(node.model.NodeInput(multiTagAskId, node.model.NodeSpendingProof("", Map.empty)),
+        node.model.NodeInput(fillerIn.boxId, node.model.NodeSpendingProof("", Map.empty))),
+      Seq.empty,
+      Seq(
+        box(id(42), party(9), 1000000L, Seq.empty, regs(bytes(multiTagAskId), long(1L)), txId = "fc" * 32, index = 0),
+        box(id(43), party(9), 1000000L, Seq.empty, regs(bytes(multiTagAskId), long(1L)), txId = "fc" * 32, index = 1),
+        box(id(44), party(9), 1000000L, Seq.empty, regs(bytes(multiTagAskId), long(1L)), txId = "fc" * 32, index = 2)))
+    c.block(H + 4, multiTagTx)
+
+    val boxes = Map(asset -> oracleOrder(asset), expiredAskId -> expiredAsk, parallelIn.boxId -> parallelIn,
+      multiTagAskId -> multiTagAsk, fillerIn.boxId -> fillerIn)
+    val lookupCounts = new java.util.concurrent.ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicInteger]()
+    doAnswer { inv =>
+      val bid = inv.getArgument[String](0)
+      lookupCounts.computeIfAbsent(bid, _ => new java.util.concurrent.atomic.AtomicInteger(0)).incrementAndGet()
+      Success(boxes.get(bid).map(b => IndexedBox(b, "x", H, 1L, Some("aa" * 32), Some(H + 1))))
+    }.when(c.api).indexedBoxById(anyString())
+
+    val f = index(c)
+    f.tick()
+    f.fills(ZcMarket.Erg, 0, None, None, None, 50).fills.map(_.kind) shouldBe Seq("new")
+    // Local checks rejected both txs before sellerCancel, and multiTagAskId was looked up once across all 3 tagged outputs.
+    lookupCounts.get(multiTagAskId).get() shouldBe 1
+    Option(lookupCounts.get(fillerIn.boxId)).map(_.get()).getOrElse(0) shouldBe 0
+    Option(lookupCounts.get(parallelIn.boxId)).map(_.get()).getOrElse(0) shouldBe 0
+  }
+
+  it should "not advance the cursor when indexedBoxById fails transiently" in {
+    val c = chain()
+    doAnswer(_ => scala.util.Failure(new RuntimeException("node busy"))).when(c.api).indexedBoxById(anyString())
+    val f = index(c)
+    f.tick()
+    f.standing.status shouldBe "unavailable"
+    f.standing.indexedTo shouldBe None
+  }
+
   it should "undo a fill the canonical chain drops" in {
     val c = chain()
     val f = index(c)

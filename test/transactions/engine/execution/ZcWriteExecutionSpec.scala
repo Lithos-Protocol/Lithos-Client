@@ -372,4 +372,60 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually {
         resolver, heldUntil = Some(System.currentTimeMillis())).execute(exec)
     } finally akka.testkit.TestKit.shutdownActorSystem(system)
   }
+
+  "Unauthenticated write checks" should "never consult walletHashes or walletTrees when quoting an order owned by this wallet" in {
+    // 1. Undisclosed order owned by this wallet: unauthenticated check must refuse script disclosure rather than
+    //    succeeding via walletHashes, whereas an authenticated check resolves it from walletHashes.
+    val w = world()
+    val anonUndisclosed = w.exec.fillOrder(w.order.boxId, Json.obj(), send = false, includeOwn = false)
+    (anonUndisclosed \ "refusals").as[Seq[String]].mkString(" ") should include("does not disclose its borrower's script")
+    val authedUndisclosed = w.exec.fillOrder(w.order.boxId, Json.obj(), send = false, includeOwn = true)
+    (authedUndisclosed \ "refusals").as[Seq[String]] shouldBe empty
+
+    // 2. Disclosed order owned by this wallet: unauthenticated check must keep the borrower's `principal` output
+    //    in `creates` and quote the full principal in `paysNanoErgs` instead of treating it as a self-output.
+    val c = new ScriptedChain
+    val (ctx0, _, wallet) = FakeNodeContext(c.api)
+    val ownHash = Hex.toHexString(wallet.contract.hashedPropBytes)
+    val (order, fundingInputBox) = ctx0.getClient.execute { ctx: BlockchainContext =>
+      val h = ctx.getHeight
+      val body = Json.obj("market" -> "ERG", "pricing" -> "fixed", "principal" -> "1000000000", "repayment" -> "1100000000",
+        "timing" -> Json.obj("mode" -> "fixed", "maturity" -> (h + 50000), "exact" -> true),
+        "collateral" -> Json.obj("nanoErg" -> "3000000000"), "rule" -> Json.obj("kind" -> "maturity"))
+      val draft = ZcDrafts.orderOf(body, h.toLong)
+      val funding = UTXO(wallet.contract, 4 * Erg).toInput(ctx, ErgoId.create("f0" * 32), 0)
+      val posted = Batcher.withNodeMinimums(ctx, wallet.sign(ZcUserTransactions.post(ctx, wallet,
+        ZcUserTransactions.orderBox(draft, ownHash, h), wallet.contract).build(Seq(funding))))
+      val fIn = funding.input
+      val fBox = NodeBox(fIn.getId.toString, "f0" * 32, fIn.getValue, 0, fIn.getCreationHeight,
+        Hex.toHexString(fIn.getErgoTree.bytes), Seq.empty, NodeRegisters.empty)
+      (nodeOf(posted, 0), fBox)
+    }
+    val h = ctx0.getClient.execute(_.getHeight)
+    c.extend(h - 40, h)
+    c.indexed = h
+    c.scans(LDNodeFixtures.indexed(order, h - 10))
+    when(c.api.boxesWithPoolByIds(any[Seq[String]])).thenReturn(Success(Seq(order)))
+    when(c.api.indexedTransactionById(order.transactionId)).thenReturn(Success(Some(
+      node.model.IndexedTransaction(order.transactionId,
+        Seq(LDNodeFixtures.indexed(fundingInputBox, h - 10)),
+        Seq.empty, Seq(LDNodeFixtures.indexed(order, h - 10)), h - 10, 10, c.headerId(h - 10), 0L, 0, 1L, 100))))
+    val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
+    t.poke()
+    eventually(t.view.map(_.book.height) shouldBe Some(h))
+    val r = new ZcResolver(() => c.api, t)
+    val exec = new ZcWriteExecution(ctx0, EngineFunding(null, 1.second, ExecutionContext.global), t, r)
+
+    val anonDisclosed = exec.fillOrder(order.boxId, Json.obj(), send = false, includeOwn = false)
+    (anonDisclosed \ "refusals").as[Seq[String]] shouldBe empty
+    val anonRoles = (anonDisclosed \ "creates").as[Seq[JsObject]].map(o => (o \ "role").as[String])
+    anonRoles should contain("principal")
+    (anonDisclosed \ "paysNanoErgs").as[String].toLong should be >= Erg
+    (anonDisclosed \ "receivesTokens").as[Seq[JsObject]].map(t => (t \ "tokenId").as[String]) should contain(order.boxId)
+
+    val authedDisclosed = exec.fillOrder(order.boxId, Json.obj(), send = false, includeOwn = true)
+    val authedRoles = (authedDisclosed \ "creates").as[Seq[JsObject]].map(o => (o \ "role").as[String])
+    authedRoles should not contain ("principal")
+    (authedDisclosed \ "paysNanoErgs").as[String].toLong should be < Erg
+  }
 }

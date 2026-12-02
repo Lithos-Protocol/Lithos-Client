@@ -165,7 +165,7 @@ class StatsApiController @Inject()(cc: ControllerComponents, cache: StatsCache, 
     action(request).map(_.withHeaders("Cache-Control" -> "no-store"))
   }
 
-  private val apiKeyHash: Array[Byte] = config.get[String]("lithos.apiKeyHash").getBytes(StandardCharsets.UTF_8)
+  private val apiKeyHash: Array[Byte] = config.get[String]("lithos.apiKeyHash").trim.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8)
 
   private def withApiKey[A](action: Action[A]): Action[A] = noStore(Action.async(action.parser) { request =>
     val authorized = request.headers.get("api_key").exists { key =>

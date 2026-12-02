@@ -246,7 +246,7 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     }
 
   // Read once at construction: `config.get` throws when the key is absent
-  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash")
+  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash").trim.toLowerCase(java.util.Locale.ROOT)
 
   private def withApiKey[A](action: Action[A]) = Action.async(action.parser) { request =>
     request.headers

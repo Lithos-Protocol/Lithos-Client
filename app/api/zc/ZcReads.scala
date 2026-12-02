@@ -207,11 +207,14 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         case _ => r.kind == "shares"
       }) && from.forall(x => r.blocksLeft.exists(_ >= x)) && to.forall(x => r.blocksLeft.exists(_ <= x))
 
+  private def ownHashes(includeOwn: Boolean): Set[String] =
+    if (includeOwn) Try(walletHashes()).getOrElse(Set.empty) else Set.empty
+
   def asks(marketName: String, f: ZcFilters, from: Option[Long], to: Option[Long], sort: Option[String],
-           cursor: Option[String], limit: Option[Int]): JsObject = {
+           cursor: Option[String], limit: Option[Int], includeOwn: Boolean = true): JsObject = {
     val s = snap()
     val m = market(marketName)
-    val hashes = Try(walletHashes()).getOrElse(Set.empty)
+    val hashes = ownHashes(includeOwn)
     val budget = new ZcBudget(readsPerRequest)
     val rows = cachedAskRows(s, m, hashes, budget).filter(keep(_, f, from, to))
     val sorted = sort.getOrElse("apr") match {
@@ -225,10 +228,10 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   }
 
   def offers(marketName: String, f: ZcFilters, from: Option[Long], to: Option[Long], sort: Option[String],
-             cursor: Option[String], limit: Option[Int]): JsObject = {
+             cursor: Option[String], limit: Option[Int], includeOwn: Boolean = true): JsObject = {
     val s = snap()
     val m = market(marketName)
-    val hashes = Try(walletHashes()).getOrElse(Set.empty)
+    val hashes = ownHashes(includeOwn)
     val budget = new ZcBudget(readsPerRequest)
     val rows = cachedOfferRows(s, m, budget).filter { case (o, st) =>
       val r = o.record
@@ -264,12 +267,12 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
 
   // ─── 4. curves ─────────────────────────────────────────────────────────────
 
-  def curves(marketName: String, f: ZcFilters): JsObject = {
+  def curves(marketName: String, f: ZcFilters, includeOwn: Boolean = true): JsObject = {
     val s = snap()
     val m = market(marketName)
-    val hashes = Try(walletHashes()).getOrElse(Set.empty)
+    val hashes = ownHashes(includeOwn)
     val wf = hashes.hashCode
-    s.derived.get(s"curves:$m:$f:$wf", () => {
+    s.derived.get(s"curves:$m:$f:$includeOwn:$wf", () => {
       val budget = new ZcBudget(readsPerRequest)
       val offers = cachedOfferRows(s, m, budget)
       val matchableOffers = offers.filter { case (o, st) => st.ok && floorBps(o.record) <= f.coverage }
@@ -322,7 +325,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
    * range give no spread rather than one made up across maturities. Each bid row reads its offer at the anchor,
    * with its lowest and highest yield in range beside it.
    */
-  def orderbook(marketName: String, f: ZcFilters, to: Option[Long], around: Option[Long], band: Option[Long]): JsObject = {
+  def orderbook(marketName: String, f: ZcFilters, to: Option[Long], around: Option[Long], band: Option[Long],
+                includeOwn: Boolean = true): JsObject = {
     val s = snap()
     val m = market(marketName)
     val (lo, hi, anchor) = (to, around) match {
@@ -335,9 +339,9 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       case (None, None) => (720L, BlocksPerYear, BlocksPerYear)
       case _ => throw LithosBadRequest("give either to (at least 720) or around, not both")
     }
-    val hashes = Try(walletHashes()).getOrElse(Set.empty)
+    val hashes = ownHashes(includeOwn)
     val wf = hashes.hashCode
-    s.derived.get(s"book:$m:$f:$lo:$hi:$anchor:$wf", () => {
+    s.derived.get(s"book:$m:$f:$lo:$hi:$anchor:$includeOwn:$wf", () => {
       val budget = new ZcBudget(readsPerRequest)
       val h = s.book.height.toLong
       val allBidders = cachedOfferRows(s, m, budget)
@@ -447,9 +451,9 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
 
   // ─── 6. matches ────────────────────────────────────────────────────────────
 
-  def matches(id: String): JsObject = {
+  def matches(id: String, includeOwn: Boolean = true): JsObject = {
     val s = snap()
-    val l = new Lookups(s)
+    val l = new Lookups(s, Some(ownHashes(includeOwn)))
     val rec = s.view.record(id).getOrElse(throw LithosNotFound(s"$id is not an open ZC box"))
     rec._1 match {
       case o: ZcOffer =>
@@ -523,15 +527,15 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   /** What a draft would do against the book now. The draft joins a copy of the book, never the tracker's. */
   def simulate(body: JsValue): JsObject = {
     val s = snap()
-    val l = new Lookups(s)
+    val l = new Lookups(s, Some(Set.empty))
     s.derived.get("sim:" + ZcDrafts.hash(body), () => withAt(s, ZcDrafts.simulate(body, l.matcher, l.json)))
   }
 
   // ─── 9. auctions ───────────────────────────────────────────────────────────
 
-  def auctions(marketName: Option[String]): JsObject = {
+  def auctions(marketName: Option[String], includeOwn: Boolean = true): JsObject = {
     val s = snap()
-    val l = new Lookups(s)
+    val l = new Lookups(s, Some(ownHashes(includeOwn)))
     val m = marketName.map(market)
     val h = s.book.height.toLong
     val lots = s.book.lots.filter(o => m.forall(_ == o.record.market)).take(MaxPage).map { o =>
@@ -590,10 +594,10 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
 
   // ─── 10. lookup ────────────────────────────────────────────────────────────
 
-  def lookup(id0: String): JsObject = {
+  def lookup(id0: String, includeOwn: Boolean = true): JsObject = {
     val id = hexId(id0)
     val s = snap()
-    val l = new Lookups(s)
+    val l = new Lookups(s, Some(ownHashes(includeOwn)))
     def recordJson(r: ZcRecord, pending: Boolean): (String, JsObject) = r match {
       case o: ZcOrder => "order" -> l.json.orderJson(ZcOpen(o, pending))
       case a: ZcAsk => "ask" -> l.json.askJson(ZcOpen(a, pending))
@@ -700,11 +704,11 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
 
   // ─── 11. search ────────────────────────────────────────────────────────────
 
-  def search(q0: String): JsObject = {
+  def search(q0: String, includeOwn: Boolean = true): JsObject = {
     val q = q0.trim.toLowerCase
     if (q.length < 6 || !q.forall(c => Character.digit(c, 16) >= 0)) throw LithosBadRequest("q needs at least 6 hex characters")
     val s = snap()
-    val l = new Lookups(s)
+    val l = new Lookups(s, Some(ownHashes(includeOwn)))
     val hits = mutable.LinkedHashMap.empty[String, JsObject]
     def hit(id: String, kind: String, mk: Option[ZcMarket], title: String, status: => Option[String], y: => Option[Long],
             borrowed: => Boolean = false): Unit =
@@ -729,10 +733,10 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
 
   // ─── 12. assets ────────────────────────────────────────────────────────────
 
-  def assets(tokenIds: Seq[String]): JsObject = {
+  def assets(tokenIds: Seq[String], includeOwn: Boolean = true): JsObject = {
     if (tokenIds.size > MaxAssets) throw LithosBadRequest(s"at most $MaxAssets token ids")
     val s = snap()
-    val l = new Lookups(s)
+    val l = new Lookups(s, Some(ownHashes(includeOwn)))
     withAt(s, Json.obj("tokens" -> tokensOf(l, s, tokenIds.map(hexId).distinct)))
   }
 

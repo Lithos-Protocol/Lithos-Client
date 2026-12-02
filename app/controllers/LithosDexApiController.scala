@@ -326,7 +326,7 @@ class LithosDexApiController @Inject()(cc: ControllerComponents,
    * `respond`, so an unset `lithos.apiKeyHash` produced a raw 500 with a stack trace on every
    * authenticated request instead of failing the client at startup where it can be fixed.
    */
-  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash")
+  private val apiKeyHash: String = config.get[String]("lithos.apiKeyHash").trim.toLowerCase(java.util.Locale.ROOT)
 
   private def withApiKey[A](action: Action[A]) = Action.async(action.parser) { request =>
     request.headers

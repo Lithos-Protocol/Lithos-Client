@@ -277,7 +277,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
         "tokens" -> box.tokens.map(t => tokenJson(t.id.toString, t.amount)))),
       "terms" -> terms, "validFrom" -> ctx.getHeight, "matchesNow" -> (if (!simulate) None else Try(ZcDrafts.simulate(
         Json.obj("draft" -> draft), m, new ZcJson(m, ZcKnown(resolver.knownOrigin, resolver.knownDisclosed,
-          walletHashes.contains, _ => None)))).toOption),
+          _ => false, _ => None)))).toOption),
       "warnings" -> warnings, "refusals" -> JsArray())
     if (!send) quote
     else {
@@ -293,7 +293,8 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
    * POST /sigmafi/zc/orders/:boxId/fill[/check]: this wallet lends, minting the bond asset to itself. A window order's
    * maturity is the body's `maturity`, else zcs1's default; `reserveNanoErg` funds the liquidation fee reserve.
    */
-  def fillOrder(boxId: String, body: JsObject, send: Boolean): JsObject = checked("fillOrder", send)(withCtx { ctx =>
+  def fillOrder(boxId: String, body: JsObject, send: Boolean, includeOwn: Boolean = true): JsObject = checked("fillOrder", send)(withCtx { ctx =>
+    val ownAware = send || includeOwn
     val id = hexId(boxId)
     val h = ctx.getHeight.toLong
     val v = view
@@ -313,7 +314,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     ZcRules.guardRefusal(order, prospect, oracle, h).foreach(r => refuse(s"the order's fill guard refuses this fill: $r"))
     coverCheck(v, prospect, body, "the bond would start", "Wait for the price, or for the borrower to cancel")
     val snapshot = if (send) Some(fresh(Seq(id) ++ oracle.map(_.box.boxId))) else None
-    val borrower = scriptOf(order, pending(v, id), "borrower")
+    val borrower = scriptOf(order, pending(v, id), "borrower", ownAware)
     val input = protocolInput(ctx, box)
     val spend = ZcUserTransactions.fillOrder(filled, input, borrower, own, h, maturity, reserve,
       oracle.map(o => dataInput(ctx, o.box.boxId)))
@@ -328,14 +329,15 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val validThrough = if (order.priced) h + QuoteBlocks else math.min(order.expiry - 2L, maturity - 3L)
     execute(ctx, "fillOrder", Some(order.market), spend, Seq("unit", "bond", "principal"), terms,
       Seq(fee("liquidationReserve", reserve, "locked")), Seq.empty, competing, validThrough, body, send, snapshot,
-      Seq.empty, Some(id))
+      Seq.empty, Some(id), includeOwn = ownAware, selfOutputIndices = Set(0))
   })
 
   /**
    * POST /sigmafi/zc/asks/:boxId/buy[/check]: this wallet buys `units` (default all) of an ask. A token claims a bond
    * only once its origin, and for shares their mint, is proven; unproven shares are refused.
    */
-  def buyAsk(boxId: String, body: JsObject, send: Boolean): JsObject = checked("buyAsk", send)(withCtx { ctx =>
+  def buyAsk(boxId: String, body: JsObject, send: Boolean, includeOwn: Boolean = true): JsObject = checked("buyAsk", send)(withCtx { ctx =>
+    val ownAware = send || includeOwn
     val id = hexId(boxId)
     val h = ctx.getHeight.toLong
     val v = view
@@ -366,7 +368,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     pricedBond.flatMap(b => ZcRules.saleGuardRefusal(ask, ZcBondTerms.of(b), oracle, h))
       .foreach(r => refuse(s"the ask's sale guard refuses this sale: $r"))
     val snapshot = if (send) Some(fresh(Seq(id) ++ pricedBond.map(_.boxId) ++ oracle.map(_.box.boxId))) else None
-    val seller = scriptOf(ask, pending(v, id), "seller")
+    val seller = scriptOf(ask, pending(v, id), "seller", ownAware)
     val spend = ZcUserTransactions.buyAsk(ask, protocolInput(ctx, box), seller, units, price,
       pricedBond.map(b => dataInput(ctx, b.boxId)), oracle.map(o => dataInput(ctx, o.box.boxId)))
     val warnings = claim.swap.toOption.map(r => s"the token is not a proven bond unit or shares ($r): it claims nothing").toSeq
@@ -377,11 +379,12 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val competing = claim.toOption.flatMap(_ => m.askSource(ZcOpen(ask, false)).toOption).toSeq.flatMap(src =>
       m.offerStates(ask.market).filter(s => m.evaluate(s, src).isRight).take(ZcMatcher.MaxOffers).map(_.boxId))
     execute(ctx, "buyAsk", Some(ask.market), spend, Seq("payout", "continuation"), terms, Seq.empty, warnings, competing,
-      if (ask.priced) h + QuoteBlocks else ask.expiry - 2L, body, send, snapshot, Seq.empty, None)
+      if (ask.priced) h + QuoteBlocks else ask.expiry - 2L, body, send, snapshot, Seq.empty, None, includeOwn = ownAware)
   })
 
   /** POST /sigmafi/zc/lots/:boxId/buy[/check]: this wallet buys a lot whole at the current price. */
-  def buyLot(boxId: String, body: JsObject, send: Boolean): JsObject = checked("buyLot", send)(withCtx { ctx =>
+  def buyLot(boxId: String, body: JsObject, send: Boolean, includeOwn: Boolean = true): JsObject = checked("buyLot", send)(withCtx { ctx =>
+    val ownAware = send || includeOwn
     val id = hexId(boxId)
     val h = ctx.getHeight.toLong
     val v = view
@@ -393,13 +396,13 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     if (h + 1L >= lot.expiry) refuse(s"the lot expired at height ${lot.expiry}")
     val price = ZcRules.lotPrice(lot, h)
     val snapshot = if (send) Some(fresh(Seq(id))) else None
-    val seller = scriptOf(lot, pending(v, id), "seller")
+    val seller = scriptOf(lot, pending(v, id), "seller", ownAware)
     val spend = ZcUserTransactions.buyLot(lot, protocolInput(ctx, box), seller, price)
     val terms = Json.obj("price" -> price.toString, "market" -> lot.market.name,
       "items" -> lot.box.assets.map(a => tokenJson(a.tokenId, a.amount)),
       "nanoErg" -> (if (lot.market.tokenId.isEmpty) "0" else lot.box.value.toString))
     execute(ctx, "buyLot", Some(lot.market), spend, Seq("payout"), terms, Seq.empty, Seq.empty, Seq.empty, lot.expiry - 2L,
-      body, send, snapshot, Seq.empty, None)
+      body, send, snapshot, Seq.empty, None, includeOwn = ownAware)
   })
 
   // ─── borrowing ─────────────────────────────────────────────────────────────
@@ -624,7 +627,8 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
    * POST /sigmafi/zc/mints/:boxId[/check]: anyone runs a pending share mint or wrap mint and keeps its fee less the
    * miner fee. A wrap mint is its transaction's only input.
    */
-  def mint(boxId: String, body: JsObject, send: Boolean): JsObject = checked("mint", send)(withCtx { ctx =>
+  def mint(boxId: String, body: JsObject, send: Boolean, includeOwn: Boolean = true): JsObject = checked("mint", send)(withCtx { ctx =>
+    val ownAware = send || includeOwn
     val id = hexId(boxId)
     val v = view
     val box = read(id)
@@ -650,23 +654,23 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
             (dataInput(ctx, s.boxId), repayment, Some(bytes))
           case _ => refuse("the bond's reserve is in neither a bond nor a settlement")
         }
-        val owner = scriptOf(req, pending(v, id), "share owner")
+        val owner = scriptOf(req, pending(v, id), "share owner", ownAware)
         val spend = ZcUserTransactions.mintShares(req, protocolInput(ctx, box), owner, state)
         val terms = Json.obj("kind" -> "shares", "requestBoxId" -> id, "shareTokenId" -> req.shareId, "shares" -> n.toString,
           "bondId" -> req.bondAsset, "mintFeeNanoErg" -> mintFee.toString)
         execute(ctx, "mint", None, spend, Seq("shares", "vault"), terms, Seq(fee("mint", mintFee, "earned")), Seq.empty,
-          Seq.empty, Long.MaxValue, body, send, snapshot, Seq.empty, None)
+          Seq.empty, Long.MaxValue, body, send, snapshot, Seq.empty, None, includeOwn = ownAware)
       case Some(req: ZcWrapRequest) =>
         if (req.mintFee < MinBatchingFee || req.mintFee > box.value - 2L * ZcBoxes.MinBox)
           refuse("the request's mint fee leaves too little for the receipt and vault: only its owner can cancel it")
         if (req.mintFee - ZcUserTransactions.TxFee < 0L) refuse("the mint fee does not cover the miner fee")
         val snapshot = if (send) Some(fresh(Seq(id))) else None
-        val owner = scriptOf(req, pending(v, id), "wrap owner")
+        val owner = scriptOf(req, pending(v, id), "wrap owner", ownAware)
         val spend = ZcUserTransactions.mintWrap(req, protocolInput(ctx, box), owner)
         val terms = Json.obj("kind" -> "wrap", "requestBoxId" -> id, "receiptId" -> req.receiptId,
           "tokenId" -> req.wrapped.tokenId, "amount" -> req.wrapped.amount.toString, "mintFeeNanoErg" -> req.mintFee.toString)
         execute(ctx, "mint", None, spend, Seq("receipt", "vault"), terms, Seq(fee("mint", req.mintFee, "earned")), Seq.empty,
-          Seq.empty, Long.MaxValue, body, send, snapshot, Seq.empty, None)
+          Seq.empty, Long.MaxValue, body, send, snapshot, Seq.empty, None, includeOwn = ownAware)
       case _ => throw LithosNotFound(s"$id is not a share or wrap mint request")
     }
   })
@@ -827,17 +831,27 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   // ─── one spend: quote, or sign and send ────────────────────────────────────
 
   /**
-   * The quote of `spend`, or its send. `roles` names the outputs in order; those at this wallet's scripts are what it
-   * receives, the rest what it creates. `ownInputs` are protocol inputs that are this wallet's own boxes.
+   * The quote of `spend`, or its send. `roles` names the outputs in order; when `includeOwn` is true (authenticated
+   * checks and sends), outputs at this wallet's scripts are what it receives and the rest what it creates. On
+   * unauthenticated checks (`includeOwn = false`), wallet trees are never consulted so counterparty ownership cannot be
+   * inferred from `creates` or net flows; only `selfOutputIndices` count as caller-received outputs.
    */
   private def execute(ctx: BlockchainContext, action: String, market: Option[ZcMarket], spend: ZcSpend, roles: Seq[String],
                       terms: JsObject, fees: Seq[JsObject], warnings: Seq[String], competing: Seq[String], validThrough: Long,
                       body: JsObject, send: Boolean, snapshot: Option[CompleteMempool.Snapshot], held: Seq[FundingAllocation],
-                      assetId: Option[String], ownInputs: Seq[InputUTXO] = Seq.empty): JsObject = {
+                      assetId: Option[String], ownInputs: Seq[InputUTXO] = Seq.empty,
+                      includeOwn: Boolean = true, selfOutputIndices: Set[Int] = Set.empty): JsObject = {
+    val ownAware = send || includeOwn
+    val isOwnOut: (UTXO, Int) => Boolean =
+      if (ownAware) (o, _) => walletTrees.contains(o.contract.ergoTreeHex)
+      else (_, idx) => selfOutputIndices.contains(idx)
     val ownIds = (ownInputs ++ held.flatMap(_.inputs)).map(_.id.toString).toSet
     val outside = spend.inputs.filterNot(i => ownIds(i.id.toString))
     val (outs, toWallet) = if (spend.sweep.isDefined) (Seq.empty[UTXO], Seq.empty[UTXO])
-      else spend.outputs.partition(o => !walletTrees.contains(o.contract.ergoTreeHex))
+      else {
+        val (nonOwn, ownOuts) = spend.outputs.zipWithIndex.partition { case (o, idx) => !isOwnOut(o, idx) }
+        (nonOwn.map(_._1), ownOuts.map(_._1))
+      }
     val erg = outside.map(_.value).sum - outs.map(_.value).sum - ZcUserTransactions.TxFee
     val tally = (ts: Seq[Token]) => ts.groupBy(_.id.toString).map { case (k, v) => k -> v.map(_.amount).sum }
     val in = tally(outside.flatMap(_.tokens))
@@ -852,8 +866,9 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       "paysTokens" -> net.collect { case (id, n) if n < 0L => tokenJson(id, -n) }.toSeq,
       "receivesTokens" -> net.collect { case (id, n) if n > 0L => tokenJson(id, n) }.toSeq,
       "fees" -> (fee("miner", ZcUserTransactions.TxFee, "spent") +: fees),
-      "creates" -> spend.outputs.zipAll(roles, null, "output").filter(_._1 != null)
-        .filterNot(o => walletTrees.contains(o._1.contract.ergoTreeHex)).map { case (o, role) =>
+      "creates" -> spend.outputs.zipAll(roles, null, "output").zipWithIndex
+        .filter { case ((o, _), _) => o != null }
+        .filterNot { case ((o, _), idx) => isOwnOut(o, idx) }.map { case ((o, role), _) =>
           Json.obj("role" -> role, "contract" -> ZcContracts.classify(o.contract.ergoTreeHex).map(_.kind.name),
             "nanoErg" -> o.value.toString, "tokens" -> o.tokens.map(t => tokenJson(t.id.toString, t.amount)))
         },
@@ -970,10 +985,10 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
           s"at the oracle price: anyone could liquidate it at once, taking all the collateral. $instead, or set allowLiquidatable")
     }
 
-  /** The script `record` names, from this wallet or as the box discloses it. */
-  private def scriptOf(record: ZcRecord, pending: Boolean, who: String): Contract =
-    record.namedHash.flatMap(h => walletHashes.get(h).orElse(resolver.script(record, pending, newBudget())
-      .flatMap(SigmaFiBoxes.parse).map(Contract(_))))
+  /** The script `record` names, from this wallet (only when `includeOwn` is true) or as the box discloses it. */
+  private def scriptOf(record: ZcRecord, pending: Boolean, who: String, includeOwn: Boolean = true): Contract =
+    record.namedHash.flatMap(h => (if (includeOwn) walletHashes.get(h) else None)
+      .orElse(resolver.script(record, pending, newBudget()).flatMap(SigmaFiBoxes.parse).map(Contract(_))))
       .getOrElse(refuse(s"box ${record.boxId} does not disclose its $who's script (zcs1 script disclosure), so only the " +
         s"$who can act on it"))
 

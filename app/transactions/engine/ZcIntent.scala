@@ -91,22 +91,24 @@ object ZcIntent {
       "repay", "recollateralize", "liquidate", "extinguish", "claim", "mint", "pull", "unwrap")
 
     /** Runs `action` on `e`: the one dispatch the checks and the engine share. */
-    def run(e: ZcWriteExecution, action: String, id: Option[String], body: JsObject, send: Boolean): JsObject = {
+    def run(e: ZcWriteExecution, action: String, id: Option[String], body: JsObject, send: Boolean,
+            includeOwn: Boolean = true): JsObject = {
       def path: String = id.getOrElse(throw new IllegalArgumentException(s"$action needs an id"))
+      val ownAware = send || includeOwn
       action match {
         case "createLot" => e.createLot(body, send)
         case "createWrap" => e.createWrap(body, send)
         case "fractionalize" => e.fractionalize(path, body, send)
-        case "fillOrder" => e.fillOrder(path, body, send)
-        case "buyAsk" => e.buyAsk(path, body, send)
-        case "buyLot" => e.buyLot(path, body, send)
+        case "fillOrder" => e.fillOrder(path, body, send, ownAware)
+        case "buyAsk" => e.buyAsk(path, body, send, ownAware)
+        case "buyLot" => e.buyLot(path, body, send, ownAware)
         case "buyVault" => e.buyVault(path, body, send)
         case "repay" => e.repay(path, body, send)
         case "recollateralize" => e.recollateralize(path, body, send)
         case "liquidate" => e.liquidate(path, body, send)
         case "extinguish" => e.extinguish(path, body, send)
         case "claim" => e.claim(path, body, send)
-        case "mint" => e.mint(path, body, send)
+        case "mint" => e.mint(path, body, send, ownAware)
         case "pull" => e.pull(path, body, send)
         case "unwrap" => e.unwrap(path, body, send)
         case other => throw new IllegalArgumentException(s"unknown ZC write $other")

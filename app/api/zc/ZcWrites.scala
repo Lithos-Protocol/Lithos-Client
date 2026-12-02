@@ -72,12 +72,13 @@ class ZcWrites(node: NodeContext, engine: ActorRef, tracker: ZcTracker, resolver
    * Any other write: `action` as [[ZcIntent.Write.Actions]] names it, `id` the box, bond asset or token in its path. Ids
    * are checked before anything is queued.
    */
-  def write(action: String, id: Option[String], b: Option[JsValue], send: Boolean): JsObject = {
+  def write(action: String, id: Option[String], b: Option[JsValue], send: Boolean,
+            includeOwn: Boolean = true): JsObject = {
     val key = id.map(_.trim.toLowerCase)
     key.foreach(k => if (!k.matches("[0-9a-f]{64}")) throw LithosBadRequest(s"'$k' is not a 64-character hex id"))
     val parsed = optional(b)
     if (send) submit(ZcIntent.Write(action, key, parsed, tracker, resolver, capability))
-    else ZcIntent.Write.run(checks, action, key, parsed, send = false)
+    else ZcIntent.Write.run(checks, action, key, parsed, send = false, includeOwn = includeOwn)
   }
 }
 
