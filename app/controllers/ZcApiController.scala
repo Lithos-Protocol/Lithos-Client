@@ -166,6 +166,8 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
   /** POST /sigmafi/zc/simulate */
   def simulate(ifRevision: Option[Long]): Action[AnyContent] = Action.async { request =>
     if (ifRevision.exists(r => reads.revision.contains(r))) Future.successful(NotModified)
+    else if (isAuthenticated(request))
+      preview(authed = true)(respond(reads.simulate(request.body.asJson.getOrElse(Json.obj()))))
     else if (!limiter.take(request.remoteAddress))
       Future.successful(TooManyRequests(ApiHelper.makeError(429, "Too many requests",
         s"at most ${ZcApiController.SimulateBurst} simulations at once, then ${ZcApiController.SimulatePerSecond} a second")))

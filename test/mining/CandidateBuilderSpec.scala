@@ -820,6 +820,60 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
     admittedRev.map(t => boxByTx(t.id)).toSet.subsetOf(topUp.get.inputIds) shouldBe true
   }
 
+  it should "not count ChainFromPackage children of cap-dropped bundles against MaxRevenueInputs on retry" in {
+    val ld = TestProbe()
+    val ed = TestProbe()
+    val arb = TestProbe()
+    val limits = configs.CandidateSourceConfig.Default.copy(maxTxs = 100)
+    val cfgTrue = collectingConfig.copy(blockTxTimeout = 4000, useTruePropCollection = true,
+      sources = Map("lithosdex" -> limits, "ergodex" -> limits, "arb" -> limits))
+    val f = fixture(sources = Seq(CandidateSource("lithosdex", ld.ref), CandidateSource("ergodex", ed.ref),
+      CandidateSource("arb", arb.ref)), config = cfgTrue)
+    val height = f.nextHeight
+    advanceTo(f, height)
+    requested(ld)
+    requested(ed)
+    // Offer 73 single-entry bundles plus one 2-entry bundle (exceeds 74 -> dropped on retry) so 1 cap slot stays free.
+    val singles = (1 to (transactions.candidate.CandidateTopUp.MaxRevenueInputs - 1)).map { i =>
+      val b = f.node.getClient.execute(ctx => UTXO(f.wallet.contract, Parameters.OneErg / 100)
+        .toInput(ctx, ErgoId.create(f"$i%064x"), 0.toShort))
+      CandidateBundle(Vector(CandidateTx(s"ld-$i", "{}", "dex-batch", Set(s"in-$i"))),
+        capital = Seq(CapitalEntry(CapitalOrigin.ExecutorReward, b, parentTxId = s"ld-$i")))
+    }
+    val overflowPair = {
+      val b1 = f.node.getClient.execute(ctx => UTXO(f.wallet.contract, Parameters.OneErg / 100)
+        .toInput(ctx, ErgoId.create(f"${200}%064x"), 0.toShort))
+      val b2 = f.node.getClient.execute(ctx => UTXO(f.wallet.contract, Parameters.OneErg / 100)
+        .toInput(ctx, ErgoId.create(f"${201}%064x"), 0.toShort))
+      CandidateBundle(Vector(CandidateTx("ld-over", "{}", "dex-batch", Set("in-over"))),
+        capital = Seq(
+          CapitalEntry(CapitalOrigin.ExecutorReward, b1, parentTxId = "ld-over"),
+          CapitalEntry(CapitalOrigin.ExecutorReward, b2, parentTxId = "ld-over")))
+    }
+    ld.reply(BlockTxsReady(height, singles :+ overflowPair))
+    ed.reply(BlockTxsReady(height, Seq.empty))
+    askedForArb(arb)
+    // First arb chains off the cap-dropped ld-over via ChainFromPackage; second arb is independent.
+    // The orphaned child must not steal the 74th revenue slot from the independent arb bundle.
+    val orphanProfit = f.node.getClient.execute(ctx => UTXO(f.wallet.contract, Parameters.OneErg / 100)
+      .toInput(ctx, ErgoId.create(f"${202}%064x"), 0.toShort))
+    val goodProfit = f.node.getClient.execute(ctx => UTXO(f.wallet.contract, Parameters.OneErg / 100)
+      .toInput(ctx, ErgoId.create(f"${203}%064x"), 0.toShort))
+    val orphanArb = cycle("arb-orphan", "ld-over").copy(
+      capital = Seq(CapitalEntry(CapitalOrigin.Arbitrage, orphanProfit, parentTxId = "arb-orphan")))
+    val goodArb = CandidateBundle(Vector(CandidateTx("arb-good", "{}", "arb", Set("in-good"))),
+      capital = Seq(CapitalEntry(CapitalOrigin.Arbitrage, goodProfit, parentTxId = "arb-good")))
+    arb.reply(BlockTxsReady(height, Seq(orphanArb, goodArb)))
+    val pkg = f.parent.expectMsgType[BlockPackageReady](4.seconds).pkg
+    val ids = pkg.blockTxs.map(_.id)
+    ids should not contain "ld-over"
+    ids should not contain "arb-orphan"
+    ids should contain("arb-good")
+    val topUp = pkg.blockTxs.find(_.kind == transactions.candidate.CandidateTopUp.Kind)
+    topUp shouldBe defined
+    topUp.get.inputIds should contain(goodProfit.id.toString)
+  }
+
   it should "lose only its own cycle when the batcher bundle it builds on was not admitted" in {
     val ld = TestProbe()
     val ed = TestProbe()

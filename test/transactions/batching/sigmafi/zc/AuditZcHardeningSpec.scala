@@ -151,13 +151,17 @@ class AuditZcHardeningSpec extends AnyFlatSpec with Matchers with Eventually {
     r.reads.get() shouldBe 1L
     r.knownOrigin(id(701)) shouldBe orig
 
-    // Extending the canonical chain preserves the unsettled origin without re-reading
-    c.extend(H + 1, H + 1)
-    c.block(H + 1)
-    val h1 = c.header(H + 1)
-    t.offer(state.messages.BlockInfo(h1.id, H + 1, Seq.empty, h1.parentId))
-    eventually(t.view.map(_.book.height) shouldBe Some(H + 1))
+    // Extending the canonical chain beyond 20 blocks (past old MaxHistory=16, below Settled=30) preserves the unsettled
+    // origin without re-reading from the node.
+    for (hh <- (H + 1) to (H + 20)) {
+      c.extend(hh, hh)
+      c.block(hh)
+      val hdr = c.header(hh)
+      t.offer(state.messages.BlockInfo(hdr.id, hh, Seq.empty, hdr.parentId))
+      eventually(t.view.map(_.book.height) shouldBe Some(hh))
+    }
     r.knownOrigin(id(701)) shouldBe orig
+    r.reads.get() shouldBe 1L
 
     // Reorging H onto a competing branch invalidates the pinned unsettled origin
     c.extend(H, H, branch = 1)

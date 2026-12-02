@@ -668,17 +668,20 @@ class CandidateBuilder(client: ErgoClient,
           else {
             val cappedOffered = {
               var seenCap = 0
-              var droppedCapTxIds = Set.empty[String]
+              var droppedTxIds = Set.empty[String]
               offered.map { case (name, bs) =>
                 name -> bs.filter { b =>
-                  if (b.members.exists(tx => droppedCapTxIds.contains(tx.id))) {
-                    droppedCapTxIds ++= b.capital.map(_.parentTxId)
+                  if (b.members.exists(tx => droppedTxIds.contains(tx.id)) ||
+                      b.packageParents.exists(droppedTxIds.contains)) {
+                    droppedTxIds ++= b.members.map(_.id)
+                    droppedTxIds ++= b.capital.map(_.parentTxId)
                     false
                   } else if (b.capital.isEmpty) true
                   else if (seenCap + b.capital.size <= transactions.candidate.CandidateTopUp.MaxRevenueInputs) {
                     seenCap += b.capital.size; true
                   } else {
-                    droppedCapTxIds ++= b.capital.map(_.parentTxId)
+                    droppedTxIds ++= b.members.map(_.id)
+                    droppedTxIds ++= b.capital.map(_.parentTxId)
                     false
                   }
                 }
@@ -691,9 +694,24 @@ class CandidateBuilder(client: ErgoClient,
             if (allCollected(l2, tu2)) (k2, t2, r2, l2, tu2)
             else {
               logger.warn(s"Dropping uncollected SIGMA_TRUE revenue bundles for block $height because holding top-up could not cover all entries")
-              val droppedCapTxIds = bundles.iterator.flatMap(_.capital.map(_.parentTxId)).toSet
+              var droppedTxIds = bundles.iterator.filter(_.capital.nonEmpty)
+                .flatMap(b => b.members.iterator.map(_.id) ++ b.capital.iterator.map(_.parentTxId)).toSet
+              var changed = true
+              while (changed) {
+                changed = false
+                bundles.foreach { b =>
+                  val touches = b.members.exists(tx => droppedTxIds.contains(tx.id)) ||
+                    b.packageParents.exists(droppedTxIds.contains)
+                  if (touches) {
+                    val add = b.members.iterator.map(_.id).filterNot(droppedTxIds.contains).toSeq
+                    if (add.nonEmpty) { droppedTxIds ++= add; changed = true }
+                  }
+                }
+              }
               def isSafe(b: CandidateBundle): Boolean =
-                b.capital.isEmpty && !b.members.exists(tx => droppedCapTxIds.contains(tx.id))
+                b.capital.isEmpty &&
+                !b.members.exists(tx => droppedTxIds.contains(tx.id)) &&
+                !b.packageParents.exists(droppedTxIds.contains)
               val safeBundles = bundles.filter(isSafe)
               val safeArb = arbOffered.filter(isSafe)
               val safeRes = CandidateBundle.reserve(budget, config.arbReservedShare, safeArb)

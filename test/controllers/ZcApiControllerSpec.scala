@@ -249,9 +249,12 @@ class ZcApiControllerSpec
     val latch = new java.util.concurrent.CountDownLatch(1)
     val (c, _) = controller(Some(latch))
     val held = (1 to ZcApiController.MaxPreviews).map(_ => c.checkCreateOrder().apply(FakeRequest(POST, "/").withJsonBody(Json.obj())))
-    // Authenticated wallet check uses authedPreviews and is NOT starved by saturated publicPreviews
+    // Authenticated wallet check and authenticated simulate use authedPreviews and are NOT starved by saturated publicPreviews
     status(c.checkClaim("not-a-hex-id").apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey)
       .withJsonBody(Json.obj()))) shouldBe BAD_REQUEST
+    val simBody = Json.obj("draft" -> Json.obj("type" -> "walletLend", "market" -> "ERG", "amount" -> "1000000000"))
+    status(c.simulate(None).apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey)
+      .withJsonBody(simBody))) shouldBe OK
     latch.countDown()
     held.map(status(_)).toSet shouldBe Set(OK)
     val (c2, _) = controller()

@@ -232,8 +232,8 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
 
 object ZcBook {
 
-  /** Blocks kept for undoing a fork. Deeper forks rescan. */
-  final val MaxHistory = 16
+  /** Blocks kept for undoing a fork and validating unsettled origins (must exceed [[ZcResolver.Settled]]). */
+  final val MaxHistory = 32
 
   /** The kinds whose box is a token's state box. */
   val StateKinds: Set[ZcKind] = Set(ZcKind.Bond, ZcKind.BondVault, ZcKind.FractionalVault, ZcKind.DutchAuctionVault,
