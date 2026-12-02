@@ -96,7 +96,9 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
         "curve" -> (1 to 20).map(i => Json.obj("bps" -> (800 + i), "blocks" -> (10000 * i))),
         "delivery" -> Json.obj("kind" -> "selective", "openingBps" -> 10000, "floorBps" -> 9000))
       val draft = ZcDrafts.offerOf(body, 1900000L)
-      val box = ZcUserTransactions.offerBox(draft, ownHash).setValue(1010000L)
+      val raw = ZcUserTransactions.offerBox(draft, ownHash)
+      val minBefore = ZcSizing.bytes(ctx, raw).toLong * 360L
+      val box = raw.setValue(minBefore + 1000L)
       val after = ZcUserTransactions.offerAfterFirstFill(box, draft.policyHash)
       ZcSizing.bytes(ctx, after) shouldBe ZcSizing.bytes(ctx, box) + 32
       ZcSizing.refusal(ctx, box) shouldBe None

@@ -174,13 +174,17 @@ class ZcLargeBookBenchmarkSpec extends AnyFlatSpec with Matchers {
       val chain = new ScriptedChain
       val tracker = new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default)
       val resolver = new ZcResolver(() => chain.api, tracker)
-      // Pre-warm borrower & lender scripts in resolver (simulating warm cache on candidate path)
+      // Pre-warm borrower & lender scripts in resolver (simulating warm cache on candidate path).
+      // ZcResolver caches only the script named by the resolved box, so resolve one borrower box and one lender offer.
       val seedTx1 = IndexedTransaction("tx-b", Seq.empty, Seq.empty,
         Seq(IndexedBox(realLotBox.copy(ergoTree = borrower.ergoTreeHex), "", h - 10, 1L),
           IndexedBox(realLotBox.copy(ergoTree = lender.ergoTreeHex), "", h - 10, 1L)),
         h - 10, 1, "", 0L, 0, 0L, 100)
+      val sampleOffer = allEntries.collectFirst { case ZcEntry(o: ZcOffer, _) if o.ownerHash == lenderHash => o }.get
       when(chain.api.indexedTransactionById(realLotBox.transactionId)).thenReturn(Success(Some(seedTx1)))
+      when(chain.api.indexedTransactionById(sampleOffer.box.transactionId)).thenReturn(Success(Some(seedTx1)))
       resolver.script(ZcBoxes.read(realLotBox).get, pending = false, new ZcBudget(4)) shouldBe Some(borrower.ergoTreeHex)
+      resolver.script(sampleOffer, pending = false, new ZcBudget(4)) shouldBe Some(lender.ergoTreeHex)
       resolver.knownScript(lenderHash) shouldBe Some(lender.ergoTreeHex)
 
       // Pre-mark the 500 spam orders as known-undisclosed so candidate path skips them
