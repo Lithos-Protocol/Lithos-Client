@@ -370,6 +370,25 @@ object RollupTransactions {
     buildPayoutPlan(payInput, state, litHeld, selected, deferred)
   }
 
+  /**
+   * Re-plans a prefix of `plan.recipients` (always keeping the local miner at index 0) so a
+   * candidate final payout with LIT residue can fall back to a fee-less partial payout when no
+   * confirmed wallet box is available to carry the residual LIT.
+   */
+  private[transactions] def truncatePayoutPlan(payInput: InputUTXO,
+                                               plan: PayoutPlan,
+                                               maxRecipients: Int): PayoutPlan = {
+    require(maxRecipients >= 1 && maxRecipients <= plan.recipients.size,
+      s"maxRecipients must be in 1..${plan.recipients.size}, got $maxRecipients")
+    if (maxRecipients == plan.recipients.size) plan
+    else {
+      val state = stateOf(payInput, LFSMPhase.PAYOUT)
+      val litHeld = RollupProtocol.litToken(payInput.tokens).map(_.amount).getOrElse(0L)
+      buildPayoutPlan(payInput, state, litHeld, plan.recipients.take(maxRecipients),
+        plan.unmatchedMiners + (plan.recipients.size - maxRecipients))
+    }
+  }
+
   private def buildPayoutPlan(payInput: InputUTXO,
                               state: RollupInfoState,
                               litHeld: Long,

@@ -13,12 +13,18 @@ import org.scalatest.propspec.AnyPropSpec
 import play.api.Configuration
 import state.messages.RollupMessages.{CurrentRollup, CurrentRollupMetadata, GetCurrentRollupCritical, GetRollupMetadata}
 import support.{FakeCache, FakeNodeContext}
-import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTxsDropped}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, ChainFromMempool, IncludeExisting, Supersede}
+import transactions.candidate.CandidateBundle
 import transactions.engine.execution.RollupExecution
 import transactions.engine.wallet.EngineWalletMessages._
 import transactions.rollups.TransactionMessages.RollupTxType.Payout
 import transactions.rollups.TransactionMessages.{BuildBlockTxs, LatestRollup, RollupTxStub}
 import work.lithos.mutations.{Contract, InputUTXO, Token, UTXO}
+import node.model.{NodeBox, NodeTransaction}
+import org.mockito.Mockito.when
+import play.api.libs.json.{JsArray, Json}
+import state.synchronization.CompleteMempool
+import scala.util.Success
 
 import scala.concurrent.duration._
 
@@ -394,5 +400,189 @@ class PayoutBatchSpec extends AnyPropSpec with RollupSpecBase with BeforeAndAfte
       val outs = outputs(tx)
       outs.exists(_.getErgoTree.bytesHex == wallet.contract.ergoTreeHex) shouldBe true
     }
+  }
+
+  property("RollupExecution falls back to a fee-less N-1 partial payout when no confirmed wallet box is free for LIT residue, and skips a sole claimant") {
+    val (nodeCtx, _, wallet) = FakeNodeContext(numAddresses = 6)
+    val contracts = (0 until 6).map(i => Contract.fromAddress(wallet.prover.getEip3Addresses.get(i)))
+    val claimants = contracts.zipWithIndex.map { case (c, idx) => c -> (1000L + idx * 137L) }
+    val (payInput, rollup) = nodeCtx.getClient.execute(ctx => payoutBox(ctx, claimants))
+
+    val sync = TestProbe()
+    val mempool = TestProbe()
+    val walletProbe = TestProbe()
+    val caller = TestProbe()
+    val dataBoxes = new DataBoxSource {
+      override def getDataBoxToken: Option[ErgoId] = Some(ErgoId.create("11" * 32))
+    }
+    val props = MinerPropositionSource.fromContracts(contracts)
+    val config = Configuration.from(Map(
+      "state.disableTransforms" -> true,
+      "stratum.candidate.sources.rollups.payoutMaxBatchSize" -> 128
+    ))
+    val harness = system.actorOf(Props(new RollupEngineHarness(
+      config, nodeCtx, new FakeCache, dataBoxes, sync.ref, mempool.ref, walletProbe.ref, props)))
+
+    val stub = RollupTxStub(rollup.blockId, None, Payout, payoutHeight = Some(100))
+    val blockHeight = 950
+    val projected = state.messages.MempoolMessages.MempoolRollupState(payInput, rollup)
+
+    caller.send(harness, BuildBlockTxs(blockHeight, Seq(stub), limit = 5))
+    sync.expectMsgType[GetCurrentRollupCritical](10.seconds).blockId shouldEqual rollup.blockId
+    sync.reply(CurrentRollup(rollup.utxoId, rollup, Some(projected)))
+
+    // Simulate a wallet with all confirmed boxes tied up -> empty selection
+    val selectReq = walletProbe.expectMsgType[SelectInputs](10.seconds)
+    selectReq.erg shouldEqual UTXO.MIN_CHANGE
+    selectReq.confirmedOnly shouldBe true
+    walletProbe.reply(WalletInputs(Seq.empty, selectReq.reservationId))
+
+    val ready = caller.expectMsgType[BlockTxsReady](15.seconds)
+    ready.bundles should have size 1
+    ready.bundles.head.members should have size 1
+    val tx = ready.bundles.head.members.head
+    // Built fee-less with no wallet input and no candidate lease (failed empty selection is released cleanly)
+    tx.inputIds shouldEqual Set(payInput.id.toString)
+    walletProbe.expectMsg(10.seconds, ReleaseInputs(selectReq.reservationId))
+    walletProbe.expectNoMessage(300.millis)
+
+    val outObjs = (Json.parse(tx.json) \ "outputs").as[JsArray].value
+    outObjs should have size 6 // 1 payout successor (holding 1 deferred miner + LIT residue) + 5 paid miners
+    val totalLitOut = outObjs.flatMap(o => (o \ "assets").as[JsArray].value)
+      .filter(a => (a \ "tokenId").as[String] == litId.toString)
+      .map(a => (a \ "amount").as[Long]).sum
+    totalLitOut shouldEqual litReward
+
+    // Sole remaining claimant with LIT residue cannot drop a remote miner, so it skips without burning LIT
+    val (soleInput, soleRollup) = nodeCtx.getClient.execute { ctx =>
+      val state = RollupInfoState.payout(ergReward, litReward, RollupProtocol.bondForScore(6L))
+      val tree = commitmentTree(Seq(contracts.head.hashedPropBytes -> nispBytes(6L, realisticNispSize)))
+      val scoreSum = BigInt(7L)
+      val boxVal = LFSMHelpers.paymentFromScore(6L, scoreSum, ergReward) + RollupProtocol.bondForScore(6L)
+      val heldLit = LFSMHelpers.paymentFromScore(6L, scoreSum, litReward) + 1L
+      val box = UTXO(payoutContract(ctx), boxVal, Seq(nft, Token(litId, heldLit)), Seq(
+        tree.ergoValue, ErgoValue.of(2), ErgoValue.of(scoreSum.bigInteger), state.ergoValue
+      )).toInput(ctx, ErgoId.create("b2" * 32), 0.toShort)
+      val r = Rollup(tree, numMiners = 2, totalScore = scoreSum, state = state,
+        value = boxVal, startHeight = ctx.getHeight - 800, hasMiner = true,
+        blockId = "bc" * 32, utxoId = box.id.toString, payoutHeight = Some(ctx.getHeight - 5))
+      (box, r)
+    }
+    val soleStub = RollupTxStub(soleRollup.blockId, None, Payout, payoutHeight = Some(100))
+    val soleProjected = state.messages.MempoolMessages.MempoolRollupState(soleInput, soleRollup)
+
+    caller.send(harness, BuildBlockTxs(blockHeight + 1, Seq(soleStub), limit = 5))
+    sync.expectMsgType[GetCurrentRollupCritical](10.seconds).blockId shouldEqual soleRollup.blockId
+    sync.reply(CurrentRollup(soleRollup.utxoId, soleRollup, Some(soleProjected)))
+
+    val soleSelect = walletProbe.expectMsgType[SelectInputs](10.seconds)
+    walletProbe.reply(WalletInputs(Seq.empty, soleSelect.reservationId))
+    walletProbe.expectMsg(10.seconds, ReleaseInputs(soleSelect.reservationId))
+
+    val soleReady = caller.expectMsgType[BlockTxsReady](15.seconds)
+    soleReady.bundles shouldBe empty
+  }
+
+  property("RollupExecution stops reusing a superseding candidate payout on refresh once the pending EvalTransform gains a mempool child") {
+    val (nodeCtx, nodeApi, wallet) = FakeNodeContext(numAddresses = 6)
+    val contracts = (0 until 6).map(i => Contract.fromAddress(wallet.prover.getEip3Addresses.get(i)))
+    val claimants = contracts.zipWithIndex.map { case (c, idx) => c -> (1000L + idx * 137L) }
+    val (payInput, payoutRollup) = nodeCtx.getClient.execute(ctx => payoutBox(ctx, claimants))
+
+    val pendingEvalTxId = "e1" * 32
+    val evalUtxoId = "e0" * 32
+    val evalChangeBoxId = "e2" * 32
+    val blockHeight = 950
+    val evalRollup = payoutRollup.copy(
+      state = RollupInfoState.evaluation(
+        periodStart = (blockHeight - LFSMHelpers.EVAL_PERIOD - 5).toLong,
+        genesisBlockHeight = payoutRollup.startHeight.toLong,
+        totalBond = payoutRollup.state.totalBond),
+      utxoId = evalUtxoId,
+      payoutHeight = None)
+    val pendingEvalTx = NodeTransaction(
+      id = pendingEvalTxId,
+      inputs = Seq.empty,
+      dataInputs = Seq.empty,
+      outputs = Seq(
+        NodeBox(payInput.id.toString, pendingEvalTxId, payInput.value, 0, blockHeight - 1, payInput.contract.ergoTreeHex),
+        NodeBox(evalChangeBoxId, pendingEvalTxId, UTXO.MIN_CHANGE, 1, blockHeight - 1, wallet.contract.ergoTreeHex)
+      ),
+      size = Some(400),
+      cost = Some(10000L))
+    when(nodeApi.unconfirmedTransactionById(pendingEvalTxId)).thenReturn(Success(Some(pendingEvalTx)))
+
+    val sync = TestProbe()
+    val mempool = TestProbe()
+    val walletProbe = TestProbe()
+    val caller = TestProbe()
+    val dataBoxes = new DataBoxSource {
+      override def getDataBoxToken: Option[ErgoId] = Some(ErgoId.create("11" * 32))
+    }
+    val props = MinerPropositionSource.fromContracts(contracts)
+    val config = Configuration.from(Map(
+      "state.disableTransforms" -> true,
+      "stratum.candidate.sources.rollups.payoutMaxBatchSize" -> 128
+    ))
+    val harness = system.actorOf(Props(new RollupEngineHarness(
+      config, nodeCtx, new FakeCache, dataBoxes, sync.ref, mempool.ref, walletProbe.ref, props)))
+
+    val stub = RollupTxStub(payoutRollup.blockId, None, Payout, payoutHeight = Some(100))
+    val projected = state.messages.MempoolMessages.MempoolRollupState(
+      payInput, payoutRollup, ancestorIds = Seq(pendingEvalTxId))
+    val projectedMeta = state.messages.MempoolMessages.MempoolRollupMetadata(
+      payInput, payoutRollup.metadata, ancestorIds = Seq(pendingEvalTxId))
+
+    // Seed a held superseding candidate bundle from the initial build at this height
+    val heldSuperseding = CandidateBundle(
+      Vector(
+        CandidateTx("f1" * 32, "{}", CandidateTx.EvalTransform, Set(evalUtxoId), 300, 10000L, "f1" * 32),
+        CandidateTx("f2" * 32, "{}", CandidateTx.Payout, Set("f3" * 32, "f4" * 32), 600, 20000L, "f2" * 32)
+      ),
+      Seq(Supersede(Set(pendingEvalTxId))))
+    harness ! RollupExecution.CandidateSubmissionHeld(blockHeight, payoutRollup.blockId, heldSuperseding)
+
+    // 1. Refresh while NO output of pendingEvalTx is spent -> held superseding bundle is reused
+    caller.send(harness, BuildBlockTxs(blockHeight, Seq(stub), refresh = true, limit = 5))
+    sync.expectMsgType[GetRollupMetadata](10.seconds).blockId shouldEqual payoutRollup.blockId
+    sync.reply(CurrentRollupMetadata(evalUtxoId, evalRollup.metadata, Some(projectedMeta)))
+    mempool.expectMsg(10.seconds, CompleteMempool.Refresh)
+    mempool.reply(CompleteMempool.Observation(1L,
+      Some(CompleteMempool.Snapshot("aa" * 32, Set.empty, Set.empty, System.nanoTime())), None))
+
+    val reused = caller.expectMsgType[BlockTxsReady](15.seconds)
+    reused.bundles shouldEqual Seq(heldSuperseding)
+    walletProbe.expectNoMessage(300.millis)
+
+    // 2. Now a mempool child spends pendingEvalTx's wallet-change output (evalChangeBoxId),
+    // leaving the rollup box unspent so ancestorIds is still Seq(pendingEvalTxId).
+    // The refresh must NOT reuse the superseding bundle and must instead carry pendingEvalTx.
+    caller.send(harness, BuildBlockTxs(blockHeight, Seq(stub), refresh = true, limit = 5))
+    sync.expectMsgType[GetRollupMetadata](10.seconds).blockId shouldEqual payoutRollup.blockId
+    sync.reply(CurrentRollupMetadata(evalUtxoId, evalRollup.metadata, Some(projectedMeta)))
+    // payoutShortcut checks mempool for children of pendingEvalTx
+    mempool.expectMsg(10.seconds, CompleteMempool.Refresh)
+    mempool.reply(CompleteMempool.Observation(2L,
+      Some(CompleteMempool.Snapshot("aa" * 32, Set.empty, Set(evalChangeBoxId), System.nanoTime())), None))
+
+    // Shortcut declines reuse -> falls through to dependentState -> rebuildTransform also sees the child
+    sync.expectMsgType[GetCurrentRollupCritical](10.seconds).blockId shouldEqual payoutRollup.blockId
+    sync.reply(CurrentRollup(evalUtxoId, evalRollup, Some(projected)))
+    mempool.expectMsg(10.seconds, CompleteMempool.Refresh)
+    mempool.reply(CompleteMempool.Observation(2L,
+      Some(CompleteMempool.Snapshot("aa" * 32, Set.empty, Set(evalChangeBoxId), System.nanoTime())), None))
+
+    // Even if the initial build still holds the wallet's only confirmed box, Fix 1 falls back to N-1 partial
+    val selectReq = walletProbe.expectMsgType[SelectInputs](10.seconds)
+    walletProbe.reply(WalletInputs(Seq.empty, selectReq.reservationId))
+
+    val rebuilt = caller.expectMsgType[BlockTxsReady](15.seconds)
+    rebuilt.bundles should have size 1
+    val bundle = rebuilt.bundles.head
+    bundle.interactions should contain(IncludeExisting(pendingEvalTxId))
+    bundle.interactions should contain(ChainFromMempool(pendingEvalTxId))
+    bundle.interactions.collect { case s: Supersede => s } shouldBe empty
+    bundle.members.head.id shouldEqual pendingEvalTxId
+    bundle.members.last.inputIds shouldEqual Set(payInput.id.toString)
   }
 }

@@ -315,21 +315,38 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
                     // no nanoLIT is burned. Reserve one confirmed wallet box (tokenless >= 0.001 ERG
                     // preferred, or token-bearing >= 0.002 ERG) and hold it for this block height; it
                     // returns whole to this wallet together with the residual LIT and any ERG dust.
-                    val reservation = optionalFunding.reserveCoveringConfirmed(UTXO.MIN_CHANGE)
-                    val built = Try {
-                      val sTx = RollupTransactions.genBatchPayout(ctx, wallet, latest.inputUTXO,
-                        reservation.inputs, latest, noFee, propositions, payoutMaxBatchSize,
-                        candidateMaxPayoutBytes, candidateMaxPayoutCost, planned = Some(plan))
-                      candidateTx(sTx, CandidateTx.Payout)
-                    }
-                    built match {
-                      case Success(tx) =>
-                        reservation.holdForCandidate()
-                        walletManager ! CandidateLeaseTaken(blockHeight, reservation.reservationId)
-                        usesCandidateLease = true
-                        tx
+                    // If no confirmed box is free and multiple claimants are in the batch, fall back
+                    // to a fee-less partial payout for N - 1 miners, leaving one remote miner's
+                    // entitlement and the LIT residue on the successor box.
+                    Try(optionalFunding.reserveCoveringConfirmed(UTXO.MIN_CHANGE)) match {
+                      case Success(reservation) =>
+                        val built = Try {
+                          val sTx = RollupTransactions.genBatchPayout(ctx, wallet, latest.inputUTXO,
+                            reservation.inputs, latest, noFee, propositions, payoutMaxBatchSize,
+                            candidateMaxPayoutBytes, candidateMaxPayoutCost, planned = Some(plan))
+                          candidateTx(sTx, CandidateTx.Payout)
+                        }
+                        built match {
+                          case Success(tx) =>
+                            reservation.holdForCandidate()
+                            walletManager ! CandidateLeaseTaken(blockHeight, reservation.reservationId)
+                            usesCandidateLease = true
+                            tx
+                          case Failure(ex) =>
+                            reservation.release()
+                            throw ex
+                        }
+                      case Failure(ex) if plan.recipients.size > 1 =>
+                        val partialPlan = RollupTransactions.truncatePayoutPlan(
+                          latest.inputUTXO, plan, plan.recipients.size - 1)
+                        if (partialPlan.needsChangeOutput) throw ex
+                        logger.info(s"No confirmed wallet box free for LIT residue on rollup ${stub.rollupBlockId}; " +
+                          s"building fee-less partial payout for ${partialPlan.recipients.size} of ${plan.recipients.size} miner(s)")
+                        val sTx = RollupTransactions.genBatchPayout(ctx, wallet, latest.inputUTXO, none,
+                          latest, noFee, propositions, payoutMaxBatchSize, candidateMaxPayoutBytes,
+                          candidateMaxPayoutCost, planned = Some(partialPlan))
+                        candidateTx(sTx, CandidateTx.Payout)
                       case Failure(ex) =>
-                        reservation.release()
                         throw ex
                     }
                   }
@@ -393,6 +410,20 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
     }
 
   /**
+   * Whether any output of the unconfirmed transform `pendingTxId` (including wallet change or child
+   * fee-allocation outputs) is spent by another transaction in the mempool. Throws if the transform
+   * is no longer in the mempool or cannot be read; callers fail closed and treat that as spent.
+   */
+  private def transformOutputsSpent(pendingTxId: String): Boolean = {
+    val outputs = rollupNodeApi.unconfirmedTransactionById(pendingTxId).get
+      .getOrElse(throw new IllegalStateException(s"pending transform $pendingTxId left the mempool"))
+      .outputs.map(_.boxId)
+    val observed = Try(Await.result(akka.pattern.ask(mempoolView, CompleteMempool.Refresh)(Timeout(DescendantCheckWait))
+      .mapTo[CompleteMempool.Observation], DescendantCheckWait)).toOption
+    RollupExecution.childInMempool(outputs, observed)
+  }
+
+  /**
    * The pending transform rebuilt fee-less on the confirmed box, and the state after it. None when
    * the pending spend is not a transform, or when anything in the mempool spends one of its outputs.
    */
@@ -401,17 +432,9 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
                                blockHeight: Int): Option[(Superseding, LatestRollup)] = {
     val confirmed = current.rollup
     val pending = projected.ancestorIds.head
-    def outputsSpent: Boolean = {
-      val outputs = rollupNodeApi.unconfirmedTransactionById(pending).get
-        .getOrElse(throw new IllegalStateException(s"pending transform $pending left the mempool"))
-        .outputs.map(_.boxId)
-      val observed = Try(Await.result(akka.pattern.ask(mempoolView, CompleteMempool.Refresh)(Timeout(DescendantCheckWait))
-        .mapTo[CompleteMempool.Observation], DescendantCheckWait)).toOption
-      RollupExecution.childInMempool(outputs, observed)
-    }
     RollupExecution.replaceableTransform(confirmed.phase, projected.rollup.phase, projected.ancestorIds.size,
       t => RollupTxStub(stub.rollupBlockId, confirmed.currentPeriod, t).validate(blockHeight, confirmed),
-      outputsSpent).map { t =>
+      transformOutputsSpent(pending)).map { t =>
       client.execute { ctx =>
         val input = RollupExecution.unspentBox(ctx, current.utxoId)
         val signed = if (t == HoldingTransform)
@@ -529,16 +552,21 @@ class RollupExecution(nodeContext: NodeContext, walletManager: ActorRef, syncHan
 
   /**
    * Reuses a wallet-funded candidate payout already built for this height when the rollup tip it
-   * spends (or the sole pending EvalTransform it superseded) has not moved, avoiding a second
-   * wallet reservation and dictionary materialization on mid-block refreshes.
+   * spends has not moved, or when the sole pending EvalTransform it superseded is still the rollup's
+   * sole ancestor and none of that transform's outputs (including change or fee allocations) have
+   * gained a mempool child since the first build.
    */
   private def payoutShortcut(stub: RollupTxStub, held: Map[String, CandidateBundle]): Option[CandidateBundle] =
     held.get(stub.rollupBlockId).flatMap { existing =>
       val (input, _, ancestorIds) = currentInput(stub, lapsing = None)
       val spendsCurrentTip = existing.members.lastOption.exists(_.inputIds.contains(input.id.toString))
-      val supersedesSameTransform = ancestorIds.size == 1 &&
-        existing.interactions.contains(BlockTxMessages.Supersede(Set(ancestorIds.head)))
-      if (spendsCurrentTip || supersedesSameTransform) Some(existing) else None
+      if (spendsCurrentTip) Some(existing)
+      else {
+        val supersedesSameTransform = ancestorIds.size == 1 &&
+          existing.interactions.contains(BlockTxMessages.Supersede(Set(ancestorIds.head))) &&
+          !Try(transformOutputsSpent(ancestorIds.head)).getOrElse(true)
+        if (supersedesSameTransform) Some(existing) else None
+      }
     }
 
   private def candidateTx(sTx: SignedTransaction, kind: String): CandidateTx = CandidateTx.signed(sTx, kind)
