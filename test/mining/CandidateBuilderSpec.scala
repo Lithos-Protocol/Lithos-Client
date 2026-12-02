@@ -743,6 +743,83 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
     pkg.blockTxs.last.inputIds should contain(profit.id.toString)
   }
 
+  it should "fail closed and drop SIGMA_TRUE revenue bundles when useTruePropCollection is enabled and top-up cannot land" in {
+    def runCase(useTrueProp: Boolean): BlockPackage = {
+      val ld = TestProbe()
+      val ed = TestProbe()
+      val arb = TestProbe()
+      val limits = configs.CandidateSourceConfig.Default.copy(maxTxs = 4)
+      val cfgNoTopUp = collectingConfig.copy(blockTxTimeout = 4000, useTruePropCollection = useTrueProp,
+        sources = Map("lithosdex" -> limits, "ergodex" -> limits, "arb" -> limits))
+      val api = mock[NodeApi]
+      val (ctx, _, wallet) = FakeNodeContext(api, numAddresses = 1)
+      val set = ctx.getClient.execute(c => (1 to 2).map(i => box(c, wallet, i * 1000000L)))
+      // holdingOutput = None simulates an unbuildable/unfit holding top-up
+      val stub = new StubTxBuilder(wallet, api, cfgNoTopUp, set, Set.empty) {
+        override def buildGenesis(c: BlockchainContext, collat: InputUTXO, blockHeight: Int): CollateralData =
+          collateralData(collat.id.toString, holding = None)
+      }
+      val parent = TestProbe()
+      val builder = parent.childActorOf(Props(new TestableBuilder(ctx.getClient, wallet, api, cfgNoTopUp, stub,
+        Seq(CandidateSource("lithosdex", ld.ref), CandidateSource("ergodex", ed.ref), CandidateSource("arb", arb.ref)))))
+      Thread.sleep(600)
+      val f = Fixture(builder, parent, stub, set.map(_.id), ctx, wallet)
+      val height = f.nextHeight
+      advanceTo(f, height)
+      requested(ld)
+      requested(ed)
+      ld.reply(BlockTxsReady(height, Seq(run("ld-run", "erg-lit"))))
+      ed.reply(BlockTxsReady(height, Seq.empty))
+      askedForArb(arb)
+      val profit = revenueBox(f, Parameters.OneErg / 10)
+      arb.reply(BlockTxsReady(height, Seq(cycle("leg", "ld-run").copy(
+        capital = Seq(CapitalEntry(CapitalOrigin.Arbitrage, profit, parentTxId = "leg"))))))
+      f.parent.expectMsgType[BlockPackageReady](2.seconds).pkg
+    }
+    // Under default P2PK collection, the revenue bundle stays even without top-up.
+    runCase(useTrueProp = false).blockTxs.map(_.id) shouldBe Seq("ld-run", "leg")
+    // Under useTruePropCollection = true, uncollected SIGMA_TRUE revenue bundles must be dropped fail-closed.
+    val safePkg = runCase(useTrueProp = true)
+    safePkg.blockTxs.map(_.id) shouldBe Seq("ld-run")
+    safePkg.revenue shouldBe 0L
+  }
+
+  it should "never leave overflow SIGMA_TRUE revenue entries uncollected past MaxRevenueInputs under useTruePropCollection" in {
+    val ld = TestProbe()
+    val ed = TestProbe()
+    val arb = TestProbe()
+    val limits = configs.CandidateSourceConfig.Default.copy(maxTxs = 100)
+    val cfgTrue = collectingConfig.copy(blockTxTimeout = 4000, useTruePropCollection = true,
+      sources = Map("lithosdex" -> limits, "ergodex" -> limits, "arb" -> limits))
+    val f = fixture(sources = Seq(CandidateSource("lithosdex", ld.ref), CandidateSource("ergodex", ed.ref),
+      CandidateSource("arb", arb.ref)), config = cfgTrue)
+    val height = f.nextHeight
+    advanceTo(f, height)
+    requested(ld)
+    requested(ed)
+    // Offer 76 distinct revenue bundles (exceeding CandidateTopUp.MaxRevenueInputs = 74)
+    val excess = transactions.candidate.CandidateTopUp.MaxRevenueInputs + 2
+    val bundles = (1 to excess).map { i =>
+      val b = f.node.getClient.execute(ctx => UTXO(f.wallet.contract, Parameters.OneErg / 100)
+        .toInput(ctx, ErgoId.create(f"$i%064x"), 0.toShort))
+      CandidateBundle(Vector(CandidateTx(s"ld-$i", "{}", "dex-batch", Set(s"in-$i"))),
+        capital = Seq(CapitalEntry(CapitalOrigin.ExecutorReward, b, parentTxId = s"ld-$i")))
+    }
+    ld.reply(BlockTxsReady(height, bundles))
+    ed.reply(BlockTxsReady(height, Seq.empty))
+    askedForArb(arb)
+    arb.reply(BlockTxsReady(height, Seq.empty))
+    val pkg = f.parent.expectMsgType[BlockPackageReady](4.seconds).pkg
+    val topUp = pkg.blockTxs.find(_.kind == transactions.candidate.CandidateTopUp.Kind)
+    val admittedRev = pkg.blockTxs.filter(_.id.startsWith("ld-"))
+    // The bounded retry must succeed with exactly MaxRevenueInputs (74) revenue bundles, and topUp must spend every
+    // single admitted revenue box ID (not just match an input count).
+    val boxByTx = bundles.map(b => b.members.head.id -> b.capital.head.outputId).toMap
+    admittedRev.size shouldBe transactions.candidate.CandidateTopUp.MaxRevenueInputs
+    topUp shouldBe defined
+    admittedRev.map(t => boxByTx(t.id)).toSet.subsetOf(topUp.get.inputIds) shouldBe true
+  }
+
   it should "lose only its own cycle when the batcher bundle it builds on was not admitted" in {
     val ld = TestProbe()
     val ed = TestProbe()

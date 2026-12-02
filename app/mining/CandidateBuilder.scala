@@ -646,13 +646,63 @@ class CandidateBuilder(client: ErgoClient,
         val budget = packageBudget.less(genesisBytes, genesisCost)
         // Arb's floor: the sources before it leave it its share of the package, up to what it offered
         val arbOffered = arbStage.flatMap(stage => offered.find(_._1 == stage.name)).toSeq.flatMap(_._2)
-        val reserved = CandidateBundle.reserve(budget, config.arbReservedShare, arbOffered)
         val bundles = offered.flatMap(_._2)
-        val (kept, txs, refused) = CandidateBundle.admit(bundles, totalTxLimit, budget,
-          reserved = reserved, reservedFrom = bundles.size - arbOffered.size)
+        def allCollected(l: CandidateCapital, tu: Option[CandidateTx]): Boolean =
+          l.entries.isEmpty || tu.exists(tx => l.entries.forall(e => tx.inputIds.contains(e.outputId)))
+        def admitWith(capBudget: CandidateBudget, candidateBundles: Seq[CandidateBundle],
+                      candidateArb: Seq[CandidateBundle])
+        : (Vector[CandidateBundle], Vector[CandidateTx], Vector[CandidateRefusal], CandidateCapital, Option[CandidateTx], Option[CandidateTx]) = {
+          val res = CandidateBundle.reserve(capBudget, config.arbReservedShare, candidateArb)
+          val (k, t, r) = CandidateBundle.admit(candidateBundles, totalTxLimit, capBudget,
+            reserved = res, reservedFrom = candidateBundles.size - candidateArb.size)
+          val l = capitalFor(height, k)
+          val (fittedTopUp, rawTopUp) = buildAndFitTopUp(height, l, t, budget, genesis)
+          (k, t, r, l, fittedTopUp, rawTopUp)
+        }
+        val (kept0, txs0, refused0, ledger0, topUp0, rawTopUp0) = admitWith(budget, bundles, arbOffered)
+        // Under useTruePropCollection = true, revenue outputs sit at Contract.SIGMA_TRUE: never mine them unless the
+        // holding top-up lands in the same block AND spends EVERY revenue entry (respecting MaxRevenueInputs = 74).
+        val (kept, txs, refused, ledger, topUp) =
+          if (!config.useTruePropCollection || allCollected(ledger0, topUp0))
+            (kept0, txs0, refused0, ledger0, topUp0)
+          else {
+            val cappedOffered = {
+              var seenCap = 0
+              var droppedCapTxIds = Set.empty[String]
+              offered.map { case (name, bs) =>
+                name -> bs.filter { b =>
+                  if (b.members.exists(tx => droppedCapTxIds.contains(tx.id))) {
+                    droppedCapTxIds ++= b.capital.map(_.parentTxId)
+                    false
+                  } else if (b.capital.isEmpty) true
+                  else if (seenCap + b.capital.size <= transactions.candidate.CandidateTopUp.MaxRevenueInputs) {
+                    seenCap += b.capital.size; true
+                  } else {
+                    droppedCapTxIds ++= b.capital.map(_.parentTxId)
+                    false
+                  }
+                }
+              }
+            }
+            val cappedBundles = cappedOffered.flatMap(_._2)
+            val cappedArb = arbStage.flatMap(stage => cappedOffered.find(_._1 == stage.name)).toSeq.flatMap(_._2)
+            val tighter = rawTopUp0.fold(budget)(oversized => budget.less(oversized.sizeBytes.toLong, oversized.cost))
+            val (k2, t2, r2, l2, tu2, _) = admitWith(tighter, cappedBundles, cappedArb)
+            if (allCollected(l2, tu2)) (k2, t2, r2, l2, tu2)
+            else {
+              logger.warn(s"Dropping uncollected SIGMA_TRUE revenue bundles for block $height because holding top-up could not cover all entries")
+              val droppedCapTxIds = bundles.iterator.flatMap(_.capital.map(_.parentTxId)).toSet
+              def isSafe(b: CandidateBundle): Boolean =
+                b.capital.isEmpty && !b.members.exists(tx => droppedCapTxIds.contains(tx.id))
+              val safeBundles = bundles.filter(isSafe)
+              val safeArb = arbOffered.filter(isSafe)
+              val safeRes = CandidateBundle.reserve(budget, config.arbReservedShare, safeArb)
+              val (ks, ts, rs) = CandidateBundle.admit(safeBundles, totalTxLimit, budget,
+                reserved = safeRes, reservedFrom = safeBundles.size - safeArb.size)
+              (ks, ts, rs, CandidateCapital(height), None)
+            }
+          }
         logRefusals("package", height, refused)
-        val ledger = capitalFor(height, kept)
-        val topUp = topUpFor(height, ledger, txs, budget, genesis)
         if (config.logBudgets)
           logBudgets(height, offered, kept, txs, topUp, genesisBytes, genesisCost, blockBudget, packageBudget)
         val selected = txs.iterator.map(_.id).toSet
@@ -701,24 +751,25 @@ class CandidateBuilder(client: ErgoClient,
         } else ledger.credit(entry)
     }
 
-  private def topUpFor(height: Int,
-                       ledger: CandidateCapital,
-                       selected: Seq[CandidateTx],
-                       budget: CandidateBudget,
-                       genesis: Option[CollateralData]): Option[CandidateTx] = {
-    if (ledger.entries.isEmpty) None
+  private def buildAndFitTopUp(height: Int,
+                               ledger: CandidateCapital,
+                               selected: Seq[CandidateTx],
+                               budget: CandidateBudget,
+                               genesis: Option[CollateralData]): (Option[CandidateTx], Option[CandidateTx]) = {
+    if (ledger.entries.isEmpty) (None, None)
     else {
       val remaining = budget.less(selected.map(_.sizeBytes.toLong).sum, selected.map(_.cost).sum)
       val built = genesis.flatMap(data => Try(client.execute(ctx =>
         transactions.candidate.CandidateTopUp.build(ctx, prover, data, ledger, height))).toOption.flatten)
-      // Dropped rather than truncated: the transactions that earned this revenue are already
-      // selected, and their outputs stay spendable in a later block.
-      built.filter { tx =>
+      // Under default P2PK collection, dropped top-ups stay spendable in a later block; under useTruePropCollection
+      // the caller retries with top-up headroom or fails closed.
+      val fitted = built.filter { tx =>
         val fits = tx.sizeBytes <= remaining.maxBytes && tx.cost <= remaining.maxCost
         if (!fits) logger.info(s"Holding top-up for block $height does not fit what is left of the " +
           s"package budget (${tx.sizeBytes}B, ${tx.cost} cost)")
         fits
       }
+      (fitted, built)
     }
   }
 
