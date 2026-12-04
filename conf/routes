@@ -57,6 +57,25 @@ GET /stats/local               controllers.StatsApiController.getLocalMiningStat
 # package. Nothing here takes a wildcard in first position, so ordering within this block is free.
 
 GET  /dex/pool                                  controllers.LithosDexApiController.getPool()
+# LithosDex V2 client routes
+GET  /dex/v2/pools                              controllers.LDPoolsApiController.listV2Pools()
+GET  /dex/v2/pools/:poolId                      controllers.LDPoolsApiController.getV2Pool(poolId: String)
+GET  /dex/v2/hub/provisions/:boxId              controllers.LDPoolsApiController.getV2Provision(boxId: String)
++ nocsrf
+POST /dex/v2/swap/check                         controllers.LDPoolsApiController.quoteV2Swap()
++ nocsrf
+POST /dex/v2/swap                               controllers.LDPoolsApiController.executeV2Swap()
++ nocsrf
+POST /dex/v2/hub/:operation                     controllers.LDPoolsApiController.executeV2Hub(operation: String)
++ nocsrf
+POST /dex/v2/positions/mint                     controllers.LDPoolsApiController.fundV2Mint()
++ nocsrf
+POST /dex/v2/positions/mint/:requestId/execute  controllers.LDPoolsApiController.finishV2Mint(requestId: String)
++ nocsrf
+POST /dex/v2/positions/mint/:requestId/refund   controllers.LDPoolsApiController.refundV2Mint(requestId: String)
++ nocsrf
+POST /dex/v2/positions/:positionId/:operation   controllers.LDPoolsApiController.executeV2Position(positionId: String, operation: String)
+
 GET  /dex/pools                                 controllers.LDPoolsApiController.listPools()
 GET  /dex/pools/:poolNft                        controllers.LDPoolsApiController.getPool(poolNft: String)
 GET  /dex/pools/:poolNft/orders                 controllers.LDPoolsApiController.listPoolOrders(poolNft: String)

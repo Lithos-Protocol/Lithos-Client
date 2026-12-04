@@ -71,6 +71,7 @@ object EngineWalletMessages {
    * @param confirmedOnly  only boxes already in a block, for a transaction offered to this miner's
    *                       own candidate, which cannot carry an unconfirmed parent it was not told of
    * @param avoidTokens    skip boxes carrying these tokens, preserving a bond's separate circulating unit
+   * @param requiredTree   require this exact spending script when a contract checks the co-spend's identity
    */
   private[transactions] case class SelectInputs(erg: Long,
                                           tokens: Seq[Token] = Seq.empty,
@@ -78,7 +79,8 @@ object EngineWalletMessages {
                                           deadlineMillis: Long = Long.MaxValue,
                                           single: Boolean = false,
                                           confirmedOnly: Boolean = false,
-                                          avoidTokens: Set[String] = Set.empty)
+                                          avoidTokens: Set[String] = Set.empty,
+                                          requiredTree: Option[String] = None)
 
   /**
    * Reserve exact plain wallet outputs or matured rewards selected for consolidation.

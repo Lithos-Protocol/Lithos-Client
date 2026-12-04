@@ -23,7 +23,7 @@ import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 
 /** Opt-in candidate path for the canonical ERG/LIT hub and the authenticated V1 ERG/LIT venue. */
-final class LD2ArbSource private(node: NodeContext, walletRef: ActorRef, hub: LD2Contracts.Hub, legacy: LDContracts,
+final class LD2ArbSource private[lithosdex](node: NodeContext, walletRef: ActorRef, hub: LD2Contracts.Hub, legacy: LDContracts,
                                  configNft: ErgoId, budget: CandidateBudget, minMinerReward: Long) {
   private final case class Prepared(parent: String, context: BlockchainContext, position: LD2Swaps.Pool,
                                     venue: InputUTXO, emissionConfig: InputUTXO)
@@ -34,7 +34,7 @@ final class LD2ArbSource private(node: NodeContext, walletRef: ActorRef, hub: LD
   private var cached: Option[(String, String, CandidateBundle)] = None
 
   /** This is the worker's preparation path. Collection reads only the latest matching snapshot. */
-  def prepare(parent: String)(implicit worker: ExecutionContext): Unit = {
+  def prepare(parent: String)(implicit worker: ExecutionContext): Future[Unit] = {
     if (parent.nonEmpty && !ready.exists(_.parent == parent) && preparing.compareAndSet(false, true)) Future {
       try {
         val api = node.getNodeApi
@@ -44,6 +44,7 @@ final class LD2ArbSource private(node: NodeContext, walletRef: ActorRef, hub: LD
           found.head.box
         }
         Try(node.getClient.execute { ctx =>
+          require(LD2CandidateContext.parentId(ctx) == parent, "Appkit loaded a different candidate parent")
           val box = confirmed(hub.poolNft)
           require(LDDeployments.verifyV2Hub(box, hub), "V2 hub guard does not match the configured deployment")
           require(LDDeployments.checkVault(api, hub.vaultNft.toString, hub.feeVault.ergoTreeHex) == LDDeployments.VaultCheck.Standing,
@@ -53,13 +54,14 @@ final class LD2ArbSource private(node: NodeContext, walletRef: ActorRef, hub: LD
           require(venue.contract == legacy.liquidityPool, "Legacy venue guard changed")
           val config = confirmed(configNft).toInputUTXO(ctx)
           proofs.fetch(parent, Seq(live.input.id.toString)).get
+          require(api.info().get.bestFullHeaderId.contains(parent), "Candidate parent changed during preparation")
           Prepared(parent, ctx, live, venue, config)
         }) match {
           case Success(snapshot) => ready = Some(snapshot)
           case Failure(ex) => logger.warn(s"V2 arbitrage preparation skipped at $parent: ${ex.getMessage}")
         }
       } finally preparing.set(false)
-    }
+    } else Future.successful(())
   }
 
   /** Offer one protected close. If another admitted DEX transaction spent either parent, leave it in place. */
@@ -72,7 +74,9 @@ final class LD2ArbSource private(node: NodeContext, walletRef: ActorRef, hub: LD
       beacon <- genesis.beaconOutput
       holding <- genesis.holdingOutput
       if until.hasTimeLeft()
-      result <- cached.collect { case (`parent`, id, bundle) if id == genesis.txId => bundle }.orElse {
+      result <- cached.collect {
+        case (`parent`, id, bundle) if id == genesis.txId && !bundle.members.exists(_.inputIds.exists(spent)) => bundle
+      }.orElse {
         Try {
           val producer = node.getNodeWallet
           val data = Seq(beacon, state.emissionConfig, holding)
@@ -92,19 +96,20 @@ final class LD2ArbSource private(node: NodeContext, walletRef: ActorRef, hub: LD
           offers.headOption.filter(_ => until.hasTimeLeft()).flatMap { case (quantity, _) =>
             val child = LD2CandidateContext.child(state.context, height, Address.create(genesis.lenderAddress).getPublicKeyGE)
             val wallet = EngineFunding(walletRef, math.max(1L, until.timeLeft.toMillis).milliseconds, ec)
-            val allocation = wallet.reserveCoveringConfirmed(Parameters.MinFee)
+            val allocation = wallet.reserveCoveringConfirmed(Parameters.MinFee, Some(producer.contract.ergoTreeHex))
             try {
+              require(!allocation.inputs.exists(box => spent(box.id.toString)), "The candidate already spends the producer input")
               val selected = Vector(LD2Arbitrage.Lot(state.position, quantity, Some(genesisProof)))
               val built = LD2CandidateArbitrage.fit(selected, until, until, budget) { lots =>
                 val tx = LD2Arbitrage.build(child.context, child.preHeader, height, state.venue, legacy, lots,
                   soldLit = true, data, allocation.inputs, producer.contract, producer.p2pk).get
                 producer.sign(tx.tx)
               }
-              built.foreach { bundle =>
-                allocation.holdForCandidate()
+              built.filter(_ => until.hasTimeLeft()).flatMap { bundle =>
+                allocation.holdForCandidate(until.timeLeft)
                 cached = Some((parent, genesis.txId, bundle))
+                Some(bundle).filter(_ => until.hasTimeLeft())
               }
-              built
             } finally allocation.release()
           }
         }.recover { case ex =>
@@ -119,14 +124,27 @@ final class LD2ArbSource private(node: NodeContext, walletRef: ActorRef, hub: LD
 object LD2ArbSource {
   /** Without deployment IDs the existing mining paths have no V2 source or extra node work. */
   def configured(config: Configuration, node: NodeContext, wallet: ActorRef, budget: CandidateBudget): Option[LD2ArbSource] =
+    configuredHub(config, node).map { hub =>
+      val network = node.getNetwork
+      new LD2ArbSource(node, wallet, hub, legacyVenue(network), LFSMHelpers.getEmConfigNft(network),
+        budget, 2L * Parameters.MinFee)
+    }
+
+  def configuredHub(config: Configuration, node: NodeContext): Option[LD2Contracts.Hub] =
     config.getOptional[String]("batching.arb.lithosdexV2.poolNft").map { poolId =>
       val network = node.getNetwork
-      val configNft = LFSMHelpers.getEmConfigNft(network)
-      val legacy = LDContracts(LDHelpers.getPoolNFT(network), LDHelpers.getVaultNFT(network), LDHelpers.getProvToken(network), network)
-      val gate = lfsm.contracts.CollateralContract.mkEmissionGateContract(network)
-      val protection = LD2Contracts.ProtectedConfig(configNft, LFSMHelpers.getCollatToken(network), gate, legacy.poolNFT, legacy.liquidityPool)
-      val hub = new LD2Contracts.Hub(ErgoId.create(poolId), ErgoId.create(config.get[String]("batching.arb.lithosdexV2.vaultNft")),
-        ErgoId.create(config.get[String]("batching.arb.lithosdexV2.provisionToken")), LDHelpers.getTokenY(network), network, Some(protection))
-      new LD2ArbSource(node, wallet, hub, legacy, configNft, budget, 2L * Parameters.MinFee)
+      new LD2Contracts.Hub(ErgoId.create(poolId), ErgoId.create(config.get[String]("batching.arb.lithosdexV2.vaultNft")),
+        ErgoId.create(config.get[String]("batching.arb.lithosdexV2.provisionToken")), LDHelpers.getTokenY(network),
+        network, Some(protection(network)))
     }
+
+  def protection(network: org.ergoplatform.appkit.NetworkType): LD2Contracts.ProtectedConfig = {
+    val legacy = legacyVenue(network)
+    val gate = lfsm.contracts.CollateralContract.mkEmissionGateContract(network)
+    LD2Contracts.ProtectedConfig(LFSMHelpers.getEmConfigNft(network), LFSMHelpers.getCollatToken(network),
+      gate, legacy.poolNFT, legacy.liquidityPool)
+  }
+
+  private def legacyVenue(network: org.ergoplatform.appkit.NetworkType): LDContracts =
+    LDContracts(LDHelpers.getPoolNFT(network), LDHelpers.getVaultNFT(network), LDHelpers.getProvToken(network), network)
 }

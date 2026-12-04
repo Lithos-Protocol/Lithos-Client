@@ -81,3 +81,33 @@ The protected-pools checkpoint passed 133 tests across the custody, pricing, sig
 ```powershell
 sbt 'set Test / fork := false' 'testOnly contracts.specs.lithosdex.LD2ProtectedPoolSpec contracts.specs.lithosdex.LD2PoolPublicSwapSpec contracts.specs.lithosdex.LD2OfflinePoolSpec contracts.specs.lithosdex.LDSwapSpec pricing.LD2SwapMathSpec pricing.SwapCurveSpec node.NodeHttpBoundsSpec mining.CandidateBuilderSpec'
 ```
+
+## Wrapped candidate milestone
+
+`LD2ArbSource` prepares the hub, vault, venue, emission config and proof on the arb worker. It checks the Appkit header ID before collecting the snapshot and checks the node tip again before publishing. The close uses the actual holding and beacon outputs provided by `CandidateTxBuilder.buildGenesis`. Only a confirmed input at the exact producer script can authorize the co-spend. Ordinary arb and admitted DEX work get first use of their inputs. If candidate correspondence omits the protected close, the existing bounded retry removes that transaction and rebuilds with the other bundles.
+
+`LD2ArbSourceSpec` signs the wrapped close against the UTXO proof for the fixture parent, exercises a tip move during proof fetching and skips a venue spent by another candidate bundle. The node-response fixture in `LithosPoolSpec` verifies omission and the next request. The wrapped fixture covers one canonical hub lot sold for ERG against the pinned legacy venue. Full-node acceptance, other protected order consumption and production load measurements are separate qualification work.
+
+## Client milestone
+
+Set `lithosdex-v2.client.enabled = true` for the V2 routes. The hub uses the same explicit `batching.arb.lithosdexV2.poolNft`, `.vaultNft` and `.provisionToken` as the protected candidate source. Client routes can run with the arb stage disabled. CL discovery requires a confirmed issuance from the matching `LD2_CLMint` tree. A mint funded through the client returns a request box ID which can be executed or refunded. The resulting position is discoverable once issuance confirms.
+
+All amounts, offsets, shares and policy fields in the examples below are decimal strings in raw units. Wallet writes use the existing `api_key` header and return the node submission outcome. Chain dependent follow-up operations should use the returned box IDs after an accepted outcome.
+
+| Route | Parameters and result |
+|---|---|
+| `GET /dex/v2/pools` | Authenticated hub and bounded CL discovery, with an execution height and `truncated` flag. |
+| `GET /dex/v2/pools/{poolId}` | Read a specific deployment or CL identity by token ID. Returns its current box ID, reserves, pending fees, rent buffer, policy and public eligibility. |
+| `POST /dex/v2/swap/check` | `tokenIn` is `ERG` or the LIT ID. Supply `amountIn` and optionally up to four `poolIds`. Returns exact input, expected output and ordered legs with their current box IDs. |
+| `POST /dex/v2/swap` | Same quote inputs plus `minOutput` and the quote's ordered `expectedPoolBoxIds`. Executes the selected legs atomically or reports the changed route. |
+| `GET /dex/v2/hub/provisions/{boxId}` | Read provision shares, current principal, fees accrued through the hub accumulator and checkpoint status. |
+| `POST /dex/v2/hub/{operation}` | `deposit` and `resize` take `shares`. `resize`, `claim` and `redeem` use `provisionBoxId`. All hub writes that spend the hub box use `expectedPoolBoxId`. `flush` moves both pending assets to the vault and `refresh` renews the hub. Redeem requires a current checkpoint, advanced through flush and claim as necessary. |
+| `POST /dex/v2/positions/mint` | Fund a request with `realX`, `realY`, `virtualX`, `virtualY`, `rentBuffer`, the six `policy` fields in R4 order, EIP-4 `name` and `description`. |
+| `POST /dex/v2/positions/mint/{requestId}/execute` or `/refund` | Complete funded issuance or return the request's funds under its refund key. |
+| `POST /dex/v2/positions/{positionId}/{operation}` | `resize` uses the new `virtualX` as its proportional scale. `configure` takes `virtualX`, `virtualY` and the first five policy fields as `fees`. `sweep`, `exit` and `refresh` use the position's current terms. All five operations require `expectedPoolBoxId`. |
+
+The client scans one page of 16 CL candidates and reads one extra entry to detect truncation. Explicit IDs allow targeting positions outside that page. Automated selection considers at most four authenticated pools and 32 regular allocation steps plus positions that hit a real-reserve edge. It compares the split with valid single-pool quotes and stops each CL leg at its executable edge. These client limits are provisional and independent of the script's eight-lot protected close limit.
+
+Configure `lithosdex-v2.maintenance.interval` to at least one minute and set a positive `minPendingNanoErg` or `minPendingRawLit` in that section to enable wallet-funded flushes. Set `lithosdex-v2.maintenance.refresh = true` to sweep aged hub or CL boxes whose rent bounty covers the fee and a change output. Each pass offers at most one maintenance transaction. Maintenance is disabled by default and uses the DEX worker and existing wallet reservation and broadcast paths.
+
+279 tests passed across 17 suites. The run covered the wrapped close, candidate omission and fallback, hub and CL wallet signing, post-close public execution, wallet reservation and V1 regressions, and the V2 HTTP API-key boundary. The wrapped close measured 6,476 signed bytes and 26,998 evaluator cost in `LD2ArbSourceSpec`. The run log is `work/lithosdex-v2-tmp/milestones-verification-r2.log`.

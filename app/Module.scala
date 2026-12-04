@@ -6,7 +6,7 @@ import play.api.{Configuration, Environment}
 import play.libs.akka.AkkaGuiceSupport
 import state.synchronization._
 import state.persistence.StateSnapshotActor
-import tasks.{MDSyncTask, RollupSyncTask, StartMiningServer, StartupTasks}
+import tasks.{LD2Maintenance, MDSyncTask, RollupSyncTask, StartMiningServer, StartupTasks}
 import transactions.rollups.{CommitmentSends, DataBoxSource, MinerPropositionSource, RollupEvaluator, RollupProcessor, RollupPublisher}
 import utils.Globals
 
@@ -83,6 +83,7 @@ class Module(environment: Environment, configuration: Configuration) extends Abs
     bind(classOf[OraclesApi]).to(classOf[OraclesApiImpl])
     bind(classOf[WalletApi]).to(classOf[WalletApiImpl])
     bind[StartupTasks](classOf[StartupTasks]).asEagerSingleton()
+    bind[LD2Maintenance](classOf[LD2Maintenance]).asEagerSingleton()
     //bind[StartStratumServer](classOf[StartStratumServer]).asEagerSingleton()
     bind[StartMiningServer](classOf[StartMiningServer]).asEagerSingleton()
     bind[RollupSyncTask](classOf[RollupSyncTask]).asEagerSingleton()

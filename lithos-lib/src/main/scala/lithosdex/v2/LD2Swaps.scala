@@ -21,8 +21,11 @@ object LD2Swaps {
   final case class GenesisProof(proof: Array[Byte], beaconIndex: Int, configIndex: Int, holdingIndex: Int)
 
   final class Pool private[LD2Swaps](val input: InputUTXO, val tokenY: ErgoId, val reserves: LD2SwapMath.Reserves,
-                                    val policy: Vector[Long], balances: Vector[Long], val session: Vector[Long],
+                                    val policy: Vector[Long], val balances: Vector[Long], val session: Vector[Long],
                                     scripts: LD2Contracts.PoolScripts, accumulator: Option[(BigInt, BigInt, Long)]) {
+    def hubAccounting: (BigInt, BigInt, Long) =
+      accumulator.getOrElse(throw new IllegalArgumentException("Position is not a hub"))
+
     def quote(amount: Long, xIn: Boolean, lithos: Boolean = false): Option[LD2SwapMath.Swap] = {
       val surge = if (lithos || accumulator.isEmpty) None else Some(LD2SwapMath.Surge(policy(6), policy(7), policy(8)))
       reserves.swap(amount, xIn, policy(if (lithos) 1 else 0), policy(2), surge)

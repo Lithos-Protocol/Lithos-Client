@@ -2,6 +2,7 @@ package transactions.engine.wallet
 
 import work.lithos.mutations.InputUTXO
 import java.util.concurrent.atomic.AtomicReference
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 private[engine] object FundingAllocation {
@@ -36,10 +37,13 @@ final class FundingAllocation private[engine](val reservationId: String,
    * Withhold the inputs for a candidate transaction, which is never broadcast and so has no send
    * outcome to resolve it. A refused or failed hold leaves the allocation uncertain, not free.
    */
-  def holdForCandidate(): Unit = {
+  def holdForCandidate(): Unit = holdForCandidate(funding.timeout)
+
+  def holdForCandidate(within: FiniteDuration): Unit = {
+    require(within.length > 0L, "Candidate funding deadline expired")
     if (!state.compareAndSet(Selected, HeldForCandidate))
       throw new FundingExpiredException(s"Funding allocation $reservationId cannot enter a candidate")
-    val held = try funding.holdReservationForCandidate(reservationId)
+    val held = try funding.holdReservationForCandidate(reservationId, within)
     catch {
       case NonFatal(ex) =>
         uncertain()

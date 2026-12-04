@@ -4,27 +4,29 @@ import lithosdex.{LDGenesisBuilder, LDHelpers}
 import org.ergoplatform.appkit.scalaapi.{scalaByteType, scalaLongType}
 import org.ergoplatform.appkit.{Address, BlockchainContext, ErgoValue, Parameters, UnsignedTransaction}
 import org.ergoplatform.sdk.ErgoId
-import sigma.Colls
+import sigma.{Coll, Colls, SigmaProp}
+import sigma.serialization.ErgoTreeSerializer
 import sigma.data.SigmaBoolean
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 import java.nio.charset.StandardCharsets.UTF_8
 
-/** Unsigned genesis transactions for the offline ERG/LIT hub and CL position contracts. */
+/** Unsigned genesis transactions for the ERG/LIT hub and CL position contracts. */
 object LD2Genesis {
   private val ErgLitHubPolicy = Vector(9955L, 9955L, 15L, 5000L, 7500L, 6000L, 0L, 200L, 500L)
   final case class HubSeed(realX: Long, realY: Long, rentBuffer: Long, policy: Seq[Long] = ErgLitHubPolicy)
   final case class CLSeed(reserves: LD2SwapMath.Reserves, rentBuffer: Long, policy: Seq[Long])
+  final case class CLTerms(seed: CLSeed, owner: Contract, name: String, description: String)
 
   def hub(ctx: BlockchainContext, poolNft: InputUTXO, vaultNft: InputUTXO, ownerNft: InputUTXO,
           funding: Seq[InputUTXO], tokenY: ErgoId, owner: Contract, seed: HubSeed,
-          change: Address): (UnsignedTransaction, LD2Contracts.Hub) = {
+          change: Address, protection: Option[LD2Contracts.ProtectedConfig] = None): (UnsignedTransaction, LD2Contracts.Hub) = {
     require(seed.realX > 0L && seed.realY > 0L && seed.rentBuffer >= LDHelpers.MIN_RENT, "Invalid hub reserves or rent buffer")
     require(seed.policy.size == 9 && validFees(seed.policy.take(6), 1L, 10000L) && between(seed.policy(3), 0L, 10000L) &&
       between(seed.policy(4), 0L, 10000L) && between(seed.policy(5), 0L, 10000L) &&
       LD2SwapMath.Surge(seed.policy(6), seed.policy(7), seed.policy(8)).valid(seed.policy.head), "Invalid hub fee policy")
     val ownerId = nft(ownerNft)
-    val contracts = new LD2Contracts.Hub(nft(poolNft), nft(vaultNft), poolNft.id, tokenY, ctx.getNetworkType)
+    val contracts = new LD2Contracts.Hub(nft(poolNft), nft(vaultNft), poolNft.id, tokenY, ctx.getNetworkType, protection)
     require(!Set(contracts.poolNft, contracts.vaultNft, contracts.provisionToken, tokenY)(ownerId), "Owner NFT must be distinct")
     val pool = UTXO(contracts.pool.guard, Math.addExact(seed.realX, seed.rentBuffer),
       Seq(Token(contracts.poolNft, 1L), Token(tokenY, seed.realY), Token(contracts.provisionToken, LDHelpers.PROV_TOKEN_SUPPLY - 1L)),
@@ -70,6 +72,26 @@ object LD2Genesis {
         longs(Seq(0L, 0L, seed.rentBuffer)), longs(Seq(0L, 0L, 0L)), bytes(Array.emptyByteArray)))
     TxBuilder(ctx).setInputs((request.withCtxVar(0.toByte, ErgoValue.of(0.toByte)) +: funding): _*)
       .setOutputs(ownerUnit, position).buildTx(Parameters.MinFee, change)
+  }
+
+  def clTerms(contracts: LD2Contracts.CL, request: InputUTXO): CLTerms = {
+    require(request.contract == contracts.mint && request.registers.size == 5 &&
+      request.tokens.size <= 1 && request.tokens.forall(_.id == contracts.tokenY), "Invalid CL mint request")
+    val offsets = request.parseReg[(sigma.BigInt, sigma.BigInt)](1)
+    val rent = request.parseReg[Long](2)
+    val reserves = LD2SwapMath.Reserves(Math.subtractExact(request.value, rent),
+      request.tokens.headOption.fold(0L)(_.amount), BigInt(offsets._1.toBytes.toArray), BigInt(offsets._2.toBytes.toArray))
+    val ownerTree = request.parseReg[(Coll[Byte], SigmaProp)](3)._1
+    val owner = Contract(ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(ownerTree.toArray))
+    val metadata = request.parseReg[(Coll[Byte], Coll[Byte])](4)
+    CLTerms(CLSeed(reserves, rent, request.parseCollReg[Long](0).toVector), owner,
+      text(metadata._1), text(metadata._2))
+  }
+
+  private def text(value: Coll[Byte]): String = {
+    val decoded = new String(value.toArray, UTF_8)
+    require(java.util.Arrays.equals(decoded.getBytes(UTF_8), value.toArray), "CL metadata is not valid UTF-8")
+    decoded
   }
 
   private def nft(box: InputUTXO): ErgoId = {

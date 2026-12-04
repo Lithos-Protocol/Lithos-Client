@@ -1,7 +1,8 @@
 package contracts.specs.lithosdex
 
 import contracts.specs.harness.ContractSpecBase
-import lithosdex.v2.{LD2Contracts, LD2Genesis}
+import com.google.gson.{JsonArray, JsonParser}
+import lithosdex.v2.{LD2CandidateContext, LD2Contracts, LD2Custody, LD2Genesis, LD2Routes, LD2Swaps}
 import lithosdex.v2.LD2SwapMath.Reserves
 import lithosdex.{LDGenesisBuilder, LDHelpers}
 import org.ergoplatform.appkit._
@@ -10,6 +11,9 @@ import org.ergoplatform.sdk.ErgoId
 import org.scalatest.propspec.AnyPropSpec
 import sigma.Colls
 import work.lithos.mutations.{Contract, InputUTXO, Token, UTXO}
+
+import scala.collection.JavaConverters._
+import scala.io.Source
 
 class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
   private val lit = LithosDexSpecBase.tokenY
@@ -27,6 +31,25 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
 
   private def source(ctx: BlockchainContext, key: ErgoProver, index: Int = 20): InputUTXO =
     inputAt(UTXO(contractOf(key), 200L * erg, Seq(Token(lit, 500L * erg))), ctx, index)
+
+  private def withRefreshHeight[A](run: BlockchainContext => A): A = {
+    def json(name: String) = {
+      val resource = Source.fromResource(s"mockwebserver/node_responses/$name")
+      try new JsonParser().parse(resource.mkString) finally resource.close()
+    }
+    val info = json("response_NodeInfo_v6.json").getAsJsonObject
+    val tip = info.get("fullHeight").getAsInt
+    val refreshHeight = tip + LD2Custody.RefreshAge
+    val headers = new JsonArray
+    json("response_LastHeaders_v6.json").getAsJsonArray.iterator().asScala.map(_.getAsJsonObject)
+      .filter(_.get("height").getAsInt <= tip).foreach { header =>
+      if (header.get("height").getAsInt == tip) header.addProperty("height", Int.box(refreshHeight))
+      headers.add(header)
+    }
+    info.addProperty("fullHeight", Int.box(refreshHeight))
+    info.addProperty("headersHeight", Int.box(refreshHeight))
+    new FileMockedErgoClient(Seq(info.toString, headers.toString).asJava, Seq.empty[String].asJava, true).execute(run(_))
+  }
 
   private def vars(input: InputUTXO, op: Int, indices: (Int, Int)*): InputUTXO =
     indices.foldLeft(input.withCtxVar(0.toByte, ErgoValue.of(op.toByte))) { case (box, (key, value)) =>
@@ -131,6 +154,89 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
     }
     val (tx, contracts) = LD2Genesis.hub(ctx, nfts(0), nfts(1), nfts(2), Seq(source(ctx, user)), lit, tree, hubSeed, user.getAddress)
     Hub(ctx, user, accepts(user, tx), contracts)
+  }
+
+  property("Wallet hub builders sign deposit, swap, flush, claim, resize, and redeem in sequence") {
+    withCtx { ctx =>
+      val h = hub(ctx)
+      val owner = h.user
+      val change = owner.getAddress
+      def pool(box: InputUTXO) = LD2Swaps.hub(box, h.contracts).get
+      def p(box: InputUTXO) = LD2Custody.provision(box, h.contracts)
+      def sign(plan: LD2Custody.Plan, at: Int, unit: Option[InputUTXO] = None): SignedTransaction =
+        accepts(owner, plan.build(source(ctx, owner, at) +: unit.toSeq))
+
+      val deposit = sign(LD2Custody.deposit(ctx, h.contracts, pool(h.pool), LDHelpers.GENESIS_SUPPLY / 100, change), 20)
+      val deposited = pool(output(deposit, 0))
+      val provision = p(output(deposit, 1))
+      val ownerUnit = output(deposit, 2)
+      val said = LD2Routes.select(Vector(deposited), erg, xIn = true).get
+      val swap = accepts(owner, LD2Routes.build(ctx, said, xIn = true, Seq(source(ctx, owner, 21)), change))
+      val traded = pool(output(swap, 0))
+      val flushed = sign(LD2Custody.flush(ctx, h.contracts, traded, h.vault, change), 22)
+      val claim = sign(LD2Custody.claim(ctx, h.contracts, output(flushed, 1), provision, change), 23, Some(ownerUnit))
+      val claimed = p(output(claim, 2))
+      val resized = sign(LD2Custody.resize(ctx, h.contracts, pool(output(flushed, 0)), output(claim, 1),
+        claimed, claimed.shares / 2L, change), 24, Some(output(claim, 0)))
+      val redeem = sign(LD2Custody.redeem(ctx, h.contracts, pool(output(resized, 0)), p(output(resized, 2)), change),
+        25, Some(output(resized, 1)))
+      redeem.getOutputsToSpend.asScala.flatMap(_.getTokens.asScala).map(_.getId) should not contain provision.ownerId
+      pool(output(redeem, 0)).hubAccounting._3 shouldBe LDHelpers.GENESIS_SUPPLY
+    }
+  }
+
+  property("The public wallet signer can spend a confirmed close in the next block") {
+    withCtx { parent =>
+      val h = hub(parent)
+      val owner = h.user
+      val change = owner.getAddress
+      val closed = h.pool.toUTXO.withRegNum(8, ErgoValue.pairOf(
+        longs(parent.getHeight.toLong, 2L, 0L), bytes(contractOf(owner).hashedPropBytes)))
+      val pool = LD2Swaps.hub(inputAt(closed, parent, 12), h.contracts).get
+      pool.publicSwap(parent.getHeight, erg, xIn = true, 1L, 0).isFailure shouldBe true
+      val child = LD2CandidateContext.upcoming(parent, change.getPublicKeyGE)
+      val signed = accepts(owner, LD2Swaps.direct(child, pool, erg, xIn = true, 1L, Seq(source(parent, owner)),
+        change, change).get)
+      signed.getOutputsToSpend.asScala.map(_.getCreationHeight).toSet shouldBe Set(parent.getHeight + 1)
+    }
+  }
+
+  property("Wallet CL builders recover mint terms, split a swap, and sign owner operations and a refresh") {
+    withRefreshHeight { ctx =>
+      val h = hub(ctx)
+      val owner = h.user
+      val change = owner.getAddress
+      val tree = contractOf(owner)
+      val request = inputAt(LD2Genesis.clRequest(cl, clSeed, tree, tree.sigmaBoolean.get,
+        "CL fixture", "Initial band"), ctx, 5)
+      val terms = LD2Genesis.clTerms(cl, request)
+      terms.seed shouldBe clSeed
+      terms.owner shouldBe tree
+      val mint = accepts(owner, LD2Genesis.clMint(ctx, cl, request, Seq(source(ctx, owner, 21)),
+        terms.seed, terms.owner, terms.name, terms.description, change))
+      def pool(box: InputUTXO) = LD2Swaps.position(box, cl, request.id).get
+      def sign(plan: LD2Custody.Plan, at: Int, unit: InputUTXO): SignedTransaction =
+        accepts(owner, plan.build(Seq(source(ctx, owner, at), unit)))
+
+      val configured = sign(LD2Custody.reconfigurePosition(ctx, cl, pool(output(mint, 1)),
+        clSeed.reserves.virtualX, clSeed.reserves.virtualY, clPolicy.take(5).toVector, change), 22, output(mint, 0))
+      val grown = sign(LD2Custody.resizePosition(ctx, cl, pool(output(configured, 1)), 60L * erg, change),
+        23, output(configured, 0))
+      val a = pool(output(grown, 1))
+      val b = LD2Swaps.hub(h.pool, h.contracts).get
+      val route = LD2Routes.select(Vector(a, b), 10L * erg, xIn = true).get
+      route.map(_.pool.input.id).toSet shouldBe Set(a.input.id, b.input.id)
+      val swap = accepts(owner, LD2Routes.build(ctx, route, xIn = true, Seq(source(ctx, owner, 24)), change))
+      val swapped = output(swap, route.indexWhere(_.pool.input.id == a.input.id))
+      val swept = sign(LD2Custody.sweepPosition(ctx, cl, pool(swapped), change), 25, output(grown, 0))
+      val old = inputAt(output(swept, 1).toUTXO.setCreationHeight(1), ctx, 6)
+      val renewed = LD2Custody.refresh(ctx, cl.pool, pool(old), clPolicy.last, change)
+      renewed.erg shouldBe 0L
+      val refreshed = accepts(owner, renewed.build(Seq.empty))
+      pool(output(refreshed, 0)).reserves shouldBe pool(old).reserves
+      val exited = sign(LD2Custody.exitPosition(ctx, cl, pool(output(refreshed, 0)), change), 26, output(swept, 0))
+      exited.getOutputsToSpend.asScala.flatMap(_.getTokens.asScala).map(_.getId) should not contain request.id
+    }
   }
 
   property("Hub public swap flushes both assets and checkpoints a provision claim with the vault outside slot 0") {

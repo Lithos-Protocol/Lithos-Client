@@ -55,12 +55,12 @@ case class EngineFunding(walletRef: ActorRef,
    * One box already in a block, for a transaction offered to this miner's own candidate. The
    * candidate carries no parent for a wallet input, and the node skips a spend of a box it lacks.
    */
-  def reserveCoveringConfirmed(value: Long): FundingAllocation =
-    reserveOneBox(value, "one confirmed input", confirmedOnly = true)
+  def reserveCoveringConfirmed(value: Long, requiredTree: Option[String] = None): FundingAllocation =
+    reserveOneBox(value, "one confirmed input", confirmedOnly = true, requiredTree = requiredTree)
 
   /** The single-box requests differ only in which set the wallet draws from. */
   private def reserveOneBox(value: Long, description: String,
-                            confirmedOnly: Boolean = false): FundingAllocation = {
+                            confirmedOnly: Boolean = false, requiredTree: Option[String] = None): FundingAllocation = {
     if (value < 0)
       throw new IllegalArgumentException("Wallet requirements cannot be negative")
     val reservationId = UUID.randomUUID().toString
@@ -69,9 +69,9 @@ case class EngineFunding(walletRef: ActorRef,
       reservationId,
       (walletRef ? fundingRequest(SelectInputs(value, reservationId = reservationId,
         deadlineMillis = deadline, single = true,
-        confirmedOnly = confirmedOnly))).mapTo[WalletInputs])
+        confirmedOnly = confirmedOnly, requiredTree = requiredTree))).mapTo[WalletInputs])
     val reservation = new FundingAllocation(reservationId, selected, this)
-    if (selected.isEmpty) {
+    if (selected.isEmpty || requiredTree.exists(tree => selected.exists(_.contract.ergoTreeHex != tree))) {
       reservation.release()
       throw new NotEnoughInputsException(
         s"EngineWalletState could not reserve $description covering $value nanoERG")
@@ -106,10 +106,11 @@ case class EngineFunding(walletRef: ActorRef,
   private[engine] def releaseReservation(reservationId: String): Unit =
     walletRef ! ReleaseInputs(reservationId)
 
-  private[engine] def holdReservationForCandidate(reservationId: String): Boolean = {
+  private[engine] def holdReservationForCandidate(reservationId: String, within: FiniteDuration): Boolean = {
+    val holdTimeout = Timeout(if (within < timeout) within else timeout)
     val reply = Await.result(
-      (walletRef ? HoldReservationForCandidate(reservationId)).mapTo[ReservationHeldForCandidate],
-      timeout)
+      akka.pattern.ask(walletRef, HoldReservationForCandidate(reservationId))(holdTimeout).mapTo[ReservationHeldForCandidate],
+      holdTimeout.duration)
     if (reply.reservationId != reservationId)
       throw new FundingExpiredException(
         s"EngineWalletState held reservation ${reply.reservationId}, expected $reservationId")

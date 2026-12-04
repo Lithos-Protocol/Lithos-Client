@@ -28,7 +28,7 @@ final case class CandidateMaterialized(identity: CandidateIdentity,
   /** Whether every requested transaction was matched to a proof leaf. */
   def fullyProven: Boolean = unproven.isEmpty
 
-  /** Whether the members the rest of the package hangs off were matched. */
+  /** Whether the requested inclusions that require a retry were matched. */
   def inclusionProven: Boolean = unprovenInclusions.isEmpty
 }
 
@@ -67,7 +67,7 @@ object CandidateMaterialized {
         if (stakeMissing.nonEmpty && proven.exists(tx => stakeKinds.contains(tx.kind))) stakeMissing
         else Set.empty[String]
       }
-    val unprovenInclusions = missing.filter(tx => LoadBearing.contains(tx.kind)).map(_.id).toSet ++
+    val unprovenInclusions = missing.filter(tx => RetryWhenOmitted.contains(tx.kind)).map(_.id).toSet ++
       partialAtomic ++ fallbackPartialArb
     CandidateMaterialized(identity, attempt, workMessage, proofs,
       provenIds, missingIds, unprovenInclusions,
@@ -82,7 +82,9 @@ object CandidateMaterialized {
    * outputs it spends. An extra that is unproven on its own is a transaction the node chose not to
    * take; these two unproven mean the package did not land.
    */
-  private val LoadBearing: Set[String] = Set(CandidateTx.Genesis, CandidateTopUp.Kind)
+  // A protected close is parent-scoped. Remove an omitted close on the bounded same-height retry.
+  private val RetryWhenOmitted: Set[String] = Set(CandidateTx.Genesis, CandidateTopUp.Kind,
+    transactions.batching.lithosdex.LD2CandidateArbitrage.Kind)
 
   /**
    * Every entry of `proof.txProofs`, in response order, with `leaf` and `levels` preserved as

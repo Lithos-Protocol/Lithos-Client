@@ -13,6 +13,7 @@ import org.ergoplatform.sdk.ErgoId
 import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.lithosdex.LDDeployments
 import transactions.batching.tracking.{PoolDeployment, PoolTracker, TrackedBox, TrackedPools}
+import work.lithos.mutations.InputUTXO
 
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ExecutionException}
 import java.util.concurrent.atomic.AtomicReference
@@ -122,6 +123,23 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
       case Some(box) => Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, positionId)).map(Some(_))
       case None => Success(None)
     }
+
+  def v2Positions(ctx: BlockchainContext, contracts: LD2Contracts.CL): Try[(Vector[LD2Swaps.Pool], Boolean)] = Try {
+    val scanLimit = 16
+    val boxes = nodeApi.unspentBoxesByErgoTree(contracts.pool.guard.ergoTreeHex, Paging(0, scanLimit + 1),
+      SortDirection.Desc, MempoolOptions.WithMempool).get
+    val found = boxes.take(scanLimit).iterator.map(_.box).filter(LDDeployments.verifyV2Position(nodeApi, _, contracts).get)
+      .flatMap { box =>
+        LD2Swaps.position(box.toInputUTXO(ctx), contracts, ErgoId.create(box.assets.head.tokenId)).toOption
+      }.toVector.distinct
+    (found, boxes.size > scanLimit)
+  }
+
+  def v2Vault(ctx: BlockchainContext, contracts: LD2Contracts.Hub): Try[Option[InputUTXO]] =
+    v2Singleton(contracts.vaultNft) { (_, box) =>
+      box.ergoTree.equalsIgnoreCase(contracts.feeVault.ergoTreeHex) && box.assets.headOption.exists(a =>
+        a.tokenId.equalsIgnoreCase(contracts.vaultNft.toString) && a.amount == 1L)
+    }.map(_.map(_.toInputUTXO(ctx)))
 
   private def v2Singleton(id: ErgoId)(authenticate: (NodeApi, NodeBox) => Boolean): Try[Option[NodeBox]] = Try {
     val node = nodeContext.getNodeApi

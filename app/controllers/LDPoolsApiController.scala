@@ -16,6 +16,7 @@ import play.api.libs.json._
 import play.api.mvc._
 import scorex.crypto.hash.Blake2b256
 import transactions.batching.lithosdex.LDBoxes
+import transactions.engine.execution.LD2Execution
 import transactions.engine.wallet.FundingExpiredException
 
 import java.nio.charset.StandardCharsets
@@ -31,11 +32,34 @@ import scala.util.{Failure, Success, Try}
 @Singleton
 class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, config: Configuration,
                                      system: ActorSystem, statsCache: StatsCache, index: LDPoolIndex,
-                                     nodeContext: NodeContext) extends AbstractController(cc) {
+                                     nodeContext: NodeContext, v2: LD2Execution) extends AbstractController(cc) {
 
   private val dexContext = new Contexts(system).dexContext
 
   private def offPool(result: => Result): Future[Result] = Future(result)(dexContext)
+
+  def listV2Pools(): Action[AnyContent] = Action.async(_ => offPool(respond(v2.pools())))
+  def getV2Pool(poolId: String): Action[AnyContent] = Action.async(_ => offPool(respond(v2.pool(poolId))))
+  def getV2Provision(boxId: String): Action[AnyContent] = Action.async(_ => offPool(respond(v2.provision(boxId))))
+  def quoteV2Swap(): Action[AnyContent] = Action.async(r => offPool(respond(v2.swap(body[JsObject](r), send = false))))
+  def executeV2Swap(): Action[AnyContent] = withApiKey {
+    Action.async(r => offPool(respond(v2.swap(body[JsObject](r), send = true))))
+  }
+  def executeV2Hub(operation: String): Action[AnyContent] = withApiKey {
+    Action.async(r => offPool(respond(v2.hubOperation(operation, body[JsObject](r)))))
+  }
+  def executeV2Position(positionId: String, operation: String): Action[AnyContent] = withApiKey {
+    Action.async(r => offPool(respond(v2.positionOperation(positionId, operation, body[JsObject](r)))))
+  }
+  def fundV2Mint(): Action[AnyContent] = withApiKey {
+    Action.async(r => offPool(respond(v2.fundMint(body[JsObject](r)))))
+  }
+  def finishV2Mint(requestId: String): Action[AnyContent] = withApiKey {
+    Action.async(_ => offPool(respond(v2.finishMint(requestId, refund = false))))
+  }
+  def refundV2Mint(requestId: String): Action[AnyContent] = withApiKey {
+    Action.async(_ => offPool(respond(v2.finishMint(requestId, refund = true))))
+  }
 
   private lazy val canonicalNft = LDHelpers.getPoolNFT(nodeContext.getNetwork).toString
 

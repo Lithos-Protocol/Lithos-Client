@@ -151,13 +151,13 @@ class ArbStage(nodeContext: NodeContext,
           for {
             work <- protectedRequest
             source <- protectedSource
-            bundle <- source.build(work.parentId, height, work.genesis, request.basis, until)(completions)
+            bundle <- source.build(work.parentId, height, work.genesis, request.basis ++ ordinary.bundles, until)(completions)
           } yield bundle
         }.recover { case ex =>
           logger.warn(s"Skipping the V2 close for block $height: ${ex.getMessage}")
           None
         }.get
-        ordinary.copy(bundles = protectedClose.toSeq ++ ordinary.bundles)
+        ordinary.copy(bundles = ordinary.bundles ++ protectedClose)
       }(result => Built(height, replyTo, result))
     }
   }
