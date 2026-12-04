@@ -298,6 +298,28 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
     }
   }
 
+  property("A V2 hub provision can be renewed without its owner after three years") {
+    withCtx { ctx =>
+      val h = hub(ctx)
+      val sponsor = proverWith(ctx, otherSecret)
+      val createdAt = 1000
+      val provision = h.provision.toUTXO.setCreationHeight(createdAt)
+      val spend = vars(inputAt(provision, ctx, 7), 2, 1 -> 0)
+        .withCtxVar(64.toByte, bytes(h.contracts.provisionLogic.valueBytes))
+      val funding = source(ctx, sponsor, 27)
+      val boundary = createdAt + 788400
+      def renew(height: Int): UnsignedTransaction =
+        buildAt(ctx, height, Seq(spend, funding), Seq(provision.setCreationHeight(height)), sponsor.getAddress)
+
+      rejectsAtSigning(sponsor, renew(createdAt + 525601))
+      rejectsAtSigning(sponsor, renew(boundary))
+      val renewed = output(accepts(sponsor, renew(boundary + 1)), 0)
+      renewed.registers shouldBe h.provision.registers
+      renewed.tokens shouldBe h.provision.tokens
+      renewed.value shouldBe h.provision.value
+    }
+  }
+
   property("Hub deposit, resize and redeem conserve provision units and pay the attributed owner") {
     withCtx { ctx =>
       val h = hub(ctx)

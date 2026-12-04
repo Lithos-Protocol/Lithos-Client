@@ -27,7 +27,7 @@ object LD2Contracts {
       .item("CONST_TOKEN_Y", Colls.fromArray(tokenY.getBytes))
       .item("CONST_MIN_RENT", LDHelpers.MIN_RENT)
 
-    lazy val provisionLogic: Contract = compile(network, "LD2_Provision", constants.build())
+    lazy val provisionLogic: Contract = compile(network, "LD2_Provision_3Y", constants.build())
     lazy val provision: Contract = compile(network, "LD_Provision_Guard", ConstantsBuilder.create()
       .item("CONST_PROVISION_LOGIC_HASH", Colls.fromArray(provisionLogic.hashedValueBytes)).build())
     lazy val feeVault: Contract = compile(network, "LD2_FeeVault", constants.build())

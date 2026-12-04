@@ -182,7 +182,8 @@ class LD2Execution @Inject()(node: NodeContext, index: LDPoolIndex, config: Conf
   }
 
   def maintain(minPendingX: Option[Long], minPendingY: Option[Long], refresh: Boolean): Option[JsObject] =
-    mutate("maintenance", waitMs = 0L) { ctx =>
+    // A daily refresh can wait for a flush that starts at the same time.
+    mutate("maintenance", waitMs = if (refresh) 15000L else 0L) { ctx =>
       val canonical = hub.flatMap(h => index.v2Hub(ctx, h).get.map(h -> _))
       val flush = canonical.filter { case (_, p) =>
         p.session.head < ctx.getHeight && (minPendingX.exists(p.balances(0) >= _) || minPendingY.exists(p.balances(1) >= _))

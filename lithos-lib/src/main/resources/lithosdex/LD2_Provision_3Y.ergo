@@ -1,0 +1,43 @@
+{
+  // Provision entries retain the V1 register types. Context indices bind the V2 hub and vault.
+  val op = getVar[Byte](0).get
+  val entryX = SELF.R4[BigInt].get
+  val entryY = SELF.R5[BigInt].get
+  val owner = SELF.R6[Coll[Byte]].get
+  val shares = SELF.R7[Long].get
+  val genuine = SELF.tokens == Coll((CONST_PROV_TOKEN, 1L)) && SELF.R8[Coll[Byte]].isDefined == false &&
+    owner.size == 32 && shares > 0L && entryX >= 0 && entryY >= 0
+
+  def preserved(next: Box): Boolean = next.propositionBytes == SELF.propositionBytes && next.tokens == SELF.tokens &&
+    next.value >= SELF.value && next.R6[Coll[Byte]].get == owner && next.R8[Coll[Byte]].isDefined == false
+
+  if (op == 0.toByte && genuine) {
+    val vaultIndex = getVar[Int](1).get
+    val ownerIn = INPUTS(getVar[Int](2).get)
+    val ownerOut = OUTPUTS(getVar[Int](4).get)
+    val token = (owner, 1L)
+    val next = if (op == 0.toByte) OUTPUTS(CONTEXT.selfBoxIndex) else SELF
+    val vault = INPUTS(vaultIndex)
+    val start = CONTEXT.getVarFromInput[Int](vaultIndex.toShort, 1.toByte).get
+    val count = CONTEXT.getVarFromInput[Int](vaultIndex.toShort, 2.toByte).get
+    sigmaProp(vault.tokens(0) == (CONST_VAULT_NFT, 1L) && CONTEXT.getVarFromInput[Byte](vaultIndex.toShort, 0.toByte).get == 0.toByte &&
+      CONTEXT.selfBoxIndex >= start && CONTEXT.selfBoxIndex.toLong < start.toLong + count &&
+      preserved(next) && next.R7[Long].get == shares &&
+      ownerIn.tokens.exists { (t: (Coll[Byte], Long)) => t == token } &&
+      ownerOut.propositionBytes == ownerIn.propositionBytes && ownerOut.tokens.exists { (u: (Coll[Byte], Long)) => u == token })
+  } else if ((op == 1.toByte || op == 3.toByte) && genuine) {
+    val hubIndex = getVar[Int](1).get
+    val hub = INPUTS(hubIndex)
+    sigmaProp(hub.tokens(0) == (CONST_POOL_NFT, 1L) && CONTEXT.getVarFromInput[Byte](hubIndex.toShort, 0.toByte).get == 4.toByte &&
+      CONTEXT.getVarFromInput[Byte](hubIndex.toShort, 2.toByte).get == op &&
+      CONTEXT.getVarFromInput[Int](hubIndex.toShort, 3.toByte).get == CONTEXT.selfBoxIndex)
+  } else if (op == 2.toByte && genuine) {
+    val nextBox = if (op == 2.toByte) OUTPUTS(getVar[Int](1).get) else SELF
+    // Three years at the target block interval leaves a year before consensus storage rent.
+    sigmaProp(SELF.creationInfo._1 < HEIGHT - 788400 && nextBox.creationInfo._1 > HEIGHT - 1000 &&
+      nextBox.creationInfo._1 <= HEIGHT && preserved(nextBox) && nextBox.R7[Long].get == shares &&
+      nextBox.R4[BigInt].get == entryX && nextBox.R5[BigInt].get == entryY)
+  } else {
+    sigmaProp(false)
+  }
+}
