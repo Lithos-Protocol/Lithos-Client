@@ -1,0 +1,12 @@
+{
+  // Offline ERG/LIT prototype. The final pin set requires all six operations and agreed wire constants.
+  // CONST_OP_HASHES: blake2b256 of each operation's serialized SigmaProp value, in operation order.
+  // CTX_OP(0): Byte. CTX_LOGIC(64): serialized operation value.
+  val op = getVar[Byte](0).get.toInt
+  val logic = getVar[Coll[Byte]](64).get
+  if (op < 0 || op >= 6 || CONST_OP_HASHES.size != 6) {
+    sigmaProp(false)
+  } else {
+    sigmaProp(blake2b256(logic) == CONST_OP_HASHES(op)) && executeFromVar[SigmaProp](64)
+  }
+}

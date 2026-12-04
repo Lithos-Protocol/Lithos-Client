@@ -1,0 +1,73 @@
+{
+  // Offline ERG/LIT prototype, op 0. R6 includes the separately funded refresh buffer.
+  // R4 holds locked LP, R5 the six fee fields, and R6 [pendingX, pendingY, rentBuffer].
+  // R7 holds (accX, accY) and R8 the session and producer hash. R9 is absent.
+  // CTX_SUCC_IDX(1) is the output index of this pool's successor. The singleton pool NFT
+  // binds this output to SELF independently of transaction order. Genesis must mint one NFT.
+  val successor = OUTPUTS(getVar[Int](1).get)
+  val locked = SELF.R4[Long].get
+  val policy = SELF.R5[Coll[Long]].get
+  val balances = SELF.R6[Coll[Long]].get
+  val nextBalances = successor.R6[Coll[Long]].get
+  val accumulators = SELF.R7[(BigInt, BigInt)].get
+  val nextAccumulators = successor.R7[(BigInt, BigInt)].get
+  val session = SELF.R8[(Coll[Long], Coll[Byte])].get
+  val sessionFields = session._1
+
+  val feeDenominator = 10000L
+  val scale = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L.toBigInt
+  val supply = 0x7fffffffffffffffL.toBigInt - locked
+  val publicFeeNum = policy(0)
+  val externalFeeBps = policy(2)
+
+  // Box totals include pending balances and the buffer, but neither can fund a trade.
+  val reserveX = SELF.value.toBigInt - balances(0) - balances(2)
+  val reserveY = SELF.tokens(1)._2.toBigInt - balances(1)
+  val nextReserveX = successor.value.toBigInt - nextBalances(0) - nextBalances(2)
+  val nextReserveY = successor.tokens(1)._2.toBigInt - nextBalances(1)
+  val deltaX = successor.value.toBigInt - SELF.value
+  val deltaY = successor.tokens(1)._2.toBigInt - SELF.tokens(1)._2
+  val xIn = deltaX > 0
+  val amountIn = if (xIn) deltaX else deltaY
+  val amountOut = if (xIn) -deltaY else -deltaX
+  val reserveIn = if (xIn) reserveX else reserveY
+  val reserveOut = if (xIn) reserveY else reserveX
+  val midIn = reserveIn + amountIn
+  val midOut = reserveOut - amountOut
+
+  val shape = SELF.tokens.size == 3 && successor.tokens.size == 3 &&
+    SELF.tokens(0)._1 == CONST_POOL_NFT && SELF.tokens(0)._2 == 1L && successor.tokens(0) == SELF.tokens(0) &&
+    SELF.tokens(1)._1 == CONST_TOKEN_Y && successor.tokens(1)._1 == CONST_TOKEN_Y &&
+    SELF.tokens(2)._1 == CONST_PROV_TOKEN && successor.tokens(2) == SELF.tokens(2) &&
+    successor.propositionBytes == SELF.propositionBytes &&
+    SELF.R9[Coll[Byte]].isDefined == false && successor.R9[Coll[Byte]].isDefined == false
+  val accounting = locked >= 0L && supply >= 1000000L && successor.R4[Long].get == locked &&
+    balances.size == 3 && nextBalances.size == 3 && balances(2) >= CONST_MIN_RENT && nextBalances(2) == balances(2) &&
+    balances(0) >= 0L && balances(1) >= 0L && accumulators._1 >= 0L && accumulators._2 >= 0L &&
+    reserveX > 0 && reserveY > 0 && nextReserveX > 0 && nextReserveY > 0
+  val terms = policy.size == 6 && successor.R5[Coll[Long]].get == policy &&
+    publicFeeNum > 0L && publicFeeNum <= feeDenominator && policy(1) >= publicFeeNum && policy(1) <= feeDenominator &&
+    externalFeeBps >= 0L && externalFeeBps <= feeDenominator - policy(1) &&
+    policy(3) >= 0L && policy(3) <= 5L && policy(4) >= 0L && policy(4) <= feeDenominator &&
+    policy(5) >= 0L && policy(5) <= feeDenominator
+  val idle = sessionFields.size == 3 && sessionFields(0) >= 0L && sessionFields(0) < HEIGHT &&
+    sessionFields(1) >= 0L && sessionFields(1) <= 2L && sessionFields(2) >= 0L &&
+    (session._2.size == 0 || session._2.size == 32) && successor.R8[(Coll[Long], Coll[Byte])].get == session
+
+  if (shape && accounting && terms && idle && amountIn > 0 && amountOut > 0 && midIn > 0 && midOut > 0) {
+    val effectiveIn = amountIn * publicFeeNum
+    val curve = amountOut * (reserveIn * feeDenominator + effectiveIn) <= reserveOut * effectiveIn
+    // Floor the input fee first and then convert using the pre-extraction reserve ratio.
+    val feeIn = amountIn * externalFeeBps / (2L * feeDenominator)
+    val feeOut = feeIn * midOut / midIn
+    val feeX = if (xIn) feeIn else feeOut
+    val feeY = if (xIn) feeOut else feeIn
+    sigmaProp(curve &&
+      nextBalances(0).toBigInt == balances(0).toBigInt + feeX &&
+      nextBalances(1).toBigInt == balances(1).toBigInt + feeY &&
+      nextAccumulators._1 == accumulators._1 + feeX * scale / supply &&
+      nextAccumulators._2 == accumulators._2 + feeY * scale / supply)
+  } else {
+    sigmaProp(false)
+  }
+}

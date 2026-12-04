@@ -1,0 +1,76 @@
+{
+  // Offline ERG/LIT prototype, op 0. A position holds 2 units of its identity token at slot 0.
+  // Once mint provenance is verified, only that position can satisfy the indexed successor check.
+  // R4 holds the fee policy and rent floor, R5 the virtual offsets, and R6 [pendingX, pendingY, rentBuffer].
+  // R7 holds the session fields and R8 the producer hash. R9 is absent.
+  val successor = OUTPUTS(getVar[Int](1).get)
+  val policy = SELF.R4[Coll[Long]].get
+  val offsets = SELF.R5[(BigInt, BigInt)].get
+  val balances = SELF.R6[Coll[Long]].get
+  val nextBalances = successor.R6[Coll[Long]].get
+  val session = SELF.R7[Coll[Long]].get
+  val producerHash = SELF.R8[Coll[Byte]].get
+
+  val feeDenominator = 10000L
+  val publicFeeNum = policy(0)
+  val externalFeeBps = policy(2)
+  // Prototype arithmetic bound. Each offset is below 2^126 and each effective input below 2^77.
+  val maxOffset = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+
+  // A one-sided position can have no LIT token entry. Presence is checked before reading the amount.
+  val tokenY = if (SELF.tokens.size > 1) SELF.tokens(1)._2 else 0L
+  val nextTokenY = if (successor.tokens.size > 1) successor.tokens(1)._2 else 0L
+  val reserveX = SELF.value.toBigInt - balances(0) - balances(2)
+  val reserveY = tokenY.toBigInt - balances(1)
+  val nextReserveX = successor.value.toBigInt - nextBalances(0) - nextBalances(2)
+  val nextReserveY = nextTokenY.toBigInt - nextBalances(1)
+  val deltaX = successor.value.toBigInt - SELF.value
+  val deltaY = nextTokenY.toBigInt - tokenY
+  val xIn = deltaX > 0
+  val amountIn = if (xIn) deltaX else deltaY
+  val amountOut = if (xIn) -deltaY else -deltaX
+  val reserveIn = if (xIn) reserveX else reserveY
+  val reserveOut = if (xIn) reserveY else reserveX
+  val virtualIn = if (xIn) offsets._1 else offsets._2
+  val virtualOut = if (xIn) offsets._2 else offsets._1
+  val midRealOut = reserveOut - amountOut
+  val midShiftedIn = reserveIn + amountIn + virtualIn
+  val midShiftedOut = midRealOut + virtualOut
+
+  val shape = SELF.tokens.size <= 2 && successor.tokens.size <= 2 &&
+    SELF.tokens(0)._1 != CONST_TOKEN_Y && SELF.tokens(0)._2 == 2L && successor.tokens(0) == SELF.tokens(0) &&
+    (SELF.tokens.size == 1 || SELF.tokens(1)._1 == CONST_TOKEN_Y) &&
+    (successor.tokens.size == 1 || successor.tokens(1)._1 == CONST_TOKEN_Y) &&
+    successor.propositionBytes == SELF.propositionBytes &&
+    SELF.R9[Coll[Byte]].isDefined == false && successor.R9[Coll[Byte]].isDefined == false
+  val accounting = balances.size == 3 && nextBalances.size == 3 && balances(2) >= policy(5) &&
+    nextBalances(2) == balances(2) && balances(0) >= 0L && balances(1) >= 0L &&
+    reserveX >= 0 && reserveY >= 0 && nextReserveX >= 0 && nextReserveY >= 0 &&
+    offsets._1 > 0 && offsets._2 > 0 && offsets._1 <= maxOffset && offsets._2 <= maxOffset &&
+    successor.R5[(BigInt, BigInt)].get == offsets
+  val terms = policy.size == 6 && successor.R4[Coll[Long]].get == policy &&
+    publicFeeNum >= 9500L && publicFeeNum <= 9990L && policy(1) >= publicFeeNum && policy(1) <= feeDenominator &&
+    externalFeeBps >= 0L && externalFeeBps <= feeDenominator - policy(1) &&
+    policy(3) >= 0L && policy(3) <= feeDenominator && policy(4) >= 0L && policy(4) <= feeDenominator && policy(5) > 0L
+  val idle = session.size == 3 && session(0) >= 0L && session(0) < HEIGHT &&
+    session(1) >= 0L && session(1) <= 2L && session(2) >= 0L &&
+    (producerHash.size == 0 || producerHash.size == 32) &&
+    successor.R7[Coll[Long]].get == session && successor.R8[Coll[Byte]].get == producerHash
+
+  if (shape && accounting && terms && idle && amountIn > 0 && amountOut > 0 && midRealOut >= 0) {
+    val effectiveIn = amountIn * publicFeeNum
+    val curve = amountOut * ((reserveIn + virtualIn) * feeDenominator + effectiveIn) <=
+      (reserveOut + virtualOut) * effectiveIn
+    val feeIn = amountIn * externalFeeBps / (2L * feeDenominator)
+    // Use the post-swap shifted ratio, then cap the fee to funds owned by this position.
+    val quotedFeeOut = feeIn * midShiftedOut / midShiftedIn
+    val feeOut = if (quotedFeeOut <= midRealOut) quotedFeeOut else midRealOut
+    val feeX = if (xIn) feeIn else feeOut
+    val feeY = if (xIn) feeOut else feeIn
+    sigmaProp(curve &&
+      nextBalances(0).toBigInt == balances(0).toBigInt + feeX &&
+      nextBalances(1).toBigInt == balances(1).toBigInt + feeY)
+  } else {
+    sigmaProp(false)
+  }
+}
