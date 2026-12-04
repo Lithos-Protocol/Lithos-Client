@@ -12,7 +12,7 @@ import node.NodeApi
 import org.ergoplatform.appkit.ErgoClient
 import org.slf4j.{Logger, LoggerFactory}
 import stratum.{CollateralData, CollateralNotFoundException}
-import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs, RequestProtectedArbTxs}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital, CandidateRefusal}
 import java.util.UUID
 
@@ -561,7 +561,10 @@ class CandidateBuilder(client: ErgoClient,
       val basis = arbBasisIndices.flatMap(i => round.answers(i).getOrElse(Seq.empty))
       val basisTxs = basis.iterator.flatMap(_.members.iterator.map(_.id)).toSet
       val limits = limitsFor(stage.name)
-      (stage.ref ? RequestArbTxs(attempt.height, limits.maxTxs, attempt.refresh, basis))
+      val request = RequestArbTxs(attempt.height, limits.maxTxs, attempt.refresh, basis)
+      val message = if (stage.needsGenesis) currentPackage.filter(_.collateral.txId == attempt.genesisId)
+        .map(pkg => RequestProtectedArbTxs(request, pkg.parentId, pkg.collateral)).getOrElse(request) else request
+      (stage.ref ? message)
         .mapTo[BlockTxsReady]
         .map { reply =>
           if (reply.blockHeight != attempt.height) Seq.empty[CandidateBundle]

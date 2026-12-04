@@ -29,4 +29,20 @@ class NodeHttpBoundsSpec extends AnyFlatSpec with Matchers {
       ((System.nanoTime() - start) / 1000000L) should be < 1500L
     } finally server.shutdown()
   }
+
+  it should "decode the node's JSON string response for a batch UTXO proof" in {
+    val server = new MockWebServer()
+    server.start()
+    try {
+      val api = RestNodeApi(server.url("/").toString)
+      val boxId = "ab" * 32
+      server.enqueue(new MockResponse().setBody("\"0012abcd\""))
+      api.boxesBinaryProof(Seq(boxId)).get.map(_.proof) shouldBe Some("0012abcd")
+      val request = server.takeRequest(1, TimeUnit.SECONDS)
+      request.getPath shouldBe "/utxo/getBoxesBinaryProof"
+      request.getBody.readUtf8() shouldBe s"""["$boxId"]"""
+      server.enqueue(new MockResponse().setBody("\"not-a-proof\""))
+      api.boxesBinaryProof(Seq(boxId)).isFailure shouldBe true
+    } finally server.shutdown()
+  }
 }

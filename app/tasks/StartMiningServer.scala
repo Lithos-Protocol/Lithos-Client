@@ -129,12 +129,18 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
         val arbSource = if (!ArbConfig.active(config)) None else {
           val ergoDexBatching = BatchingConfig(config, configs.CandidateSourceConfig.ErgoDex)
           val denied = ergoDexBatching.deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools
+          val protectedSource = Try(transactions.batching.lithosdex.LD2ArbSource.configured(config, nodeConfig,
+            emissionHandler, stratumParams.candidate.limitsFor(configs.CandidateSourceConfig.Arb).budget)) match {
+            case Success(value) => value
+            case Failure(ex) => logger.warn(s"Ignoring invalid V2 arbitrage deployment: ${ex.getMessage}"); None
+          }
           Some(mining.MiningMessages.CandidateSource(configs.CandidateSourceConfig.Arb,
             system.actorOf(akka.actor.Props(new transactions.batching.arb.ArbStage(nodeConfig, ArbConfig(config),
               ergoDexBatching, denied, poolTracker, arbStakes,
               stratumParams.candidate.useTruePropCollection,
               transactions.batching.arb.ArbStage.buildBudgetMs(transactions.batching.Batcher.buildBudgetMs(config)),
-              machinaHandoff, Some(zcTracker), Some(zcResolver), Some(mempoolView))), "arb-stage")))
+              machinaHandoff, Some(zcTracker), Some(zcResolver), Some(mempoolView), protectedSource)), "arb-stage"),
+            needsGenesis = protectedSource.nonEmpty))
         }
 
         val server = new MiningStratumServer(

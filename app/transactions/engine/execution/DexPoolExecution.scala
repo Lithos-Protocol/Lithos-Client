@@ -6,18 +6,19 @@ import api.{IndexedPool, LDPoolIndex}
 import configs.{LithosDexOrdersConfig, NodeContext}
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
 import lithosdex.states.{LDFeeValue, LDT2TFeeValue}
+import lithosdex.v2.{LD2Contracts, LD2Swaps}
 import lithosdex.{LDHelpers, LDLiquidityPool, LDT2TLiquidityPool}
 import mutations.NodeWallet
 import node.MutationConversions._
 import node.NodeApi
 import node.model.MempoolOptions
-import org.ergoplatform.appkit.BlockchainContext
+import org.ergoplatform.appkit.{BlockchainContext, Parameters}
 import org.ergoplatform.sdk.ErgoId
 import state.synchronization.CompleteMempool
 import transactions.batching.lithosdex._
 import transactions.engine.EngineBroadcast
 import transactions.engine.wallet.{EngineFunding, FundingAllocation, WalletInventory}
-import work.lithos.mutations.{Eip27Adjustment, InputUTXO}
+import work.lithos.mutations.{Eip27Adjustment, InputUTXO, Token}
 
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -47,6 +48,40 @@ class DexPoolExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   protected def mutationWaitMs: Long = 15000L
 
   // ── swap ──────────────────────────────────────────────────────────────────
+
+  def swapV2Hub(deployment: LD2Contracts.Hub, request: LDPoolDirectSwapRequest): LDPoolDirectResult =
+    swapV2(deployment.poolNft, request)(ctx => index.v2Hub(ctx, deployment).get)
+
+  def swapV2Position(positionId: ErgoId, deployment: LD2Contracts.CL, request: LDPoolDirectSwapRequest): LDPoolDirectResult =
+    swapV2(positionId, request)(ctx => index.v2Position(ctx, positionId, deployment).get)
+
+  private def swapV2(id: ErgoId, request: LDPoolDirectSwapRequest)
+                    (read: BlockchainContext => Option[LD2Swaps.Pool]): LDPoolDirectResult =
+    DexAPIExecution.mutating("this V2 swap", mutationWaitMs) {
+      nodeContext.getClient.execute { ctx =>
+        val pool = read(ctx).getOrElse(throw LithosNotFound(s"no authenticated LithosDex V2 pool with id $id"))
+        expectBox("pool", request.expectedPoolBoxId, pool.input, box => LithosStateChanged(_, poolBoxId = Some(box)))
+        val amount = positive("amountIn", request.amountIn)
+        val minimum = positive("minOutput", request.minOutput)
+        val xIn = request.tokenIn.equalsIgnoreCase("ERG")
+        if (!xIn && !request.tokenIn.equalsIgnoreCase(pool.tokenY.toString))
+          throw LithosBadRequest(s"'tokenIn' must be ERG or ${pool.tokenY}")
+        val swap = pool.quote(amount, xIn).filter(_.amountOut >= minimum).getOrElse(
+          throw LithosUnprocessable("the current V2 quote is below the minimum payout"))
+        if (pool.session.head >= ctx.getHeight) throw LithosUnprocessable("the V2 pool already opened a protected session")
+        val neededErg = if (xIn) Math.addExact(amount, 2L * Parameters.MinFee) else 2L * Parameters.MinFee
+        val neededTokens = if (xIn) Seq.empty else Seq(Token(pool.tokenY, amount))
+        require(alive(), "engine attempt was superseded")
+        val funding = walletSelector.reserve(neededErg, neededTokens)
+        val signed = try {
+          val tx = LD2Swaps.direct(ctx, pool, amount, xIn, minimum, funding.inputs, wallet.p2pk, wallet.p2pk).get
+          require(alive(), "engine attempt was superseded before signing")
+          wallet.sign(tx)
+        } catch { case NonFatal(ex) => funding.release(); throw ex }
+        val sent = new EngineBroadcast(walletSelector.walletRef, nodeApi).send(signed, Seq(funding), s"dex-v2:$id", alive)
+        LDPoolDirectResult(sent.outcome, sent.txId, id.toString, "SWAP", LDAmounts(amount), LDAmounts(swap.amountOut))
+      }
+    }
 
   def checkSwap(poolNft: String, request: LDPoolSwapRequest): LDPoolSwapQuote = withPool(poolNft) { (ctx, live) =>
     swapQuote(live, request.tokenIn, positive("amountIn", request.amountIn), orderFees(request.executorFee,

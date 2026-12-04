@@ -1,6 +1,6 @@
 {
   // Offline ERG/LIT prototype, op 0. R6 includes the separately funded refresh buffer.
-  // R4 holds locked LP, R5 the six fee fields, and R6 [pendingX, pendingY, rentBuffer].
+  // R4 holds locked LP, R5 the fee and surge fields, and R6 [pendingX, pendingY, rentBuffer].
   // R7 holds (accX, accY) and R8 the session and producer hash. R9 is absent.
   // CTX_SUCC_IDX(1) is the output index of this pool's successor. The singleton pool NFT
   // binds this output to SELF independently of transaction order. Genesis must mint one NFT.
@@ -45,17 +45,27 @@
     balances.size == 3 && nextBalances.size == 3 && balances(2) >= CONST_MIN_RENT && nextBalances(2) == balances(2) &&
     balances(0) >= 0L && balances(1) >= 0L && accumulators._1 >= 0L && accumulators._2 >= 0L &&
     reserveX > 0 && reserveY > 0 && nextReserveX > 0 && nextReserveY > 0
-  val terms = policy.size == 6 && successor.R5[Coll[Long]].get == policy &&
+  val terms = policy.size == 9 && successor.R5[Coll[Long]].get == policy &&
     publicFeeNum > 0L && publicFeeNum <= feeDenominator && policy(1) >= publicFeeNum && policy(1) <= feeDenominator &&
     externalFeeBps >= 0L && externalFeeBps <= feeDenominator - policy(1) &&
-    policy(3) >= 0L && policy(3) <= 5L && policy(4) >= 0L && policy(4) <= feeDenominator &&
-    policy(5) >= 0L && policy(5) <= feeDenominator
+    policy(3) >= 0L && policy(3) <= feeDenominator && policy(4) >= 0L && policy(4) <= feeDenominator &&
+    policy(5) >= 0L && policy(5) <= feeDenominator &&
+    policy(6) >= 0L && policy(6) <= 10000L && policy(7) >= feeDenominator - publicFeeNum && policy(7) <= 500L &&
+    policy(8) >= 0L && policy(8) <= 5000L
   val idle = sessionFields.size == 3 && sessionFields(0) >= 0L && sessionFields(0) < HEIGHT &&
     sessionFields(1) >= 0L && sessionFields(1) <= 2L && sessionFields(2) >= 0L &&
     (session._2.size == 0 || session._2.size == 32) && successor.R8[(Coll[Long], Coll[Byte])].get == session
 
   if (shape && accounting && terms && idle && amountIn > 0 && amountOut > 0 && midIn > 0 && midOut > 0) {
-    val effectiveIn = amountIn * publicFeeNum
+    // Assess only the portion above the threshold. Subtract the surcharge in weighted input units
+    // rather than flooring to whole basis points, so an exact-in quote stays monotone at raw-unit scale.
+    val excess = amountIn * feeDenominator - reserveIn * policy(8)
+    val surcharge = if (excess > 0 && policy(6) > 0L) {
+      val byImpact = amountIn * policy(6) * excess / (reserveIn * feeDenominator)
+      val byCap = amountIn * (policy(7) - feeDenominator + publicFeeNum)
+      if (byImpact < byCap) byImpact else byCap
+    } else 0L.toBigInt
+    val effectiveIn = amountIn * publicFeeNum - surcharge
     val curve = amountOut * (reserveIn * feeDenominator + effectiveIn) <= reserveOut * effectiveIn
     // Floor the input fee first and then convert using the pre-extraction reserve ratio.
     val feeIn = amountIn * externalFeeBps / (2L * feeDenominator)

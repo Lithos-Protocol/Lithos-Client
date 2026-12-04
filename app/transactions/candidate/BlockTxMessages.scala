@@ -133,6 +133,8 @@ object BlockTxMessages {
    */
   case class RequestArbTxs(blockHeight: Int, limit: Int, refresh: Boolean, basis: Seq[CandidateBundle])
 
+  case class RequestProtectedArbTxs(request: RequestArbTxs, parentId: String, genesis: stratum.CollateralData)
+
   /**
    * A source's answer, in the order the node must apply it — any unconfirmed ancestor before
    * whatever chains off it. An empty sequence is a normal answer.

@@ -1,8 +1,8 @@
 # LithosDex V2 ERG/LIT implementation record
 
-Branch `LithosDex-v2`, based on `60153409`. The offline pool milestone covers public swaps (Op 0), liquidity and owner operations (Op 4), and rent renewal (Op 5). `LD2Contracts` compiles this contract set with rejecting pins for Ops 1–3.
+Branch `LithosDex-v2`, based on `60153409`. The offline pool milestone covers public swaps (Op 0), liquidity and owner operations (Op 4), and renewal (Op 5). Supplying a protected configuration to `LD2Contracts` also pins open (Op 1), continuation (Op 2), and atomic close (Op 3). The offline custody contract set still supports rejecting pins for those three operations.
 
-## Wire format for the public-swap prototype
+## Wire format
 
 X is nanoERG and Y is raw LIT. Spot price is raw Y per raw X. Both box types hold `value = realX + pendingX + rentBuffer`. Their LIT balance is `realY + pendingY`. Swaps preserve the rent buffer and count neither the buffer nor pending fees as tradable liquidity. A CL box omits LIT exactly when its total LIT balance is zero.
 
@@ -10,7 +10,7 @@ X is nanoERG and Y is raw LIT. Spot price is raw Y per raw X. Both box types hol
 |---|---|---|
 | Tokens | Singleton pool NFT, LIT balance, remaining provision supply, in that order | Two units of position token, followed by optional LIT |
 | R4 | `Long` locked LP. Live supply is `Long.MaxValue - R4` with a floor of 1,000,000 shares | `Coll[Long]` of six fields `[publicNum, lithosNum, externalBps, firstFeeLpBps, arbRebateBps, minRentReserve]` |
-| R5 | `Coll[Long]` of six fields `[publicNum, lithosNum, externalBps, cowBps, firstFeeLpBps, arbRebateBps]` | `(BigInt, BigInt)` virtual offsets, both positive |
+| R5 | `Coll[Long]` of nine fields `[publicNum, lithosNum, externalBps, cowShareBps, firstFeeLpBps, arbRebateBps, surgeSlopeBps, surgeMaxTotalBps, surgeThresholdBps]` | `(BigInt, BigInt)` virtual offsets, both positive |
 | R6 | `Coll[Long]` of three fields `[pendingX, pendingY, rentBuffer]` | Same as hub |
 | R7 | `(BigInt, BigInt)` fee-per-share accumulators at scale `10^27` | `Coll[Long]` of three fields `[sessionHeight, phase, winningBid]` |
 | R8 | `(Coll[Long], Coll[Byte])` holding `[sessionHeight, phase, winningBid]` and the producer hash | `Coll[Byte]` producer hash |
@@ -27,6 +27,8 @@ The fixtures use separate hub identity and provision token IDs for V2, a 0.01 ER
 - **Rounding and range.** Exact ratio preservation assumes proportional extraction without integer rounding or the real-balance cap. With a positive input fee and no cap, flooring the output-side fee leaves less than one extra output unit in reserves relative to the continuous ratio. At the cap the difference can be larger. For `t = amountIn / (shiftedIn + amountIn)`, the gross swap raises the product by a factor of at least `1 / (1 - totalFee * t)`. Each shifted side retains at least `1 - externalFee * t / 2` after extraction, so the final product cannot decrease when the external fee is at most the total fee. The public-swap prototypes require this ordering under both configured tiers. The fee split targets 30 bps retained on the hub and 15 bps externalized. Actual integer fees and product growth vary by trade. CL offsets stay fixed across swaps, so if the shifted product grows, the implied bounds `Vy²/k` and `k/Vx²` move. Fixed price endpoints would need different state or transition rules.
 - **Refresh bounty source (Kirat, 2026-12-04).** Pay a permissionless bounty from the separate rent buffer in the third R6 item. Both refresh scripts require `creationHeight < HEIGHT - 525600`, a successor created in `(HEIGHT - 1000, HEIGHT]`, and an idle pool. Deduct up to 0.01 ERG, or fund a larger buffer in the same renewal. The change to `value` must equal the change to the buffer. The production storage-rent floor and replenishment schedule remain open.
 - **Protected-session activation (Kirat, 2026-12-04).** A miner may leave a position idle and use the public tier. Opening requires an authentic Lithos genesis and an untouched parent-state pool. Once opened, the Active state is limited to protected continuation and `ArbAndClose`, and Closed freezes the position until the next height. Public swaps cannot tell from an omitted data input whether a block contains a Lithos genesis.
+- **Protected pricing and CoW (Kirat, 2026-12-04).** The ERG/LIT hub uses a 45 bps base fee in public and protected swaps, with 15 bps targeted for balanced externalization. A matched amount clears at the proven parent midpoint and pays half the protected curve fee. On the hub that is 22.5 bps. Each side pays in its own matched asset into pending balances, and the hub accrues both fees per share. The pool checks declared matched totals and exact fees. Independent order consumers still need to enforce their share of those totals, limits, priority and refunds.
+- **Configurable surge (Kirat, 2026-12-04).** Public hub swaps can charge a surcharge proportional to impact beyond a configured input-reserve threshold, capped at a total fee. The off-chain and on-chain formulas apply it in weighted-input units so quotes remain monotone through the threshold. The hub seed disables surge with slope `0` pending a launch decision. Tests exercise a 1,000 bps slope, 200 bps maximum total fee and 500 bps threshold.
 
 ## Part 1 coverage
 
@@ -38,8 +40,8 @@ The fixtures use separate hub identity and provision token IDs for V2, a 0.01 ER
 | General §§3.1, 6.1, 7.3 and ERG/LIT §4.1 | Hub genesis, provisions, deposit, redeem, flush, resize and claims | Offline signing covers all paths. The provision records live accumulators on deposit. Resize flushes and settles the old shares before recording the new size. Redeem requires a current checkpoint so withdrawing principal preserves fee entitlement. |
 | General §§3.1, 6.2, 7.2–7.3, 9 and ERG/LIT §4.2 | CL mint provenance, owner EIP-4 unit, proportional resize, sweep, policy and range changes, Extinguish | Offline signing uses the funded mint request, verifies owner metadata, checks the tagged sweep and exit, and requires all three units to burn on exit. Verified client discovery is pending. |
 | General §§3.1, 5.2, 7.3, 13.2 and ERG/LIT §7 | Refresh and storage-rent sizing | Both pools sign after the age threshold, deduct a bounty only from the buffer, and preserve tradable and pending assets. Production rent sizing and client scheduling are pending. |
-| General §§5.1–5.5, 7.3, 9, 12 and ERG/LIT §§4.4–4.5, 7–8 | Protected open and continue, CoW midpoint, priority fee, arb and close | Pending. Reserve interfaces for proof, opener, venue, producer and attributed payouts. Verify parent and beacon lineage, bid ceiling and no-trade close. |
-| General §§3.5, 5.6, 9, 12–13.4 and ERG/LIT §§4.3, 7–8 | Discovery, wallet flows, routing and candidate integration | Pending. Cover V1 coexistence, CL mint verification, position and dust caps, bounded proof cache, byte and cost budgets, split and skip, selection and build deadlines, refresh and flush scheduling. |
+| General §§5.1–5.5, 7.3, 9, 12 and ERG/LIT §§4.4–4.5, 7–8 | Protected open and continue, CoW midpoint, priority fee, arb and close | Offline signing covers the parent root, sibling beacon and holding proof, bid accounting, continuation, and closing against the authenticated V1 ERG/LIT venue. Both sides of a mixed hub and CL close sign. ERG proceeds deduct the native fee once, while the producer sponsors the native fee when proceeds are LIT. Independent order consumers and their multi-order bid ceiling fixtures remain open. |
+| General §§3.5, 5.6, 9, 12–13.4 and ERG/LIT §§4.3, 7–8 | Discovery, wallet flows, routing and candidate integration | Authenticated hub and CL reads, direct-swap execution adapters, a bounded parent proof cache, and opt-in canonical hub `OpenArb` collection are wired. The latter uses `batching.arb.lithosdexV2.poolNft`, `vaultNft` and `provisionToken` when the existing arb stage is enabled. Client routes, wallet custody orchestration, protected customer-order selection, multi-position candidate discovery, and production budgets and latency remain open. |
 | General §§4.2, 7.2, 8, 12–13 and ERG/LIT §§4.3–4.5, 7–8 | General pools, spokes and independent order contracts | Subsequent scope. Retain the op, identity, successor, session, opener and payout interfaces. Order consumers can enforce thresholds, expiry and refunds independently of the pools. |
 
 ## Open policy and architecture decisions
@@ -50,12 +52,12 @@ The fixtures use separate hub identity and provision token IDs for V2, a 0.01 ER
 | D2 · LP arbitrage rebate | Kirat chose pending fees in the proceeds asset. |
 | D3 · CL extraction | Decided above. Confirm how the UI presents implied range movement before exposing presets. |
 | D4 · CL owner unit custody | Kirat chose to return the unit to the same owner script on resize, fee sweep and reconfiguration. Extinguish burns it. |
-| D5 · Surge fee | Open. The six-field hub draft has no surge slots. The public-swap prototype uses the base fee only. |
+| D5 · Surge fee | Kirat chose configurable public surge. The three parameters extend hub R5 to nine elements. Activation values remain open. |
 | D6 · External venue profit | Kirat restricted `ArbAndClose` to authenticated LithosDex venues. The existing miner arbitrage path remains available for other venues. |
 | D7 · Vault indexing | Kirat chose a V2 pool context index for flush and resize. Both contracts verify the same vault input and successor. |
 | D8 · ERG/token and token/token templates | Open. The prototype exercises ERG/LIT. Compare shared and separate templates by serialized size and evaluator cost. |
 
-The 30 bps Lithos tier, 0 or 5 bps CoW charge, 7,500 bps LP share of `firstFee` and 6,000 bps LP arb rebate are candidate settings. The CL fixture's 75 bps public tier is an example. The production setup still needs rent sizing, policy and mint bounds, provision and vault floors, deterministic route tie-breaking, proof and route caps, flush thresholds and refresh scheduling. Formal audit and deployment each require separate authorization.
+The 7,500 bps LP share of `firstFee` and 6,000 bps LP arb rebate are still candidate settings. The CL fixture's 75 bps public tier is an example. Production setup still needs rent sizing, final mint and discovery bounds, provision and vault floors, flush thresholds and refresh scheduling. Formal audit and deployment each require separate authorization.
 
 ## Verification
 
@@ -73,3 +75,9 @@ The mixed fixture signed a legacy V1 swap at slot 0, the V2 hub swap and two CL 
 | LIT → ERG | 6,842 | 34,827 | 7.62 ms |
 
 Signing times are one observation per direction. Candidate churn, allocation, peak memory, worst-case transaction budgets and node acceptance remain pending.
+
+The protected-pools checkpoint passed 133 tests across the custody, pricing, signing, V1 regression, proof decoder and candidate-builder suites. With the new hub wire layout, the public split used 7,019 bytes and cost 35,241 for ERG input, or 7,016 bytes and 35,243 for LIT input. The protected close with the authenticated legacy venue, one hub and one CL position used 8,710 bytes and cost 37,582 when the proceeds were ERG, or 8,672 bytes and 37,506 when the proceeds were LIT.
+
+```powershell
+sbt 'set Test / fork := false' 'testOnly contracts.specs.lithosdex.LD2ProtectedPoolSpec contracts.specs.lithosdex.LD2PoolPublicSwapSpec contracts.specs.lithosdex.LD2OfflinePoolSpec contracts.specs.lithosdex.LDSwapSpec pricing.LD2SwapMathSpec pricing.SwapCurveSpec node.NodeHttpBoundsSpec mining.CandidateBuilderSpec'
+```

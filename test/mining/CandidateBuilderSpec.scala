@@ -14,7 +14,7 @@ import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
 import org.scalatestplus.mockito.MockitoSugar
 import stratum.{CollateralData, CollateralNotFoundException}
-import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, ChainFromPackage, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, ChainFromPackage, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs, RequestProtectedArbTxs}
 import support.FakeNodeContext
 import transactions.candidate.{CandidateBundle, CapitalEntry, CapitalOrigin}
 import work.lithos.mutations.{InputUTXO, UTXO}
@@ -719,6 +719,25 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
     pkg.blockTxs.map(_.id) shouldBe Seq("ld-run", "ed-run", "leg")
     pkg.sources shouldBe Set("lithosdex", "ergodex", "arb")
     pkg.late shouldBe empty
+  }
+
+  it should "send the current genesis to a protected arb source and keep ordinary work when it has no offer" in {
+    val arb = TestProbe()
+    val rollups = TestProbe()
+    val limits = configs.CandidateSourceConfig.Default.copy(maxTxs = 4)
+    val f = fixture(sources = Seq(CandidateSource("rollups", rollups.ref), CandidateSource("arb", arb.ref, needsGenesis = true)),
+      config = collectingConfig.copy(sources = Map("rollups" -> limits, "arb" -> limits)))
+    val genesis = advanceTo(f, 100)
+    requested(rollups)
+    rollups.reply(BlockTxsReady(100, Seq(payout("ordinary"))))
+    val message = arb.fishForSpecificMessage(3.seconds) { case request: RequestProtectedArbTxs => request }
+    message.request.blockHeight shouldBe genesis.blockHeight
+    message.genesis.txId shouldBe genesis.collateral.txId
+    message.parentId shouldBe genesis.parentId
+    arb.reply(BlockTxsReady(100, Seq.empty))
+    val published = f.parent.expectMsgType[BlockPackageReady](2.seconds).pkg
+    published.collateral.txId shouldBe genesis.collateral.txId
+    published.blockTxs.map(_.id) shouldBe Seq("ordinary")
   }
 
   it should "have its profit folded into the holding top-up, after the batcher run it builds on" in {

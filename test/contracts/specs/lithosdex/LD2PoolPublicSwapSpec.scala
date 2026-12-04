@@ -2,7 +2,7 @@ package contracts.specs.lithosdex
 
 import lfsm.ScriptGenerator
 import lithosdex.LDHelpers
-import lithosdex.v2.LD2SwapMath.{Reserves, Swap => SwapQuote}
+import lithosdex.v2.LD2SwapMath.{Reserves, Surge, Swap => SwapQuote}
 import org.ergoplatform.ErgoLikeTransactionSerializer
 import org.ergoplatform.appkit._
 import org.ergoplatform.appkit.impl.SignedTransactionImpl
@@ -60,7 +60,7 @@ class LD2PoolPublicSwapSpec extends AnyPropSpec with LithosDexSpecBase {
   import LD2PoolPublicSwapSpec.{clScripts, hubNft, hubProvisionToken, hubScripts}
   import LithosDexSpecBase.tokenY
 
-  private val policy = Array(9955L, 9970L, 15L, 0L, 7500L, 6000L)
+  private val policy = Array(9955L, 9955L, 15L, 5000L, 7500L, 6000L, 0L, 200L, 500L)
   private val supply = 1000000L
   private val rent = 2L * Parameters.OneErg
 
@@ -75,19 +75,41 @@ class LD2PoolPublicSwapSpec extends AnyPropSpec with LithosDexSpecBase {
                            accY: BigInt = 0,
                            session: Array[Long] = Array(0L, 0L, 0L),
                            producerHash: Array[Byte] = Array.emptyByteArray,
+                           feePolicy: Array[Long] = policy,
                            extraRegister: Seq[ErgoValue[_]] = Seq.empty) {
 
     def box(guard: Contract): UTXO = UTXO(guard, reserves.realX + pendingX + rentBuffer,
       tokens = Seq(Token(hubNft, 1L), Token(tokenY, reserves.realY + pendingY), Token(hubProvisionToken, 100L)),
-      registers = Seq(ErgoValue.of(LDHelpers.LOCKED_LP - supply), longs(policy),
+      registers = Seq(ErgoValue.of(LDHelpers.LOCKED_LP - supply), longs(feePolicy),
         longs(Array(pendingX, pendingY, rentBuffer)),
         ErgoValue.pairOf(ErgoValue.of(accX.bigInteger), ErgoValue.of(accY.bigInteger)),
         ErgoValue.pairOf(longs(session), bytes(producerHash))) ++ extraRegister)
 
-    def swap(xIn: Boolean): State = {
-      val quote = reserves.swap(1000000000L, xIn, policy(0), policy(2)).get
+    def swap(xIn: Boolean, amount: Long = 1000000000L, withSurge: Boolean = true): State = {
+      val surge = if (withSurge) Some(Surge(feePolicy(6), feePolicy(7), feePolicy(8))) else None
+      val quote = reserves.swap(amount, xIn, feePolicy(0), feePolicy(2), surge).get
       copy(reserves = quote.reserves, pendingX = pendingX + quote.feeX, pendingY = pendingY + quote.feeY,
         accX = accX + quote.feeX * LDHelpers.SCALE / supply, accY = accY + quote.feeY * LDHelpers.SCALE / supply)
+    }
+  }
+
+  property("Hub public surge leaves small swaps on the base fee and charges configured larger swaps") {
+    withCtx { ctx =>
+      val state = initial.copy(feePolicy = policy.updated(6, 1000L))
+      val amount = 10L * Parameters.OneErg
+      state.swap(xIn = true).reserves shouldBe initial.swap(xIn = true).reserves
+      val next = state.swap(xIn = true, amount)
+      val unsurcharged = state.swap(xIn = true, amount, withSurge = false)
+      next.reserves.realY should be > unsurcharged.reserves.realY
+      def funded(out: State) = {
+        val scripts = hubScripts(ctx)
+        val trader = miner(ctx)
+        val extra = fundingInput(ctx, trader, 30L * Parameters.OneErg)
+        val pool = v2Input(ctx, state.box(scripts.guard), scripts.swap, 2, 0)
+        build(ctx, Seq(extra, pool), Seq(out.box(scripts.guard)), trader.getAddress)
+      }
+      accepts(miner(ctx), funded(next))
+      rejectsAtSigning(miner(ctx), funded(unsurcharged))
     }
   }
 

@@ -16,7 +16,7 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
   private val erg = Parameters.OneErg
   private val rent = 2L * erg
   private val clPolicy = Seq(9925L, 9970L, 15L, 7500L, 6000L, 50000000L)
-  private val hubPolicy = Seq(9955L, 9970L, 15L, 0L, 7500L, 6000L)
+  private val hubPolicy = Seq(9955L, 9955L, 15L, 5000L, 7500L, 6000L, 0L, 200L, 500L)
   private val hubSeed = LD2Genesis.HubSeed(100L * erg, 200L * erg, rent, hubPolicy)
   private val clSeed = LD2Genesis.CLSeed(Reserves(10L * erg, 20L * erg, 30L * erg, 60L * erg), rent, clPolicy)
 

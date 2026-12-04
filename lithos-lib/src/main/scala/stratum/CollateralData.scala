@@ -14,7 +14,8 @@ case class CollateralData(txId: String, txJSON: String, pk: String,
                           collateralId: String, lenderAddress: String,
                           signedSizeBytes: Int = 0, cost: Long = 0L,
                           holdingOutput: Option[work.lithos.mutations.InputUTXO] = None,
-                          priorityFee: Long = 0L, finderFee: Long = 0L) {
+                          priorityFee: Long = 0L, finderFee: Long = 0L,
+                          beaconOutput: Option[work.lithos.mutations.InputUTXO] = None) {
 
   /** Identity, not contents: two reads of the same genesis differ in nothing that matters here. */
   override def equals(obj: Any): Boolean = {

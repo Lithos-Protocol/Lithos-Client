@@ -7,6 +7,20 @@ object LD2SwapMath {
 
   private val FeeDenominator = LDHelpers.FEE_DENOM
 
+  /** The public fee increases continuously above the threshold, up to the configured total fee. */
+  final case class Surge(slopeBps: Long, maxTotalBps: Long, thresholdBps: Long) {
+    def valid(baseNum: Long): Boolean = slopeBps >= 0L && slopeBps <= 10000L &&
+      maxTotalBps >= FeeDenominator - baseNum && maxTotalBps <= 500L && thresholdBps >= 0L && thresholdBps <= 5000L
+
+    def weightedInput(amount: Long, realIn: Long, baseNum: Long): BigInt = {
+      val beyondThreshold = BigInt(amount) * FeeDenominator - BigInt(realIn) * thresholdBps
+      val surcharge = if (realIn <= 0L || beyondThreshold <= 0 || slopeBps == 0L) BigInt(0)
+      else (BigInt(amount) * slopeBps * beyondThreshold / (BigInt(realIn) * FeeDenominator))
+        .min(BigInt(amount) * (maxTotalBps - FeeDenominator + baseNum))
+      BigInt(amount) * baseNum - surcharge
+    }
+  }
+
   /** `realX` and `realY` exclude both the storage rent buffer and pending fees. */
   final case class Reserves(realX: Long, realY: Long, virtualX: BigInt, virtualY: BigInt) {
     private def valid: Boolean =
@@ -18,11 +32,12 @@ object LD2SwapMath {
       if (xIn) (realX, realY, virtualX, virtualY) else (realY, realX, virtualY, virtualX)
 
     /** Most the curve can pay, rounded down and bounded by the available real output. */
-    def swap(amountIn: Long, xIn: Boolean, feeNum: Long, externalFeeBps: Long): Option[Swap] = {
-      if (!valid || amountIn <= 0L || !validFees(feeNum, externalFeeBps)) None
+    def swap(amountIn: Long, xIn: Boolean, feeNum: Long, externalFeeBps: Long,
+             surge: Option[Surge] = None): Option[Swap] = {
+      if (!valid || amountIn <= 0L || !validFees(feeNum, externalFeeBps) || !surge.forall(_.valid(feeNum))) None
       else {
         val (realIn, realOut, virtualIn, virtualOut) = sides(xIn)
-        val effectiveIn = BigInt(amountIn) * feeNum
+        val effectiveIn = surge.fold(BigInt(amountIn) * feeNum)(_.weightedInput(amountIn, realIn, feeNum))
         val shiftedOut = virtualOut + realOut
         val curveOut = shiftedOut * effectiveIn / ((virtualIn + realIn) * FeeDenominator + effectiveIn)
         val amountOut = curveOut.min(BigInt(realOut)).toLong

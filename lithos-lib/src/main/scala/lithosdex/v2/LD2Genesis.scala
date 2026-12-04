@@ -12,15 +12,17 @@ import java.nio.charset.StandardCharsets.UTF_8
 
 /** Unsigned genesis transactions for the offline ERG/LIT hub and CL position contracts. */
 object LD2Genesis {
-  final case class HubSeed(realX: Long, realY: Long, rentBuffer: Long, policy: Seq[Long])
+  private val ErgLitHubPolicy = Vector(9955L, 9955L, 15L, 5000L, 7500L, 6000L, 0L, 200L, 500L)
+  final case class HubSeed(realX: Long, realY: Long, rentBuffer: Long, policy: Seq[Long] = ErgLitHubPolicy)
   final case class CLSeed(reserves: LD2SwapMath.Reserves, rentBuffer: Long, policy: Seq[Long])
 
   def hub(ctx: BlockchainContext, poolNft: InputUTXO, vaultNft: InputUTXO, ownerNft: InputUTXO,
           funding: Seq[InputUTXO], tokenY: ErgoId, owner: Contract, seed: HubSeed,
           change: Address): (UnsignedTransaction, LD2Contracts.Hub) = {
     require(seed.realX > 0L && seed.realY > 0L && seed.rentBuffer >= LDHelpers.MIN_RENT, "Invalid hub reserves or rent buffer")
-    require(validFees(seed.policy, 1L, 10000L) && between(seed.policy(3), 0L, 5L) &&
-      between(seed.policy(4), 0L, 10000L) && between(seed.policy(5), 0L, 10000L), "Invalid hub fee policy")
+    require(seed.policy.size == 9 && validFees(seed.policy.take(6), 1L, 10000L) && between(seed.policy(3), 0L, 10000L) &&
+      between(seed.policy(4), 0L, 10000L) && between(seed.policy(5), 0L, 10000L) &&
+      LD2SwapMath.Surge(seed.policy(6), seed.policy(7), seed.policy(8)).valid(seed.policy.head), "Invalid hub fee policy")
     val ownerId = nft(ownerNft)
     val contracts = new LD2Contracts.Hub(nft(poolNft), nft(vaultNft), poolNft.id, tokenY, ctx.getNetworkType)
     require(!Set(contracts.poolNft, contracts.vaultNft, contracts.provisionToken, tokenY)(ownerId), "Owner NFT must be distinct")

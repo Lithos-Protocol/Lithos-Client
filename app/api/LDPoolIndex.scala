@@ -3,10 +3,11 @@ package api
 import akka.actor.ActorSystem
 import configs.{Contexts, NodeContext, VerifiedPool, VerifiedRegistry}
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
+import lithosdex.v2.{LD2Contracts, LD2Swaps}
 import lithosdex.{LDGenesis, LDLiquidityPool, LDT2TGenesis, LDT2TLiquidityPool}
 import node.MutationConversions._
 import node.NodeApi
-import node.model.IndexedBox
+import node.model.{IndexedBox, MempoolOptions, NodeBox, Paging, SortDirection}
 import org.ergoplatform.appkit.{BlockchainContext, NetworkType}
 import org.ergoplatform.sdk.ErgoId
 import org.slf4j.{Logger, LoggerFactory}
@@ -106,6 +107,28 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
 
   private val logger: Logger = LoggerFactory.getLogger("LDPoolIndex")
   private lazy val io = ioContext
+
+  def v2Hub(ctx: BlockchainContext, contracts: LD2Contracts.Hub): Try[Option[LD2Swaps.Pool]] =
+    v2Singleton(contracts.poolNft) { (node, box) =>
+      LDDeployments.verifyV2Hub(box, contracts) &&
+        LDDeployments.checkVault(node, contracts.vaultNft.toString, contracts.feeVault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
+    }.flatMap {
+      case Some(box) => Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.hub(_, contracts)).map(Some(_))
+      case None => Success(None)
+    }
+
+  def v2Position(ctx: BlockchainContext, positionId: ErgoId, contracts: LD2Contracts.CL): Try[Option[LD2Swaps.Pool]] =
+    v2Singleton(positionId) { (node, box) => LDDeployments.verifyV2Position(node, box, contracts).get }.flatMap {
+      case Some(box) => Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, positionId)).map(Some(_))
+      case None => Success(None)
+    }
+
+  private def v2Singleton(id: ErgoId)(authenticate: (NodeApi, NodeBox) => Boolean): Try[Option[NodeBox]] = Try {
+    val node = nodeContext.getNodeApi
+    val found = node.unspentBoxesByTokenId(id.toString, Paging(0, 3), SortDirection.Desc, MempoolOptions.WithMempool)
+      .get.map(_.box).filter(authenticate(node, _))
+    if (found.size == 1) found.headOption else None
+  }
 
   private val current = new AtomicReference(HeldState(
     PoolIndexSnapshot("building", 0, truncated = false, Seq.empty, Map.empty),

@@ -4,13 +4,13 @@ import akka.actor.{Actor, ActorRef}
 import configs.{ArbConfig, BatchingConfig, NodeContext}
 import node.model.NodeBox
 import org.slf4j.{Logger, LoggerFactory}
-import transactions.batching.lithosdex.LDDeployments
+import transactions.batching.lithosdex.{LD2ArbSource, LDDeployments}
 import transactions.batching.sigmafi.zc.{ZcBook, ZcResolver, ZcTracker}
 import akka.pattern.ask
 import akka.util.Timeout
 import state.synchronization.CompleteMempool
 import transactions.batching.tracking.{PoolDeployment, PoolTracker, TrackedPools}
-import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, PrepareBlockTxs, RequestArbTxs}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, PrepareBlockTxs, RequestArbTxs, RequestProtectedArbTxs}
 import transactions.candidate.{CandidateBundle, CandidateCapital}
 import work.lithos.mutations.UTXO
 
@@ -51,7 +51,8 @@ class ArbStage(nodeContext: NodeContext,
                machina: MachinaHandoff = MachinaHandoff.idle,
                zcTracker: Option[ZcTracker] = None,
                zcResolver: Option[ZcResolver] = None,
-               mempool: Option[ActorRef] = None) extends Actor {
+               mempool: Option[ActorRef] = None,
+               protectedSource: Option[LD2ArbSource] = None) extends Actor {
 
   import ArbStage._
 
@@ -100,19 +101,10 @@ class ArbStage(nodeContext: NodeContext,
         Try(zt.follow(blockHeight - 1, parentId)).failed
           .foreach(ex => logger.warn(s"Could not pass block $parentId to ZC tracking: ${ex.getMessage}"))
       }
+      protectedSource.foreach(_.prepare(parentId)(worker))
 
-    case RequestArbTxs(blockHeight, limit, _, basis) =>
-      val replyTo = sender()
-      if (limit <= 0) replyTo ! BlockTxsReady(blockHeight, Seq.empty)
-      else if (building) {
-        logger.info(s"An arb build is still running; offering no cycles for block $blockHeight")
-        replyTo ! BlockTxsReady(blockHeight, Seq.empty)
-      } else {
-        building = true
-        val (previous, previousBuild, previousPending) = (index, last, pendingView)
-        offMailbox(buildFor(previous, previousBuild, previousPending, blockHeight, limit, basis))(result =>
-          Built(blockHeight, replyTo, result))
-      }
+    case request: RequestArbTxs => startBuild(request, None, sender())
+    case request: RequestProtectedArbTxs => startBuild(request.request, Some(request), sender())
 
     case Built(blockHeight, replyTo, result) =>
       building = false
@@ -141,6 +133,33 @@ class ArbStage(nodeContext: NodeContext,
     // The tracker follows a new parent through the next PrepareBlockTxs, and a stake output whose block never
     // came is dropped at the next height's stake check
     case CandidateTxsDropped(_, _) => ()
+  }
+
+  private def startBuild(request: RequestArbTxs, protectedRequest: Option[RequestProtectedArbTxs], replyTo: ActorRef): Unit = {
+    val height = request.blockHeight
+    if (request.limit <= 0) replyTo ! BlockTxsReady(height, Seq.empty)
+    else if (building) {
+      logger.info(s"An arb build is still running; offering no cycles for block $height")
+      replyTo ! BlockTxsReady(height, Seq.empty)
+    } else {
+      building = true
+      val (previous, previousBuild, previousPending) = (index, last, pendingView)
+      offMailbox {
+        val until = buildBudgetMs.milliseconds.fromNow
+        val ordinary = buildFor(previous, previousBuild, previousPending, height, request.limit, request.basis)
+        val protectedClose = Try {
+          for {
+            work <- protectedRequest
+            source <- protectedSource
+            bundle <- source.build(work.parentId, height, work.genesis, request.basis, until)(completions)
+          } yield bundle
+        }.recover { case ex =>
+          logger.warn(s"Skipping the V2 close for block $height: ${ex.getMessage}")
+          None
+        }.get
+        ordinary.copy(bundles = protectedClose.toSeq ++ ordinary.bundles)
+      }(result => Built(height, replyTo, result))
+    }
   }
 
   /** Cycles for `blockHeight`, on the pools as of its parent and the stake found unspent after that parent. */

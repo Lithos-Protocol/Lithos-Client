@@ -33,7 +33,7 @@
     next.propositionBytes == SELF.propositionBytes && SELF.R9[Coll[Byte]].isDefined == false &&
     next.R9[Coll[Byte]].isDefined == false && next.R5[Coll[Long]].get == policy &&
     next.R7[(BigInt, BigInt)].get == acc && next.R8[(Coll[Long], Coll[Byte])].get == session &&
-    session._1.size == 3 && session._1(0) < HEIGHT && policy.size == 6 &&
+    session._1.size == 3 && session._1(0) < HEIGHT && policy.size == 9 &&
     locked >= 0L && nextLocked >= 0L && shares >= 1000000L && shares + added >= 1000000L &&
     balances.size == 3 && after.size == 3 && balances(2) == after(2) && balances(2) >= CONST_MIN_RENT &&
     balances(0) >= 0L && balances(1) >= 0L && acc._1 >= 0 && acc._2 >= 0 &&

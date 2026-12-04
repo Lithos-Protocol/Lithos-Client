@@ -93,7 +93,7 @@ object MiningMessages {
    * A transaction source and the config key its limits live under. Named because each source is
    * bounded separately, and one that is off is never asked at all.
    */
-  case class CandidateSource(name: String, ref: ActorRef)
+  case class CandidateSource(name: String, ref: ActorRef, needsGenesis: Boolean = false)
 
   /** MiningStratumServer → LithosPool: a miner TCP connection has been accepted. */
   case class MinerConnected(connectionId: String, connectionActor: ActorRef)

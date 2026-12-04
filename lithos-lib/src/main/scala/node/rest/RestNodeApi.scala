@@ -177,11 +177,20 @@ class RestNodeApi(http: NodeHttp) extends NodeApi {
   def boxesWithPoolByIds(boxIds: Seq[String]): Try[Seq[NodeBox]] =
     postMany("/utxo/withPool/byIds", stringArray(boxIds).toString)(NodeCodecs.box)
 
-  def boxesBinaryProof(boxIds: Seq[String]): Try[Option[BoxesBinaryProof]] =
-    http.postJsonOpt("/utxo/getBoxesBinaryProof", stringArray(boxIds).toString).flatMap {
+  def boxesBinaryProof(boxIds: Seq[String]): Try[Option[BoxesBinaryProof]] = {
+    val path = "/utxo/getBoxesBinaryProof"
+    http.postJsonOpt(path, stringArray(boxIds).toString).flatMap {
       case None    => Success(None)
-      case Some(e) => decode("/utxo/getBoxesBinaryProof")(Some(NodeCodecs.boxesBinaryProof(obj(e))))
+      case Some(e) => decode(path) {
+        if (e.isJsonPrimitive && e.getAsJsonPrimitive.isString) {
+          val proof = e.getAsString
+          require(proof.nonEmpty && proof.length % 2 == 0 && proof.forall(c =>
+            (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')), "Expected a base16 UTXO proof")
+          Some(BoxesBinaryProof(Seq.empty, proof, ""))
+        } else Some(NodeCodecs.boxesBinaryProof(obj(e)))
+      }
     }
+  }
 
   def snapshotsInfo(): Try[SnapshotsInfo] = one("/utxo/getSnapshotsInfo")(NodeCodecs.snapshotsInfo)
 
