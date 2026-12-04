@@ -1,0 +1,55 @@
+{
+  // Claim 0 uses CTX(1) as the first provision input and CTX(2) as the count.
+  // Flush/resize 1 uses CTX(1) as the hub input and CTX(2) as the vault successor.
+  val op = getVar[Byte](0).get
+  val index = getVar[Int](1).get
+  val bound = getVar[Int](2).get
+  val next = if (op == 0.toByte) OUTPUTS(CONTEXT.selfBoxIndex) else OUTPUTS(bound)
+  val accX = SELF.R4[BigInt].get
+  val accY = SELF.R5[BigInt].get
+  val oldLit = if (SELF.tokens.size == 2) SELF.tokens(1)._2 else 0L
+  val newLit = if (next.tokens.size == 2) next.tokens(1)._2 else 0L
+  val preserved = SELF.tokens.size <= 2 && next.tokens.size <= 2 && SELF.tokens(0) == (CONST_VAULT_NFT, 1L) &&
+    next.tokens(0) == SELF.tokens(0) && next.propositionBytes == SELF.propositionBytes &&
+    (oldLit == 0L || SELF.tokens(1)._1 == CONST_TOKEN_Y) && (newLit == 0L || next.tokens(1)._1 == CONST_TOKEN_Y) &&
+    next.value >= 100000000L && SELF.R6[Coll[Byte]].isDefined == false && next.R6[Coll[Byte]].isDefined == false
+
+  if (op == 0.toByte && preserved && bound > 0 && bound <= 32 && index >= 0 && index < INPUTS.size &&
+      bound <= INPUTS.size - index && bound <= OUTPUTS.size - index) {
+    val scale = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L
+    val range = if (op == 0.toByte) INPUTS.indices.slice(index, index + bound) else Coll[Int]()
+    val totals = range.fold((true, (0L.toBigInt, 0L.toBigInt)), { (sum: (Boolean, (BigInt, BigInt)), i: Int) =>
+      val in = INPUTS(i)
+      val out = OUTPUTS(i)
+      val amount = in.R7[Long].get
+      val entryX = in.R4[BigInt].get
+      val entryY = in.R5[BigInt].get
+      val owner = INPUTS(CONTEXT.getVarFromInput[Int](i.toShort, 2.toByte).get)
+      val payout = OUTPUTS(CONTEXT.getVarFromInput[Int](i.toShort, 3.toByte).get)
+      val owedX = amount.toBigInt * (accX - entryX) / scale
+      val owedY = amount.toBigInt * (accY - entryY) / scale
+      val paidLit = payout.tokens.fold(0L, { (n: Long, token: (Coll[Byte], Long)) =>
+        if (token._1 == CONST_TOKEN_Y) n + token._2 else n
+      })
+      val valid = in.tokens == Coll((CONST_PROV_TOKEN, 1L)) && amount > 0L &&
+        entryX >= 0 && entryY >= 0 && entryX <= accX && entryY <= accY && (entryX < accX || entryY < accY) &&
+        CONTEXT.getVarFromInput[Byte](i.toShort, 0.toByte).get == 0.toByte &&
+        CONTEXT.getVarFromInput[Int](i.toShort, 1.toByte).get == CONTEXT.selfBoxIndex &&
+        out.R4[BigInt].get == accX && out.R5[BigInt].get == accY &&
+        payout.propositionBytes == owner.propositionBytes && payout.R4[Coll[Byte]].get == in.id &&
+        payout.value >= owedX && paidLit >= owedY
+      (sum._1 && valid, (sum._2._1 + owedX, sum._2._2 + owedY))
+    })
+    sigmaProp(totals._1 && next.R4[BigInt].get == accX && next.R5[BigInt].get == accY &&
+      next.value.toBigInt == SELF.value.toBigInt - totals._2._1 && newLit.toBigInt == oldLit.toBigInt - totals._2._2)
+  } else if (op == 1.toByte && preserved) {
+    val hub = INPUTS(index)
+    val sub = CONTEXT.getVarFromInput[Byte](index.toShort, 2.toByte).get
+    // The hub validates the exact accounting only for these sub-operations and this named vault.
+    sigmaProp(hub.tokens(0) == (CONST_POOL_NFT, 1L) && CONTEXT.getVarFromInput[Byte](index.toShort, 0.toByte).get == 4.toByte &&
+      (sub == 2.toByte || sub == 3.toByte) && CONTEXT.getVarFromInput[Int](index.toShort, 4.toByte).get == CONTEXT.selfBoxIndex &&
+      CONTEXT.getVarFromInput[Int](index.toShort, 7.toByte).get == bound)
+  } else {
+    sigmaProp(false)
+  }
+}

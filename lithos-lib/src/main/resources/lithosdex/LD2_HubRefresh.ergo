@@ -1,0 +1,17 @@
+{
+  val next = OUTPUTS(getVar[Int](1).get)
+  val oldBalances = SELF.R6[Coll[Long]].get
+  val newBalances = next.R6[Coll[Long]].get
+  val session = SELF.R8[(Coll[Long], Coll[Byte])].get
+  val rentDelta = newBalances(2).toBigInt - oldBalances(2)
+  val renewed = SELF.creationInfo._1 < HEIGHT - 525600 &&
+    next.creationInfo._1 > HEIGHT - 1000 && next.creationInfo._1 <= HEIGHT
+
+  sigmaProp(renewed && session._1(0) < HEIGHT && next.propositionBytes == SELF.propositionBytes &&
+    SELF.tokens.size == 3 && SELF.tokens(0) == (CONST_POOL_NFT, 1L) && next.tokens == SELF.tokens &&
+    next.R4[Long].get == SELF.R4[Long].get && next.R5[Coll[Long]].get == SELF.R5[Coll[Long]].get &&
+    next.R7[(BigInt, BigInt)].get == SELF.R7[(BigInt, BigInt)].get && next.R8[(Coll[Long], Coll[Byte])].get == session &&
+    SELF.R9[Coll[Byte]].isDefined == false && next.R9[Coll[Byte]].isDefined == false &&
+    oldBalances.size == 3 && newBalances.size == 3 && newBalances(0) == oldBalances(0) && newBalances(1) == oldBalances(1) &&
+    newBalances(2) >= CONST_MIN_RENT && rentDelta >= -10000000L && next.value.toBigInt - SELF.value == rentDelta)
+}

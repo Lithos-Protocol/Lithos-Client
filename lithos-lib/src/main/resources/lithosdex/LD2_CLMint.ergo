@@ -1,0 +1,47 @@
+{
+  // Op 0 mints from input 0. Op 1 lets the funding owner recover an unfilled request.
+  // R4: position policy, R5: offsets, R6: rent buffer, R7: (owner tree, refund key), R8: EIP-4 text.
+  val op = getVar[Byte](0).get
+  val owner = SELF.R7[(Coll[Byte], SigmaProp)].get
+
+  if (op == 1.toByte) {
+    owner._2
+  } else if (op == 0.toByte && INPUTS(0).id == SELF.id) {
+    val policy = SELF.R4[Coll[Long]].get
+    val offsets = SELF.R5[(BigInt, BigInt)].get
+    val rent = SELF.R6[Long].get
+    val metadata = SELF.R8[(Coll[Byte], Coll[Byte])].get
+    val lit = if (SELF.tokens.size == 1) SELF.tokens(0)._2 else 0L
+    val ownerBox = OUTPUTS(0)
+    val position = OUTPUTS(1)
+    val positionId = SELF.id
+    val maxOffset = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+    val producerHash = position.R8[Coll[Byte]].get
+
+    val funds = SELF.tokens.size <= 1 && (lit == 0L || SELF.tokens(0)._1 == CONST_TOKEN_Y) &&
+      positionId != CONST_TOKEN_Y && SELF.value >= rent && (SELF.value > rent || lit > 0L) &&
+      policy.size == 6 && policy(0) >= 9500L && policy(0) <= 9990L && policy(1) >= policy(0) && policy(1) <= 10000L &&
+      policy(2) >= 0L && policy(2) <= 10000L - policy(1) && policy(3) >= 0L && policy(3) <= 10000L &&
+      policy(4) >= 0L && policy(4) <= 10000L && policy(5) >= CONST_MIN_RENT && rent >= policy(5) &&
+      offsets._1 > 0 && offsets._2 > 0 && offsets._1 <= maxOffset && offsets._2 <= maxOffset &&
+      SELF.R9[Coll[Byte]].isDefined == false
+
+    val ownerUnit = ownerBox.propositionBytes == owner._1 && ownerBox.tokens == Coll((positionId, 1L)) &&
+      ownerBox.R4[Coll[Byte]].get == metadata._1 && ownerBox.R5[Coll[Byte]].get == metadata._2 &&
+      ownerBox.R6[Coll[Byte]].get == Coll(48.toByte) && ownerBox.R7[Coll[Byte]].isDefined == false &&
+      metadata._1.size > 0 && metadata._1.size <= 64 && metadata._2.size <= 256
+    val positionTokens = if (lit == 0L) Coll((positionId, 2L)) else Coll((positionId, 2L), SELF.tokens(0))
+    val canonical = blake2b256(position.propositionBytes) == CONST_GUARD_HASH && position.value == SELF.value &&
+      position.tokens == positionTokens && position.R4[Coll[Long]].get == policy &&
+      position.R5[(BigInt, BigInt)].get == offsets && position.R6[Coll[Long]].get == Coll(0L, 0L, rent) &&
+      position.R7[Coll[Long]].get == Coll(0L, 0L, 0L) && producerHash.size == 0 &&
+      position.R9[Coll[Byte]].isDefined == false
+    // The issuance ID comes from this input. No extra unit may appear in change or a fee output.
+    val noExtraUnits = OUTPUTS.slice(2, OUTPUTS.size).forall { (out: Box) =>
+      out.tokens.forall { (token: (Coll[Byte], Long)) => token._1 != positionId }
+    }
+    sigmaProp(funds && ownerUnit && canonical && noExtraUnits)
+  } else {
+    sigmaProp(false)
+  }
+}

@@ -1,0 +1,92 @@
+{
+  // Op 4 sub-operations at CTX(2): resize 0, sweep 1, reconfigure 2, extinguish 3.
+  // CTX(3): owner input. CTX(4): owner unit successor. CTX(5): attributed payout.
+  val subOp = getVar[Byte](2).getOrElse(-1.toByte)
+  val ownerIndex = getVar[Int](3).getOrElse(-1)
+  val nextIndex = getVar[Int](1).getOrElse(-1)
+  val ownerInput = INPUTS.getOrElse(ownerIndex, SELF)
+  val next = if (subOp == 3.toByte) SELF else OUTPUTS.getOrElse(nextIndex, SELF)
+  val payoutIndex = getVar[Int](5).getOrElse(-1)
+  val ownerOutIndex = getVar[Int](4).getOrElse(-1)
+  val idToken = SELF.tokens(0)
+  val id = idToken._1
+  val ownerUnit = (id, 1L)
+  val policy = SELF.R4[Coll[Long]].get
+  val offsets = SELF.R5[(BigInt, BigInt)].get
+  val balances = SELF.R6[Coll[Long]].get
+  val session = SELF.R7[Coll[Long]].get
+  val producer = SELF.R8[Coll[Byte]].get
+  val lit = if (SELF.tokens.size == 2) SELF.tokens(1)._2 else 0L
+  val maxOffset = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+  val realX = SELF.value.toBigInt - balances(0) - balances(2)
+  val realY = lit.toBigInt - balances(1)
+  val valid = idToken._2 == 2L && id != CONST_TOKEN_Y && SELF.tokens.size <= 2 &&
+    (lit == 0L || SELF.tokens(1)._1 == CONST_TOKEN_Y) && SELF.R9[Coll[Byte]].isDefined == false &&
+    ownerIndex >= 0 && ownerIndex < INPUTS.size && ownerInput.id != SELF.id &&
+    ownerInput.tokens.exists { (t: (Coll[Byte], Long)) => t == ownerUnit } &&
+    session.size == 3 && session(0) < HEIGHT && policy.size == 6 && balances.size == 3 &&
+    balances(0) >= 0L && balances(1) >= 0L && balances(2) >= policy(5) && policy(5) > 0L &&
+    realX >= 0 && realY >= 0 && offsets._1 > 0 && offsets._2 > 0 && offsets._1 <= maxOffset && offsets._2 <= maxOffset
+
+  def paid(amounts: (BigInt, BigInt)): Boolean = {
+    val payout = OUTPUTS.getOrElse(payoutIndex, SELF)
+    val paidLit = payout.tokens.fold(0L, { (sum: Long, t: (Coll[Byte], Long)) =>
+      if (t._1 == CONST_TOKEN_Y) sum + t._2 else sum
+    })
+    payoutIndex >= 0 && payoutIndex < OUTPUTS.size && payout.propositionBytes == ownerInput.propositionBytes &&
+      payout.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == SELF.id &&
+      payout.value >= amounts._1 && paidLit >= amounts._2
+  }
+
+  if (subOp == 3.toByte) {
+    val burned = OUTPUTS.forall { (out: Box) => out.tokens.forall { (t: (Coll[Byte], Long)) => t._1 != id } }
+    val cash = OUTPUTS.getOrElse(payoutIndex, SELF)
+    val cashLit = cash.tokens.fold(0L, { (sum: Long, t: (Coll[Byte], Long)) =>
+      if (t._1 == CONST_TOKEN_Y) sum + t._2 else sum
+    })
+    sigmaProp(valid && burned && payoutIndex >= 0 && payoutIndex < OUTPUTS.size &&
+      cash.propositionBytes == ownerInput.propositionBytes && cash.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == SELF.id &&
+      cash.value >= SELF.value && cashLit >= lit)
+  } else if (valid && subOp >= 0.toByte && subOp <= 2.toByte) {
+    val nextOwner = OUTPUTS.getOrElse(ownerOutIndex, SELF)
+    val nextPolicy = next.R4[Coll[Long]].get
+    val nextOffsets = next.R5[(BigInt, BigInt)].get
+    val nextBalances = next.R6[Coll[Long]].get
+    val nextLit = if (next.tokens.size == 2) next.tokens(1)._2 else 0L
+    val nextRealX = next.value.toBigInt - nextBalances(0) - nextBalances(2)
+    val nextRealY = nextLit.toBigInt - nextBalances(1)
+    val owned = ownerOutIndex >= 0 && ownerOutIndex < OUTPUTS.size && nextOwner.propositionBytes == ownerInput.propositionBytes &&
+      nextOwner.tokens.exists { (t: (Coll[Byte], Long)) => t == ownerUnit }
+    val preserved = nextIndex >= 0 && nextIndex < OUTPUTS.size &&
+      next.propositionBytes == SELF.propositionBytes && next.tokens(0) == idToken && next.tokens.size <= 2 &&
+      (nextLit == 0L || next.tokens(1)._1 == CONST_TOKEN_Y) && next.R9[Coll[Byte]].isDefined == false &&
+      next.R7[Coll[Long]].get == session && next.R8[Coll[Byte]].get == producer &&
+      nextBalances.size == 3 && nextBalances(2) == balances(2) &&
+      nextBalances(0) >= 0L && nextBalances(1) >= 0L &&
+      nextRealX >= 0 && nextRealY >= 0 && (nextRealX > 0 || nextRealY > 0) &&
+      nextOffsets._1 > 0 && nextOffsets._2 > 0 && nextOffsets._1 <= maxOffset && nextOffsets._2 <= maxOffset
+
+    if (subOp == 0.toByte) {
+      // Floor each asset and the Y offset using the new/old X offset as the shared scale.
+      val scale = nextOffsets._1
+      val proportional = nextOffsets._2 == offsets._2 * scale / offsets._1 &&
+        nextRealX == realX * scale / offsets._1 && nextRealY == realY * scale / offsets._1
+      val removal = realX > nextRealX || realY > nextRealY
+      val paysOwner = if (removal) paid((realX - nextRealX, realY - nextRealY)) else true
+      sigmaProp(owned && preserved && proportional && nextPolicy == policy && nextBalances == balances && paysOwner)
+    } else if (subOp == 1.toByte) {
+      val feeX = balances(0).toBigInt - nextBalances(0)
+      val feeY = balances(1).toBigInt - nextBalances(1)
+      sigmaProp(owned && preserved && nextPolicy == policy && nextOffsets == offsets &&
+        nextRealX == realX && nextRealY == realY && feeX >= 0 && feeY >= 0 && (feeX > 0 || feeY > 0) && paid((feeX, feeY)))
+    } else {
+      val fees = nextPolicy.size == 6 && nextPolicy(0) >= 9500L && nextPolicy(0) <= 9990L &&
+        nextPolicy(1) >= nextPolicy(0) && nextPolicy(1) <= 10000L && nextPolicy(2) >= 0L &&
+        nextPolicy(2) <= 10000L - nextPolicy(1) && nextPolicy(3) >= 0L && nextPolicy(3) <= 10000L &&
+        nextPolicy(4) >= 0L && nextPolicy(4) <= 10000L && nextPolicy(5) == policy(5)
+      sigmaProp(owned && preserved && fees && nextBalances == balances && next.value == SELF.value && nextLit == lit)
+    }
+  } else {
+    sigmaProp(false)
+  }
+}

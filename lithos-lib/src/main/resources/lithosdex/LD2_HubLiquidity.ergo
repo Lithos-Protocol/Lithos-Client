@@ -1,0 +1,143 @@
+{
+  // Op 4 sub-operations: deposit 0, redeem 1, flush 2, resize 3.
+  // CTX: 1 pool out, 2 sub-op, 3 provision in, 4 vault in, 5 owner in,
+  //      6 provision out, 7 vault out, 8 owner unit out, 9 attributed payout.
+  val sub = getVar[Byte](2).get
+  val next = OUTPUTS(getVar[Int](1).get)
+  val provisionIn = getVar[Int](3).getOrElse(-1)
+  val vaultIn = getVar[Int](4).getOrElse(-1)
+  val ownerIn = getVar[Int](5).getOrElse(-1)
+  val provisionOut = getVar[Int](6).getOrElse(-1)
+  val vaultOut = getVar[Int](7).getOrElse(-1)
+  val ownerOutIndex = getVar[Int](8).getOrElse(-1)
+  val payoutIndex = getVar[Int](9).getOrElse(-1)
+  val policy = SELF.R5[Coll[Long]].get
+  val balances = SELF.R6[Coll[Long]].get
+  val after = next.R6[Coll[Long]].get
+  val acc = SELF.R7[(BigInt, BigInt)].get
+  val session = SELF.R8[(Coll[Long], Coll[Byte])].get
+  val locked = SELF.R4[Long].get
+  val nextLocked = next.R4[Long].get
+  val shares = 0x7fffffffffffffffL.toBigInt - locked
+  val added = locked.toBigInt - nextLocked
+  val realX = SELF.value.toBigInt - balances(0) - balances(2)
+  val realY = SELF.tokens(1)._2.toBigInt - balances(1)
+  val nextX = next.value.toBigInt - after(0) - after(2)
+  val nextY = next.tokens(1)._2.toBigInt - after(1)
+  val scale = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L
+
+  val pool = SELF.tokens.size == 3 && next.tokens.size == 3 &&
+    SELF.tokens(0) == (CONST_POOL_NFT, 1L) && next.tokens(0) == SELF.tokens(0) &&
+    SELF.tokens(1)._1 == CONST_TOKEN_Y && next.tokens(1)._1 == CONST_TOKEN_Y &&
+    SELF.tokens(2)._1 == CONST_PROV_TOKEN && next.tokens(2)._1 == CONST_PROV_TOKEN &&
+    next.propositionBytes == SELF.propositionBytes && SELF.R9[Coll[Byte]].isDefined == false &&
+    next.R9[Coll[Byte]].isDefined == false && next.R5[Coll[Long]].get == policy &&
+    next.R7[(BigInt, BigInt)].get == acc && next.R8[(Coll[Long], Coll[Byte])].get == session &&
+    session._1.size == 3 && session._1(0) < HEIGHT && policy.size == 6 &&
+    locked >= 0L && nextLocked >= 0L && shares >= 1000000L && shares + added >= 1000000L &&
+    balances.size == 3 && after.size == 3 && balances(2) == after(2) && balances(2) >= CONST_MIN_RENT &&
+    balances(0) >= 0L && balances(1) >= 0L && acc._1 >= 0 && acc._2 >= 0 &&
+    realX > 0 && realY > 0 && nextX > 0 && nextY > 0
+
+  def lit(box: Box): BigInt = if (box.tokens.size == 2) box.tokens(1)._2.toBigInt else 0L.toBigInt
+
+  def litPaid(box: Box): Long = box.tokens.fold(0L, { (sum: Long, token: (Coll[Byte], Long)) =>
+    if (token._1 == CONST_TOKEN_Y) sum + token._2 else sum
+  })
+
+  def provision(box: Box): Boolean =
+    if (blake2b256(box.propositionBytes) == CONST_PROVISION_HASH) {
+      box.value >= 600000000L && box.tokens == Coll((CONST_PROV_TOKEN, 1L)) && box.R8[Coll[Byte]].isDefined == false
+    } else false
+
+  def snap(box: Box): Boolean = box.R4[BigInt].get == acc._1 && box.R5[BigInt].get == acc._2
+
+  // Round contributions up and withdrawals down, using the pre-operation supply and tradable reserves.
+  val liquidity = (nextX - realX) * shares >= realX * added && (nextY - realY) * shares >= realY * added
+  val sameVaultPending = after == balances
+  val emptyPending = after(0) == 0L && after(1) == 0L
+
+  def adjustVault(owed: (BigInt, BigInt)): Boolean = {
+    val vault = INPUTS.getOrElse(vaultIn, SELF)
+    val nextVault = OUTPUTS.getOrElse(vaultOut, SELF)
+    val vaultNft = (CONST_VAULT_NFT, 1L)
+    val active = sub == 2.toByte || sub == 3.toByte
+    val oldX = if (active) vault.R4[BigInt].get else acc._1
+    val oldY = if (active) vault.R5[BigInt].get else acc._2
+    val newX = if (active) nextVault.R4[BigInt].get else acc._1
+    val newY = if (active) nextVault.R5[BigInt].get else acc._2
+    val noExtra = if (active) nextVault.R6[Coll[Byte]].isDefined == false else false
+    vaultIn >= 0 && vaultIn < INPUTS.size && vaultOut >= 0 && vaultOut < OUTPUTS.size &&
+      vault.tokens(0) == vaultNft && nextVault.tokens(0) == vaultNft &&
+      vault.tokens.size <= 2 && nextVault.tokens.size <= 2 &&
+      (vault.tokens.size == 1 || vault.tokens(1)._1 == CONST_TOKEN_Y) &&
+      (nextVault.tokens.size == 1 || nextVault.tokens(1)._1 == CONST_TOKEN_Y) &&
+      vault.propositionBytes == nextVault.propositionBytes && nextVault.value >= 100000000L &&
+      oldX >= 0 && oldY >= 0 && oldX <= acc._1 && oldY <= acc._2 && newX == acc._1 && newY == acc._2 && noExtra &&
+      nextVault.value.toBigInt == vault.value.toBigInt + balances(0) - owed._1 &&
+      lit(nextVault) == lit(vault) + balances(1) - owed._2
+  }
+
+  val allowed = if (sub == 0.toByte) {
+    val p = OUTPUTS.getOrElse(provisionOut, SELF)
+    val own = OUTPUTS.getOrElse(ownerOutIndex, SELF)
+    // A separate input in slot 0 mints the bearer NFT. The pool successor can be anywhere.
+    val newOwner = INPUTS(0).id
+    val ownerToken = (newOwner, 1L)
+    val soleUnit = OUTPUTS.forall { (out: Box) => out.id == own.id ||
+      out.tokens.forall { (t: (Coll[Byte], Long)) => t._1 != newOwner }
+    }
+    provisionOut >= 0 && provisionOut < OUTPUTS.size && ownerOutIndex >= 0 && ownerOutIndex < OUTPUTS.size &&
+      sameVaultPending && added > 0 && liquidity &&
+      SELF.tokens(2)._2 == next.tokens(2)._2.toBigInt + 1L && provision(p) && snap(p) &&
+      p.R6[Coll[Byte]].get == newOwner && p.R7[Long].get.toBigInt == added &&
+      own.tokens == Coll(ownerToken) && soleUnit
+  } else if (sub == 2.toByte) {
+    added == 0 && realX == nextX && realY == nextY && next.tokens(2) == SELF.tokens(2) &&
+      emptyPending && (balances(0) > 0L || balances(1) > 0L) && adjustVault((0L.toBigInt, 0L.toBigInt))
+  } else if (sub == 1.toByte || sub == 3.toByte) {
+    val p = INPUTS.getOrElse(provisionIn, SELF)
+    val owner = INPUTS.getOrElse(ownerIn, SELF)
+    val spendingProvision = sub == 1.toByte || sub == 3.toByte
+    val ownerId = if (spendingProvision) p.R6[Coll[Byte]].get else Coll[Byte]()
+    val ownerToken = (ownerId, 1L)
+    val size = if (spendingProvision) p.R7[Long].get else 0L
+    val owned = provisionIn >= 0 && provisionIn < INPUTS.size && ownerIn >= 0 && ownerIn < INPUTS.size &&
+      owner.tokens.exists { (token: (Coll[Byte], Long)) => token == ownerToken }
+    val payout = OUTPUTS.getOrElse(payoutIndex, SELF)
+    val tag = if (spendingProvision) payout.R4[Coll[Byte]].get else Coll[Byte]()
+    val tagged = payoutIndex >= 0 && payoutIndex < OUTPUTS.size && payout.propositionBytes == owner.propositionBytes && tag == p.id
+    if (sub == 1.toByte) {
+      // Require fees to be settled through the last swap before removing the provision.
+      val burned = OUTPUTS.forall { (o: Box) => o.tokens.forall { (t: (Coll[Byte], Long)) => t._1 != ownerId } }
+      provision(p) && size > 0L && owned && liquidity && snap(p) && sameVaultPending &&
+        added == -size.toBigInt && nextX <= realX && nextY <= realY &&
+        next.tokens(2)._2.toBigInt == SELF.tokens(2)._2.toBigInt + 1L && burned && tagged &&
+        payout.value.toBigInt >= p.value.toBigInt + realX - nextX && litPaid(payout) >= realY - nextY
+    } else {
+      val newP = OUTPUTS.getOrElse(provisionOut, SELF)
+      val ownerOut = OUTPUTS.getOrElse(ownerOutIndex, SELF)
+      val resizing = sub == 3.toByte
+      val newSize = if (resizing) newP.R7[Long].get else 0L
+      val entryX = if (resizing) p.R4[BigInt].get else acc._1
+      val entryY = if (resizing) p.R5[BigInt].get else acc._2
+      val resizedOwner = if (resizing) newP.R6[Coll[Byte]].get else Coll[Byte]()
+      val checkpoint = if (resizing) snap(newP) else false
+      // Pay the old share count through the current accumulator before changing the provision's size.
+      val owedX = size.toBigInt * (acc._1 - entryX) / scale
+      val owedY = size.toBigInt * (acc._2 - entryY) / scale
+      val withdrawalX = if (realX > nextX) realX - nextX else 0L.toBigInt
+      val withdrawalY = if (realY > nextY) realY - nextY else 0L.toBigInt
+      provisionOut >= 0 && provisionOut < OUTPUTS.size && ownerOutIndex >= 0 && ownerOutIndex < OUTPUTS.size &&
+        provision(p) && provision(newP) && size > 0L && newSize > 0L && owned && liquidity &&
+        entryX >= 0 && entryY >= 0 && entryX <= acc._1 && entryY <= acc._2 &&
+        newP.value >= p.value && resizedOwner == ownerId && checkpoint &&
+        added != 0 && newSize.toBigInt - size == added && next.tokens(2) == SELF.tokens(2) && emptyPending &&
+        ownerOut.propositionBytes == owner.propositionBytes && ownerOut.tokens.exists { (t: (Coll[Byte], Long)) => t == ownerToken } &&
+        tagged && payout.value.toBigInt >= owedX + withdrawalX && litPaid(payout) >= owedY + withdrawalY && adjustVault((owedX, owedY))
+    }
+  } else {
+    false
+  }
+  sigmaProp(pool && allowed)
+}
