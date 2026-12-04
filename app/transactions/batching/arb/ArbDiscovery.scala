@@ -30,6 +30,7 @@ final case class ArbPoolEntry(pool: ArbPool, box: NodeBox) {
       case _: ErgoDexArbPool => ErgoDexPool.parse(candidate).map(ErgoDexArbPool)
       case p: LithosDexArbPool => Some(LithosDexArbPool(candidate.toInputUTXO(ctx), p.contracts))
       case p: LithosDexT2TArbPool => Some(LithosDexT2TArbPool(candidate.toInputUTXO(ctx), p.contracts))
+      case p: LithosDexV2ArbPool => p.at(candidate.toInputUTXO(ctx))
       case p: ErgoDexClArbPool => ErgoDexClArbPool.read(candidate, p.config)
     }).toOption.flatten.filter(_.boxId == candidate.boxId)
 }
@@ -51,7 +52,8 @@ final case class ArbIndex(height: Int, pools: Map[String, ArbPoolEntry], routes:
  * whose box is older than `maxPoolAgeBlocks`, LithosDex pools of both kinds whose vault stands, ErgoDEX CL positions
  * under the tracked config box while it lists the pinned swap script, and both sides of the SigmaUSD bank priced at the
  * tracked oracle box. CL positions and the bank are read again every time, since their config and oracle move without
- * them. Nothing is scanned; the only node reads are a LithosDex vault seen for the first time.
+ * them. LithosDex V2 pools come from the protected source, which authenticates them. Nothing is scanned; the only node
+ * reads are a LithosDex vault seen for the first time.
  */
 object ArbDiscovery {
 
@@ -78,10 +80,15 @@ object ArbDiscovery {
    * are enumerated again only when the set of pools changed. `vaultStands` reads whether a LithosDex
    * deployment's vault stands; an answer of true is kept, a confirmed false is cached for [[MissingVaultTtlMs]],
    * and a failed read leaves that pool out this time without caching.
+   *
+   * @param v2      authenticated LithosDex V2 pools to add, as of `tracked`'s block
+   * @param rebated the pools a protected V2 close settles between, paying their LPs. A route of two such pools is left
+   *                to that close
    */
   def index(ctx: BlockchainContext, tracked: TrackedPools, previous: Option[ArbIndex], ergoDex: BatchingConfig,
             denied: Set[String], vaultStands: PoolDeployment => Boolean,
-            nowMs: Long = System.currentTimeMillis()): ArbIndex = {
+            nowMs: Long = System.currentTimeMillis(), v2: Seq[ArbPoolEntry] = Seq.empty,
+            rebated: Set[String] = Set.empty): ArbIndex = {
     val known = previous.map(_.parsed).getOrElse(Map.empty[String, ArbPoolEntry])
     var vaults = previous.map(_.vaults).getOrElse(Set.empty[String])
     var missingVaults = previous.map(_.missingVaults.filter(_._2 > nowMs)).getOrElse(Map.empty[String, Long])
@@ -129,7 +136,8 @@ object ArbDiscovery {
       if (t.deployment == PoolDeployment.SigmaUsdBank)
         oracle.toSeq.flatMap(o => SigmaUsdArbPool.read(t.box, o)).map(ArbPoolEntry(_, t.box))
       else known.get(t.nft).filter(_.box.boxId == t.boxId).orElse(if (!standing(t.deployment)) None else entry(ctx, t)).toSeq
-    } ++ kept.flatMap(t => config.flatMap(c => ErgoDexClArbPool.read(t.box, c)).map(ArbPoolEntry(_, t.box))))
+    } ++ kept.flatMap(t => config.flatMap(c => ErgoDexClArbPool.read(t.box, c)).map(ArbPoolEntry(_, t.box))) ++
+      v2.filterNot(e => denied.contains(e.nft.toLowerCase)))
       .map(e => e.nft -> e).toMap
     val positionsCut = positions.size > kept.size
 
@@ -138,16 +146,20 @@ object ArbDiscovery {
         ArbIndex(tracked.height, p.pools.keysIterator.map(nft => nft -> parsed(nft)).toMap, p.routes, p.cut,
           tracked.headerId, parsed, vaults, positionsCut, missingVaults)
       case None =>
-        index(tracked.height, parsed.values.toSeq)
+        routed(tracked.height, parsed.values.toSeq, rebated)
           .copy(headerId = tracked.headerId, parsed = parsed, vaults = vaults, positionsCut = positionsCut,
             missingVaults = missingVaults)
     }
   }
 
   /** `pools` reduced to those some route passes through, with the routes. An NFT two pools claim is left out. */
-  def index(height: Int, pools: Seq[ArbPoolEntry]): ArbIndex = {
+  def index(height: Int, pools: Seq[ArbPoolEntry]): ArbIndex = routed(height, pools, Set.empty)
+
+  /** The index of `pools` without the two-leg routes between `rebated` ones. */
+  private def routed(height: Int, pools: Seq[ArbPoolEntry], rebated: Set[String]): ArbIndex = {
     val distinct = pools.groupBy(_.nft).collect { case (_, Seq(only)) => only }.toVector.sortBy(e => (e.pool.kind.label, e.nft))
-    val (routes, cut) = ArbRoutes.enumerate(distinct.map(_.pool), MaxRoutes)
+    val (found, cut) = ArbRoutes.enumerate(distinct.map(_.pool), MaxRoutes)
+    val routes = if (rebated.isEmpty) found else found.filterNot(r => r.hops.size == 2 && r.pools.subsetOf(rebated))
     val used = routes.iterator.flatMap(_.pools).toSet
     ArbIndex(height, distinct.filter(e => used.contains(e.nft)).map(e => e.nft -> e).toMap, routes, cut)
   }

@@ -295,7 +295,7 @@ class LD2ProtectedPoolSpec extends AnyPropSpec with LithosDexSpecBase {
     }
   }
 
-  property("An active pool can rebate a capital-free legacy LithosDex trade and closes to further same-height operations") {
+  property("An active pool can rebate a capital-free legacy LithosDex trade and cannot close again at the same height") {
     withCtx { ctx =>
       val (hub, _) = protectedHub(ctx)
       val scripts = hub.pool.protectedOps

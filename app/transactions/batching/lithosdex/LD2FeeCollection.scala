@@ -73,16 +73,19 @@ private[lithosdex] object LD2FeeCollection {
         val data = Seq(beacon, config, holding)
         val total = tokens.foldLeft(BigInt(0)) { case (sum, (box, _)) => sum + box.tokens.head.amount }
         val converted = if (total > 0 && total.isValidLong) {
-          val v1 = legacy.flatMap(venue => followV1(venue, members, upcoming))
-          val usable = positions.filter(pool => pool.session.head < upcoming.getHeight &&
-            !spent(pool.input.id.toString))
+          val v1 = legacy.flatMap(venue => latest(venue, members, upcoming))
+          val v2 = positions.flatMap { pool =>
+            if (!spent(pool.input.id.toString)) Some(pool -> Option.empty[String])
+            else latest(pool.input, members, upcoming).flatMap { case (box, parent) => pool.follow(box).toOption.map(_ -> parent) }
+          }.filter { case (pool, _) => pool.publicReadyAt(upcoming.getHeight) }
+          val usable = v2.map(_._1)
+          val creators = (v1 ++ v2.map { case (pool, parent) => pool.input -> parent })
+            .collect { case (box, Some(txId)) => box.id -> txId }.toMap
           val routes = pricedRoutes(v1.map(_._1), usable, total.toLong, upcoming.getHeight, deadline)
           routes.iterator.takeWhile(_ => deadline.hasTimeLeft()).flatMap { legs =>
             if (legs.map(plan => BigInt(plan.outputAmount)).sum < math.max(1L, minimumNanoErg)) None
             else {
-              val parents = tokens.flatMap(_._2) ++ v1.toVector.flatMap { case (box, txId) =>
-                if (legs.exists(_.input.id == box.id)) txId else None
-              }
+              val parents = tokens.flatMap(_._2) ++ legs.flatMap(leg => creators.get(leg.input.id))
               val feeInputs = tokens.map(_._1) ++ native.take(MaxInputs - tokens.size)
               sign(upcoming, wallet, feeInputs, legs, data, parents, guard, config, budget, deadline)
             }
@@ -96,8 +99,8 @@ private[lithosdex] object LD2FeeCollection {
     } yield work
   }
 
-  /** V1 may already have been used in the candidate. Follow only its actual same-script NFT successor. */
-  private def followV1(initial: InputUTXO, members: Seq[CandidateTx], ctx: BlockchainContext)
+  /** Follow a pool's same-script successors through the candidate, with the transaction that creates the last one. */
+  private def latest(initial: InputUTXO, members: Seq[CandidateTx], ctx: BlockchainContext)
   : Option[(InputUTXO, Option[String])] = {
     val identity = initial.tokens.head
     members.foldLeft(Option(initial -> Option.empty[String])) { (current, tx) =>
@@ -105,9 +108,9 @@ private[lithosdex] object LD2FeeCollection {
         if (!tx.inputIds(pool.id.toString)) Some(pool -> parent)
         else Try {
           val body = NodeCodecs.transaction(new JsonParser().parse(tx.json).getAsJsonObject)
-          val successor = body.outputs.head.toInputUTXO(ctx)
-          require(successor.contract == initial.contract && successor.tokens.head == identity,
-            "Candidate did not recreate the V1 pool")
+          val successor = body.outputs.find(_.assets.headOption.exists(asset =>
+            asset.tokenId == identity.id.toString && asset.amount == identity.amount)).get.toInputUTXO(ctx)
+          require(successor.contract == initial.contract, "Candidate did not recreate the pool")
           successor -> Some(tx.id)
         }.toOption
       }

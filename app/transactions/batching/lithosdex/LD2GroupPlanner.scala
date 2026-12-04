@@ -2,6 +2,7 @@ package transactions.batching.lithosdex
 
 import lithosdex.v2.{LD2Arbitrage, LD2Swaps}
 import org.ergoplatform.appkit.Parameters
+import org.ergoplatform.sdk.ErgoId
 
 import scala.concurrent.duration.Deadline
 
@@ -18,7 +19,8 @@ private[lithosdex] object LD2GroupPlanner {
    */
   def choose(pools: Vector[LD2Swaps.Pool],
              minRewardNanoErg: Long,
-             until: Deadline): Vector[Vector[LD2Arbitrage.GroupLot]] = {
+             until: Deadline,
+             requiredInput: Option[ErgoId] = None): Vector[Vector[LD2Arbitrage.GroupLot]] = {
     val shifted = pools.map { pool =>
       pool -> (pool.reserves.realX + pool.reserves.virtualX, pool.reserves.realY + pool.reserves.virtualY)
     }.filter { case (_, (x, y)) => x > 0 && y > 0 }
@@ -49,10 +51,11 @@ private[lithosdex] object LD2GroupPlanner {
       val capLit = lit.foldLeft(BigInt(0))(_ + _.quantity)
       val maximumErg = capErg.min(capLit * priceX / priceY)
 
-      SizeDivisors.iterator.takeWhile(_ => until.hasTimeLeft()).flatMap { divisor =>
+      SizeDivisors.iterator.takeWhile(_ => until.hasTimeLeft()).map { divisor =>
         val soldErg = maximumErg / divisor
         val soldLit = soldErg * priceY / priceX
-        val lots = allocate(erg, capErg, soldErg) ++ allocate(lit, capLit, soldLit)
+        allocate(erg, capErg, soldErg) ++ allocate(lit, capLit, soldLit)
+      }.filter(lots => requiredInput.forall(id => lots.exists(_.position.input.id == id))).flatMap { lots =>
         LD2Arbitrage.quoteGroup(lots).toOption.map { quote =>
           val receiptFunding = math.max(0L, Parameters.MinFee - quote.rewardErg)
           val netReward = BigInt(quote.rewardErg) + BigInt(quote.rewardLit) * middle._1 / middle._2 - receiptFunding

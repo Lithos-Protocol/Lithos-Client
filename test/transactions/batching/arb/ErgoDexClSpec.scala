@@ -349,7 +349,7 @@ class ErgoDexClSpec extends AnyFlatSpec with Matchers with MockitoSugar {
   it should "take at most the CL legs the cost budget allows in one build" in {
     nodeContext.getClient.execute { ctx =>
       val cfg = config(ctx)
-      val entries = (0 until ArbCycles.MaxClLegs + 4).flatMap { i =>
+      val entries = (0 until ArbCycles.MaxCostlyLegs + 4).flatMap { i =>
         val token = id(500 + i)
         val clBox = position(ctx, id(600 + i), token -> 1000000L, a = 0L, b = 0L, feePpm = 3000L, erg = 100 * Erg)
         Seq(ArbPoolEntry(ErgoDexClArbPool.read(clBox, cfg).get, clBox),
@@ -360,8 +360,8 @@ class ErgoDexClSpec extends AnyFlatSpec with Matchers with MockitoSugar {
         Seq.empty, 1000000L, height, 150, 5 * Erg, 1000000L, wallet.contract, Deadline.now + 1.minute,
         Deadline.now + 1.minute, _ => true)
       val clBoxes = entries.filter(_.pool.kind == ArbPoolKind.ErgoDexCl).map(_.box.boxId).toSet
-      bundles.flatMap(_.members).count(_.inputIds.exists(clBoxes.contains)) shouldBe ArbCycles.MaxClLegs
-      bundles.size shouldBe ArbCycles.MaxClLegs
+      bundles.flatMap(_.members).count(_.inputIds.exists(clBoxes.contains)) shouldBe ArbCycles.MaxCostlyLegs
+      bundles.size shouldBe ArbCycles.MaxCostlyLegs
     }
   }
 

@@ -68,7 +68,7 @@ object LD2NodeCandidateReplay {
       require(tx.id == json.hcursor.get[String]("id").fold(throw _, identity), s"$name changed ID in the node decoder")
       name -> tx
     }
-    val cases = Seq(
+    val baselineCases = Seq(
       Case("customer-opening", Seq("opening"), Seq("opening"), Seq.empty),
       Case("customer-chain", Seq("opening", "continuation"), Seq("opening", "continuation"), Seq.empty),
       Case("omitted-opening", Seq("continuation"), Seq.empty, Seq("continuation")),
@@ -91,6 +91,26 @@ object LD2NodeCandidateReplay {
       Case("missing-order-ancestry", Seq("placeOrder", "unconfirmedClFill"), Seq.empty,
         Seq("placeOrder", "unconfirmedClFill"))
     )
+    val publicCustomers = Seq("publicOpening", "publicContinuation1", "publicContinuation2", "publicContinuation3")
+    val closeCases = Seq(
+      Case("active-v1-close", Seq("opening", "continuation", "activeV1Close"),
+        Seq("opening", "continuation", "activeV1Close"), Seq.empty),
+      Case("close-without-continuation", Seq("opening", "activeV1Close"), Seq("opening"), Seq("activeV1Close")),
+      Case("ordinary-arb-after-close", Seq("opening", "continuation", "activeV1Close", "bridgeFirst", "bridgeSecond"),
+        Seq("opening", "continuation", "activeV1Close", "bridgeFirst", "bridgeSecond"), Seq.empty),
+      Case("miner-arb-after-no-trade-close", Seq("opening", "continuation", "reopenClose", "hubCycleFirst", "hubCycleSecond"),
+        Seq("opening", "continuation", "reopenClose", "hubCycleFirst", "hubCycleSecond"), Seq.empty),
+      Case("miner-arb-without-close", Seq("opening", "continuation", "hubCycleFirst", "hubCycleSecond"),
+        Seq("opening", "continuation"), Seq("hubCycleFirst", "hubCycleSecond")),
+      Case("fee-conversion-on-closed-hub", Seq("opening", "continuation", "activeV1Close", "closedHubConversion"),
+        Seq("opening", "continuation", "activeV1Close", "closedHubConversion"), Seq.empty),
+      Case("active-cl-group-close", Seq("fundOrder", "placeOrder", "unconfirmedClFill", "activeGroupClose"),
+        Seq("fundOrder", "placeOrder", "unconfirmedClFill", "activeGroupClose"), Seq.empty),
+      Case("public-fill-after-no-trade-close", publicCustomers ++ Seq("noTradeClose", "publicFallback"),
+        publicCustomers ++ Seq("noTradeClose", "publicFallback"), Seq.empty),
+      Case("public-fill-without-close", publicCustomers :+ "publicFallback", publicCustomers, Seq("publicFallback"))
+    ).filter(scenario => scenario.supplied.forall(txs.contains))
+    val cases = baselineCases ++ closeCases
     val holder = new BoxHolder(BoxHolder(parentBoxes).boxes) {
       override def sortedBoxes: Set[ErgoBox] =
         scala.collection.immutable.TreeSet.empty[ErgoBox](Ordering.by(box => Base16.encode(box.id))) ++ parentBoxes

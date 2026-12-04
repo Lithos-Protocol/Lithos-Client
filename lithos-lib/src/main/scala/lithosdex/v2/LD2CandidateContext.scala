@@ -40,7 +40,7 @@ object LD2CandidateContext {
    * Build a mempool-signing context evaluated at `parentHeight + 1`.
    *
    * Because the node validates mempool transactions at the upcoming block height, signing at
-   * `parentHeight + 1` ensures a pool closed in the latest confirmed block is immediately eligible
+   * `parentHeight + 1` ensures a pool with a session in the latest confirmed block is immediately eligible
    * for its next public swap without waiting for another block to be mined.
    */
   def upcoming(parent: BlockchainContext, miner: GroupElement): BlockchainContext =

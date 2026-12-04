@@ -24,9 +24,9 @@ import scala.util.{Failure, Success, Try}
  * off none of this runs.
  *
  * Pools come from the pool tracker, which reads each block the candidate builds on as it arrives; a build waits
- * for it at most a quarter of its budget. The stake is the box at the arb address, checked once for the block
- * being built on. Without the pools nothing is offered, and without the stake no cycle; a later refresh at the
- * same height tries again.
+ * for it at most a quarter of its budget. LithosDex V2 pools come from the protected source, which reads them on the
+ * same parent. The stake is the box at the arb address, checked once for the block being built on. Without the pools
+ * nothing is offered, and without the stake no cycle; a later refresh at the same height tries again.
  * A build whose inputs all match the last one's answers with that build's cycles, their stake outputs noted
  * again, rather than signing anew. ERG/token Machina orders the ErgoDEX batcher hands over for the block are filled
  * first, with or without a stake; token/token grid orders it hands over run on the stake, before the cycles.
@@ -136,9 +136,9 @@ class ArbStage(nodeContext: NodeContext,
   }
 
   /**
-   * Run ordinary arbitrage cycles first on the arb worker, then optionally append one LithosDex V2
-   * protected close if genesis data was supplied and neither its hub nor venue conflicts with
-   * earlier basis or ordinary arb bundles.
+   * Build V2 customer fills and their optional close first. Ordinary cycles then use the remaining
+   * slots and updated pool basis. One through a position the fills leave Active carries the close that
+   * reopens it. Fee conversion follows both and can spend the receipts they leave.
    */
   private def startBuild(request: RequestArbTxs,
                          protectedRequest: Option[RequestProtectedArbTxs],
@@ -154,37 +154,53 @@ class ArbStage(nodeContext: NodeContext,
       val (previousIndex, previousBuild, previousPending) = (index, last, pendingView)
 
       offMailbox {
-        val buildDeadline   = buildBudgetMs.milliseconds.fromNow
-        val ordinaryOutcome = buildFor(previousIndex, previousBuild, previousPending, blockHeight, request.limit, request.basis)
+        val started = Deadline.now
+        val buildDeadline = started + buildBudgetMs.milliseconds
+        val protectedDeadline = started + math.max(1L, buildBudgetMs / 2L).milliseconds
 
-        val protectedCloseOpt = Try {
-          for {
+        val protectedBundles = Try {
+          (for {
             protectedWork <- protectedRequest
             v2ArbSource   <- protectedSource
-            observation = if (v2ArbSource.customerOrdersEnabled) latestMempool(buildDeadline) else None
-            closeBundle   <- v2ArbSource.build(
+          } yield {
+            val observation = if (v2ArbSource.customerOrdersEnabled) latestMempool(protectedDeadline) else None
+            v2ArbSource.build(
               parent = protectedWork.parentId,
               height = blockHeight,
               genesis = protectedWork.genesis,
-              basis = request.basis ++ ordinaryOutcome.bundles,
-              until = buildDeadline,
-              maxTransactions = request.limit - ordinaryOutcome.bundles.map(_.members.size).sum,
+              basis = request.basis,
+              until = protectedDeadline,
+              maxTransactions = request.limit,
               observation = observation
             )(completions)
-          } yield closeBundle
+          }).getOrElse(Vector.empty)
         }.recover { case ex =>
-          logger.warn(s"Skipping the V2 close for block $blockHeight: ${ex.getMessage}")
-          None
+          logger.warn(s"Skipping V2 protected work for block $blockHeight: ${ex.getMessage}")
+          Vector.empty
         }.get
 
-        val arbBundles = ordinaryOutcome.bundles ++ protectedCloseOpt
+        val remainingSlots = request.limit - protectedBundles.map(_.members.size).sum
+        val reopening = for {
+          work   <- protectedRequest
+          source <- protectedSource if buildDeadline.hasTimeLeft()
+          close  <- source.reopening(work.parentId, blockHeight, work.genesis, protectedBundles)
+        } yield close
+        val ordinaryOutcome = Try {
+          buildFor(previousIndex, previousBuild, previousPending, blockHeight, remainingSlots,
+            request.basis ++ protectedBundles, buildDeadline, reopening)
+        }.recover { case ex =>
+          logger.warn(s"Skipping ordinary arb for block $blockHeight: ${ex.getMessage}")
+          Outcome(None, None, Seq.empty)
+        }.get
+        val arbBundles = if (protectedBundles.isEmpty) ordinaryOutcome.bundles
+          else protectedBundles ++ ordinaryOutcome.bundles
         val feeBundle = for {
           work <- protectedRequest
           source <- protectedSource
           fees <- source.buildFees(work.parentId, blockHeight, work.genesis, request.basis, arbBundles,
             request.limit - arbBundles.map(_.members.size).sum, buildDeadline)
         } yield fees
-        ordinaryOutcome.copy(bundles = arbBundles ++ feeBundle)
+        ordinaryOutcome.copy(bundles = feeBundle.fold(arbBundles)(arbBundles :+ _))
       }(result => Built(blockHeight, replyTo, result))
     }
   }
@@ -200,26 +216,31 @@ class ArbStage(nodeContext: NodeContext,
 
   /** Cycles for `blockHeight`, on the pools as of its parent and the stake found unspent after that parent. */
   private def buildFor(previous: Option[ArbIndex], previousBuild: Option[LastBuild], previousPending: Option[ArbPending],
-                       blockHeight: Int, limit: Int, basisBundles: Seq[CandidateBundle]): Outcome = {
-    val started = Deadline.now
+                       blockHeight: Int, limit: Int, basisBundles: Seq[CandidateBundle], buildUntil: Deadline,
+                       reopening: Option[ArbCycles.Reopening]): Outcome = {
+    val remaining = buildUntil.timeLeft
+    if (limit <= 0 || remaining <= Duration.Zero) return Outcome(None, None, Seq.empty)
+
+    val selectUntil = Deadline.now + remaining / 2
     // A quarter of the budget at most, so selection, which stops at half, keeps at least a quarter
-    tracker.at(blockHeight - 1, (buildBudgetMs / 4).milliseconds) match {
+    tracker.at(blockHeight - 1, remaining / 4) match {
       case None =>
         logger.debug(s"Pool tracking has not read the parent of block $blockHeight; offering no cycles")
         Outcome(None, None, Seq.empty)
       case Some(tracked) =>
-        val pending = pendingFor(tracked, previousPending)
+        val v2Pools = protectedSource.fold(Vector.empty[ArbPoolEntry])(_.arbPools(tracked.headerId, blockHeight))
+        val rebated = protectedSource.fold(Set.empty[String])(_.rebatedPools(v2Pools))
+        val pending = pendingFor(tracked, previousPending, selectUntil, v2Pools)
         val nodeApi = nodeContext.getNodeApi
         val found = nodeContext.getClient.execute(ctx => ArbDiscovery.index(ctx, tracked, previous, ergoDex,
           deniedPools, {
             case PoolDeployment.LithosDexNative(c) => LDDeployments.vaultStands(nodeApi, c)
             case PoolDeployment.LithosDexToken(c) => LDDeployments.vaultStands(nodeApi, c)
             case _ => true
-          }))
+          }, v2 = v2Pools, rebated = rebated))
         val basis = ArbBasis.of(basisBundles)
         val orders = machina.at(blockHeight)
         val wallet = nodeContext.getNodeWallet
-        val (selectUntil, buildUntil) = (started + (buildBudgetMs / 2).milliseconds, started + buildBudgetMs.milliseconds)
         // A fill's takings need an output of their own, as a cycle's profit does
         val minFill = math.max(ergoDex.minRevenueNanoErg, MinProfitOutput)
         val minProfit = math.max(arb.minProfitNanoErg, MinProfitOutput)
@@ -242,13 +263,13 @@ class ArbStage(nodeContext: NodeContext,
         def built(stake: Option[NodeBox], maxIn: Long, reserve: String => Boolean): Seq[CandidateBundle] =
           nodeContext.getClient.execute(ctx => ArbCycles.build(ctx, wallet, found, basis, stake, orders, minFill,
             blockHeight, limit, maxIn, minProfit, CandidateCapital.collectionContract(wallet, useTrueProp),
-            selectUntil, buildUntil, reserve, machina.refuse, zcCtx, pending))
+            selectUntil, buildUntil, reserve, machina.refuse, zcCtx, pending, reopening))
         val outcome = stakes.at(blockHeight, tracked.headerId) match {
           case Some(stake) =>
             val maxIn = math.min(arb.stakeNanoErg, stake.value - ArbLeg.MinCarryValue)
             val key = BuildKey(blockHeight, tracked.headerId, stake.boxId, basis, limit, maxIn, minProfit,
               orders.map(o => o.boxId -> o.poolNft), zcBook.map(_.headerId).getOrElse(""),
-              zcResolver.map(_.generation).getOrElse(0L), pending.key)
+              zcResolver.map(_.generation).getOrElse(0L), pending.key, reopening.map(_.close.id))
             def reserve(boxId: String): Boolean = stakes.handOn(stake.boxId, boxId, blockHeight)
             previousBuild.filter(b => b.key == key && b.routes.eq(found.routes) && b.reserved.forall(reserve)) match {
               case Some(same) => Outcome(Some(found), Some(same), same.bundles)
@@ -282,28 +303,30 @@ class ArbStage(nodeContext: NodeContext,
    * taken on that same block, reused while the observation is the same one. Empty with the option off, with no
    * observation, or with one taken on another block.
    */
-  private def pendingFor(tracked: TrackedPools, previous: Option[ArbPending]): ArbPending =
+  private def pendingFor(tracked: TrackedPools, previous: Option[ArbPending], until: Deadline,
+                         v2Pools: Vector[ArbPoolEntry]): ArbPending =
     if (!arb.pendingSwaps) ArbPending.Empty
-    else mempool.flatMap { ref =>
-      val wait = math.max(1L, math.min(PendingObservationWaitMs, buildBudgetMs / 8)).milliseconds
-      Try(Await.result((ref ? CompleteMempool.Latest)(Timeout(wait)).mapTo[CompleteMempool.Observation], wait))
-        .toOption
-    }.flatMap(observed => observed.snapshot.map(observed.revision -> _))
+    else latestMempool(Deadline.now + (until.timeLeft min math.max(1L, buildBudgetMs / 8).milliseconds))
+      .flatMap(observed => observed.snapshot.map(observed.revision -> _))
       .filter { case (_, snapshot) => snapshot.anchor.equalsIgnoreCase(tracked.headerId) } match {
       case None => ArbPending.Empty
       case Some((revision, snapshot)) =>
         val avoidBoxes = zcTracker.fold(Set.empty[String])(_.ownArbs.boxes)
-        previous.filter(p => p.revision == revision && p.anchor == snapshot.anchor && p.avoided == avoidBoxes).getOrElse {
+        val v2Boxes = v2Pools.map(entry => entry.nft -> entry.box)
+        val v2Ids = v2Boxes.map(_._2.boxId).toSet
+        previous.filter(p => p.revision == revision && p.anchor == snapshot.anchor && p.avoided == avoidBoxes &&
+          p.v2Pools == v2Ids).getOrElse {
           val nodeApi = nodeContext.getNodeApi
           val pools = tracked.pools.filter(t => PoolDeployment.dex(t.deployment) || t.deployment == PoolDeployment.SigmaUsdBank)
-            .map(t => t.nft -> t.box).toMap
+            .map(t => t.nft -> t.box).toMap ++ v2Boxes
           val bankNfts = tracked.pools.filter(_.deployment == PoolDeployment.SigmaUsdBank).map(_.nft).toSet
           val clFees = tracked.pools.filter(_.deployment == PoolDeployment.ErgoDexClConfig)
             .flatMap(t => ClConfig.feeScript(t.box)).toSet
           // A view that cannot be built leaves every pool confirmed, as with the option off
           Try(ArbPending.of(snapshot, revision, pools,
             ids => nodeApi.boxesWithPoolByIds(ids).get.map(b => b.boxId -> b).toMap,
-            previous.map(_.boxes).getOrElse(Map.empty), clFees, avoidBoxes, bankNfts = bankNfts)).recover { case ex =>
+            previous.map(_.boxes).getOrElse(Map.empty), clFees, avoidBoxes, bankNfts = bankNfts)
+            .copy(v2Pools = v2Ids)).recover { case ex =>
             logger.warn(s"Could not read the pending pool spends for block ${tracked.height + 1}; pricing " +
               s"confirmed pools only: ${ex.getMessage}")
             ArbPending.Empty
@@ -329,13 +352,14 @@ object ArbStage {
   /**
    * Everything a build's fills, ZC arbs and cycles follow from besides the pool states, which `headerId` and the
    * basis fix: `machina` is each handed-over order's box id and pool; `zcHeader` and `zcGen` track ZC state;
-   * `pending` names the pending pool spends the build carried or displaced.
+   * `pending` names the pending pool spends the build carried or displaced, and `reopening` the V2 close it could use.
    */
   private[arb] final case class BuildKey(blockHeight: Int, headerId: String, stakeId: String, basis: ArbBasis,
                                          limit: Int, maxIn: Long, minProfit: Long,
                                          machina: Vector[(String, String)] = Vector.empty,
                                          zcHeader: String = "", zcGen: Long = 0L,
-                                         pending: Vector[String] = Vector.empty)
+                                         pending: Vector[String] = Vector.empty,
+                                         reopening: Option[String] = None)
 
   /**
    * A complete build: its key, the routes it priced, the stake outputs it had the wallet hold, in order, and the

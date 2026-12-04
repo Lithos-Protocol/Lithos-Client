@@ -24,10 +24,12 @@ import scala.collection.mutable
  * @param superseded the closed-cycle transactions the chain walks stopped at
  * @param spenders   pool box id to the pending transactions spending it, confirmed boxes and pending pool outputs
  * @param boxes      confirmed input boxes read for the closed-cycle test, kept for the next observation
+ * @param v2Pools    the LithosDex V2 pool boxes this view followed beside the tracked ones
  */
 final case class ArbPending(anchor: String, revision: Long, chains: Map[String, ArbPending.Chain],
                             superseded: Set[String], spenders: Map[String, Vector[String]],
-                            boxes: Map[String, NodeBox], avoided: Set[String] = Set.empty) {
+                            boxes: Map[String, NodeBox], avoided: Set[String] = Set.empty,
+                            v2Pools: Set[String] = Set.empty) {
 
   /** Every pending transaction this view carries or stops at, which a build's inputs include. */
   lazy val key: Vector[String] =

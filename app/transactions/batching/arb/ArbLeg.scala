@@ -39,8 +39,10 @@ object ArbKind {
 
   /** A pool cycle's kind, from the pools its legs swap through. */
   def cycle(pools: Seq[ArbPool]): String =
-    if (pools.exists(p => p.kind == ArbPoolKind.LithosDexNative || p.kind == ArbPoolKind.LithosDexToken)) LithosDexCycle
-    else ErgoDexCycle
+    if (pools.exists(p => LithosDex.contains(p.kind))) LithosDexCycle else ErgoDexCycle
+
+  private val LithosDex: Set[ArbPoolKind] =
+    Set(ArbPoolKind.LithosDexNative, ArbPoolKind.LithosDexToken, ArbPoolKind.LithosDexV2)
 }
 
 /**
@@ -113,7 +115,7 @@ object ArbLeg {
     val feesAt = fees.indices.map(_ + 2 + profitOuts.size)
     val spent = swap.pool.legInput(poolBox, swap, feesAt) +: carry
     val height = math.max(blockHeight, TxBuilder.newestInput(spent))
-    val poolOut = swap.pool.successor(poolBox, swap.after).setCreationHeight(height)
+    val poolOut = swap.pool.legSuccessor(poolBox, swap).setCreationHeight(height)
     require(poolOut.value - poolBox.value == swap.poolErgDelta,
       s"the successor moves ${poolOut.value - poolBox.value} nanoERG where the swap moves ${swap.poolErgDelta}")
     require(fees.map(_.value).sum == (if (swap.assetIn.isErg) swap.protocolFee else 0L) + swap.feeBoxErg,
@@ -123,12 +125,13 @@ object ArbLeg {
     val feeOutputs = fees.map(_.setCreationHeight(height))
     val feeOut = if (minerFee > 0L) Seq(UTXO.feeBox(minerFee).setCreationHeight(height)) else Seq.empty
 
-    val unsigned = TxBuilder(ctx)
+    val signing = swap.pool.legContext(ctx, wallet)
+    val unsigned = TxBuilder(signing)
       .setInputs(spent: _*)
-      .setDataInputs(swap.pool.dataInputs(ctx): _*)
+      .setDataInputs(swap.pool.dataInputs(signing): _*)
       .setOutputs((Seq(poolOut, carryOut) ++ profitOut ++ feeOutputs ++ feeOut): _*)
       .buildTx(0L, wallet.p2pk)
     // Signing runs the pool's script, so a successor the contract refuses fails here.
-    Batcher.withNodeMinimums(ctx, wallet.sign(unsigned))
+    Batcher.withNodeMinimums(signing, wallet.sign(unsigned))
   }
 }

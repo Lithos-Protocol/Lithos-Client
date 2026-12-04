@@ -2,12 +2,14 @@ package transactions.batching.lithosdex
 
 import akka.actor.ActorRef
 import com.github.benmanes.caffeine.cache.Caffeine
+import com.google.gson.JsonParser
 import configs.NodeContext
 import lithosdex.contracts.LDContracts
-import lithosdex.v2.{LD2Arbitrage, LD2CandidateContext, LD2Contracts, LD2Orders, LD2Swaps}
+import lithosdex.v2.{LD2Arbitrage, LD2CandidateContext, LD2Contracts, LD2Orders, LD2Routes, LD2Swaps}
 import lithosdex.{LDHelpers, LDLiquidityPool}
 import node.MutationConversions._
 import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
+import node.rest.NodeCodecs
 import org.ergoplatform.appkit.{Address, BlockchainContext, NetworkType, Parameters}
 import org.ergoplatform.sdk.ErgoId
 import org.slf4j.LoggerFactory
@@ -15,10 +17,11 @@ import play.api.Configuration
 import state.synchronization.CompleteMempool
 import stratum.CollateralData
 import transactions.batching.Batcher
+import transactions.batching.arb.{ArbCycles, ArbPoolEntry, LithosDexV2ArbPool}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CapitalEntry, CapitalOrigin}
 import transactions.engine.wallet.EngineFunding
-import work.lithos.mutations.{Contract, InputUTXO, UTXO}
+import work.lithos.mutations.{Contract, InputUTXO, TxBuilder, UTXO}
 
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
@@ -28,7 +31,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
 /**
- * Opt-in protected candidate source for confirmed V2 ERG/LIT pools and an optional V1 venue.
+ * Protected candidate source for confirmed V2 ERG/LIT pools and an optional V1 venue, started when deployment IDs are set.
  *
  * Node I/O and AVL+ proof fetching happen asynchronously in [[prepare]] on the arb worker;
  * candidate collection in [[build]] only reads the latest matching prepared snapshot and skips
@@ -57,8 +60,11 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     .expireAfterWrite(5L, TimeUnit.MINUTES).build[String, java.lang.Boolean]()
 
   @volatile private var preparedSnapshot: Option[PreparedSnapshot] = None
-  @volatile private var cachedBundle: Option[(String, String, Option[Long], CandidateBundle)] = None
+  private var cachedCustomers: Option[(String, String, Option[Long], CustomerChain)] = None
+  private var cachedOpeningClose: Option[(String, String, CandidateBundle)] = None
+  private var cachedActiveClose: Option[(String, String, CandidateBundle)] = None
   private var heldCustomerFunding: Option[(String, String, Seq[InputUTXO])] = None
+  private var cachedReopening: Option[(String, ArbCycles.Reopening)] = None
 
   /**
    * Prepare confirmed pools, the optional V1 venue, and parent UTXO proofs on `worker`.
@@ -84,8 +90,10 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           Try(node.getClient.execute { parentCtx =>
             require(LD2CandidateContext.parentId(parentCtx) == parent, "Appkit loaded a different candidate parent")
 
+            val boxes = scala.collection.mutable.Map.empty[String, NodeBox]
             val decodedHub = Try {
               val hubBox = loadConfirmedSingleton(hub.poolNft)
+              boxes += hubBox.boxId -> hubBox
               require(LDDeployments.verifyV2Hub(hubBox, hub), "V2 hub guard does not match the configured deployment")
               require(
                 LDDeployments.checkVault(nodeApi, hub.vaultNft.toString, hub.feeVault.ergoTreeHex) == LDDeployments.VaultCheck.Standing,
@@ -107,14 +115,15 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val deadline = 2.seconds.fromNow
             val positions = groupCl.toVector.flatMap(contracts =>
               discoverPositions(parentCtx, contracts, MaxPreparedGroupPools - hubWithProof.size, deadline))
+            boxes ++= positions.map { case (pool, box) => pool.input.id.toString -> box }
             val customerPools = if (customerOrdersEnabled) {
-              val proven = positions.iterator.takeWhile(_ => deadline.hasTimeLeft()).filter { pool =>
+              val proven = positions.iterator.map(_._1).takeWhile(_ => deadline.hasTimeLeft()).filter { pool =>
                 val id = Seq(pool.input.id.toString)
                 parentProofs.ready(parent, id).nonEmpty || parentProofs.fetch(parent, id).isSuccess
               }.toVector
               (hubWithProof.toVector ++ proven).map(pool => pool.input.tokens.head.id -> pool).toMap
             } else Map.empty[ErgoId, LD2Swaps.Pool]
-            val groups = prepareGroups(parent, hubWithProof.toVector ++ positions, deadline)
+            val groups = prepareGroups(parent, hubWithProof.toVector ++ positions.map(_._1), deadline)
             val orders = customerOrderScripts(customerPools).values.toVector.flatMap { script =>
               Try(nodeApi.unspentBoxesByErgoTree(script.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
                 SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)).get)
@@ -128,7 +137,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val fees = LD2FeeCollection.confirmed(nodeApi, parentCtx, feeGuard, hub.tokenY)
             require(nodeApi.info().get.bestFullHeaderId.contains(parent), "Candidate parent changed during preparation")
             PreparedSnapshot(parent, parentCtx, hubWithProof, legacyVenue, emissionConfigBox, customerPools, orders,
-              groups, decodedHub.toOption.toVector ++ positions, fees)
+              groups, decodedHub.toOption.toVector ++ positions.map(_._1), boxes.toMap, fees)
           }) match {
             case Success(snapshot) => preparedSnapshot = Some(snapshot)
             case Failure(ex)       => logger.warn(s"V2 arbitrage preparation skipped at $parent: ${ex.getMessage}")
@@ -143,10 +152,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   }
 
   /**
-   * Offer protected customer fills or one close bundle for `(parent, height, genesis)`.
-   *
-   * Ordinary DEX and arbitrage bundles take precedence. Any overlapping pool or funding input
-   * makes that route unavailable, while independent prepared groups can still be used.
+   * Offer a customer chain, its close and an eligible public fallback, or a standalone OpenArb.
+   * A no-trade close shares the fallback's bundle, so neither spends candidate space by itself.
    */
   def build(parent: String,
             height: Int,
@@ -155,7 +162,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             until: Deadline,
             maxTransactions: Int = 1,
             observation: Option[CompleteMempool.Observation] = None)
-           (implicit ec: ExecutionContext): Option[CandidateBundle] = {
+           (implicit ec: ExecutionContext): Vector[CandidateBundle] = {
     val basisMembers = basis.iterator.flatMap(_.members.iterator).toVector
     val basisIds = basisMembers.iterator.map(_.id).toSet
     val spentInputIds = basisMembers.iterator.flatMap(_.inputIds).toSet + genesis.collateralId
@@ -166,17 +173,17 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       bundle.members.size <= maxTransactions && bundle.packageParents.forall(basisIds) &&
         !bundle.members.exists(_.inputIds.exists(spentInputIds))
 
-    for {
+    val result = for {
       snapshot <- preparedSnapshot.filter(state => state.parentHeaderId == parent && state.context.getHeight + 1 == height)
       usableHub = snapshot.hubPool.filter(pool =>
         pool.session.head < height && !spentInputIds(pool.input.id.toString))
       beaconBox  <- genesis.beaconOutput
       holdingBox <- genesis.holdingOutput
       if until.hasTimeLeft() && maxTransactions > 0
-      bundle <- cachedBundle.collect {
-        case (`parent`, cachedGenesisTxId, `orderRevision`, existingBundle)
-            if cachedGenesisTxId == genesis.txId && reusable(existingBundle) =>
-          existingBundle
+    } yield {
+      val customers = cachedCustomers.collect {
+        case (`parent`, cachedGenesisTxId, `orderRevision`, chain)
+            if cachedGenesisTxId == genesis.txId && reusable(chain.bundle) => chain
       }.orElse {
         val scripts = customerOrderScripts(snapshot.customerPools)
         val pending = if (scripts.isEmpty) Vector.empty else observed.toVector.flatMap(_.snapshot).flatMap { pool =>
@@ -199,38 +206,199 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           buildCustomers(snapshot, pool, orders, height, genesis, beaconBox, holdingBox,
             spentInputIds, mempoolSpent, basisIds, until, maxTransactions)
         }.take(1).toVector.headOption
-          .map { bundle =>
-            cachedBundle = Some((parent, genesis.txId, orderRevision, bundle))
-            bundle
+          .map { chain =>
+            cachedCustomers = Some((parent, genesis.txId, orderRevision, chain))
+            chain
           }
-      }.orElse {
-        cachedBundle.collect {
-          case (`parent`, cachedGenesisTxId, _, existingBundle)
-              if cachedGenesisTxId == genesis.txId && reusable(existingBundle) &&
-                !existingBundle.members.exists(_.kind == CustomerKind) => existingBundle
+      }
+      val data = Seq(beaconBox, snapshot.emissionConfig, holdingBox)
+      customers match {
+        case Some(chain) =>
+          Vector(chain.bundle) ++ customerTail(snapshot, chain, height, genesis, data, spentInputIds,
+            basisIds, maxTransactions - chain.bundle.members.size, until)
+        case None =>
+          cachedOpeningClose.collect {
+            case (`parent`, cachedGenesisTxId, existingBundle)
+                if cachedGenesisTxId == genesis.txId && reusable(existingBundle) => existingBundle
+          }.orElse {
+            buildGroupedClose(snapshot, height, genesis, data, spentInputIds, until).orElse {
+              for {
+                pool <- usableHub
+                venue <- snapshot.legacyVenue.filterNot(input => spentInputIds(input.id.toString))
+                close <- buildClose(snapshot, pool, venue, height, genesis, data, spentInputIds, until)
+              } yield close
+            }.map { close =>
+              cachedOpeningClose = Some((parent, genesis.txId, close))
+              close
+            }
+          }.toVector
+      }
+    }
+    result.getOrElse(Vector.empty)
+  }
+
+  /** Pools a protected close can settle against each other, with their LP rebate. */
+  def rebatedPools(pools: Seq[ArbPoolEntry]): Set[String] =
+    if (pools.isEmpty) Set.empty else pools.iterator.map(_.nft).toSet + legacy.poolNFT.toString
+
+  /** The hub and deepest CL positions for miner-funded arb on `parent`, few enough to keep its route count bounded. */
+  def arbPools(parent: String, height: Int): Vector[ArbPoolEntry] =
+    preparedSnapshot.filter(state => state.parentHeaderId == parent && state.context.getHeight + 1 == height).toVector
+      .flatMap { state =>
+        def depth(pool: LD2Swaps.Pool): BigInt = {
+          val at = pool.reserves
+          at.realX + (at.virtualX + at.realX) * at.realY / (at.virtualY + at.realY)
         }
-      }.orElse {
-        buildGroupedClose(snapshot, height, genesis, beaconBox, holdingBox, spentInputIds, until).map { group =>
-          cachedBundle = Some((parent, genesis.txId, orderRevision, group))
-          group
-        }
-      }.orElse {
-        for {
-          pool <- usableHub
-          venue <- snapshot.legacyVenue.filterNot(input => spentInputIds(input.id.toString))
-          close <- buildClose(snapshot, pool, venue, height, genesis, beaconBox, holdingBox, spentInputIds, until)
-        } yield {
-          cachedBundle = Some((parent, genesis.txId, orderRevision, close))
-          close
+        val (hubs, positions) = state.publicPools.partition(_.input.tokens.head.id == hub.poolNft)
+        val deepest = positions.sortBy(pool => (-depth(pool), pool.input.id.toString)).take(LD2Routes.MaxPools - hubs.size)
+        (hubs ++ deepest).flatMap(pool => state.boxes.get(pool.input.id.toString)
+          .map(box => ArbPoolEntry(LithosDexV2ArbPool(pool, height), box)))
+      }
+
+  /**
+   * A no-trade close of the position the customer chain in `bundles` leaves Active, when no other bundle closes it.
+   * Only a miner-funded cycle through the position puts it in the block.
+   */
+  def reopening(parent: String,
+                height: Int,
+                genesis: CollateralData,
+                bundles: Seq[CandidateBundle]): Option[ArbCycles.Reopening] =
+    for {
+      snapshot <- preparedSnapshot.filter(state => state.parentHeaderId == parent && state.context.getHeight + 1 == height)
+      (_, _, _, chain) <- cachedCustomers
+      if bundles.size == 1 && bundles.head.eq(chain.bundle) && chain.funding.nonEmpty
+      lastFill = chain.bundle.members.last.id
+      offered <- cachedReopening.collect { case (`lastFill`, ready) => ready }.orElse {
+        Try {
+          val context = LD2CandidateContext.upcoming(snapshot.context, Address.create(genesis.lenderAddress).getPublicKeyGE)
+          val close = closeWithoutTrade(context, chain, height)
+          ArbCycles.Reopening(close, lastFill, successorOf(close, chain.pool.input.tokens.head.id))
+        }.recoverWith { case ex =>
+          logger.warn(s"V2 no-trade close omitted at height $height: ${ex.getMessage}")
+          Failure(ex)
+        }.toOption.map { ready =>
+          cachedReopening = Some(lastFill -> ready)
+          ready
         }
       }
-    } yield bundle
+    } yield offered
+
+  /** End the session the last customer fill leaves Active, moving no pool assets. */
+  private def closeWithoutTrade(context: BlockchainContext, chain: CustomerChain, height: Int): CandidateTx = {
+    val wallet = node.getNodeWallet
+    val plan = chain.pool.close(height, wallet.contract, 0, Vector.empty, 0,
+      lot = 0L, ergProceeds = true, base = 0L, rebate = 0L, genesis = None).get
+    val unsigned = TxBuilder(context).setInputs((plan.input +: chain.funding): _*)
+      .setOutputs(plan.successor).buildTx(0L, wallet.p2pk)
+    CandidateTx.signed(Batcher.withNodeMinimums(context, wallet.sign(unsigned)), LD2CandidateArbitrage.Kind)
   }
+
+  private def successorOf(tx: CandidateTx, positionId: ErgoId): NodeBox =
+    outputsOf(tx).find(_.assets.headOption.exists(_.tokenId == positionId.toString)).get
+
+  private def outputsOf(tx: CandidateTx): Seq[NodeBox] =
+    NodeCodecs.transaction(new JsonParser().parse(tx.json).getAsJsonObject).outputs
 
   private def customerOrderScripts(pools: Map[ErgoId, LD2Swaps.Pool]): Map[String, Contract] = {
     val hubScripts = if (pools.contains(hub.poolNft)) Vector(orderScript) else Vector.empty
     val scripts = if (pools.keysIterator.exists(_ != hub.poolNft)) hubScripts :+ clOrderScript else hubScripts
     scripts.map(script => script.ergoTreeHex -> script).toMap
+  }
+
+  /** A profitable close can settle independently. A no-trade close only travels with its public fill. */
+  private def customerTail(snapshot: PreparedSnapshot,
+                           chain: CustomerChain,
+                           height: Int,
+                           genesis: CollateralData,
+                           data: Seq[InputUTXO],
+                           spentInputIds: Set[String],
+                           basisIds: Set[String],
+                           slots: Int,
+                           until: Deadline)
+                          (implicit ec: ExecutionContext): Vector[CandidateBundle] = {
+    if (slots <= 0 || !until.hasTimeLeft()) return Vector.empty
+
+    val profitable = appendClose(snapshot, chain, height, genesis, data, spentInputIds, until)
+    if (slots < 2 || !until.hasTimeLeft()) return profitable.toVector
+
+    val fills = chain.bundle.members
+    val claimed = spentInputIds ++ fills.iterator.flatMap(_.inputIds)
+    val fallbackOrders = chain.orders.filter { prepared =>
+      val terms = prepared.order.terms
+      !claimed(prepared.order.input.id.toString) && !terms.openerOnly &&
+        terms.fallbackHeight > 0 && terms.fallbackHeight <= height && height < terms.expiryHeight
+    }
+    if (fallbackOrders.isEmpty) return profitable.toVector
+
+    Try {
+      val context = LD2CandidateContext.upcoming(snapshot.context, Address.create(genesis.lenderAddress).getPublicKeyGE)
+      val remaining = budget.less(fills.map(_.sizeBytes.toLong).sum, fills.map(_.cost).sum)
+      val carried = basisIds ++ fills.iterator.map(_.id)
+      def follow(close: CandidateBundle): Option[CandidateBundle] =
+        fillAfterClose(context, chain.pool, close, fallbackOrders, claimed, carried, slots - 1, remaining, until)
+
+      profitable match {
+        case Some(close) => Vector(close) ++ follow(close)
+        case None if chain.funding.nonEmpty && fallbackOrders.exists(order => publicQuoteFits(chain.pool, order)) =>
+          val tx = closeWithoutTrade(context, chain, height)
+          val close = CandidateBundle(Vector(tx), Seq(ChainFromPackage(fills.last.id)))
+          follow(close).map { fill =>
+            CandidateBundle(close.members ++ fill.members,
+              close.interactions ++ fill.interactions.filterNot(_ == ChainFromPackage(tx.id)))
+          }.toVector
+        case None => Vector.empty
+      }
+    }.recover { case ex =>
+      logger.warn(s"V2 public fallback omitted at height $height: ${ex.getMessage}")
+      profitable.toVector
+    }.get
+  }
+
+  /** Sign one price- and budget-eligible public fill on the actual close successor. */
+  private def fillAfterClose(context: BlockchainContext,
+                             position: LD2Swaps.Pool,
+                             close: CandidateBundle,
+                             orders: Vector[LD2OrderDiscovery.Prepared],
+                             claimed: Set[String],
+                             carried: Set[String],
+                             slots: Int,
+                             remaining: CandidateBudget,
+                             until: Deadline): Option[CandidateBundle] = {
+    val closeTx = close.members.head
+    val budget = remaining.less(closeTx.sizeBytes.toLong, closeTx.cost)
+    if (budget.maxBytes == 0L || budget.maxCost == 0L || !until.hasTimeLeft()) return None
+
+    val wallet = node.getNodeWallet
+    val positionId = position.input.tokens.head.id
+    val pool = position.follow(successorOf(closeTx, positionId).toInputUTXO(context)).get
+    val producerChange = outputsOf(closeTx).iterator.filter(_.ergoTree == wallet.contract.ergoTreeHex)
+      .map(_.toInputUTXO(context)).filter(_.registers.isEmpty).toVector
+    val spent = claimed ++ closeTx.inputIds
+
+    orders.iterator.takeWhile(_ => until.hasTimeLeft()).filter(publicQuoteFits(pool, _)).take(MaxOpeningChoices)
+      .flatMap { prepared =>
+        val order = prepared.order
+        val missing = prepared.ancestors.filterNot(tx => carried(tx.id))
+        val ancestorInputs = missing.flatMap(_.inputIds)
+        val funding = if (order.terms.executionFee < Parameters.MinFee) producerChange else Vector.empty
+        val fillInputs = (pool.input +: (order.input +: funding)).iterator.map(_.id.toString).toSet
+        val allowance = budget.less(missing.map(_.sizeBytes.toLong).sum, missing.map(_.cost).sum)
+        val fits = missing.size < slots && allowance.maxBytes > 0L && allowance.maxCost > 0L &&
+          ancestorInputs.distinct.size == ancestorInputs.size && !ancestorInputs.exists(id => spent(id) || fillInputs(id))
+        if (!fits) None
+        else LD2Orders.fill(context, pool, Vector(order), wallet.contract, wallet.p2pk, funding, None, None, Seq.empty)
+          .map(unsigned => CandidateTx.signed(Batcher.withNodeMinimums(context, wallet.sign(unsigned)), PublicFallbackKind))
+          .toOption.filter(tx => until.hasTimeLeft() && tx.sizeBytes <= allowance.maxBytes && tx.cost <= allowance.maxCost)
+          .map { tx =>
+            val parents = (closeTx.id +: prepared.ancestors.map(_.id).filter(carried)).distinct
+            CandidateBundle(missing :+ tx, parents.map(ChainFromPackage) ++ missing.map(item => ChainFromMempool(item.id)))
+          }
+      }.take(1).toVector.headOption
+  }
+
+  private def publicQuoteFits(pool: LD2Swaps.Pool, prepared: LD2OrderDiscovery.Prepared): Boolean = {
+    val terms = prepared.order.terms
+    pool.quote(terms.amount, terms.sellsErg).exists(_.amountOut >= terms.minimum)
   }
 
   private def parseOrder(box: NodeBox,
@@ -249,7 +417,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private def discoverPositions(ctx: BlockchainContext,
                                 contracts: LD2Contracts.CL,
                                 limit: Int,
-                                deadline: Deadline): Vector[LD2Swaps.Pool] = {
+                                deadline: Deadline): Vector[(LD2Swaps.Pool, NodeBox)] = {
     val api = node.getNodeApi
     val confirmed = MempoolOptions(excludeMempoolSpent = true)
     val seen = scala.collection.mutable.HashSet.empty[String]
@@ -261,11 +429,11 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         val box = indexed.box
         LDDeployments.v2PositionIdentity(box, contracts).flatMap { id =>
           Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, ErgoId.create(id)))
-            .toOption.filter(_.session.head <= ctx.getHeight)
+            .toOption.filter(_.session.head <= ctx.getHeight).map(_ -> box)
         }
-      }.filter(pool => seen.add(pool.input.tokens.head.id.toString))
+      }.filter { case (pool, _) => seen.add(pool.input.tokens.head.id.toString) }
       .take(MaxProvenanceChecks)
-      .filter { pool =>
+      .filter { case (pool, _) =>
         deadline.hasTimeLeft() && Try {
           val id = pool.input.tokens.head.id.toString
           positionMints.get(id, key =>
@@ -303,12 +471,58 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     }
   }
 
+  /** Reprice the active pool against idle peers or V1, using the final fill's producer change. */
+  private def appendClose(snapshot: PreparedSnapshot,
+                          chain: CustomerChain,
+                          height: Int,
+                          genesis: CollateralData,
+                          data: Seq[InputUTXO],
+                          spentInputIds: Set[String],
+                          until: Deadline)
+                         (implicit ec: ExecutionContext): Option[CandidateBundle] = {
+    val members = chain.bundle.members
+    val parentTxId = members.last.id
+    val parentHeaderId = snapshot.parentHeaderId
+    val claimed = spentInputIds ++ members.iterator.flatMap(_.inputIds)
+    val remaining = budget.less(members.map(_.sizeBytes.toLong).sum, members.map(_.cost).sum)
+
+    if (chain.funding.isEmpty || remaining.maxBytes == 0L || remaining.maxCost == 0L || !until.hasTimeLeft()) None
+    else cachedActiveClose.collect {
+      case (`parentHeaderId`, `parentTxId`, close) if close.members.forall(tx =>
+        tx.sizeBytes <= remaining.maxBytes && tx.cost <= remaining.maxCost && !tx.inputIds.exists(claimed)) => close
+    }.orElse {
+      val grouped = Try {
+        val partners = snapshot.customerPools.valuesIterator.filter(pool =>
+          pool.session.head < height && !claimed(pool.input.id.toString)).flatMap { pool =>
+          parentProofs.ready(parentHeaderId, Seq(pool.input.id.toString))
+            .map(bytes => pool -> LD2Swaps.GenesisProof(bytes, 0, 1, 2))
+        }.toVector
+        val proofs = partners.iterator.map { case (pool, proof) => pool.input.id -> proof }.toMap
+        val routes = LD2GroupPlanner.choose(chain.pool +: partners.map(_._1), minMinerReward, until,
+          requiredInput = Some(chain.pool.input.id)).map(_.map(lot =>
+          lot.copy(genesis = proofs.get(lot.position.input.id))))
+        signGroup(snapshot, height, genesis, data, routes, chain.funding, remaining, until, Seq(parentTxId))
+      }.recover { case ex =>
+        logger.warn(s"V2 active group omitted at height $height: ${ex.getMessage}")
+        None
+      }.get
+
+      grouped.orElse {
+        snapshot.legacyVenue.filterNot(input => claimed(input.id.toString)).flatMap { venue =>
+          buildClose(snapshot, chain.pool, venue, height, genesis, data, claimed, until, Some(chain -> remaining))
+        }
+      }.map { close =>
+        cachedActiveClose = Some((parentHeaderId, parentTxId, close))
+        close
+      }
+    }
+  }
+
   /** Try prepared groups in order, skipping those that conflict or exceed the current budget. */
   private def buildGroupedClose(snapshot: PreparedSnapshot,
                                 height: Int,
                                 genesis: CollateralData,
-                                beacon: InputUTXO,
-                                holding: InputUTXO,
+                                data: Seq[InputUTXO],
                                 spentInputIds: Set[String],
                                 until: Deadline)
                                (implicit ec: ExecutionContext): Option[CandidateBundle] = {
@@ -318,27 +532,12 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     if (candidates.isEmpty || !until.hasTimeLeft()) None
     else Try {
       val wallet = node.getNodeWallet
-      val child = LD2CandidateContext.child(snapshot.context, height, Address.create(genesis.lenderAddress).getPublicKeyGE)
-      val data = Seq(beacon, snapshot.emissionConfig, holding)
       val engineFunding = EngineFunding(walletRef, math.max(1L, until.timeLeft.toMillis).milliseconds, ec)
       val allocation = engineFunding.reserveCoveringConfirmed(2L * Parameters.MinFee + UTXO.MIN_CHANGE,
         Some(wallet.contract.ergoTreeHex))
       try {
         require(!allocation.inputs.exists(box => spentInputIds(box.id.toString)), "Candidate spends the producer input")
-        val tx = candidates.iterator.takeWhile(_ => until.hasTimeLeft()).flatMap { lots =>
-          LD2Arbitrage.buildGroup(child.context, child.preHeader, height, lots, data, allocation.inputs,
-            wallet.contract, wallet.p2pk)
-            .map(unsigned => Batcher.withNodeMinimums(child.context, wallet.sign(unsigned)))
-            .map { signed =>
-              val tx = CandidateTx.signed(signed, LD2CandidateArbitrage.Kind)
-              CandidateBundle(Vector(tx), capital = CapitalOrigin.rollupFees(signed, feeGuard, snapshot.emissionConfig))
-            }.toOption.filter { bundle =>
-              val tx = bundle.members.head
-              until.hasTimeLeft() && tx.sizeBytes <= budget.maxBytes && tx.cost <= budget.maxCost
-            }
-        }.take(1).toVector.headOption
-
-        tx.filter(_ => until.hasTimeLeft()).map { accepted =>
+        signGroup(snapshot, height, genesis, data, candidates, allocation.inputs, budget, until).map { accepted =>
           allocation.holdForCandidate(until.timeLeft)
           accepted
         }
@@ -351,40 +550,63 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     }.get
   }
 
-  /** Fit a single protected V1 close once ordinary trades and customer orders have been considered. */
+  /** Sign the first group that fits the remaining allowance. */
+  private def signGroup(snapshot: PreparedSnapshot,
+                        height: Int,
+                        genesis: CollateralData,
+                        data: Seq[InputUTXO],
+                        candidates: Vector[Vector[LD2Arbitrage.GroupLot]],
+                        funding: Seq[InputUTXO],
+                        remaining: CandidateBudget,
+                        until: Deadline,
+                        parents: Seq[String] = Seq.empty): Option[CandidateBundle] = {
+    if (candidates.isEmpty || !until.hasTimeLeft()) None
+    else {
+      val wallet = node.getNodeWallet
+      val child = LD2CandidateContext.child(snapshot.context, height, Address.create(genesis.lenderAddress).getPublicKeyGE)
+      candidates.iterator.takeWhile(_ => until.hasTimeLeft()).flatMap { lots =>
+        LD2Arbitrage.buildGroup(child.context, child.preHeader, height, lots, data, funding, wallet.contract, wallet.p2pk)
+          .map(unsigned => Batcher.withNodeMinimums(child.context, wallet.sign(unsigned)))
+          .map { signed =>
+            val tx = CandidateTx.signed(signed, LD2CandidateArbitrage.Kind)
+            CandidateBundle(Vector(tx), parents.map(ChainFromPackage),
+              CapitalOrigin.rollupFees(signed, feeGuard, snapshot.emissionConfig))
+          }.toOption.filter { bundle =>
+            val tx = bundle.members.head
+            until.hasTimeLeft() && tx.sizeBytes <= remaining.maxBytes && tx.cost <= remaining.maxCost
+          }
+      }.take(1).toVector.headOption
+    }
+  }
+
+  /** Fit a single protected close against the remaining authenticated V1 venue. */
   private def buildClose(snapshot: PreparedSnapshot,
-                         hubPool: LD2Swaps.Pool,
+                         position: LD2Swaps.Pool,
                          venue: InputUTXO,
                          height: Int,
                          genesis: CollateralData,
-                         beaconBox: InputUTXO,
-                         holdingBox: InputUTXO,
+                         data: Seq[InputUTXO],
                          spentInputIds: Set[String],
-                         until: Deadline)
+                         until: Deadline,
+                         active: Option[(CustomerChain, CandidateBudget)] = None)
                         (implicit ec: ExecutionContext): Option[CandidateBundle] =
     Try {
       val producerWallet = node.getNodeWallet
-      val dataInputs     = Seq(beaconBox, snapshot.emissionConfig, holdingBox)
-      val genesisProof   = LD2CandidateArbitrage
-        .proveOpening(snapshot.parentHeaderId, Vector(hubPool), parentProofs, beacon = 0, config = 1, holding = 2)
-        .get
-        .head
-
       val legacyPool = LDLiquidityPool(venue)
 
       // Compare both directions using the venue's parent midpoint to mark LIT proceeds in nanoERG.
       val profitableLots = Iterator(true, false).flatMap { soldLit =>
-        val hubReserves = hubPool.reserves
+        val reserves = position.reserves
         val maxLot =
-          if (soldLit) math.min(hubReserves.realY - 1L, legacyPool.reservesY)
-          else math.min(hubReserves.realX - 1L, legacyPool.reservesX)
+          if (soldLit) math.min(reserves.realY - 1L, legacyPool.reservesY)
+          else math.min(reserves.realX - 1L, legacyPool.reservesX)
         (1 to 20).iterator.takeWhile(_ => until.hasTimeLeft()).map(maxLot >> _).filter(_ > 0L).flatMap { quantity =>
           val venueQuote = legacyPool.simSwap(quantity, ergIn = !soldLit)
           if (!venueQuote.isExecutable) None
-          else hubReserves.swapFor(quantity, xIn = soldLit, feeNum = hubPool.policy(1), externalFeeBps = 0L)
+          else reserves.swapFor(quantity, xIn = soldLit, feeNum = position.policy(1), externalFeeBps = 0L)
             .map { base =>
               val surplus = venueQuote.amountOut - base.amountIn
-              val share = BigInt(surplus) * (LDHelpers.FEE_DENOM - hubPool.rebateBps) / LDHelpers.FEE_DENOM
+              val share = BigInt(surplus) * (LDHelpers.FEE_DENOM - position.rebateBps) / LDHelpers.FEE_DENOM
               val netNanoErg = if (soldLit) share
                 else share * legacyPool.reservesX / legacyPool.reservesY - Parameters.MinFee
               (quantity, soldLit, netNanoErg)
@@ -398,22 +620,26 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       profitableLots.headOption.filter(_ => until.hasTimeLeft()).flatMap { case (quantity, soldLit, _) =>
         val lenderPubKey  = Address.create(genesis.lenderAddress).getPublicKeyGE
         val childCtx      = LD2CandidateContext.child(snapshot.context, height, lenderPubKey)
-        val fundingWindow = math.max(1L, until.timeLeft.toMillis).milliseconds
-        val walletFunding = EngineFunding(walletRef, fundingWindow, ec)
-
-        // Reserve a confirmed input at the exact producer script to satisfy on-chain co-spend authorization.
-        val allocation = walletFunding.reserveCoveringConfirmed(
-          Parameters.MinFee + UTXO.MIN_CHANGE,
-          Some(producerWallet.contract.ergoTreeHex)
-        )
+        val proof = if (active.isDefined) None else Some(LD2CandidateArbitrage
+          .proveOpening(snapshot.parentHeaderId, Vector(position), parentProofs, beacon = 0, config = 1, holding = 2)
+          .get.head)
+        val allocation = if (active.isDefined) None else {
+          val fundingWindow = math.max(1L, until.timeLeft.toMillis).milliseconds
+          val walletFunding = EngineFunding(walletRef, fundingWindow, ec)
+          Some(walletFunding.reserveCoveringConfirmed(Parameters.MinFee + UTXO.MIN_CHANGE,
+            Some(producerWallet.contract.ergoTreeHex)))
+        }
         try {
+          val funding = active.map(_._1.funding).getOrElse(allocation.get.inputs)
           require(
-            !allocation.inputs.exists(box => spentInputIds(box.id.toString)),
+            !funding.exists(box => spentInputIds(box.id.toString)),
             "The candidate already spends the producer input"
           )
 
-          val selectedLot = Vector(LD2Arbitrage.Lot(hubPool, quantity, Some(genesisProof)))
-          val fittedBundle = LD2CandidateArbitrage.fit(selectedLot, until, until, budget,
+          val selectedLot = Vector(LD2Arbitrage.Lot(position, quantity, proof))
+          val remaining = active.map(_._2).getOrElse(budget)
+          val parents = active.toSeq.map(_._1.bundle.members.last.id)
+          val fittedBundle = LD2CandidateArbitrage.fit(selectedLot, until, until, remaining, parents,
             rollupFee = Some(feeGuard -> snapshot.emissionConfig)) { lots =>
             val builtClose = LD2Arbitrage.build(
               ctx = childCtx.context,
@@ -423,8 +649,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               deployment = legacy,
               lots = lots,
               soldLit = soldLit,
-              data = dataInputs,
-              funding = allocation.inputs,
+              data = if (proof.isDefined) data else Seq.empty,
+              funding = funding,
               producer = producerWallet.contract,
               change = producerWallet.p2pk
             ).get
@@ -432,11 +658,11 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           }
 
           fittedBundle.filter(_ => until.hasTimeLeft()).map { readyBundle =>
-            allocation.holdForCandidate(until.timeLeft)
+            allocation.foreach(_.holdForCandidate(until.timeLeft))
             readyBundle
           }
         } finally {
-          allocation.release()
+          allocation.foreach(_.release())
         }
       }
     }.recover { case ex =>
@@ -461,7 +687,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                              basisIds: Set[String],
                              until: Deadline,
                              maxTransactions: Int)
-                            (implicit ec: ExecutionContext): Option[CandidateBundle] = {
+                            (implicit ec: ExecutionContext): Option[CustomerChain] = {
     if (!until.hasTimeLeft()) None
     else Try {
       val wallet = node.getNodeWallet
@@ -550,9 +776,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               val filled = orders.map(_.input.id).toSet
               remaining = remaining.filterNot(item => filled(item.order.input.id))
               val outputs = signed.getOutputsToSpend.asScala
-              val successor = InputUTXO(outputs.head)
-              pool = if (parentPool.input.tokens.head.id == hub.poolNft) LD2Swaps.hub(successor, hub).get
-                else LD2Swaps.position(successor, groupCl.get, parentPool.input.tokens.head.id).get
+              pool = parentPool.follow(InputUTXO(outputs.head)).get
               funding = outputs.iterator.drop(1).map(InputUTXO(_))
                 .filter(out => out.contract == producer && out.registers.isEmpty).toVector
             case None =>
@@ -568,7 +792,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           }
           val interactions = accepted.filter(_.kind == CandidateTx.MempoolAncestor).map(tx => ChainFromMempool(tx.id)) ++
             packageParents.toVector.sorted.map(ChainFromPackage)
-          Some(CandidateBundle(accepted, interactions, receipts))
+          Some(CustomerChain(CandidateBundle(accepted, interactions, receipts), pool, funding, available))
         }
       } finally {
         allocation.foreach(_.release())
@@ -604,6 +828,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 object LD2ArbSource {
 
   final val CustomerKind = "lithosdex-v2-customer"
+  final val PublicFallbackKind = "lithosdex-v2-public-fallback"
 
   private val MaxCustomerTransactions = 4
   private val MaxOpeningChoices = 4
@@ -611,6 +836,11 @@ object LD2ArbSource {
   private val MaxScannedGroupBoxes = 64
   private val MaxProvenanceChecks = 24
   private val MaxPreparedGroupPools = 16
+
+  private final case class CustomerChain(bundle: CandidateBundle,
+                                         pool: LD2Swaps.Pool,
+                                         funding: Seq[InputUTXO],
+                                         orders: Vector[LD2OrderDiscovery.Prepared])
 
   private final case class PreparedSnapshot(parentHeaderId: String,
                                             context: BlockchainContext,
@@ -621,6 +851,7 @@ object LD2ArbSource {
                                             orders: Vector[LD2Orders.Order],
                                             groups: Vector[Vector[LD2Arbitrage.GroupLot]],
                                             publicPools: Vector[LD2Swaps.Pool],
+                                            boxes: Map[String, NodeBox],
                                             feeBoxes: Vector[InputUTXO])
 
   /** Instantiate the protected candidate source when `batching.arb.lithosdexV2` IDs are configured. */
@@ -639,7 +870,7 @@ object LD2ArbSource {
         configNft = protection.configNft,
         budget = budget,
         minMinerReward = 2L * Parameters.MinFee,
-        customerOrdersEnabled = config.getOptional[Boolean]("lithosdex-v2.customerOrders.candidate.enabled").contains(true),
+        customerOrdersEnabled = config.getOptional[Boolean]("lithosdex-v2.customerOrders.candidate.enabled").getOrElse(true),
         groupCl = Some(new LD2Contracts.CL(hubContracts.tokenY, network, Some(protection))),
         minFeeConversionNanoErg = config.getOptional[Long]("lithosdex-v2.fees.minConversionNanoErg").getOrElse(Parameters.MinFee)
       )

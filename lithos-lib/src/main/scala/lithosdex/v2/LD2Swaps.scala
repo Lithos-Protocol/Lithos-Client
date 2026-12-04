@@ -95,7 +95,11 @@ object LD2Swaps {
                                      val balances: Vector[Long],
                                      val session: Vector[Long],
                                      scripts: LD2Contracts.PoolScripts,
-                                     accumulator: Option[(BigInt, BigInt, Long)]) {
+                                     accumulator: Option[(BigInt, BigInt, Long)],
+                                     parse: InputUTXO => Try[Pool]) {
+
+    /** Read `box` as a later state of this same position. */
+    def follow(box: InputUTXO): Try[Pool] = parse(box)
 
     /** Hub fee-per-share accumulators `(accErg, accLit)` at 1e27 scale and live LP share supply. */
     def hubAccounting: (BigInt, BigInt, Long) =
@@ -111,15 +115,25 @@ object LD2Swaps {
     def lpPriorityBid(bid: Long): Long =
       (BigInt(bid) * policy(if (accumulator.isDefined) 4 else 3) / LDHelpers.FEE_DENOM).toLong
 
-    /** Quote an exact-input swap on the public tier (`lithos = false`, with hub surge) or protected Lithos tier. */
-    def quote(amount: Long, xIn: Boolean, lithos: Boolean = false): Option[LD2SwapMath.Swap] = {
+    /**
+     * Quote an exact-input swap on the public tier (`lithos = false`, with hub surge) or protected Lithos tier.
+     * `from` prices a later trade on the reserves an earlier quote leaves.
+     */
+    def quote(amount: Long,
+              xIn: Boolean,
+              lithos: Boolean = false,
+              from: LD2SwapMath.Reserves = reserves): Option[LD2SwapMath.Swap] = {
       val publicSurge =
         if (lithos || accumulator.isEmpty) None
         else Some(LD2SwapMath.Surge(policy(6), policy(7), policy(8)))
       val feeNum = policy(if (lithos) 1 else 0)
 
-      reserves.swap(amount, xIn, feeNum, policy(2), publicSurge)
+      from.swap(amount, xIn, feeNum, policy(2), publicSurge)
     }
+
+    /** Public swaps can spend idle or same-height closed positions. */
+    def publicReadyAt(height: Int): Boolean =
+      session.head < height || (session.head == height && session(1) == 2L)
 
     /** Prepare an Op 0 (`PublicSwap`) input and successor box targeting output index `successor`. */
     def publicSwap(height: Int,
@@ -127,7 +141,7 @@ object LD2Swaps {
                    xIn: Boolean,
                    minOut: Long,
                    successor: Int): Try[Plan] = Try {
-      require(session.head < height, "Position already has a protected session at this height")
+      require(publicReadyAt(height), "Position is unavailable for public swaps at this height")
 
       val (nextPoolBox, outputAmount) = applySwapAndFees(
         amount = amount,
@@ -440,7 +454,8 @@ object LD2Swaps {
     val feePolicy   = input.parseCollReg[Long](1).toVector
     val hubAcc      = (BigInt(rawAcc._1.toBytes.toArray), BigInt(rawAcc._2.toBytes.toArray), liveSupply)
 
-    parsePoolBox(input, contracts.tokenY, contracts.pool, feePolicy, sessionMeta, BigInt(0), BigInt(0), Some(hubAcc))
+    parsePoolBox(input, contracts.tokenY, contracts.pool, feePolicy, sessionMeta, BigInt(0), BigInt(0), Some(hubAcc),
+      hub(_, contracts))
   }
 
   /** Parse and validate a live V2 CL position input box for a mint-proven `positionId`. */
@@ -469,7 +484,8 @@ object LD2Swaps {
       session = input.parseCollReg[Long](3).toVector,
       virtualX = virtualX,
       virtualY = virtualY,
-      accumulator = None
+      accumulator = None,
+      parse = position(_, contracts, positionId)
     )
   }
 
@@ -502,7 +518,8 @@ object LD2Swaps {
                            session: Vector[Long],
                            virtualX: BigInt,
                            virtualY: BigInt,
-                           accumulator: Option[(BigInt, BigInt, Long)]): Pool = {
+                           accumulator: Option[(BigInt, BigInt, Long)],
+                           parse: InputUTXO => Try[Pool]): Pool = {
     require(input.contract == scripts.guard && input.registers.size == 5, "Unexpected pool contract or registers")
 
     val pendingAndRent     = input.parseCollReg[Long](2).toVector
@@ -524,7 +541,7 @@ object LD2Swaps {
     )
 
     val reserves = LD2SwapMath.Reserves(realX, realY, virtualX, virtualY)
-    new Pool(input, tokenY, reserves, policy, pendingAndRent, session, scripts, accumulator)
+    new Pool(input, tokenY, reserves, policy, pendingAndRent, session, scripts, accumulator, parse)
   }
 
   private def bindOpeningVars(successorIndex: Int, input: InputUTXO, opening: Opening): InputUTXO = {

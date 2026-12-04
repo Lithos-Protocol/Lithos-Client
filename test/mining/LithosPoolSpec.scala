@@ -773,6 +773,22 @@ class LithosPoolSpec extends TestKit(ActorSystem("lithos-pool-spec", LithosPoolS
     f.miner.expectMsgType[BroadcastJob]
   }
 
+  it should "report an omitted V2 public fallback even when its no-trade close appears in the node proof" in {
+    val f = fixture(cfg.copy(blockTransactions = true))
+    genesis(f)
+    val close = member("v2-close", transactions.batching.lithosdex.LD2CandidateArbitrage.Kind)
+    val publicFill = member("v2-public", transactions.batching.lithosdex.LD2ArbSource.PublicFallbackKind)
+    val offered = pkg().withBlockTxs(Seq(transform, close, publicFill))
+    f.pool ! BlockPackageReady(offered)
+    val call = nextCall(f)
+    call.response.complete(leaving(response(call, 2), "v2-public"))
+    f.builder.expectMsg(BlockTxsLeftOut(100, offered.identity, Set(publicFill.id)))
+    val fallback = nextCall(f)
+    fallback.txs should have size 1
+    fallback.response.complete(response(fallback, 3))
+    f.miner.expectMsgType[BroadcastJob]
+  }
+
   it should "replace spent collateral directly when a candidate omits genesis" in {
     val f = fixture(cfg.copy(blockTransactions = true))
     val offered = pkg(revision = 1)

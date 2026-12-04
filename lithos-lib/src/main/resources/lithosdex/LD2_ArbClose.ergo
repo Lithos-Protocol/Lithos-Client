@@ -4,7 +4,8 @@
   //
   // Closes either an Active session (phase == 1 at HEIGHT) or opens and closes directly from an idle
   // parent-state box (OpenArb, authenticating current-height Lithos genesis via CTX 10..13).
-  // Transitions the position to Closed (phase == 2 at HEIGHT), fencing all further same-height spends.
+  // Transitions the position to Closed (phase == 2 at HEIGHT). Public swaps (Op 0) resume at once, and every
+  // other operation waits for the next height.
   //
   // Settlement modes:
   // - Empty lot list: asset-preserving no-trade close (no external venue required).

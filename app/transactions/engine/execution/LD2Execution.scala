@@ -120,22 +120,22 @@ class LD2Execution @Inject()(node: NodeContext,
           val (discoveredPositions, _) = index.v2Positions(ctx, clContracts).get
           val canonicalHub = hubContractsOpt
             .flatMap(index.v2Hub(ctx, _).get)
-            .filter(_.session.head < ctx.getHeight)
+            .filter(_.publicReadyAt(ctx.getHeight))
             .toVector
 
           def outputDepth(pool: LD2Swaps.Pool): Long =
             if (isErgIn) pool.reserves.realY else pool.reserves.realX
 
-          val idlePositions = discoveredPositions.filter(_.session.head < ctx.getHeight)
-          val topPositions = deduplicateByPoolId(idlePositions)
+          val publicPositions = discoveredPositions.filter(_.publicReadyAt(ctx.getHeight))
+          val topPositions = deduplicateByPoolId(publicPositions)
             .sortBy(p => (-outputDepth(p), p.input.tokens.head.id.toString))
             .take(LD2Routes.MaxPools - canonicalHub.size)
 
           canonicalHub ++ topPositions
         }
 
-      val idleCandidates = candidatePools.filter(_.session.head < ctx.getHeight)
-      val selectedLegs = LD2Routes.select(idleCandidates, amountIn, isErgIn)
+      val publicCandidates = candidatePools.filter(_.publicReadyAt(ctx.getHeight))
+      val selectedLegs = LD2Routes.select(publicCandidates, amountIn, isErgIn)
         .getOrElse(throw LithosUnprocessable("The selected positions have no executable public quote"))
       val totalOutput = LD2Routes.total(selectedLegs).toLong
 
@@ -579,7 +579,7 @@ class LD2Execution @Inject()(node: NodeContext,
       "rentBuffer"     -> pool.balances(2).toString,
       "tokenY"         -> pool.tokenY.toString,
       "policy"         -> pool.policy.map(_.toString),
-      "publicReady"    -> (pool.session.head < ctx.getHeight),
+      "publicReady"    -> pool.publicReadyAt(ctx.getHeight),
       "creationHeight" -> pool.input.input.getCreationHeight
     )
 

@@ -125,14 +125,20 @@ class LD2PoolPublicSwapSpec extends AnyPropSpec with LithosDexSpecBase {
     }
   }
 
-  property("Op 0 preserves an earlier session, and rejects current Active and Closed sessions") {
+  property("Hub Op 0 preserves the session and fee accounting on a same-height closed successor") {
     withCtx { ctx =>
       val old = initial.copy(session = Array(ctx.getHeight.toLong - 1L, 2L, 9L), producerHash = Array.fill(32)(1.toByte))
       accepts(miner(ctx), tx(ctx, old, old.swap(xIn = true)))
-      for (phase <- Seq(1L, 2L)) {
-        val current = old.copy(session = Array(ctx.getHeight.toLong, phase, 9L))
-        rejectsAtSigning(miner(ctx), tx(ctx, current, current.swap(xIn = true)))
-      }
+      val closed = old.copy(session = Array(ctx.getHeight.toLong, 2L, 9L))
+      val next = closed.swap(xIn = true)
+      accepts(miner(ctx), tx(ctx, closed, next))
+      rejectsAtSigning(miner(ctx), tx(ctx, closed, next.copy(session = old.session)))
+      rejectsAtSigning(miner(ctx), tx(ctx, closed, next.copy(producerHash = Array.fill(32)(2.toByte))))
+      rejectsAtSigning(miner(ctx), tx(ctx, closed, next.copy(pendingX = next.pendingX - 1L)))
+      val active = closed.copy(session = Array(ctx.getHeight.toLong, 1L, 9L))
+      rejectsAtSigning(miner(ctx), tx(ctx, active, active.swap(xIn = true)))
+      val future = closed.copy(session = Array(ctx.getHeight.toLong + 1L, 2L, 9L))
+      rejectsAtSigning(miner(ctx), tx(ctx, future, future.swap(xIn = true)))
     }
   }
 
@@ -163,14 +169,19 @@ class LD2PoolPublicSwapSpec extends AnyPropSpec with LithosDexSpecBase {
 
   private val clPolicy = Array(9925L, 9970L, 15L, 7500L, 6000L, 50000000L)
 
-  private case class Position(id: ErgoId, reserves: Reserves, pendingX: Long = 0L, pendingY: Long = 0L) {
+  private case class Position(id: ErgoId,
+                              reserves: Reserves,
+                              pendingX: Long = 0L,
+                              pendingY: Long = 0L,
+                              session: Array[Long] = Array(0L, 0L, 0L),
+                              producerHash: Array[Byte] = Array.emptyByteArray) {
     def box(guard: Contract): UTXO = {
       val litBalance = reserves.realY + pendingY
       val tokens = if (litBalance == 0L) Seq(Token(id, 2L)) else Seq(Token(id, 2L), Token(tokenY, litBalance))
       UTXO(guard, reserves.realX + pendingX + rent, tokens = tokens,
         registers = Seq(longs(clPolicy),
           ErgoValue.pairOf(ErgoValue.of(reserves.virtualX.bigInteger), ErgoValue.of(reserves.virtualY.bigInteger)),
-          longs(Array(pendingX, pendingY, rent)), longs(Array(0L, 0L, 0L)), bytes(Array.emptyByteArray)))
+          longs(Array(pendingX, pendingY, rent)), longs(session), bytes(producerHash)))
     }
 
     def settled(quote: SwapQuote): Position = copy(reserves = quote.reserves,
@@ -200,6 +211,27 @@ class LD2PoolPublicSwapSpec extends AnyPropSpec with LithosDexSpecBase {
         val input = v2Input(ctx, before.box(cl.guard), cl.swap, 2, 0)
         accepts(trader, build(ctx, Seq(traderFunds(ctx, trader), input), Seq(after.box(cl.guard)), trader.getAddress))
       }
+    }
+  }
+
+  property("CL Op 0 trades a closed position at its public tier and preserves its fees and session") {
+    withCtx { ctx =>
+      val cl = clScripts(ctx)
+      val trader = miner(ctx)
+      val closed = Position(ErgoId.create("12" * 32),
+        Reserves(2000000000L, 1000000000L, 3000000000L, 6000000000L),
+        pendingX = 123L, pendingY = 456L, session = Array(ctx.getHeight.toLong, 2L, 100L),
+        producerHash = Array.fill(32)(1.toByte))
+      def swap(before: Position, after: Position): UnsignedTransaction = {
+        val input = v2Input(ctx, before.box(cl.guard), cl.swap, 2, 0)
+        build(ctx, Seq(traderFunds(ctx, trader), input), Seq(after.box(cl.guard)), trader.getAddress)
+      }
+      val next = closed.swap(Parameters.OneErg, xIn = true)
+      accepts(trader, swap(closed, next))
+      rejectsAtSigning(trader, swap(closed, next.copy(pendingY = next.pendingY - 1L)))
+      rejectsAtSigning(trader, swap(closed, next.copy(session = Array(0L, 0L, 0L))))
+      val active = closed.copy(session = closed.session.updated(1, 1L))
+      rejectsAtSigning(trader, swap(active, active.swap(Parameters.OneErg, xIn = true)))
     }
   }
 

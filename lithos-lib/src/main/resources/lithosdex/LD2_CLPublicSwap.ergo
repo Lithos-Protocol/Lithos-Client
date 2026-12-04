@@ -108,11 +108,11 @@
     feePolicy(4) <= feeDenominator &&
     feePolicy(5) > 0L
 
-  // 4. Public swaps require an idle session (previous session strictly below HEIGHT).
-  val isSessionIdle =
+  // 4. Public swaps can follow a close at HEIGHT and must preserve the closed session.
+  val publicSwapAllowed =
     sessionMeta.size == 3 &&
     sessionMeta(0) >= 0L &&
-    sessionMeta(0) < HEIGHT &&
+    (sessionMeta(0) < HEIGHT || (sessionMeta(0) == HEIGHT && sessionMeta(1) == 2L)) &&
     sessionMeta(1) >= 0L &&
     sessionMeta(1) <= 2L &&
     sessionMeta(2) >= 0L &&
@@ -120,7 +120,7 @@
     nextPositionBox.R7[Coll[Long]].get == sessionMeta &&
     nextPositionBox.R8[Coll[Byte]].get == producerHash
 
-  if (validBoxShape && validAccounting && validPolicyTerms && isSessionIdle &&
+  if (validBoxShape && validAccounting && validPolicyTerms && publicSwapAllowed &&
       amountIn > 0 && amountOut > 0 && postSwapRealOut >= 0) {
     val effectiveWeightedIn = amountIn * publicFeeNum
     val satisfiesShiftedCurve =

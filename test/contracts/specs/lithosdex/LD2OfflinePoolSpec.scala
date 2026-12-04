@@ -221,14 +221,14 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
     }
   }
 
-  property("The public wallet signer can spend a confirmed close in the next block") {
+  property("The public wallet signer can spend a pool left Active in the latest block once the next one starts") {
     withCtx { parent =>
       val h = hub(parent)
       val owner = h.user
       val change = owner.getAddress
-      val closed = h.pool.toUTXO.withRegNum(8, ErgoValue.pairOf(
-        longs(parent.getHeight.toLong, 2L, 0L), bytes(contractOf(owner).hashedPropBytes)))
-      val pool = LD2Swaps.hub(inputAt(closed, parent, 12), h.contracts).get
+      val active = h.pool.toUTXO.withRegNum(8, ErgoValue.pairOf(
+        longs(parent.getHeight.toLong, 1L, 0L), bytes(contractOf(owner).hashedPropBytes)))
+      val pool = LD2Swaps.hub(inputAt(active, parent, 12), h.contracts).get
       pool.publicSwap(parent.getHeight, erg, xIn = true, 1L, 0).isFailure shouldBe true
       val child = LD2CandidateContext.upcoming(parent, change.getPublicKeyGE)
       val signed = accepts(owner, LD2Swaps.direct(child, pool, erg, xIn = true, 1L, Seq(source(parent, owner)),

@@ -327,7 +327,7 @@ class ArbCyclesSpec extends AnyFlatSpec with Matchers with MockitoSugar {
       clLegs.size shouldBe 1
       info(s"CL leg: cost ${clLegs.head.cost}, ${clLegs.head.sizeBytes} bytes; grid leg $gridCost")
       clLegs.head.cost should be > gridCost
-      (limits.maxTxs - ArbCycles.MaxClLegs).toLong * gridCost + ArbCycles.MaxClLegs.toLong * clLegs.head.cost should be <=
+      (limits.maxTxs - ArbCycles.MaxCostlyLegs).toLong * gridCost + ArbCycles.MaxCostlyLegs.toLong * clLegs.head.cost should be <=
         limits.maxCost
       limits.maxTxs.toLong * clLegs.head.sizeBytes.toLong should be <= limits.maxBytes
     }

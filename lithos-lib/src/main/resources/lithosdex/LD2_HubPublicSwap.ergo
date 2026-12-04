@@ -115,18 +115,18 @@
     feePolicy(8) >= 0L &&
     feePolicy(8) <= 5000L
 
-  // 4. Public swaps are allowed only when no protected session is active or closed at HEIGHT.
-  val isSessionIdle =
+  // 4. Public swaps can follow a close at HEIGHT and must preserve the closed session.
+  val publicSwapAllowed =
     sessionMeta.size == 3 &&
     sessionMeta(0) >= 0L &&
-    sessionMeta(0) < HEIGHT &&
+    (sessionMeta(0) < HEIGHT || (sessionMeta(0) == HEIGHT && sessionMeta(1) == 2L)) &&
     sessionMeta(1) >= 0L &&
     sessionMeta(1) <= 2L &&
     sessionMeta(2) >= 0L &&
     (sessionState._2.size == 0 || sessionState._2.size == 32) &&
     nextPoolBox.R8[(Coll[Long], Coll[Byte])].get == sessionState
 
-  if (validBoxShape && validAccounting && validPolicyTerms && isSessionIdle &&
+  if (validBoxShape && validAccounting && validPolicyTerms && publicSwapAllowed &&
       amountIn > 0 && amountOut > 0 && postSwapInReserve > 0 && postSwapOutReserve > 0) {
     // Public surge surcharge applies only to the portion of input exceeding thresholdBps (policy(8))
     // of reserveIn. Subtracting the surcharge in weighted-input units (rather than flooring to

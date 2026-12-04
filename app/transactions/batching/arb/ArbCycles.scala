@@ -31,21 +31,31 @@ object ArbCycles {
   private val logger: Logger = LoggerFactory.getLogger("ArbCycles")
 
   /**
-   * Most legs through ErgoDEX CL positions one build takes. A CL leg carries the swap script and costs more to check
-   * than any other leg, so with every other slot at the dearest other leg the arb source's cost budget still holds.
+   * Most legs through ErgoDEX CL positions and LithosDex V2 pools one build takes. Both carry the script they run and
+   * cost more to check than any other leg, so with every other slot at the dearest other leg the arb source's cost
+   * budget still holds.
    */
-  final val MaxClLegs = 16
+  final val MaxCostlyLegs = 16
+
+  private val CostlyKinds: Set[ArbPoolKind] = Set(ArbPoolKind.ErgoDexCl, ArbPoolKind.LithosDexV2)
 
   /**
    * Where a pool stands for this build: the box holding its state, and the transaction outside the cycle being
    * built that created it, which that cycle names as a package parent. None for a confirmed box. `carry` is a
-   * pending chain the first bundle through the pool carries ahead of its own members, ending in `createdBy`.
+   * chain the first bundle through the pool carries ahead of its own members, ending in `createdBy`: pending
+   * transactions, or a close built on the package transaction `carryParent`.
    */
   private final case class At(box: Either[NodeBox, InputUTXO], createdBy: Option[String],
-                              carry: Vector[CandidateTx] = Vector.empty)
+                              carry: Vector[CandidateTx] = Vector.empty, carryParent: Option[String] = None)
 
   /**
-   * A bundle of `own` through pools standing at `places`: the pending chains those pools carry go first, each
+   * A no-trade close that returns a LithosDex V2 pool to public trading: the pool box it creates, and the transaction
+   * already in the package it spends. It enters the block only with the first bundle through that pool.
+   */
+  final case class Reopening(close: CandidateTx, parentTxId: String, pool: NodeBox)
+
+  /**
+   * A bundle of `own` through pools standing at `places`: the chains those pools carry go first, pending ones
    * declared as chained from the mempool; every other transaction outside the bundle that created a pool box it
    * spends is a package parent; and every pending transaction spending one of its inputs is declared superseded.
    */
@@ -55,11 +65,12 @@ object ArbCycles {
       .sortBy(tx => places.iterator.flatMap(_.carry).indexWhere(_.id == tx.id))
     val carriedIds = carried.map(_.id).toSet
     val ownIds = own.map(_.id).toSet
-    val parents = (places.flatMap(p => p.createdBy.filter(_ => p.carry.isEmpty)) ++ extraParents).distinct
+    val parents = (places.flatMap(p => if (p.carry.isEmpty) p.createdBy else p.carryParent) ++ extraParents).distinct
       .filterNot(id => ownIds.contains(id) || carriedIds.contains(id))
     val displaced = pending.competitors(own.flatMap(_.inputIds)) -- carriedIds -- ownIds
     CandidateBundle(carried ++ own,
-      carried.flatMap(tx => Seq(ChainFromMempool(tx.id), IncludeExisting(tx.id))) ++ parents.map(ChainFromPackage) ++
+      carried.filter(_.kind == CandidateTx.MempoolAncestor)
+        .flatMap(tx => Seq(ChainFromMempool(tx.id), IncludeExisting(tx.id))) ++ parents.map(ChainFromPackage) ++
         (if (displaced.isEmpty) Seq.empty else Seq(Supersede(displaced))),
       capital)
   }
@@ -92,12 +103,14 @@ object ArbCycles {
    * @param zc          when present, also evaluates and arbitrages ZC lots, Dutch vaults and AMM-priced sale orders
    * @param pending     pending pool spends: a pool the batchers left alone stands where its carried chain leaves it,
    *                    and that chain goes ahead of the first bundle through it
+   * @param reopening   the close that lets cycles through a V2 pool the basis leaves in a protected session
    */
   def build(ctx: BlockchainContext, wallet: NodeWallet, index: ArbIndex, basis: ArbBasis, stake: Option[NodeBox],
             machina: Seq[MachinaOrder], minFill: Long, blockHeight: Int, slots: Int, maxIn: Long, minProfit: Long,
             profitTo: Contract, selectUntil: Deadline, buildUntil: Deadline,
             reserve: String => Boolean, refuse: String => Unit = _ => (),
-            zc: Option[ZcArbContext] = None, pending: ArbPending = ArbPending.Empty): Vector[CandidateBundle] = {
+            zc: Option[ZcArbContext] = None, pending: ArbPending = ArbPending.Empty,
+            reopening: Option[Reopening] = None): Vector[CandidateBundle] = {
     val (grids, fills) = machina.partition(_.kind == MachinaKind.TokenGrid)
     val fillPools = fills.map(_.poolNft).toSet
     // A token/token grid may go through any pool trading its base token; ZC collateral arb may sell through any
@@ -107,7 +120,7 @@ object ArbCycles {
       else index.pools ++ index.parsed.filter { case (nft, entry) =>
         fillPools.contains(nft) || gridBases.exists(entry.pool.trades)
       }
-    val (initial, places) = standing(ctx, held, basis, pending)
+    val (initial, places) = standing(ctx, held, basis, pending, reopening)
     var states = initial
     var at = places
     var bundles = Vector.empty[CandidateBundle]
@@ -175,7 +188,7 @@ object ArbCycles {
       var carryCreatedBy = Option.empty[String]
       var bundles = Vector.empty[CandidateBundle]
       var stopped = false
-      var clLegs = 0
+      var costlyLegs = 0
       def used: Int = bundles.map(_.members.size).sum
       // What a bundle through `pools` adds to the package besides its own transactions: the chains they carry
       def carriedBy(pools: Seq[String]): Int = pools.flatMap(at(_).carry.map(_.id)).distinct.size
@@ -230,10 +243,10 @@ object ArbCycles {
       // SigmaFi ZC collateral arbitrage on the same stake and live pool states
       zc.foreach { z =>
         if (!stopped && z.maxBundles > 0 && used < slots && !selectUntil.isOverdue() && !buildUntil.isOverdue()) {
-          // Left out: a pool with a pending chain to carry, since ZC bundles name only package parents, and CL
-          // positions, whose fee outputs and data input the ZC builders do not write
+          // Left out: a pool with a chain to carry, since ZC bundles name only package parents, and pools whose
+          // spends the ZC builders do not write
           val carrying = at.collect { case (nft, p) if p.carry.nonEmpty => nft }.toSet ++
-            states.collect { case (nft, p) if p.kind == ArbPoolKind.ErgoDexCl => nft }
+            states.collect { case (nft, p) if p.legOnly => nft }
           val rawPlaces = at.collect { case (nft, p) if p.carry.isEmpty => nft -> (p.box -> p.createdBy) }
           var reserveFailed = false
           val (zcBundles, nextCarry, nextCarryParent, nextStates, nextPlaces) =
@@ -254,10 +267,10 @@ object ArbCycles {
 
       val failedPools = scala.collection.mutable.HashSet.empty[String]
       ArbSearch.select(index.routes, states, maxIn, minProfit, slots - used, selectUntil) { cycle =>
-        val cl = cycle.swaps.count(_.pool.kind == ArbPoolKind.ErgoDexCl)
+        val costly = cycle.swaps.count(swap => CostlyKinds(swap.pool.kind))
         val pools = cycle.route.hops.map(_.nft)
         if (stopped || buildUntil.isOverdue()) { stopped = true; false }
-        else if (clLegs + cl > MaxClLegs) false
+        else if (costlyLegs + costly > MaxCostlyLegs) false
         else if (cycle.route.pools.exists(failedPools.contains)) false
         else if (used + cycle.legs + carriedBy(pools) > slots) false
         else signed(ctx, wallet, cycle, at, carry, blockHeight, profitTo) match {
@@ -273,7 +286,7 @@ object ArbCycles {
             false
           case Success(legs) =>
             val taken = take(legs, pools, ArbKind.cycle(cycle.swaps.map(_.pool)))
-            if (taken) clLegs += cl
+            if (taken) costlyLegs += costly
             taken
         }
       }
@@ -285,10 +298,11 @@ object ArbCycles {
    * The state and box of every pool `pools` names, for this build. A box the basis creates that reads as one of
    * them is that pool's latest state; a pool with no such box keeps its confirmed box, unless the basis spent it,
    * or stands where its pending chain leaves it when that chain spends nothing the basis spends and its tip reads
-   * as the pool. A pool two basis boxes claim is left out, since only one can be its state.
+   * as the pool. A pool two basis boxes claim is left out, since only one can be its state. The pool `reopening`
+   * closes stands where that close leaves it, as long as the basis holds its parent and nothing else it needs is spent.
    */
   private def standing(ctx: BlockchainContext, pools: Map[String, ArbPoolEntry], basis: ArbBasis,
-                       pending: ArbPending): (Map[String, ArbPool], Map[String, At]) = {
+                       pending: ArbPending, reopening: Option[Reopening]): (Map[String, ArbPool], Map[String, At]) = {
     def carried(entry: ArbPoolEntry): Option[(ArbPool, At)] = pending.chains.get(entry.pool.holder)
       .filter(c => c.confirmedId == entry.box.boxId &&
         !c.members.exists(tx => !basis.txIds.contains(tx.id) && tx.inputIds.exists(basis.spent.contains)))
@@ -302,7 +316,12 @@ object ArbCycles {
         !basis.created.exists(_.box.assets.headOption.exists(_.tokenId == nft)) =>
         nft -> carried(entry).getOrElse(entry.pool -> At(Left(entry.box), None))
     }
-    val all = successors ++ confirmed
+    val reopened = reopening.filter(r => basis.txIds.contains(r.parentTxId) && !r.close.inputIds.exists(basis.spent.contains))
+      .flatMap(r => r.pool.assets.headOption.flatMap(a => pools.get(a.tokenId))
+        .filterNot(entry => successors.contains(entry.nft) || confirmed.contains(entry.nft))
+        .flatMap(entry => entry.read(ctx, r.pool).map(state =>
+          entry.nft -> (state, At(Left(r.pool), Some(r.close.id), Vector(r.close), Some(r.parentTxId))))))
+    val all = successors ++ confirmed ++ reopened
     all.map { case (nft, (state, _)) => nft -> state } -> all.map { case (nft, (_, place)) => nft -> place }
   }
 
