@@ -109,41 +109,69 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
   private val logger: Logger = LoggerFactory.getLogger("LDPoolIndex")
   private lazy val io = ioContext
 
+  // ── LithosDex V2 authenticated discovery ───────────────────────────────────
+
+  /** Load the live V2 hub box if its guard matches `contracts` and its standing fee vault is confirmed. */
   def v2Hub(ctx: BlockchainContext, contracts: LD2Contracts.Hub): Try[Option[LD2Swaps.Pool]] =
-    v2Singleton(contracts.poolNft) { (node, box) =>
+    findAuthenticatedV2Singleton(contracts.poolNft) { (node, box) =>
       LDDeployments.verifyV2Hub(box, contracts) &&
         LDDeployments.checkVault(node, contracts.vaultNft.toString, contracts.feeVault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
     }.flatMap {
-      case Some(box) => Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.hub(_, contracts)).map(Some(_))
-      case None => Success(None)
+      case Some(hubBox) => Try(hubBox.toInputUTXO(ctx)).flatMap(LD2Swaps.hub(_, contracts)).map(Some(_))
+      case None         => Success(None)
     }
 
+  /** Load a single mint-proven V2 CL position box by its 32-byte position token ID. */
   def v2Position(ctx: BlockchainContext, positionId: ErgoId, contracts: LD2Contracts.CL): Try[Option[LD2Swaps.Pool]] =
-    v2Singleton(positionId) { (node, box) => LDDeployments.verifyV2Position(node, box, contracts).get }.flatMap {
-      case Some(box) => Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, positionId)).map(Some(_))
-      case None => Success(None)
+    findAuthenticatedV2Singleton(positionId) { (node, box) =>
+      LDDeployments.verifyV2Position(node, box, contracts).get
+    }.flatMap {
+      case Some(posBox) => Try(posBox.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, positionId)).map(Some(_))
+      case None         => Success(None)
     }
 
+  /**
+   * Scan one bounded page of up to 16 unspent boxes at the CL guard tree (reading 17 to detect
+   * truncation), verify each box's confirmed `LD2_CLMint` provenance, and parse live positions.
+   */
   def v2Positions(ctx: BlockchainContext, contracts: LD2Contracts.CL): Try[(Vector[LD2Swaps.Pool], Boolean)] = Try {
-    val scanLimit = 16
-    val boxes = nodeApi.unspentBoxesByErgoTree(contracts.pool.guard.ergoTreeHex, Paging(0, scanLimit + 1),
-      SortDirection.Desc, MempoolOptions.WithMempool).get
-    val found = boxes.take(scanLimit).iterator.map(_.box).filter(LDDeployments.verifyV2Position(nodeApi, _, contracts).get)
-      .flatMap { box =>
-        LD2Swaps.position(box.toInputUTXO(ctx), contracts, ErgoId.create(box.assets.head.tokenId)).toOption
-      }.toVector.distinct
-    (found, boxes.size > scanLimit)
+    val maxScannedPositions = 16
+    val guardBoxes = nodeApi.unspentBoxesByErgoTree(
+      contracts.pool.guard.ergoTreeHex,
+      Paging(0, maxScannedPositions + 1),
+      SortDirection.Desc,
+      MempoolOptions.WithMempool
+    ).get
+
+    val verifiedPositions = guardBoxes.take(maxScannedPositions).iterator
+      .map(_.box)
+      .filter(LDDeployments.verifyV2Position(nodeApi, _, contracts).get)
+      .flatMap { positionBox =>
+        val positionId = ErgoId.create(positionBox.assets.head.tokenId)
+        LD2Swaps.position(positionBox.toInputUTXO(ctx), contracts, positionId).toOption
+      }
+      .toVector
+      .distinct
+
+    (verifiedPositions, guardBoxes.size > maxScannedPositions)
   }
 
+  /** Load the live V2 fee vault box carrying `contracts.vaultNft` under `contracts.feeVault`. */
   def v2Vault(ctx: BlockchainContext, contracts: LD2Contracts.Hub): Try[Option[InputUTXO]] =
-    v2Singleton(contracts.vaultNft)((_, box) => LDDeployments.verifyV2Vault(box, contracts))
+    findAuthenticatedV2Singleton(contracts.vaultNft)((_, box) => LDDeployments.verifyV2Vault(box, contracts))
       .map(_.map(_.toInputUTXO(ctx)))
 
-  private def v2Singleton(id: ErgoId)(authenticate: (NodeApi, NodeBox) => Boolean): Try[Option[NodeBox]] = Try {
+  /** Look up a singleton V2 box by token ID (mempool-aware) and return it only if uniquely authenticated. */
+  private def findAuthenticatedV2Singleton(tokenId: ErgoId)
+                                          (authenticate: (NodeApi, NodeBox) => Boolean): Try[Option[NodeBox]] = Try {
     val node = nodeContext.getNodeApi
-    val found = node.unspentBoxesByTokenId(id.toString, Paging(0, 3), SortDirection.Desc, MempoolOptions.WithMempool)
-      .get.map(_.box).filter(authenticate(node, _))
-    if (found.size == 1) found.headOption else None
+    val authenticatedBoxes = node
+      .unspentBoxesByTokenId(tokenId.toString, Paging(0, 3), SortDirection.Desc, MempoolOptions.WithMempool)
+      .get
+      .map(_.box)
+      .filter(authenticate(node, _))
+
+    if (authenticatedBoxes.size == 1) authenticatedBoxes.headOption else None
   }
 
   private val current = new AtomicReference(HeldState(

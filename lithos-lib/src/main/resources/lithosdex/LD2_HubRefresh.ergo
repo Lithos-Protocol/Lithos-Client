@@ -1,17 +1,50 @@
 {
-  val next = OUTPUTS(getVar[Int](1).get)
-  val oldBalances = SELF.R6[Coll[Long]].get
-  val newBalances = next.R6[Coll[Long]].get
-  val session = SELF.R8[(Coll[Long], Coll[Byte])].get
-  val rentDelta = newBalances(2).toBigInt - oldBalances(2)
-  val renewed = SELF.creationInfo._1 < HEIGHT - 525600 &&
-    next.creationInfo._1 > HEIGHT - 1000 && next.creationInfo._1 <= HEIGHT
+  // LD2_HubRefresh (Op 5)
+  // Permissionless storage-rent renewal for the V2 ERG/LIT hub box.
+  // Once the box is older than 525,600 blocks (~2 years), anyone may recreate it with a fresh
+  // creation height, taking up to 0.01 ERG (10,000,000 nanoERG) bounty solely from the separate
+  // rent buffer in R6(2) (or topping up the rent buffer), while keeping all LP reserves, pending
+  // fees, accumulators, policy, and tokens untouched.
+  //
+  // CONSTANTS
+  // CONST_POOL_NFT, CONST_MIN_RENT
+  //
+  // CONTEXT VARS
+  // CTX(1): Int - output index of the refreshed hub successor box
 
-  sigmaProp(renewed && session._1(0) < HEIGHT && next.propositionBytes == SELF.propositionBytes &&
-    SELF.tokens.size == 3 && SELF.tokens(0) == (CONST_POOL_NFT, 1L) && next.tokens == SELF.tokens &&
-    next.R4[Long].get == SELF.R4[Long].get && next.R5[Coll[Long]].get == SELF.R5[Coll[Long]].get &&
-    next.R7[(BigInt, BigInt)].get == SELF.R7[(BigInt, BigInt)].get && next.R8[(Coll[Long], Coll[Byte])].get == session &&
-    SELF.R9[Coll[Byte]].isDefined == false && next.R9[Coll[Byte]].isDefined == false &&
-    oldBalances.size == 3 && newBalances.size == 3 && newBalances(0) == oldBalances(0) && newBalances(1) == oldBalances(1) &&
-    newBalances(2) >= CONST_MIN_RENT && rentDelta >= -10000000L && next.value.toBigInt - SELF.value == rentDelta)
+  val nextPoolBox       = OUTPUTS(getVar[Int](1).get)
+  val oldPendingAndRent = SELF.R6[Coll[Long]].get
+  val newPendingAndRent = nextPoolBox.R6[Coll[Long]].get
+  val sessionState      = SELF.R8[(Coll[Long], Coll[Byte])].get
+
+  // Negative rentDelta is the bounty claimed by the refresher; positive rentDelta is a rent top-up.
+  val rentBufferDelta   = newPendingAndRent(2).toBigInt - oldPendingAndRent(2)
+
+  // Box must be over ~2 years old (525,600 blocks); successor creation height must be within 1,000 blocks of HEIGHT.
+  val isRenewalWindowValid =
+    SELF.creationInfo._1 < HEIGHT - 525600 &&
+    nextPoolBox.creationInfo._1 > HEIGHT - 1000 &&
+    nextPoolBox.creationInfo._1 <= HEIGHT
+
+  sigmaProp(
+    isRenewalWindowValid &&
+    sessionState._1(0) < HEIGHT &&
+    nextPoolBox.propositionBytes == SELF.propositionBytes &&
+    SELF.tokens.size == 3 &&
+    SELF.tokens(0) == (CONST_POOL_NFT, 1L) &&
+    nextPoolBox.tokens == SELF.tokens &&
+    nextPoolBox.R4[Long].get == SELF.R4[Long].get &&
+    nextPoolBox.R5[Coll[Long]].get == SELF.R5[Coll[Long]].get &&
+    nextPoolBox.R7[(BigInt, BigInt)].get == SELF.R7[(BigInt, BigInt)].get &&
+    nextPoolBox.R8[(Coll[Long], Coll[Byte])].get == sessionState &&
+    SELF.R9[Coll[Byte]].isDefined == false &&
+    nextPoolBox.R9[Coll[Byte]].isDefined == false &&
+    oldPendingAndRent.size == 3 &&
+    newPendingAndRent.size == 3 &&
+    newPendingAndRent(0) == oldPendingAndRent(0) &&
+    newPendingAndRent(1) == oldPendingAndRent(1) &&
+    newPendingAndRent(2) >= CONST_MIN_RENT &&
+    rentBufferDelta >= -10000000L &&
+    nextPoolBox.value.toBigInt - SELF.value == rentBufferDelta
+  )
 }

@@ -1,12 +1,29 @@
 {
-  // Offline ERG/LIT prototype. The final pin set requires all six operations and agreed wire constants.
-  // CONST_OP_HASHES: blake2b256 of each operation's serialized SigmaProp value, in operation order.
-  // CTX_OP(0): Byte. CTX_LOGIC(64): serialized operation value.
-  val op = getVar[Byte](0).get.toInt
-  val logic = getVar[Coll[Byte]](64).get
-  if (op < 0 || op >= 6 || CONST_OP_HASHES.size != 6) {
+  // LD2_HubGuard
+  // Shared operation dispatcher compiled separately for the V2 ERG/LIT hub and V2 CL positions.
+  // Keeping only the six operation hashes in the box script minimizes on-chain box size and
+  // storage rent; the full logic for the selected operation is supplied at spend time in CTX(64).
+  //
+  // CONSTANTS
+  // CONST_OP_HASHES (Coll[Coll[Byte]]): blake2b256 of each operation's serialized SigmaProp
+  //   value bytes, indexed by operation code:
+  //   0 - PublicSwap          (LD2_HubPublicSwap / LD2_CLPublicSwap)
+  //   1 - OpenCustomerBatch   (LD2_ProtectedSwap, CONST_OPEN = true)
+  //   2 - ContinueCustomer    (LD2_ProtectedSwap, CONST_OPEN = false)
+  //   3 - ArbAndClose         (LD2_ArbClose)
+  //   4 - Liquidity / Admin   (LD2_HubLiquidity / LD2_CLOwnerAdmin)
+  //   5 - Refresh             (LD2_HubRefresh / LD2_CLRefresh)
+  //
+  // CONTEXT VARS
+  // CTX(0):  Byte       - operation code in [0, 5]
+  // CTX(64): Coll[Byte] - serialized SigmaProp value bytes of the selected operation script
+
+  val opCode          = getVar[Byte](0).get.toInt
+  val serializedLogic = getVar[Coll[Byte]](64).get
+
+  if (opCode < 0 || opCode >= 6 || CONST_OP_HASHES.size != 6) {
     sigmaProp(false)
   } else {
-    sigmaProp(blake2b256(logic) == CONST_OP_HASHES(op)) && executeFromVar[SigmaProp](64)
+    sigmaProp(blake2b256(serializedLogic) == CONST_OP_HASHES(opCode)) && executeFromVar[SigmaProp](64)
   }
 }

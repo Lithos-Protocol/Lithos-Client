@@ -49,37 +49,53 @@ class DexPoolExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
 
   // ── swap ──────────────────────────────────────────────────────────────────
 
+  /** Execute a single-pool direct public swap against an authenticated LithosDex V2 hub. */
   def swapV2Hub(deployment: LD2Contracts.Hub, request: LDPoolDirectSwapRequest): LDPoolDirectResult =
-    swapV2(deployment.poolNft, request)(ctx => index.v2Hub(ctx, deployment).get)
+    executeV2DirectSwap(deployment.poolNft, request)(ctx => index.v2Hub(ctx, deployment).get)
 
+  /** Execute a single-pool direct public swap against a mint-proven LithosDex V2 CL position. */
   def swapV2Position(positionId: ErgoId, deployment: LD2Contracts.CL, request: LDPoolDirectSwapRequest): LDPoolDirectResult =
-    swapV2(positionId, request)(ctx => index.v2Position(ctx, positionId, deployment).get)
+    executeV2DirectSwap(positionId, request)(ctx => index.v2Position(ctx, positionId, deployment).get)
 
-  private def swapV2(id: ErgoId, request: LDPoolDirectSwapRequest)
-                    (read: BlockchainContext => Option[LD2Swaps.Pool]): LDPoolDirectResult =
+  private def executeV2DirectSwap(poolId: ErgoId, request: LDPoolDirectSwapRequest)
+                                 (loadPool: BlockchainContext => Option[LD2Swaps.Pool]): LDPoolDirectResult =
     DexAPIExecution.mutating("this V2 swap", mutationWaitMs) {
       nodeContext.getClient.execute { ctx =>
-        val pool = read(ctx).getOrElse(throw LithosNotFound(s"no authenticated LithosDex V2 pool with id $id"))
+        val pool = loadPool(ctx).getOrElse(throw LithosNotFound(s"no authenticated LithosDex V2 pool with id $poolId"))
         expectBox("pool", request.expectedPoolBoxId, pool.input, box => LithosStateChanged(_, poolBoxId = Some(box)))
-        val amount = positive("amountIn", request.amountIn)
-        val minimum = positive("minOutput", request.minOutput)
-        val xIn = request.tokenIn.equalsIgnoreCase("ERG")
-        if (!xIn && !request.tokenIn.equalsIgnoreCase(pool.tokenY.toString))
+
+        val amountIn   = positive("amountIn", request.amountIn)
+        val minOutput  = positive("minOutput", request.minOutput)
+        val isErgIn    = request.tokenIn.equalsIgnoreCase("ERG")
+        if (!isErgIn && !request.tokenIn.equalsIgnoreCase(pool.tokenY.toString)) {
           throw LithosBadRequest(s"'tokenIn' must be ERG or ${pool.tokenY}")
-        val swap = pool.quote(amount, xIn).filter(_.amountOut >= minimum).getOrElse(
-          throw LithosUnprocessable("the current V2 quote is below the minimum payout"))
-        if (pool.session.head >= ctx.getHeight) throw LithosUnprocessable("the V2 pool already opened a protected session")
-        val neededErg = if (xIn) Math.addExact(amount, 2L * Parameters.MinFee) else 2L * Parameters.MinFee
-        val neededTokens = if (xIn) Seq.empty else Seq(Token(pool.tokenY, amount))
+        }
+
+        val quote = pool.quote(amountIn, isErgIn).filter(_.amountOut >= minOutput).getOrElse(
+          throw LithosUnprocessable("the current V2 quote is below the minimum payout")
+        )
+        if (pool.session.head >= ctx.getHeight) {
+          throw LithosUnprocessable("the V2 pool already opened a protected session")
+        }
+
+        val neededErg    = if (isErgIn) Math.addExact(amountIn, 2L * Parameters.MinFee) else 2L * Parameters.MinFee
+        val neededTokens = if (isErgIn) Seq.empty else Seq(Token(pool.tokenY, amountIn))
+
         require(alive(), "engine attempt was superseded")
-        val funding = walletSelector.reserve(neededErg, neededTokens)
-        val signed = try {
-          val tx = LD2Swaps.direct(ctx, pool, amount, xIn, minimum, funding.inputs, wallet.p2pk, wallet.p2pk).get
+        val fundingAllocation = walletSelector.reserve(neededErg, neededTokens)
+        val signedTx = try {
+          val unsignedTx = LD2Swaps.direct(ctx, pool, amountIn, isErgIn, minOutput, fundingAllocation.inputs, wallet.p2pk, wallet.p2pk).get
           require(alive(), "engine attempt was superseded before signing")
-          wallet.sign(tx)
-        } catch { case NonFatal(ex) => funding.release(); throw ex }
-        val sent = new EngineBroadcast(walletSelector.walletRef, nodeApi).send(signed, Seq(funding), s"dex-v2:$id", alive)
-        LDPoolDirectResult(sent.outcome, sent.txId, id.toString, "SWAP", LDAmounts(amount), LDAmounts(swap.amountOut))
+          wallet.sign(unsignedTx)
+        } catch {
+          case NonFatal(ex) =>
+            fundingAllocation.release()
+            throw ex
+        }
+
+        val broadcastResult = new EngineBroadcast(walletSelector.walletRef, nodeApi)
+          .send(signedTx, Seq(fundingAllocation), s"dex-v2:$poolId", alive)
+        LDPoolDirectResult(broadcastResult.outcome, broadcastResult.txId, poolId.toString, "SWAP", LDAmounts(amountIn), LDAmounts(quote.amountOut))
       }
     }
 

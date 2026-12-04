@@ -525,9 +525,12 @@ class CandidateBuilder(client: ErgoClient,
       // source cannot take the space a quieter one was given.
       enabledSources.zipWithIndex.foreach { case (source, index) =>
         val limits = limitsFor(source.name)
-        val timeout = if (source.name == configs.CandidateSourceConfig.LithosDexV2Flush)
-          Timeout(math.min(sourceDeadlineMs, 1000).milliseconds) else askTimeout
-        (source.ref ? RequestBlockTxs(height, limits.maxTxs, refresh))(timeout)
+        // Cap the V2 candidate flush wait at 1s so optional fee flushes never stretch block collection.
+        val sourceTimeout =
+          if (source.name == configs.CandidateSourceConfig.LithosDexV2Flush)
+            Timeout(math.min(sourceDeadlineMs, 1000).milliseconds)
+          else askTimeout
+        (source.ref ? RequestBlockTxs(height, limits.maxTxs, refresh))(sourceTimeout)
           .mapTo[BlockTxsReady]
           .map { reply =>
             if (reply.blockHeight != height) Seq.empty[CandidateBundle]
@@ -563,10 +566,16 @@ class CandidateBuilder(client: ErgoClient,
       val basis = arbBasisIndices.flatMap(i => round.answers(i).getOrElse(Seq.empty))
       val basisTxs = basis.iterator.flatMap(_.members.iterator.map(_.id)).toSet
       val limits = limitsFor(stage.name)
-      val request = RequestArbTxs(attempt.height, limits.maxTxs, attempt.refresh, basis)
-      val message = if (stage.needsGenesis) currentPackage.filter(_.collateral.txId == attempt.genesisId)
-        .map(pkg => RequestProtectedArbTxs(request, pkg.parentId, pkg.collateral)).getOrElse(request) else request
-      (stage.ref ? message)
+      val arbRequest = RequestArbTxs(attempt.height, limits.maxTxs, attempt.refresh, basis)
+      // Attach the current package's parent ID and signed genesis when the arb stage runs a protected V2 close source.
+      val arbMessage =
+        if (stage.needsGenesis)
+          currentPackage
+            .filter(_.collateral.txId == attempt.genesisId)
+            .map(pkg => RequestProtectedArbTxs(arbRequest, pkg.parentId, pkg.collateral))
+            .getOrElse(arbRequest)
+        else arbRequest
+      (stage.ref ? arbMessage)
         .mapTo[BlockTxsReady]
         .map { reply =>
           if (reply.blockHeight != attempt.height) Seq.empty[CandidateBundle]
@@ -729,16 +738,19 @@ class CandidateBuilder(client: ErgoClient,
           }
         logRefusals("package", height, refused)
         // A flush can use only space and boxes left by the other work, including the holding top-up.
-        val (flushBundles, flushTxs) = if (v2Flush.forall(_._2.isEmpty)) (Vector.empty, Vector.empty)
-        else {
-          val earlier = txs ++ topUp
-          val spent = earlier.iterator.flatMap(_.inputIds).toSet ++ genesis.map(_.collateralId)
-          val remaining = budget.less(earlier.map(_.sizeBytes.toLong).sum, earlier.map(_.cost).sum)
-          val eligible = v2Flush.flatMap(_._2).filterNot(_.members.exists(_.inputIds.exists(spent)))
-          val (bundles, members, refused) = CandidateBundle.admit(eligible, totalTxLimit - txs.size, remaining)
-          logRefusals("V2 flush allowance", height, refused)
-          (bundles, members)
-        }
+        val (flushBundles, flushTxs) =
+          if (v2Flush.forall(_._2.isEmpty)) {
+            (Vector.empty, Vector.empty)
+          } else {
+            val earlierTxs       = txs ++ topUp
+            val claimedInputIds  = earlierTxs.iterator.flatMap(_.inputIds).toSet ++ genesis.map(_.collateralId)
+            val remainingBudget  = budget.less(earlierTxs.map(_.sizeBytes.toLong).sum, earlierTxs.map(_.cost).sum)
+            val unconflicted     = v2Flush.flatMap(_._2).filterNot(_.members.exists(_.inputIds.exists(claimedInputIds)))
+            val (admittedBundles, admittedMembers, flushRefusals) =
+              CandidateBundle.admit(unconflicted, totalTxLimit - txs.size, remainingBudget)
+            logRefusals("V2 flush allowance", height, flushRefusals)
+            (admittedBundles, admittedMembers)
+          }
         val withFlush = txs ++ flushTxs
         if (config.logBudgets)
           logBudgets(height, offered ++ v2Flush, kept ++ flushBundles, withFlush, topUp,

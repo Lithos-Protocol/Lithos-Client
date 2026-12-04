@@ -1,61 +1,99 @@
 package lithosdex.v2
 
+import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit._
 import org.ergoplatform.appkit.impl.{BlockchainContextImpl, ScalaBridge}
-import org.bouncycastle.util.encoders.Hex
 import sigma.{Coll, GroupElement}
 
 import java.util
 import scala.collection.JavaConverters._
 
+/**
+ * Helpers for constructing child-height Appkit [[BlockchainContext]] instances from a confirmed parent snapshot.
+ *
+ * Ergo nodes validate both candidate-block transactions and mempool transactions at `parentHeight + 1`,
+ * whereas Appkit's default `BlockchainContext` exposes the confirmed tip as header 0 and drops it when
+ * deriving `CONTEXT.LastBlockUtxoRootHash`. These helpers adjust header alignment without extra node I/O.
+ */
 object LD2CandidateContext {
+
+  /** Child signing context paired with its explicit candidate [[PreHeader]]. */
   final case class Child(context: BlockchainContext, preHeader: PreHeader)
 
+  /** Hex header ID of the confirmed tip (header 0) inside an Appkit node context. */
   def parentId(context: BlockchainContext): String = {
-    val impl = nodeContext(context)
+    val impl = requireNodeContext(context)
     Hex.toHexString(ScalaBridge.toSigmaHeader(impl.getHeaders.get(0)).id.toArray)
   }
 
   /**
-   * Appkit treats its first header as the block being built and drops it from the proof context. A node gives
-   * us confirmed headers only, so supply a leading entry and an explicit child pre-header. The builder drops
-   * that entry and signs proofs against the real confirmed tip. This does not read the node again.
+   * Build a child context and explicit pre-header for candidate-block signing at `height = parentHeight + 1`.
+   *
+   * Appkit treats its first header as the block being built and drops it from the proof context.
+   * Prepending a duplicate of the confirmed tip causes Appkit to drop that leading slot and sign
+   * AVL+ parent-UTXO membership proofs against the real confirmed tip without re-querying the node.
    */
   def child(parent: BlockchainContext, height: Int, miner: GroupElement): Child =
     buildChild(parent, height, miner, useUpcomingHeight = false)
 
-  /** The node evaluates mempool spends at the upcoming height, including the first public spend after a close. */
+  /**
+   * Build a mempool-signing context evaluated at `parentHeight + 1`.
+   *
+   * Because the node validates mempool transactions at the upcoming block height, signing at
+   * `parentHeight + 1` ensures a pool closed in the latest confirmed block is immediately eligible
+   * for its next public swap without waiting for another block to be mined.
+   */
   def upcoming(parent: BlockchainContext, miner: GroupElement): BlockchainContext =
     buildChild(parent, Math.addExact(parent.getHeight, 1), miner, useUpcomingHeight = true).context
 
-  private def buildChild(parent: BlockchainContext, height: Int, miner: GroupElement, useUpcomingHeight: Boolean): Child = {
-    val context = nodeContext(parent)
+  private def buildChild(parent: BlockchainContext,
+                         height: Int,
+                         miner: GroupElement,
+                         useUpcomingHeight: Boolean): Child = {
+    val parentImpl = requireNodeContext(parent)
     require(parent.getHeight.toLong + 1L == height.toLong, "Candidate parent height changed")
-    val tip = context.getHeaders.get(0)
-    val snapshot = (tip +: context.getHeaders.asScala.toVector).asJava
-    val source = context.getDataSource
-    val cached = new BlockchainDataSource {
-      override def getParameters(): BlockchainParameters = context.getParameters
-      override def getLastBlockHeaders(count: Int, onlyFullHeaders: Boolean): util.List[BlockHeader] = snapshot
-      override def getBoxById(id: String, inPool: Boolean, spent: Boolean): InputBox = source.getBoxById(id, inPool, spent)
-      override def sendTransaction(tx: SignedTransaction): String = source.sendTransaction(tx)
+
+    val confirmedTip    = parentImpl.getHeaders.get(0)
+    val shiftedHeaders  = (confirmedTip +: parentImpl.getHeaders.asScala.toVector).asJava
+    val underlyingSource = parentImpl.getDataSource
+
+    // Wrap the data source so header queries return the cached shifted snapshot with zero extra HTTP calls.
+    val cachedSource = new BlockchainDataSource {
+      override def getParameters(): BlockchainParameters = parentImpl.getParameters
+      override def getLastBlockHeaders(count: Int, onlyFullHeaders: Boolean): util.List[BlockHeader] = shiftedHeaders
+      override def getBoxById(id: String, inPool: Boolean, spent: Boolean): InputBox =
+        underlyingSource.getBoxById(id, inPool, spent)
+      override def sendTransaction(tx: SignedTransaction): String =
+        underlyingSource.sendTransaction(tx)
       override def getUnspentBoxesFor(address: Address, offset: Int, limit: Int): util.List[InputBox] =
-        source.getUnspentBoxesFor(address, offset, limit)
+        underlyingSource.getUnspentBoxesFor(address, offset, limit)
       override def getUnconfirmedUnspentBoxesFor(address: Address, offset: Int, limit: Int): util.List[InputBox] =
-        source.getUnconfirmedUnspentBoxesFor(address, offset, limit)
+        underlyingSource.getUnconfirmedUnspentBoxesFor(address, offset, limit)
       override def getUnconfirmedTransactions(offset: Int, limit: Int): util.List[Transaction] =
-        source.getUnconfirmedTransactions(offset, limit)
+        underlyingSource.getUnconfirmedTransactions(offset, limit)
     }
-    val parentId = ScalaBridge.toSigmaHeader(tip).id.asInstanceOf[Coll[java.lang.Byte]]
-    val preHeader = context.createPreHeader().parentId(parentId).height(height).minerPk(miner).build()
-    val child = if (useUpcomingHeight) new BlockchainContextImpl(cached, parent.getNetworkType) {
-      override def getHeight: Int = height
-      override def newTxBuilder(): UnsignedTransactionBuilder = super.newTxBuilder().preHeader(preHeader)
-    } else new BlockchainContextImpl(cached, parent.getNetworkType)
-    Child(child, preHeader)
+
+    val parentHeaderId = ScalaBridge.toSigmaHeader(confirmedTip).id.asInstanceOf[Coll[java.lang.Byte]]
+    val childPreHeader = parentImpl.createPreHeader()
+      .parentId(parentHeaderId)
+      .height(height)
+      .minerPk(miner)
+      .build()
+
+    val childContext =
+      if (useUpcomingHeight) {
+        new BlockchainContextImpl(cachedSource, parent.getNetworkType) {
+          override def getHeight: Int = height
+          override def newTxBuilder(): UnsignedTransactionBuilder = super.newTxBuilder().preHeader(childPreHeader)
+        }
+      } else {
+        new BlockchainContextImpl(cachedSource, parent.getNetworkType)
+      }
+
+    Child(childContext, childPreHeader)
   }
 
-  private def nodeContext(context: BlockchainContext): BlockchainContextImpl = context match {
+  private def requireNodeContext(context: BlockchainContext): BlockchainContextImpl = context match {
     case impl: BlockchainContextImpl => impl
     case _ => throw new IllegalArgumentException("V2 signing requires an Appkit node context")
   }

@@ -126,39 +126,71 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
         val forwardsSource = batcherSource(configs.CandidateSourceConfig.Forwards, forwardsBatcher)
         val sigmaFiSource = batcherSource(configs.CandidateSourceConfig.SigmaFi, sigmaFiBatcher)
 
-        val v2FlushName = CandidateSourceConfig.LithosDexV2Flush
+        // Optional candidate-only V2 hub flush; runs independently of arb and wallet mempool maintenance.
+        val v2FlushName   = CandidateSourceConfig.LithosDexV2Flush
         val v2FlushLimits = stratumParams.candidate.limitsFor(v2FlushName)
         val v2FlushSource =
-          if (!stratumParams.candidate.blockTransactions || !v2FlushLimits.enabled || v2FlushLimits.maxTxs <= 0) None
-          else Try(LD2ArbSource.configuredHub(config, nodeConfig)) match {
-            case Success(Some(hub)) =>
-              Some(mining.MiningMessages.CandidateSource(v2FlushName,
-                system.actorOf(akka.actor.Props(new LD2CandidateFlush(nodeConfig, hub, v2FlushLimits,
-                  transactions.batching.Batcher.buildBudgetMs(config))), "lithosdex-v2-candidate-flush")))
-            case Success(None) =>
-              logger.warn("V2 candidate flush enabled without a hub deployment, mining without V2 flushes")
-              None
-            case Failure(ex) =>
-              logger.warn(s"Ignoring invalid V2 candidate flush deployment: ${ex.getMessage}")
-              None
+          if (!stratumParams.candidate.blockTransactions || !v2FlushLimits.enabled || v2FlushLimits.maxTxs <= 0) {
+            None
+          } else {
+            Try(LD2ArbSource.configuredHub(config, nodeConfig)) match {
+              case Success(Some(hubContracts)) =>
+                val flushActor = system.actorOf(
+                  akka.actor.Props(new LD2CandidateFlush(
+                    nodeConfig,
+                    hubContracts,
+                    v2FlushLimits,
+                    transactions.batching.Batcher.buildBudgetMs(config)
+                  )),
+                  "lithosdex-v2-candidate-flush"
+                )
+                Some(mining.MiningMessages.CandidateSource(v2FlushName, flushActor))
+              case Success(None) =>
+                logger.warn("V2 candidate flush enabled without a hub deployment, mining without V2 flushes")
+                None
+              case Failure(ex) =>
+                logger.warn(s"Ignoring invalid V2 candidate flush deployment: ${ex.getMessage}")
+                None
+            }
           }
 
         // Started only while arb is active: off, no arb code runs and the arb address is never read
         val arbSource = if (!ArbConfig.active(config)) None else {
           val ergoDexBatching = BatchingConfig(config, configs.CandidateSourceConfig.ErgoDex)
           val denied = ergoDexBatching.deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools
-          val protectedSource = Try(LD2ArbSource.configured(config, nodeConfig,
-            emissionHandler, stratumParams.candidate.limitsFor(configs.CandidateSourceConfig.Arb).budget)) match {
-            case Success(value) => value
-            case Failure(ex) => logger.warn(s"Ignoring invalid V2 arbitrage deployment: ${ex.getMessage}"); None
+          val arbBudget = stratumParams.candidate.limitsFor(configs.CandidateSourceConfig.Arb).budget
+
+          // Opt-in protected V2 close source wired only when batching.arb.lithosdexV2 IDs are configured.
+          val protectedSource = Try(LD2ArbSource.configured(config, nodeConfig, emissionHandler, arbBudget)) match {
+            case Success(sourceOpt) => sourceOpt
+            case Failure(ex) =>
+              logger.warn(s"Ignoring invalid V2 arbitrage deployment: ${ex.getMessage}")
+              None
           }
-          Some(mining.MiningMessages.CandidateSource(configs.CandidateSourceConfig.Arb,
-            system.actorOf(akka.actor.Props(new transactions.batching.arb.ArbStage(nodeConfig, ArbConfig(config),
-              ergoDexBatching, denied, poolTracker, arbStakes,
+
+          val arbActor = system.actorOf(
+            akka.actor.Props(new transactions.batching.arb.ArbStage(
+              nodeConfig,
+              ArbConfig(config),
+              ergoDexBatching,
+              denied,
+              poolTracker,
+              arbStakes,
               stratumParams.candidate.useTruePropCollection,
               transactions.batching.arb.ArbStage.buildBudgetMs(transactions.batching.Batcher.buildBudgetMs(config)),
-              machinaHandoff, Some(zcTracker), Some(zcResolver), Some(mempoolView), protectedSource)), "arb-stage"),
-            needsGenesis = protectedSource.nonEmpty))
+              machinaHandoff,
+              Some(zcTracker),
+              Some(zcResolver),
+              Some(mempoolView),
+              protectedSource
+            )),
+            "arb-stage"
+          )
+          Some(mining.MiningMessages.CandidateSource(
+            configs.CandidateSourceConfig.Arb,
+            arbActor,
+            needsGenesis = protectedSource.nonEmpty
+          ))
         }
 
         val server = new MiningStratumServer(

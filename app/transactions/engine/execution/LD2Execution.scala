@@ -4,8 +4,8 @@ import akka.actor.{ActorRef, ActorSystem}
 import api.LDPoolIndex
 import api.LithosApiErrors._
 import configs.NodeContext
-import lithosdex.{LDGenesisBuilder, LDHelpers}
 import lithosdex.v2.{LD2CandidateContext, LD2Contracts, LD2Custody, LD2Genesis, LD2Routes, LD2SwapMath, LD2Swaps}
+import lithosdex.{LDGenesisBuilder, LDHelpers}
 import node.MutationConversions._
 import node.NodeError
 import org.ergoplatform.appkit.{BlockchainContext, ErgoValue, Parameters}
@@ -15,288 +15,507 @@ import play.api.libs.json._
 import transactions.batching.lithosdex.{LD2ArbSource, LDBoxes}
 import transactions.engine.EngineBroadcast
 import transactions.engine.wallet.{EngineFunding, FundingAllocation}
-import work.lithos.mutations.{InputUTXO, Token, TxBuilder}
+import work.lithos.mutations.{InputUTXO, Token, TxBuilder, UTXO}
 
 import javax.inject.{Inject, Named, Singleton}
 import scala.util.Try
+import scala.util.control.NonFatal
 
-/** The opt-in V2 HTTP flows share the wallet and DEX mutation lock with V1. */
+/**
+ * Execution layer backing the opt-in `/dex/v2` HTTP routes and scheduled V2 maintenance passes.
+ *
+ * Shares the wallet reservation actor (`transaction-engine`) and DEX mutation serialization lock
+ * (`DexAPIExecution.mutating`) with V1 routes. All reads and writes evaluate against the upcoming
+ * block height (`parentHeight + 1`) via [[LD2CandidateContext.upcoming]] so confirmed protected
+ * closes never delay the next public swap.
+ */
 @Singleton
-class LD2Execution @Inject()(node: NodeContext, index: LDPoolIndex, config: Configuration, system: ActorSystem,
+class LD2Execution @Inject()(node: NodeContext,
+                             index: LDPoolIndex,
+                             config: Configuration,
+                             system: ActorSystem,
                              @Named("transaction-engine") engine: ActorRef) {
-  private val fee = Parameters.MinFee
-  private lazy val wallet = node.getNodeWallet
+
+  private val minerFee: Long = Parameters.MinFee
+
+  private lazy val wallet  = node.getNodeWallet
   private lazy val funding = EngineFunding(engine, EngineFunding.askTimeout(config), system.dispatcher)
-  private lazy val hub = LD2ArbSource.configuredHub(config, node)
-  private lazy val cl = new LD2Contracts.CL(LDHelpers.getTokenY(node.getNetwork), node.getNetwork,
-    Some(LD2ArbSource.protection(node.getNetwork)))
+  private lazy val hubContractsOpt: Option[LD2Contracts.Hub] = LD2ArbSource.configuredHub(config, node)
+  private lazy val clContracts: LD2Contracts.CL = new LD2Contracts.CL(
+    tokenY = LDHelpers.getTokenY(node.getNetwork),
+    network = node.getNetwork,
+    protection = Some(LD2ArbSource.protection(node.getNetwork))
+  )
 
   private def nodeApi = node.getNodeApi
-  private def hubContracts = hub.getOrElse(throw LithosNotFound("No LithosDex V2 hub is configured"))
-  private def enabled(): Unit =
-    if (!config.getOptional[Boolean]("lithosdex-v2.client.enabled").contains(true))
+
+  private def requireHubContracts: LD2Contracts.Hub =
+    hubContractsOpt.getOrElse(throw LithosNotFound("No LithosDex V2 hub is configured"))
+
+  private def requireClientEnabled(): Unit =
+    if (!config.getOptional[Boolean]("lithosdex-v2.client.enabled").contains(true)) {
       throw LithosNotFound("LithosDex V2 client routes are disabled")
+    }
 
-  def pools(): JsObject = read { ctx =>
-    val (positions, truncated) = index.v2Positions(ctx, cl).get
-    val canonical = hub.flatMap(index.v2Hub(ctx, _).get).toVector
-    Json.obj("executionHeight" -> ctx.getHeight, "truncated" -> truncated,
-      "pools" -> unique(canonical ++ positions).map(view(ctx, _)))
+  // ── Discovery & read endpoints ─────────────────────────────────────────────────────────────────
+
+  /** `GET /dex/v2/pools`: list the authenticated V2 hub (if configured) and bounded CL positions. */
+  def pools(): JsObject = withUpcomingContext { ctx =>
+    val (discoveredPositions, truncated) = index.v2Positions(ctx, clContracts).get
+    val canonicalHub                     = hubContractsOpt.flatMap(index.v2Hub(ctx, _).get).toVector
+    val allUniquePools                   = deduplicateByPoolId(canonicalHub ++ discoveredPositions)
+
+    Json.obj(
+      "executionHeight" -> ctx.getHeight,
+      "truncated"       -> truncated,
+      "pools"           -> allUniquePools.map(serializePoolView(ctx, _))
+    )
   }
 
-  def pool(poolId: String): JsObject = read(ctx => view(ctx, live(ctx, poolId)))
-
-  def provision(boxId: String): JsObject = read { ctx =>
-    val contracts = hubContracts
-    val p = readProvision(ctx, contracts, boxId)
-    val hub = live(ctx, contracts.poolNft.toString)
-    val (accX, accY, supply) = hub.hubAccounting
-    val (feesX, feesY) = p.feesThrough(accX, accY)
-    Json.obj("provisionBoxId" -> p.box.id.toString, "ownerId" -> p.ownerId.toString, "shares" -> p.shares.toString,
-      "amountX" -> (BigInt(hub.reserves.realX) * p.shares / supply).toString,
-      "amountY" -> (BigInt(hub.reserves.realY) * p.shares / supply).toString,
-      "accruedX" -> feesX.toString, "accruedY" -> feesY.toString, "checkpointCurrent" -> (p.x == accX && p.y == accY))
+  /** `GET /dex/v2/pools/:poolId`: fetch one authenticated V2 hub or CL position by identity token ID. */
+  def pool(poolId: String): JsObject = withUpcomingContext { ctx =>
+    serializePoolView(ctx, fetchAuthenticatedPool(ctx, poolId))
   }
 
+  /** `GET /dex/v2/hub/provisions/:boxId`: read a V2 hub provision's shares, principal, and accrued fees. */
+  def provision(boxId: String): JsObject = withUpcomingContext { ctx =>
+    val contracts              = requireHubContracts
+    val prov                   = fetchAuthenticatedProvision(ctx, contracts, boxId)
+    val liveHub                = fetchAuthenticatedPool(ctx, contracts.poolNft.toString)
+    val (accErg, accLit, supply) = liveHub.hubAccounting
+    val (accruedErg, accruedLit) = prov.feesThrough(accErg, accLit)
+
+    Json.obj(
+      "provisionBoxId"    -> prov.box.id.toString,
+      "ownerId"           -> prov.ownerId.toString,
+      "shares"            -> prov.shares.toString,
+      "amountX"           -> (BigInt(liveHub.reserves.realX) * prov.shares / supply).toString,
+      "amountY"           -> (BigInt(liveHub.reserves.realY) * prov.shares / supply).toString,
+      "accruedX"          -> accruedErg.toString,
+      "accruedY"          -> accruedLit.toString,
+      "checkpointCurrent" -> (prov.x == accErg && prov.y == accLit)
+    )
+  }
+
+  // ── Public swap quoting & atomic execution ─────────────────────────────────────────────────────
+
+  /** `POST /dex/v2/swap/check` (`send = false`) and `POST /dex/v2/swap` (`send = true`). */
   def swap(body: JsObject, send: Boolean): JsObject = {
-    def run(ctx: BlockchainContext): JsObject = {
-      val amount = positive(body, "amountIn")
-      val input = required[String](body, "tokenIn")
-      val tokenY = cl.tokenY
-      val xIn = input.equalsIgnoreCase("ERG")
-      require(xIn || input.equalsIgnoreCase(tokenY.toString), s"tokenIn must be ERG or $tokenY")
-      val ids = optional[Vector[String]](body, "poolIds").getOrElse(Vector.empty)
-      require(ids.size <= LD2Routes.MaxPools, s"Select up to ${LD2Routes.MaxPools} pools")
-      val positions = if (ids.nonEmpty) unique(ids.map(live(ctx, _))) else {
-        val (discovered, _) = index.v2Positions(ctx, cl).get
-        val canonical = hub.flatMap(index.v2Hub(ctx, _).get).filter(_.session.head < ctx.getHeight).toVector
-        def depth(p: LD2Swaps.Pool): Long = if (xIn) p.reserves.realY else p.reserves.realX
-        val eligible = discovered.filter(_.session.head < ctx.getHeight)
-        canonical ++ unique(eligible).sortBy(p => (-depth(p), p.input.tokens.head.id.toString))
-          .take(LD2Routes.MaxPools - canonical.size)
-      }
-      val legs = LD2Routes.select(positions.filter(_.session.head < ctx.getHeight), amount, xIn)
+    def runSwap(ctx: BlockchainContext): JsObject = {
+      val amountIn      = requirePositiveLong(body, "amountIn")
+      val tokenInRaw    = requireField[String](body, "tokenIn")
+      val tokenY        = clContracts.tokenY
+      val isErgIn       = tokenInRaw.equalsIgnoreCase("ERG")
+      require(isErgIn || tokenInRaw.equalsIgnoreCase(tokenY.toString), s"tokenIn must be ERG or $tokenY")
+
+      val requestedPoolIds = optionalField[Vector[String]](body, "poolIds").getOrElse(Vector.empty)
+      require(requestedPoolIds.size <= LD2Routes.MaxPools, s"Select up to ${LD2Routes.MaxPools} pools")
+
+      val candidatePools =
+        if (requestedPoolIds.nonEmpty) {
+          deduplicateByPoolId(requestedPoolIds.map(fetchAuthenticatedPool(ctx, _)))
+        } else {
+          val (discoveredPositions, _) = index.v2Positions(ctx, clContracts).get
+          val canonicalHub = hubContractsOpt
+            .flatMap(index.v2Hub(ctx, _).get)
+            .filter(_.session.head < ctx.getHeight)
+            .toVector
+
+          def outputDepth(pool: LD2Swaps.Pool): Long =
+            if (isErgIn) pool.reserves.realY else pool.reserves.realX
+
+          val idlePositions = discoveredPositions.filter(_.session.head < ctx.getHeight)
+          val topPositions = deduplicateByPoolId(idlePositions)
+            .sortBy(p => (-outputDepth(p), p.input.tokens.head.id.toString))
+            .take(LD2Routes.MaxPools - canonicalHub.size)
+
+          canonicalHub ++ topPositions
+        }
+
+      val idleCandidates = candidatePools.filter(_.session.head < ctx.getHeight)
+      val selectedLegs = LD2Routes.select(idleCandidates, amountIn, isErgIn)
         .getOrElse(throw LithosUnprocessable("The selected positions have no executable public quote"))
-      val output = LD2Routes.total(legs).toLong
-      val quoted = Json.obj("amountIn" -> amount.toString, "amountOut" -> output.toString,
-        "tokenIn" -> (if (xIn) "ERG" else tokenY.toString), "tokenOut" -> (if (xIn) tokenY.toString else "ERG"),
-        "legs" -> legs.map(l => Json.obj("poolId" -> l.pool.input.tokens.head.id.toString,
-          "poolBoxId" -> l.pool.input.id.toString, "amountIn" -> l.in.toString, "amountOut" -> l.out.toString)))
-      if (!send) quoted
-      else {
-        val expectedBoxes = required[Vector[String]](body, "expectedPoolBoxIds")
-        require(expectedBoxes.size <= LD2Routes.MaxPools, "The V2 route contains too many expected boxes")
-        val expected = expectedBoxes.map(id(_).toString)
-        val actual = legs.map(_.pool.input.id.toString)
-        if (expected != actual) throw LithosStateChanged("The V2 route changed. Refresh the quote and retry")
-        if (output < positive(body, "minOutput")) throw LithosUnprocessable("The V2 quote is below minOutput")
-        val plan = LD2Custody.Plan(if (xIn) Math.addExact(amount, 2L * fee) else fee + math.max(fee - output, 0L),
-          if (xIn) Seq.empty else Seq(Token(tokenY, amount)),
-          inputs => LD2Routes.build(ctx, legs, xIn, inputs, wallet.p2pk))
-        quoted ++ submit(plan, "swap")
+      val totalOutput = LD2Routes.total(selectedLegs).toLong
+
+      val quoteJson = Json.obj(
+        "amountIn"  -> amountIn.toString,
+        "amountOut" -> totalOutput.toString,
+        "tokenIn"   -> (if (isErgIn) "ERG" else tokenY.toString),
+        "tokenOut"  -> (if (isErgIn) tokenY.toString else "ERG"),
+        "legs"      -> selectedLegs.map { leg =>
+          Json.obj(
+            "poolId"    -> leg.pool.input.tokens.head.id.toString,
+            "poolBoxId" -> leg.pool.input.id.toString,
+            "amountIn"  -> leg.in.toString,
+            "amountOut" -> leg.out.toString
+          )
+        }
+      )
+
+      if (!send) {
+        quoteJson
+      } else {
+        val expectedBoxIdsRaw = requireField[Vector[String]](body, "expectedPoolBoxIds")
+        require(expectedBoxIdsRaw.size <= LD2Routes.MaxPools, "The V2 route contains too many expected boxes")
+
+        val expectedBoxIds = expectedBoxIdsRaw.map(parseHexId(_).toString)
+        val actualBoxIds   = selectedLegs.map(_.pool.input.id.toString)
+        if (expectedBoxIds != actualBoxIds) {
+          throw LithosStateChanged("The V2 route changed. Refresh the quote and retry")
+        }
+
+        if (totalOutput < requirePositiveLong(body, "minOutput")) {
+          throw LithosUnprocessable("The V2 quote is below minOutput")
+        }
+
+        // ERG-in needs amountIn + payout min box + tx fee; LIT-in only tops up payout min box if output < fee.
+        val requiredErg    = if (isErgIn) Math.addExact(amountIn, 2L * minerFee) else minerFee + math.max(minerFee - totalOutput, 0L)
+        val requiredTokens = if (isErgIn) Seq.empty else Seq(Token(tokenY, amountIn))
+        val swapPlan = LD2Custody.Plan(
+          erg = requiredErg,
+          tokens = requiredTokens,
+          build = fundingInputs => LD2Routes.build(ctx, selectedLegs, isErgIn, fundingInputs, wallet.p2pk)
+        )
+
+        quoteJson ++ reserveSignAndBroadcast(swapPlan, "swap")
       }
     }
-    if (send) mutate("swap")(run) else read(run)
+
+    if (send) withMutationLock("swap")(runSwap) else withUpcomingContext(runSwap)
   }
 
-  def hubOperation(operation: String, body: JsObject): JsObject = mutate(operation) { ctx =>
-    val contracts = hubContracts
-    val change = wallet.p2pk
-    def pool = {
-      val p = live(ctx, contracts.poolNft.toString)
-      checkBox(p.input, body, "expectedPoolBoxId")
-      idle(ctx, p)
-      p
+  // ── Hub custody operations ─────────────────────────────────────────────────────────────────────
+
+  /** `POST /dex/v2/hub/:operation`: execute `deposit`, `resize`, `claim`, `redeem`, `flush`, or `refresh`. */
+  def hubOperation(operation: String, body: JsObject): JsObject = withMutationLock(operation) { ctx =>
+    val contracts = requireHubContracts
+    val change    = wallet.p2pk
+
+    def loadExpectedIdleHub(): LD2Swaps.Pool = {
+      val liveHub = fetchAuthenticatedPool(ctx, contracts.poolNft.toString)
+      verifyExpectedBoxId(liveHub.input, body, "expectedPoolBoxId")
+      requireIdleSession(ctx, liveHub)
+      liveHub
     }
-    def vault = index.v2Vault(ctx, contracts).get.getOrElse(throw LithosUnavailable("The authenticated V2 vault is unavailable"))
-    def provision = readProvision(ctx, contracts, required[String](body, "provisionBoxId"))
-    val plan = operation match {
-      case "deposit" => LD2Custody.deposit(ctx, contracts, pool, positive(body, "shares"), change)
-      case "resize" => LD2Custody.resize(ctx, contracts, pool, vault, provision, positive(body, "shares"), change)
-      case "claim" => LD2Custody.claim(ctx, contracts, vault, provision, change)
-      case "redeem" => LD2Custody.redeem(ctx, contracts, pool, provision, change)
-      case "flush" => LD2Custody.flush(ctx, contracts, pool, vault, change)
-      case "refresh" => LD2Custody.refresh(ctx, contracts.pool, pool, LDHelpers.MIN_RENT, change)
-      case _ => throw LithosNotFound(s"Unknown V2 hub operation $operation")
+
+    def loadAuthenticatedVault(): InputUTXO =
+      index.v2Vault(ctx, contracts).get.getOrElse(
+        throw LithosUnavailable("The authenticated V2 vault is unavailable")
+      )
+
+    def loadTargetProvision(): LD2Custody.Provision =
+      fetchAuthenticatedProvision(ctx, contracts, requireField[String](body, "provisionBoxId"))
+
+    val custodyPlan = operation match {
+      case "deposit" =>
+        LD2Custody.deposit(ctx, contracts, loadExpectedIdleHub(), requirePositiveLong(body, "shares"), change)
+      case "resize" =>
+        LD2Custody.resize(
+          ctx, contracts, loadExpectedIdleHub(), loadAuthenticatedVault(),
+          loadTargetProvision(), requirePositiveLong(body, "shares"), change
+        )
+      case "claim" =>
+        LD2Custody.claim(ctx, contracts, loadAuthenticatedVault(), loadTargetProvision(), change)
+      case "redeem" =>
+        LD2Custody.redeem(ctx, contracts, loadExpectedIdleHub(), loadTargetProvision(), change)
+      case "flush" =>
+        LD2Custody.flush(ctx, contracts, loadExpectedIdleHub(), loadAuthenticatedVault(), change)
+      case "refresh" =>
+        LD2Custody.refresh(ctx, contracts.pool, loadExpectedIdleHub(), LDHelpers.MIN_RENT, change)
+      case _ =>
+        throw LithosNotFound(s"Unknown V2 hub operation $operation")
     }
-    val outputs = operation match {
+
+    // Named output box IDs returned in the response so callers can chain dependent wallet operations.
+    val namedOutputs = operation match {
       case "deposit" => Vector("poolBoxId", "provisionBoxId", "ownerBoxId")
-      case "resize" => Vector("poolBoxId", "ownerBoxId", "provisionBoxId", "vaultBoxId")
-      case "claim" => Vector("ownerBoxId", "vaultBoxId", "provisionBoxId")
-      case _ => Vector.empty
+      case "resize"  => Vector("poolBoxId", "ownerBoxId", "provisionBoxId", "vaultBoxId")
+      case "claim"   => Vector("ownerBoxId", "vaultBoxId", "provisionBoxId")
+      case _         => Vector.empty
     }
-    submit(plan, s"hub-$operation", outputs)
+
+    reserveSignAndBroadcast(custodyPlan, s"hub-$operation", namedOutputs)
   }
 
-  def positionOperation(positionId: String, operation: String, body: JsObject): JsObject = mutate(operation) { ctx =>
-    val p = livePosition(ctx, id(positionId))
-    checkBox(p.input, body, "expectedPoolBoxId")
-    idle(ctx, p)
-    val change = wallet.p2pk
-    val plan = operation match {
-      case "resize" => LD2Custody.resizePosition(ctx, cl, p, big(body, "virtualX"), change)
-      case "configure" => LD2Custody.reconfigurePosition(ctx, cl, p, big(body, "virtualX"), big(body, "virtualY"),
-        required[Vector[String]](body, "fees").map(rawLong(_, "fees")), change)
-      case "sweep" => LD2Custody.sweepPosition(ctx, cl, p, change)
-      case "exit" => LD2Custody.exitPosition(ctx, cl, p, change)
-      case "refresh" => LD2Custody.refresh(ctx, cl.pool, p, p.policy(5), change)
-      case _ => throw LithosNotFound(s"Unknown V2 position operation $operation")
-    }
-    submit(plan, s"position-$operation")
-  }
+  // ── CL position mint & admin operations ────────────────────────────────────────────────────────
 
-  def fundMint(body: JsObject): JsObject = mutate("fund mint") { ctx =>
-    val seed = LD2Genesis.CLSeed(LD2SwapMath.Reserves(nonnegative(body, "realX"), nonnegative(body, "realY"),
-      big(body, "virtualX"), big(body, "virtualY")), positive(body, "rentBuffer"),
-      required[Vector[String]](body, "policy").map(rawLong(_, "policy")))
-    val desc = required[String](body, "description")
-    val name = required[String](body, "name")
-    val owner = wallet.contract
-    val request = LD2Genesis.clRequest(cl, seed, owner, owner.sigmaBoolean.get, name, desc)
-    val plan = LD2Custody.Plan(Math.addExact(request.value, fee), request.tokens, inputs =>
-      TxBuilder(ctx).setInputs(inputs: _*).setOutputs(request).buildTx(fee, wallet.p2pk))
-    submit(plan, "fund-mint", outputNames = Vector("requestBoxId"))
-  }
+  /** `POST /dex/v2/positions/:positionId/:operation`: execute `resize`, `configure`, `sweep`, `exit`, or `refresh`. */
+  def positionOperation(positionId: String, operation: String, body: JsObject): JsObject =
+    withMutationLock(operation) { ctx =>
+      val livePosition = fetchAuthenticatedPosition(ctx, parseHexId(positionId))
+      verifyExpectedBoxId(livePosition.input, body, "expectedPoolBoxId")
+      requireIdleSession(ctx, livePosition)
 
-  def finishMint(requestId: String, refund: Boolean): JsObject = mutate(if (refund) "refund mint" else "mint") { ctx =>
-    val boxId = id(requestId).toString
-    if (nodeApi.unconfirmedInputByBoxId(boxId).get.nonEmpty)
-      throw LithosStateChanged("The V2 mint request already has an unconfirmed spend")
-    val box = nodeApi.indexedBoxById(boxId).get.filterNot(_.isSpent).map(_.box)
-      .orElse(nodeApi.unconfirmedOutputByBoxId(boxId).get)
-      .map(_.toInputUTXO(ctx)).filter(_.contract == cl.mint)
-      .getOrElse(throw LithosNotFound(s"No live V2 mint request $boxId"))
-    val terms = LD2Genesis.clTerms(cl, box)
-    val plan = if (refund) {
-      require(wallet.signableTrees(terms.owner.ergoTreeHex), "The mint request does not belong to this wallet")
-      LD2Custody.Plan(fee, Seq.empty, inputs => TxBuilder(ctx)
-        .setInputs((box.withCtxVar(0, ErgoValue.of(1.toByte)) +: inputs): _*)
-        .setOutputs(work.lithos.mutations.UTXO(terms.owner, box.value, box.tokens)).buildTx(fee, wallet.p2pk))
-    } else {
-      val ownerCost = LDGenesisBuilder.nftBox(terms.owner, box.id, terms.name, terms.description).value
-      LD2Custody.Plan(Math.addExact(ownerCost, fee), Seq.empty, inputs =>
-        LD2Genesis.clMint(ctx, cl, box, inputs, terms.seed, terms.owner, terms.name, terms.description, wallet.p2pk))
-    }
-    if (refund) submit(plan, "refund-mint")
-    else submit(plan, "mint", Vector("ownerBoxId", "poolBoxId")) ++ Json.obj("positionId" -> boxId)
-  }
-
-  def maintain(minPendingX: Option[Long], minPendingY: Option[Long], refresh: Boolean): Option[JsObject] =
-    // A daily refresh can wait for a flush that starts at the same time.
-    mutate("maintenance", waitMs = if (refresh) 15000L else 0L) { ctx =>
-      val canonical = hub.flatMap(h => index.v2Hub(ctx, h).get.map(h -> _))
-      val flush = canonical.filter { case (_, p) =>
-        p.session.head < ctx.getHeight && (minPendingX.exists(p.balances(0) >= _) || minPendingY.exists(p.balances(1) >= _))
+      val change = wallet.p2pk
+      val custodyPlan = operation match {
+        case "resize" =>
+          LD2Custody.resizePosition(ctx, clContracts, livePosition, requireBigInt(body, "virtualX"), change)
+        case "configure" =>
+          val newFees = requireField[Vector[String]](body, "fees").map(parseRawLong(_, "fees"))
+          LD2Custody.reconfigurePosition(
+            ctx, clContracts, livePosition,
+            requireBigInt(body, "virtualX"), requireBigInt(body, "virtualY"), newFees, change
+          )
+        case "sweep" =>
+          LD2Custody.sweepPosition(ctx, clContracts, livePosition, change)
+        case "exit" =>
+          LD2Custody.exitPosition(ctx, clContracts, livePosition, change)
+        case "refresh" =>
+          LD2Custody.refresh(ctx, clContracts.pool, livePosition, livePosition.policy(5), change)
+        case _ =>
+          throw LithosNotFound(s"Unknown V2 position operation $operation")
       }
-      flush.map { case (h, p) =>
-        val vault = index.v2Vault(ctx, h).get.getOrElse(throw LithosUnavailable("The V2 vault moved during maintenance"))
-        submit(LD2Custody.flush(ctx, h, p, vault, wallet.p2pk), "scheduled-flush")
+
+      reserveSignAndBroadcast(custodyPlan, s"position-$operation")
+    }
+
+  /** `POST /dex/v2/positions/mint`: create a funded `LD2_CLMint` request box owned by this wallet. */
+  def fundMint(body: JsObject): JsObject = withMutationLock("fund mint") { ctx =>
+    val reserves = LD2SwapMath.Reserves(
+      realX = requireNonNegativeLong(body, "realX"),
+      realY = requireNonNegativeLong(body, "realY"),
+      virtualX = requireBigInt(body, "virtualX"),
+      virtualY = requireBigInt(body, "virtualY")
+    )
+    val policy = requireField[Vector[String]](body, "policy").map(parseRawLong(_, "policy"))
+    val seed   = LD2Genesis.CLSeed(reserves, requirePositiveLong(body, "rentBuffer"), policy)
+
+    val description  = requireField[String](body, "description")
+    val name         = requireField[String](body, "name")
+    val ownerScript  = wallet.contract
+    val requestBox   = LD2Genesis.clRequest(clContracts, seed, ownerScript, ownerScript.sigmaBoolean.get, name, description)
+
+    val mintFundingPlan = LD2Custody.Plan(
+      erg = Math.addExact(requestBox.value, minerFee),
+      tokens = requestBox.tokens,
+      build = fundingInputs => TxBuilder(ctx).setInputs(fundingInputs: _*).setOutputs(requestBox).buildTx(minerFee, wallet.p2pk)
+    )
+
+    reserveSignAndBroadcast(mintFundingPlan, "fund-mint", outputNames = Vector("requestBoxId"))
+  }
+
+  /**
+   * `POST /dex/v2/positions/mint/:requestId/execute` (`refund = false`) or
+   * `POST /dex/v2/positions/mint/:requestId/refund` (`refund = true`).
+   */
+  def finishMint(requestId: String, refund: Boolean): JsObject =
+    withMutationLock(if (refund) "refund mint" else "mint") { ctx =>
+      val requestBoxId = parseHexId(requestId).toString
+      if (nodeApi.unconfirmedInputByBoxId(requestBoxId).get.nonEmpty) {
+        throw LithosStateChanged("The V2 mint request already has an unconfirmed spend")
+      }
+
+      val requestBox = nodeApi.indexedBoxById(requestBoxId).get
+        .filterNot(_.isSpent)
+        .map(_.box)
+        .orElse(nodeApi.unconfirmedOutputByBoxId(requestBoxId).get)
+        .map(_.toInputUTXO(ctx))
+        .filter(_.contract == clContracts.mint)
+        .getOrElse(throw LithosNotFound(s"No live V2 mint request $requestBoxId"))
+
+      val mintTerms = LD2Genesis.clTerms(clContracts, requestBox)
+      val custodyPlan =
+        if (refund) {
+          require(wallet.signableTrees(mintTerms.owner.ergoTreeHex), "The mint request does not belong to this wallet")
+          LD2Custody.Plan(minerFee, Seq.empty, fundingInputs =>
+            TxBuilder(ctx)
+              .setInputs((requestBox.withCtxVar(0, ErgoValue.of(1.toByte)) +: fundingInputs): _*)
+              .setOutputs(UTXO(mintTerms.owner, requestBox.value, requestBox.tokens))
+              .buildTx(minerFee, wallet.p2pk)
+          )
+        } else {
+          val ownerNftValue = LDGenesisBuilder.nftBox(mintTerms.owner, requestBox.id, mintTerms.name, mintTerms.description).value
+          LD2Custody.Plan(Math.addExact(ownerNftValue, minerFee), Seq.empty, fundingInputs =>
+            LD2Genesis.clMint(
+              ctx, clContracts, requestBox, fundingInputs,
+              mintTerms.seed, mintTerms.owner, mintTerms.name, mintTerms.description, wallet.p2pk
+            )
+          )
+        }
+
+      if (refund) {
+        reserveSignAndBroadcast(custodyPlan, "refund-mint")
+      } else {
+        reserveSignAndBroadcast(custodyPlan, "mint", Vector("ownerBoxId", "poolBoxId")) ++
+          Json.obj("positionId" -> requestBoxId)
+      }
+    }
+
+  // ── Scheduled wallet maintenance pass ──────────────────────────────────────────────────────────
+
+  /**
+   * Perform at most one maintenance transaction: either a threshold-triggered hub fee flush, or
+   * (when `refresh = true`) a bounty-funded rent renewal of the oldest eligible idle hub/CL pool.
+   */
+  def maintain(minPendingX: Option[Long], minPendingY: Option[Long], refresh: Boolean): Option[JsObject] =
+    // A daily refresh can wait for a flush that starts at the same time; periodic flushes skip immediately if busy.
+    withMutationLock("maintenance", waitMs = if (refresh) 15000L else 0L) { ctx =>
+      val liveHubOpt = hubContractsOpt.flatMap(hub => index.v2Hub(ctx, hub).get.map(hub -> _))
+      val flushCandidate = liveHubOpt.filter { case (_, hubPool) =>
+        hubPool.session.head < ctx.getHeight &&
+        (minPendingX.exists(hubPool.balances(0) >= _) || minPendingY.exists(hubPool.balances(1) >= _))
+      }
+
+      flushCandidate.map { case (hub, hubPool) =>
+        val vaultBox = index.v2Vault(ctx, hub).get.getOrElse(
+          throw LithosUnavailable("The V2 vault moved during maintenance")
+        )
+        reserveSignAndBroadcast(LD2Custody.flush(ctx, hub, hubPool, vaultBox, wallet.p2pk), "scheduled-flush")
       }.orElse {
-        if (!refresh) None
-        else {
-          val hubPool = canonical.toVector.map { case (h, p) => (p, h.pool, LDHelpers.MIN_RENT) }
-          val positions = index.v2Positions(ctx, cl).get._1.map(p => (p, cl.pool, p.policy(5)))
-          (hubPool ++ positions).filter { case (p, _, floor) =>
-            p.session.head < ctx.getHeight && p.balances(2) - floor >= fee + work.lithos.mutations.UTXO.MIN_CHANGE &&
-              ctx.getHeight.toLong - p.input.input.getCreationHeight > LD2Custody.RefreshAge
-          }.sortBy(_._1.input.input.getCreationHeight).headOption.map { case (p, scripts, floor) =>
-            submit(LD2Custody.refresh(ctx, scripts, p, floor, wallet.p2pk), "scheduled-refresh")
-          }
+        if (!refresh) {
+          None
+        } else {
+          val hubEntries = liveHubOpt.toVector.map { case (hub, hubPool) => (hubPool, hub.pool, LDHelpers.MIN_RENT) }
+          val clEntries  = index.v2Positions(ctx, clContracts).get._1.map(pos => (pos, clContracts.pool, pos.policy(5)))
+
+          // Require the rent buffer above floor to fund both the tx fee and a valid change output (no wallet ERG spent).
+          (hubEntries ++ clEntries)
+            .filter { case (pool, _, minRentFloor) =>
+              pool.session.head < ctx.getHeight &&
+              pool.balances(2) - minRentFloor >= minerFee + UTXO.MIN_CHANGE &&
+              ctx.getHeight.toLong - pool.input.input.getCreationHeight > LD2Custody.RefreshAge
+            }
+            .sortBy(_._1.input.input.getCreationHeight)
+            .headOption
+            .map { case (oldestPool, scripts, minRentFloor) =>
+              reserveSignAndBroadcast(LD2Custody.refresh(ctx, scripts, oldestPool, minRentFloor, wallet.p2pk), "scheduled-refresh")
+            }
         }
       }
     }
 
-  private def live(ctx: BlockchainContext, poolId: String): LD2Swaps.Pool = {
-    val pool = id(poolId)
-    hub.filter(_.poolNft == pool).fold(livePosition(ctx, pool))(h => index.v2Hub(ctx, h).get
-      .getOrElse(throw LithosNotFound(s"No authenticated V2 hub $pool")))
+  // ── Internal lookups, wallet submission & JSON validation helpers ──────────────────────────────
+
+  private def fetchAuthenticatedPool(ctx: BlockchainContext, poolIdHex: String): LD2Swaps.Pool = {
+    val targetId = parseHexId(poolIdHex)
+    hubContractsOpt
+      .filter(_.poolNft == targetId)
+      .fold(fetchAuthenticatedPosition(ctx, targetId)) { hub =>
+        index.v2Hub(ctx, hub).get.getOrElse(throw LithosNotFound(s"No authenticated V2 hub $targetId"))
+      }
   }
 
-  private def livePosition(ctx: BlockchainContext, pool: ErgoId): LD2Swaps.Pool =
-    index.v2Position(ctx, pool, cl).get.getOrElse(throw LithosNotFound(s"No authenticated V2 position $pool"))
+  private def fetchAuthenticatedPosition(ctx: BlockchainContext, positionId: ErgoId): LD2Swaps.Pool =
+    index.v2Position(ctx, positionId, clContracts).get.getOrElse(
+      throw LithosNotFound(s"No authenticated V2 position $positionId")
+    )
 
-  private def readProvision(ctx: BlockchainContext, contracts: LD2Contracts.Hub, rawId: String): LD2Custody.Provision = {
-    val boxId = id(rawId).toString
-    val p = LDBoxes.provisionById(ctx, nodeApi, boxId, contracts.provision.ergoTreeHex, contracts.provisionToken.toString)
-    LD2Custody.provision(p.box, contracts)
+  private def fetchAuthenticatedProvision(ctx: BlockchainContext,
+                                          contracts: LD2Contracts.Hub,
+                                          rawBoxId: String): LD2Custody.Provision = {
+    val boxId = parseHexId(rawBoxId).toString
+    val rawProvision = LDBoxes.provisionById(
+      ctx, nodeApi, boxId, contracts.provision.ergoTreeHex, contracts.provisionToken.toString
+    )
+    LD2Custody.provision(rawProvision.box, contracts)
   }
 
-  private def idle(ctx: BlockchainContext, pool: LD2Swaps.Pool): Unit =
-    if (pool.session.head >= ctx.getHeight) throw LithosUnprocessable("The V2 position has a protected session at this height")
+  private def requireIdleSession(ctx: BlockchainContext, pool: LD2Swaps.Pool): Unit =
+    if (pool.session.head >= ctx.getHeight) {
+      throw LithosUnprocessable("The V2 position has a protected session at this height")
+    }
 
-  private def checkBox(in: InputUTXO, body: JsObject, name: String): Unit =
-    if (id(required[String](body, name)) != in.id)
-      throw LithosStateChanged("The V2 pool changed. Refresh its state and retry", poolBoxId = Some(in.id.toString))
+  private def verifyExpectedBoxId(inputBox: InputUTXO, body: JsObject, fieldName: String): Unit =
+    if (parseHexId(requireField[String](body, fieldName)) != inputBox.id) {
+      throw LithosStateChanged(
+        "The V2 pool changed. Refresh its state and retry",
+        poolBoxId = Some(inputBox.id.toString)
+      )
+    }
 
-  private def submit(plan: LD2Custody.Plan, operation: String, outputNames: Vector[String] = Vector.empty): JsObject = {
+  /**
+   * Reserve any required bearer owner NFT box and ERG/token funding boxes, sign the assembled
+   * transaction, broadcast it via [[EngineBroadcast]], and attach any named output box IDs.
+   */
+  private def reserveSignAndBroadcast(plan: LD2Custody.Plan,
+                                      operationName: String,
+                                      outputNames: Vector[String] = Vector.empty): JsObject = {
     var allocations = Vector.empty[FundingAllocation]
-    val signed = try {
-      plan.owner.foreach(owner => allocations :+= funding.reserve(0L, Seq(Token(owner, 1L))))
-      if (plan.erg > 0L || plan.tokens.nonEmpty)
+    val signedTx = try {
+      plan.owner.foreach(ownerNftId => allocations :+= funding.reserve(0L, Seq(Token(ownerNftId, 1L))))
+      if (plan.erg > 0L || plan.tokens.nonEmpty) {
         allocations :+= funding.reserve(plan.erg, plan.tokens)
+      }
       wallet.sign(plan.build(allocations.flatMap(_.inputs)))
     } catch {
-      case scala.util.control.NonFatal(ex) =>
+      case NonFatal(ex) =>
         allocations.foreach(_.release())
         throw ex
     }
-    val result = new EngineBroadcast(engine, nodeApi).send(signed, allocations, s"dex-v2:$operation", () => true)
-    val outputs = outputNames.zipWithIndex.map { case (name, i) =>
-      name -> JsString(signed.getOutputsToSpend.get(i).getId.toString)
+
+    val broadcastOutcome = new EngineBroadcast(engine, nodeApi).send(
+      signedTx, allocations, s"dex-v2:$operationName", () => true
+    )
+    val namedOutputFields = outputNames.zipWithIndex.map { case (fieldName, outIdx) =>
+      fieldName -> JsString(signedTx.getOutputsToSpend.get(outIdx).getId.toString)
     }
-    Json.obj("txId" -> result.txId, "outcome" -> result.outcome, "reason" -> result.reason) ++ JsObject(outputs)
+
+    Json.obj(
+      "txId"    -> broadcastOutcome.txId,
+      "outcome" -> broadcastOutcome.outcome,
+      "reason"  -> broadcastOutcome.reason
+    ) ++ JsObject(namedOutputFields)
   }
 
-  private def read[A](run: BlockchainContext => A): A = {
-    enabled()
-    try node.getClient.execute(parent => run(LD2CandidateContext.upcoming(parent, wallet.p2pk.getPublicKeyGE)))
+  private def withUpcomingContext[A](run: BlockchainContext => A): A = {
+    requireClientEnabled()
+    try node.getClient.execute(parentCtx => run(LD2CandidateContext.upcoming(parentCtx, wallet.p2pk.getPublicKeyGE)))
     catch { case ex: NodeError => throw LithosUnavailable(ex.getMessage) }
   }
 
-  private def mutate[A](operation: String, waitMs: Long = 15000L)(run: BlockchainContext => A): A =
-    DexAPIExecution.mutating(s"this V2 $operation", waitMs)(read(run))
+  private def withMutationLock[A](operationName: String, waitMs: Long = 15000L)(run: BlockchainContext => A): A =
+    DexAPIExecution.mutating(s"this V2 $operationName", waitMs)(withUpcomingContext(run))
 
-  private def unique(pools: Vector[LD2Swaps.Pool]): Vector[LD2Swaps.Pool] =
+  private def deduplicateByPoolId(pools: Vector[LD2Swaps.Pool]): Vector[LD2Swaps.Pool] =
     pools.groupBy(_.input.tokens.head.id.toString).toVector.sortBy(_._1).map(_._2.head)
 
-  private def view(ctx: BlockchainContext, p: LD2Swaps.Pool): JsObject =
-    Json.obj("poolId" -> p.input.tokens.head.id.toString, "poolBoxId" -> p.input.id.toString,
-      "kind" -> (if (p.input.tokens.head.amount == 2L) "CL" else "hub"),
-      "realX" -> p.reserves.realX.toString, "realY" -> p.reserves.realY.toString,
-      "virtualX" -> p.reserves.virtualX.toString, "virtualY" -> p.reserves.virtualY.toString,
-      "pendingX" -> p.balances(0).toString, "pendingY" -> p.balances(1).toString, "rentBuffer" -> p.balances(2).toString,
-      "tokenY" -> p.tokenY.toString, "policy" -> p.policy.map(_.toString), "publicReady" -> (p.session.head < ctx.getHeight),
-      "creationHeight" -> p.input.input.getCreationHeight)
+  private def serializePoolView(ctx: BlockchainContext, pool: LD2Swaps.Pool): JsObject =
+    Json.obj(
+      "poolId"         -> pool.input.tokens.head.id.toString,
+      "poolBoxId"      -> pool.input.id.toString,
+      "kind"           -> (if (pool.input.tokens.head.amount == 2L) "CL" else "hub"),
+      "realX"          -> pool.reserves.realX.toString,
+      "realY"          -> pool.reserves.realY.toString,
+      "virtualX"       -> pool.reserves.virtualX.toString,
+      "virtualY"       -> pool.reserves.virtualY.toString,
+      "pendingX"       -> pool.balances(0).toString,
+      "pendingY"       -> pool.balances(1).toString,
+      "rentBuffer"     -> pool.balances(2).toString,
+      "tokenY"         -> pool.tokenY.toString,
+      "policy"         -> pool.policy.map(_.toString),
+      "publicReady"    -> (pool.session.head < ctx.getHeight),
+      "creationHeight" -> pool.input.input.getCreationHeight
+    )
 
-  private def id(value: String): ErgoId = {
-    require(value.matches("[0-9a-fA-F]{64}"), "Expected a 32-byte hexadecimal ID")
-    ErgoId.create(value)
+  private def parseHexId(rawHex: String): ErgoId = {
+    require(rawHex.matches("[0-9a-fA-F]{64}"), "Expected a 32-byte hexadecimal ID")
+    ErgoId.create(rawHex)
   }
 
-  private def required[A: Reads](body: JsObject, key: String): A =
+  private def requireField[A: Reads](body: JsObject, key: String): A =
     (body \ key).asOpt[A].getOrElse(throw LithosBadRequest(s"Missing or invalid $key"))
 
-  private def optional[A: Reads](body: JsObject, key: String): Option[A] =
-    body.value.get(key).map(_ => required[A](body, key))
+  private def optionalField[A: Reads](body: JsObject, key: String): Option[A] =
+    body.value.get(key).map(_ => requireField[A](body, key))
 
-  private def rawLong(value: String, key: String): Long =
-    Try(value.toLong).getOrElse(throw LithosBadRequest(s"$key must fit a signed 64-bit raw amount"))
+  private def parseRawLong(rawValue: String, key: String): Long =
+    Try(rawValue.toLong).getOrElse(throw LithosBadRequest(s"$key must fit a signed 64-bit raw amount"))
 
-  private def nonnegative(body: JsObject, key: String): Long = {
-    val n = rawLong(required[String](body, key), key)
-    require(n >= 0L, s"$key must be nonnegative")
-    n
+  private def requireNonNegativeLong(body: JsObject, key: String): Long = {
+    val parsed = parseRawLong(requireField[String](body, key), key)
+    require(parsed >= 0L, s"$key must be nonnegative")
+    parsed
   }
 
-  private def positive(body: JsObject, key: String): Long = {
-    val n = nonnegative(body, key)
-    require(n > 0L, s"$key must be positive")
-    n
+  private def requirePositiveLong(body: JsObject, key: String): Long = {
+    val parsed = requireNonNegativeLong(body, key)
+    require(parsed > 0L, s"$key must be positive")
+    parsed
   }
 
-  private def big(body: JsObject, key: String): BigInt = {
-    val raw = required[String](body, key)
-    require(raw.length <= 40 && raw.forall(_.isDigit), s"Invalid $key")
-    BigInt(raw)
+  private def requireBigInt(body: JsObject, key: String): BigInt = {
+    val rawDigits = requireField[String](body, key)
+    require(rawDigits.length <= 40 && rawDigits.forall(_.isDigit), s"Invalid $key")
+    BigInt(rawDigits)
   }
 }

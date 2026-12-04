@@ -6,24 +6,49 @@ import org.bouncycastle.util.encoders.Hex
 
 import scala.util.Try
 
-/** Fetch on a worker before signing. A candidate only reads proofs prepared for its exact parent and lookup order. */
+/**
+ * Bounded, parent-scoped cache for Ergo node AVL+ parent-UTXO membership proofs.
+ *
+ * Call [[fetch]] on an off-mailbox worker thread before candidate collection. During collection,
+ * callers read only pre-fetched proofs via [[ready]] so signing never blocks on node HTTP I/O.
+ * Proof lookups are keyed by both the exact parent header ID and the ordered box-ID sequence.
+ */
 final class LD2ParentProofs(node: NodeApi) {
-  private case class Key(parent: String, boxes: Vector[String])
-  private val cache = Caffeine.newBuilder().maximumSize(128L).build[Key, Array[Byte]]()
 
+  private case class CacheKey(parentHeaderId: String, boxIds: Vector[String])
+
+  private val MaxKeysPerProof: Int  = 8
+  private val MaxProofHexChars: Int = 32768 // 16,384 raw bytes matching the on-chain script cap
+  private val MaxCachedProofs: Long = 128L
+
+  private val proofCache = Caffeine.newBuilder().maximumSize(MaxCachedProofs).build[CacheKey, Array[Byte]]()
+
+  /** Return a defensive copy of a previously fetched proof for `(parent, boxes)`, or `None` if absent. */
   def ready(parent: String, boxes: Seq[String]): Option[Array[Byte]] =
-    Option(cache.getIfPresent(Key(parent, boxes.toVector))).map(_.clone())
+    Option(proofCache.getIfPresent(CacheKey(parent, boxes.toVector))).map(_.clone())
 
+  /**
+   * Fetch and cache a parent-UTXO binary proof from the node, verifying the tip did not advance
+   * before or during the HTTP call.
+   */
   def fetch(parent: String, boxes: Seq[String]): Try[Array[Byte]] = Try {
-    require(boxes.nonEmpty && boxes.size <= 8 && boxes.distinct.size == boxes.size, "One to eight distinct proof keys are required")
-    val key = Key(parent, boxes.toVector)
-    cache.get(key, _ => {
+    require(
+      boxes.nonEmpty && boxes.size <= MaxKeysPerProof && boxes.distinct.size == boxes.size,
+      "One to eight distinct proof keys are required"
+    )
+
+    val cacheKey = CacheKey(parent, boxes.toVector)
+    proofCache.get(cacheKey, _ => {
       require(node.info().get.bestFullHeaderId.contains(parent), "UTXO proof parent is stale")
-      val encoded = node.boxesBinaryProof(key.boxes).get.getOrElse(throw new IllegalArgumentException("Node has no UTXO proof")).proof
-      require(encoded.nonEmpty && encoded.length <= 32768, "UTXO proof exceeds the pool limit")
-      val bytes = Hex.decode(encoded)
+
+      val encodedHex = node.boxesBinaryProof(cacheKey.boxIds).get
+        .getOrElse(throw new IllegalArgumentException("Node has no UTXO proof"))
+        .proof
+      require(encodedHex.nonEmpty && encodedHex.length <= MaxProofHexChars, "UTXO proof exceeds the pool limit")
+
+      val proofBytes = Hex.decode(encodedHex)
       require(node.info().get.bestFullHeaderId.contains(parent), "Parent changed while reading the UTXO proof")
-      bytes
+      proofBytes
     }).clone()
   }
 }

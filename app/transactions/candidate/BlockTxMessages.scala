@@ -133,6 +133,10 @@ object BlockTxMessages {
    */
   case class RequestArbTxs(blockHeight: Int, limit: Int, refresh: Boolean, basis: Seq[CandidateBundle])
 
+  /**
+   * Wraps [[RequestArbTxs]] with the confirmed parent header ID and signed genesis transaction data
+   * so an opt-in protected LithosDex V2 close can reference the current-height beacon and holding outputs.
+   */
   case class RequestProtectedArbTxs(request: RequestArbTxs, parentId: String, genesis: stratum.CollateralData)
 
   /**

@@ -1,127 +1,245 @@
 {
-  // Op 1 or 2, compiled separately for each pool layout and operation.
-  // CTX 10 parent proof, 11 beacon data input, 12 emission-config data input,
-  // 13 genesis holding data input, 14 opener input, 15 bid, 16 miner payout,
-  // 17 opening phase, 18 parent-state data input for continuation, 23/24 gross matched X/Y.
-  val next = OUTPUTS(getVar[Int](1).get)
-  val id = SELF.tokens(0)
-  val policy = if (CONST_CL) SELF.R4[Coll[Long]].get else SELF.R5[Coll[Long]].get
-  val old = SELF.R6[Coll[Long]].get
-  val after = next.R6[Coll[Long]].get
-  val offsets = if (CONST_CL) SELF.R5[(BigInt, BigInt)].get else (0L.toBigInt, 0L.toBigInt)
-  val session = if (CONST_CL) SELF.R7[Coll[Long]].get else SELF.R8[(Coll[Long], Coll[Byte])].get._1
-  val producer = if (CONST_CL) SELF.R8[Coll[Byte]].get else SELF.R8[(Coll[Long], Coll[Byte])].get._2
-  val nextSession = if (CONST_CL) next.R7[Coll[Long]].get else next.R8[(Coll[Long], Coll[Byte])].get._1
-  val nextProducer = if (CONST_CL) next.R8[Coll[Byte]].get else next.R8[(Coll[Long], Coll[Byte])].get._2
-  val oldLit = if (SELF.tokens.size > 1) SELF.tokens(1)._2 else 0L
-  val nextLit = if (next.tokens.size > 1) next.tokens(1)._2 else 0L
-  val realX = SELF.value.toBigInt - old(0) - old(2)
-  val realY = oldLit.toBigInt - old(1)
-  val nextX = next.value.toBigInt - after(0) - after(2)
-  val nextY = nextLit.toBigInt - after(1)
-  val bid = if (CONST_OPEN) getVar[Long](15).get else 0L
-  val lpBidBps = if (CONST_CL) policy(3) else policy(4)
-  val lpBid = bid.toBigInt * lpBidBps / 10000L
-  val proof = getVar[Coll[Byte]](10).get
-  val root = CONTEXT.LastBlockUtxoRootHash
-  val parent = if (CONST_OPEN) SELF else CONTEXT.dataInputs(getVar[Int](18).get)
-  val membership = if (proof.size > 0 && proof.size <= 16384) root.contains(parent.id, proof) else false
-  val grossCowX = getVar[Long](23).getOrElse(0L)
-  val grossCowY = getVar[Long](24).getOrElse(0L)
-  val cowShareBps = if (CONST_CL) 5000L else policy(3)
-  val parentBalances = parent.R6[Coll[Long]].get
-  val parentLit = if (parent.tokens.size > 1) parent.tokens(1)._2 else 0L
-  val anchorX = parent.value.toBigInt - parentBalances(0) - parentBalances(2) + offsets._1
-  val anchorY = parentLit.toBigInt - parentBalances(1) + offsets._2
-  val matched = if (grossCowX > 0L && grossCowY > 0L && anchorX > 0 && anchorY > 0)
-    grossCowY.toBigInt == grossCowX.toBigInt * anchorY / anchorX
-  else grossCowX == 0L && grossCowY == 0L
-  val cowFeeX = grossCowX.toBigInt * (10000L - policy(1)) * cowShareBps / 100000000L
-  val cowFeeY = grossCowY.toBigInt * (10000L - policy(1)) * cowShareBps / 100000000L
+  // LD2_ProtectedSwap (Op 1 OpenCustomerBatch when CONST_OPEN = true; Op 2 ContinueCustomer when false)
+  // Shared template compiled separately for the V2 hub (CONST_CL = false) and V2 CL positions (CONST_CL = true).
+  //
+  // Op 1 opens a protected session at HEIGHT by proving SELF existed in CONTEXT.LastBlockUtxoRootHash,
+  // authenticating the current-height Lithos genesis beacon and sibling holding box via the emission
+  // config NFT, verifying producer co-spend authorization, charging the winning priority bid split
+  // between LP pending ERG and the producer payout, optionally assessing CoW fees at the proven parent
+  // midpoint, and pricing any residual swap at the protected Lithos fee tier (policy(1), no public surge).
+  //
+  // Op 2 continues an Active (phase == 1) session at HEIGHT while preserving sessionHeight, phase,
+  // winningBid, and producerHash, using a proven parent-state data input (CTX 18) for CoW midpoint checks.
+  //
+  // CONSTANTS
+  // CONST_CL (Boolean), CONST_OPEN (Boolean), CONST_TOKEN_Y, CONST_MIN_RENT,
+  // CONST_POOL_NFT, CONST_PROV_TOKEN (empty on CL builds),
+  // CONST_CONFIG_NFT, CONST_COLLAT_TOKEN, CONST_GATE_HASH
+  //
+  // CONTEXT VARS
+  // CTX(1):  Int        - output index of the pool/position successor box
+  // CTX(10): Coll[Byte] - AVL+ parent UTXO membership proof (1..16,384 bytes)
+  // CTX(11): Int        - data input index of the current-height genesis beacon (Op 1)
+  // CTX(12): Int        - data input index of the emission config NFT box (Op 1)
+  // CTX(13): Int        - data input index of the sibling genesis holding box (Op 1)
+  // CTX(14): Int        - input index of the opening order box (Op 1)
+  // CTX(15): Long       - winning first-place bid in nanoERG (Op 1)
+  // CTX(16): Int        - output index of the producer's bid payout box tagged with SELF.id (Op 1, if minerBid > 0)
+  // CTX(17): Long       - opening target phase: 1 (Active) or 2 (Closed) (Op 1)
+  // CTX(18): Int        - data input index of the proven parent-state pool box (Op 2)
+  // CTX(23): Long       - optional gross CoW matched ERG volume (defaults to 0)
+  // CTX(24): Long       - optional gross CoW matched LIT volume (defaults to 0)
 
-  val sessionAllowed = if (CONST_OPEN) {
-    val beacon = CONTEXT.dataInputs(getVar[Int](11).get)
-    val config = CONTEXT.dataInputs(getVar[Int](12).get)
-    val holding = CONTEXT.dataInputs(getVar[Int](13).get)
-    val opener = INPUTS(getVar[Int](14).get)
-    val phase = getVar[Long](17).get
-    val minerBid = bid.toBigInt - lpBid
-    val minerPaid = if (minerBid > 0) {
-      val payout = OUTPUTS(getVar[Int](16).get)
-      blake2b256(payout.propositionBytes) == nextProducer && payout.R4[Coll[Byte]].get == SELF.id &&
-        payout.value >= minerBid
+  val nextPoolBox        = OUTPUTS(getVar[Int](1).get)
+  val identityToken      = SELF.tokens(0)
+  val feePolicy          = if (CONST_CL) SELF.R4[Coll[Long]].get else SELF.R5[Coll[Long]].get
+  val pendingAndRent     = SELF.R6[Coll[Long]].get
+  val nextPendingAndRent = nextPoolBox.R6[Coll[Long]].get
+  val virtualOffsets     = if (CONST_CL) SELF.R5[(BigInt, BigInt)].get else (0L.toBigInt, 0L.toBigInt)
+
+  // Session metadata [sessionHeight, phase, winningBid] and producer hash live in R7/R8 on CL and paired in R8 on hub.
+  val sessionMeta        = if (CONST_CL) SELF.R7[Coll[Long]].get else SELF.R8[(Coll[Long], Coll[Byte])].get._1
+  val producerHash       = if (CONST_CL) SELF.R8[Coll[Byte]].get else SELF.R8[(Coll[Long], Coll[Byte])].get._2
+  val nextSessionMeta    = if (CONST_CL) nextPoolBox.R7[Coll[Long]].get else nextPoolBox.R8[(Coll[Long], Coll[Byte])].get._1
+  val nextProducerHash   = if (CONST_CL) nextPoolBox.R8[Coll[Byte]].get else nextPoolBox.R8[(Coll[Long], Coll[Byte])].get._2
+
+  val selfLitTotal       = if (SELF.tokens.size > 1) SELF.tokens(1)._2 else 0L
+  val nextLitTotal       = if (nextPoolBox.tokens.size > 1) nextPoolBox.tokens(1)._2 else 0L
+  val realReserveErg     = SELF.value.toBigInt - pendingAndRent(0) - pendingAndRent(2)
+  val realReserveLit     = selfLitTotal.toBigInt - pendingAndRent(1)
+  val nextRealReserveErg = nextPoolBox.value.toBigInt - nextPendingAndRent(0) - nextPendingAndRent(2)
+  val nextRealReserveLit = nextLitTotal.toBigInt - nextPendingAndRent(1)
+
+  // Priority first-place bid applies only on Op 1; LP share floors into pending ERG, remainder goes to producer.
+  val winningBidNanoErg  = if (CONST_OPEN) getVar[Long](15).get else 0L
+  val lpBidShareBps      = if (CONST_CL) feePolicy(3) else feePolicy(4)
+  val lpBidNanoErg       = winningBidNanoErg.toBigInt * lpBidShareBps / 10000L
+
+  // Parent UTXO membership proof binds SELF (Op 1) or the parent anchor data input (Op 2) to the confirmed tip.
+  val parentProofBytes   = getVar[Coll[Byte]](10).get
+  val parentUtxoRoot     = CONTEXT.LastBlockUtxoRootHash
+  val parentPoolBox      = if (CONST_OPEN) SELF else CONTEXT.dataInputs(getVar[Int](18).get)
+  val isParentProven     =
+    if (parentProofBytes.size > 0 && parentProofBytes.size <= 16384) parentUtxoRoot.contains(parentPoolBox.id, parentProofBytes)
+    else false
+
+  // CoW matched volume clears at the proven parent midpoint (anchorShiftedLit / anchorShiftedErg)
+  // and pays cowShareBps of the protected curve fee (50% = 22.5 bps on a 45 bps hub) in each matched asset.
+  val grossCowErg        = getVar[Long](23).getOrElse(0L)
+  val grossCowLit        = getVar[Long](24).getOrElse(0L)
+  val cowShareBps        = if (CONST_CL) 5000L else feePolicy(3)
+  val parentPendingRent  = parentPoolBox.R6[Coll[Long]].get
+  val parentLitTotal     = if (parentPoolBox.tokens.size > 1) parentPoolBox.tokens(1)._2 else 0L
+  val anchorShiftedErg   = parentPoolBox.value.toBigInt - parentPendingRent(0) - parentPendingRent(2) + virtualOffsets._1
+  val anchorShiftedLit   = parentLitTotal.toBigInt - parentPendingRent(1) + virtualOffsets._2
+  val validCowMatch      =
+    if (grossCowErg > 0L && grossCowLit > 0L && anchorShiftedErg > 0 && anchorShiftedLit > 0)
+      grossCowLit.toBigInt == grossCowErg.toBigInt * anchorShiftedLit / anchorShiftedErg
+    else grossCowErg == 0L && grossCowLit == 0L
+  val cowFeeErg          = grossCowErg.toBigInt * (10000L - feePolicy(1)) * cowShareBps / 100000000L
+  val cowFeeLit          = grossCowLit.toBigInt * (10000L - feePolicy(1)) * cowShareBps / 100000000L
+
+  // Session transition check: authenticate Lithos genesis and producer on Open (Op 1);
+  // preserve active session and proven parent anchor identity on Continue (Op 2).
+  val validSessionTransition = if (CONST_OPEN) {
+    val beaconBox     = CONTEXT.dataInputs(getVar[Int](11).get)
+    val configBox     = CONTEXT.dataInputs(getVar[Int](12).get)
+    val holdingBox    = CONTEXT.dataInputs(getVar[Int](13).get)
+    val openerBox     = INPUTS(getVar[Int](14).get)
+    val targetPhase   = getVar[Long](17).get
+    val minerBidErg   = winningBidNanoErg.toBigInt - lpBidNanoErg
+    val minerBidPaid  = if (minerBidErg > 0) {
+      val minerPayoutBox = OUTPUTS(getVar[Int](16).get)
+      blake2b256(minerPayoutBox.propositionBytes) == nextProducerHash &&
+      minerPayoutBox.R4[Coll[Byte]].get == SELF.id &&
+      minerPayoutBox.value >= minerBidErg
     } else true
-    // The gate token authenticates the beacon. The transaction ID binds the holding box to that genesis.
-    val sameGenesis = beacon.creationInfo._2.slice(0, 32) == holding.creationInfo._2.slice(0, 32)
-    val authorized = INPUTS.exists { (b: Box) => b.id != SELF.id && blake2b256(b.propositionBytes) == nextProducer }
-    session(0) < HEIGHT && opener.id != SELF.id && bid >= 0L && (phase == 1L || phase == 2L) &&
-      beacon.tokens(0) == (CONST_COLLAT_TOKEN, 1L) && blake2b256(beacon.propositionBytes) == CONST_GATE_HASH &&
-      beacon.creationInfo._1 == HEIGHT && sameGenesis && holding.R7[Coll[Long]].get == Coll(HEIGHT.toLong, HEIGHT.toLong, 0L) &&
-      config.tokens(0) == (CONST_CONFIG_NFT, 1L) && blake2b256(holding.propositionBytes) == config.R7[Coll[Byte]].get &&
-      authorized && nextProducer.size == 32 && nextProducer == holding.R8[Coll[Byte]].get &&
-      nextSession == Coll(HEIGHT.toLong, phase, bid) && membership && minerPaid
+
+    // The collateral token + gate script authenticate the current-height beacon; matching the
+    // 32-byte creating txId prefix binds the holding box to that exact genesis transaction.
+    val isSameGenesisTx = beaconBox.creationInfo._2.slice(0, 32) == holdingBox.creationInfo._2.slice(0, 32)
+    val producerCoSpent = INPUTS.exists { (inputBox: Box) =>
+      inputBox.id != SELF.id && blake2b256(inputBox.propositionBytes) == nextProducerHash
+    }
+
+    sessionMeta(0) < HEIGHT &&
+    openerBox.id != SELF.id &&
+    winningBidNanoErg >= 0L &&
+    (targetPhase == 1L || targetPhase == 2L) &&
+    beaconBox.tokens(0) == (CONST_COLLAT_TOKEN, 1L) &&
+    blake2b256(beaconBox.propositionBytes) == CONST_GATE_HASH &&
+    beaconBox.creationInfo._1 == HEIGHT &&
+    isSameGenesisTx &&
+    holdingBox.R7[Coll[Long]].get == Coll(HEIGHT.toLong, HEIGHT.toLong, 0L) &&
+    configBox.tokens(0) == (CONST_CONFIG_NFT, 1L) &&
+    blake2b256(holdingBox.propositionBytes) == configBox.R7[Coll[Byte]].get &&
+    producerCoSpent &&
+    nextProducerHash.size == 32 &&
+    nextProducerHash == holdingBox.R8[Coll[Byte]].get &&
+    nextSessionMeta == Coll(HEIGHT.toLong, targetPhase, winningBidNanoErg) &&
+    isParentProven &&
+    minerBidPaid
   } else {
-    session(0) == HEIGHT && session(1) == 1L && producer.size == 32 &&
-      parent.tokens(0) == id && parent.propositionBytes == SELF.propositionBytes && membership &&
-      nextSession == session && nextProducer == producer
+    sessionMeta(0) == HEIGHT &&
+    sessionMeta(1) == 1L &&
+    producerHash.size == 32 &&
+    parentPoolBox.tokens(0) == identityToken &&
+    parentPoolBox.propositionBytes == SELF.propositionBytes &&
+    isParentProven &&
+    nextSessionMeta == sessionMeta &&
+    nextProducerHash == producerHash
   }
 
-  val deltaX = next.value.toBigInt - SELF.value - lpBid - cowFeeX
-  val deltaY = nextLit.toBigInt - oldLit - cowFeeY
-  val xIn = deltaX > 0
-  val amountIn = if (xIn) deltaX else deltaY
-  val amountOut = if (xIn) -deltaY else -deltaX
-  val reserveIn = if (xIn) realX else realY
-  val reserveOut = if (xIn) realY else realX
-  val virtualIn = if (xIn) offsets._1 else offsets._2
-  val virtualOut = if (xIn) offsets._2 else offsets._1
+  // Strip out LP bid share and CoW fees to isolate the residual AMM swap deltas.
+  val residualDeltaErg = nextPoolBox.value.toBigInt - SELF.value - lpBidNanoErg - cowFeeErg
+  val residualDeltaLit = nextLitTotal.toBigInt - selfLitTotal - cowFeeLit
+  val isErgIn          = residualDeltaErg > 0
+  val amountIn         = if (isErgIn) residualDeltaErg else residualDeltaLit
+  val amountOut        = if (isErgIn) -residualDeltaLit else -residualDeltaErg
+  val reserveIn        = if (isErgIn) realReserveErg else realReserveLit
+  val reserveOut       = if (isErgIn) realReserveLit else realReserveErg
+  val virtualIn        = if (isErgIn) virtualOffsets._1 else virtualOffsets._2
+  val virtualOut       = if (isErgIn) virtualOffsets._2 else virtualOffsets._1
 
-  val traded = if (amountIn > 0 && amountOut > 0 && amountOut <= reserveOut) {
-    val weightedIn = amountIn * policy(1)
-    val midOut = reserveOut - amountOut
-    val midShiftedIn = reserveIn + amountIn + virtualIn
-    val feeIn = amountIn * policy(2) / 20000L
-    val quoted = feeIn * (midOut + virtualOut) / midShiftedIn
-    val feeOut = if (quoted < midOut) quoted else midOut
-    val feeX = if (xIn) feeIn else feeOut
-    val feeY = if (xIn) feeOut else feeIn
-    (amountOut * ((reserveIn + virtualIn) * 10000L + weightedIn) <= (reserveOut + virtualOut) * weightedIn, (feeX, feeY))
+  // Price any non-zero residual swap at the protected Lithos fee tier (policy(1), no public surge).
+  val swapCheckAndFees = if (amountIn > 0 && amountOut > 0 && amountOut <= reserveOut) {
+    val weightedIn         = amountIn * feePolicy(1)
+    val postSwapRealOut    = reserveOut - amountOut
+    val postSwapShiftedIn  = reserveIn + amountIn + virtualIn
+    val externalFeeIn      = amountIn * feePolicy(2) / 20000L
+    val quotedFeeOut       = externalFeeIn * (postSwapRealOut + virtualOut) / postSwapShiftedIn
+    val externalFeeOut     = if (quotedFeeOut < postSwapRealOut) quotedFeeOut else postSwapRealOut
+    val externalFeeErg     = if (isErgIn) externalFeeIn else externalFeeOut
+    val externalFeeLit     = if (isErgIn) externalFeeOut else externalFeeIn
+    (
+      amountOut * ((reserveIn + virtualIn) * 10000L + weightedIn) <= (reserveOut + virtualOut) * weightedIn,
+      (externalFeeErg, externalFeeLit)
+    )
   } else {
-    // A fully crossed batch can change the session without moving a pool's tradable reserves.
-    (deltaX == 0 && deltaY == 0, (0L.toBigInt, 0L.toBigInt))
-  }
-  val feesX = traded._2._1 + lpBid + cowFeeX
-  val feesY = traded._2._2 + cowFeeY
-  val zero = 0L.toBigInt
-  val locked = if (CONST_CL) 0L else SELF.R4[Long].get
-  val nextLocked = if (CONST_CL) 0L else next.R4[Long].get
-  val acc = if (CONST_CL) (zero, zero) else SELF.R7[(BigInt, BigInt)].get
-  val nextAcc = if (CONST_CL) (zero, zero) else next.R7[(BigInt, BigInt)].get
-  val nextPolicy = if (CONST_CL) next.R4[Coll[Long]].get else next.R5[Coll[Long]].get
-  val nextOffsets = if (CONST_CL) next.R5[(BigInt, BigInt)].get else (zero, zero)
-  val poolSpecific = if (CONST_CL) {
-    val maxOffset = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
-    id._2 == 2L && id._1 != CONST_TOKEN_Y && SELF.tokens.size <= 2 && next.tokens.size <= 2 &&
-      nextPolicy == policy && nextOffsets == offsets && old(2) >= policy(5) &&
-      realX >= 0 && realY >= 0 && nextX >= 0 && nextY >= 0 &&
-      offsets._1 > 0 && offsets._2 > 0 && offsets._1 <= maxOffset && offsets._2 <= maxOffset
-  } else {
-    val supply = 0x7fffffffffffffffL.toBigInt - locked
-    val scale = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L
-    id == (CONST_POOL_NFT, 1L) && SELF.tokens.size == 3 && next.tokens.size == 3 &&
-      SELF.tokens(2)._1 == CONST_PROV_TOKEN && next.tokens(2) == SELF.tokens(2) &&
-      nextLocked == locked && nextPolicy == policy && old(2) >= CONST_MIN_RENT &&
-      realX > 0 && realY > 0 && nextX > 0 && nextY > 0 && locked >= 0L && supply >= 1000000L &&
-      nextAcc._1 == acc._1 + feesX * scale / supply && nextAcc._2 == acc._2 + feesY * scale / supply
+    // A purely crossed (CoW-only) batch can open or continue a session without moving tradable reserves.
+    (residualDeltaErg == 0 && residualDeltaLit == 0, (0L.toBigInt, 0L.toBigInt))
   }
 
-  val policySize = if (CONST_CL) 6 else 9
-  sigmaProp(session.size == 3 && policy.size == policySize && matched && cowShareBps >= 0L && cowShareBps <= 10000L &&
-    old.size == 3 && after.size == 3 && old(0) >= 0L && old(1) >= 0L && old(2) == after(2) &&
-    next.propositionBytes == SELF.propositionBytes && next.tokens(0) == id &&
-    (oldLit == 0L || SELF.tokens(1)._1 == CONST_TOKEN_Y) && (nextLit == 0L || next.tokens(1)._1 == CONST_TOKEN_Y) &&
-    SELF.R9[Coll[Byte]].isDefined == false && next.R9[Coll[Byte]].isDefined == false &&
-    policy(1) > 0L && policy(1) <= 10000L && policy(2) >= 0L && policy(2) <= 10000L - policy(1) &&
-    lpBidBps >= 0L && lpBidBps <= 10000L && poolSpecific && sessionAllowed && traded._1 &&
-    after(0).toBigInt == old(0).toBigInt + feesX && after(1).toBigInt == old(1).toBigInt + feesY)
+  // Total fees entering pending balances (and hub fee-per-share accumulators).
+  val totalPendingFeeErg = swapCheckAndFees._2._1 + lpBidNanoErg + cowFeeErg
+  val totalPendingFeeLit = swapCheckAndFees._2._2 + cowFeeLit
+
+  // Guard layout-specific register lookups because hub and CL store different types in R4/R5/R7.
+  val bigZero         = 0L.toBigInt
+  val lockedLpShares  = if (CONST_CL) 0L else SELF.R4[Long].get
+  val nextLockedLp    = if (CONST_CL) 0L else nextPoolBox.R4[Long].get
+  val feeAccumulators = if (CONST_CL) (bigZero, bigZero) else SELF.R7[(BigInt, BigInt)].get
+  val nextAccumulators = if (CONST_CL) (bigZero, bigZero) else nextPoolBox.R7[(BigInt, BigInt)].get
+  val nextFeePolicy   = if (CONST_CL) nextPoolBox.R4[Coll[Long]].get else nextPoolBox.R5[Coll[Long]].get
+  val nextOffsets     = if (CONST_CL) nextPoolBox.R5[(BigInt, BigInt)].get else (bigZero, bigZero)
+
+  val validPoolLayout = if (CONST_CL) {
+    val maxVirtualOffset = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+    identityToken._2 == 2L &&
+    identityToken._1 != CONST_TOKEN_Y &&
+    SELF.tokens.size <= 2 &&
+    nextPoolBox.tokens.size <= 2 &&
+    nextFeePolicy == feePolicy &&
+    nextOffsets == virtualOffsets &&
+    pendingAndRent(2) >= feePolicy(5) &&
+    realReserveErg >= 0 &&
+    realReserveLit >= 0 &&
+    nextRealReserveErg >= 0 &&
+    nextRealReserveLit >= 0 &&
+    virtualOffsets._1 > 0 &&
+    virtualOffsets._2 > 0 &&
+    virtualOffsets._1 <= maxVirtualOffset &&
+    virtualOffsets._2 <= maxVirtualOffset
+  } else {
+    val liveLpSupply = 0x7fffffffffffffffL.toBigInt - lockedLpShares
+    val accScale     = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L // 1e27
+    identityToken == (CONST_POOL_NFT, 1L) &&
+    SELF.tokens.size == 3 &&
+    nextPoolBox.tokens.size == 3 &&
+    SELF.tokens(2)._1 == CONST_PROV_TOKEN &&
+    nextPoolBox.tokens(2) == SELF.tokens(2) &&
+    nextLockedLp == lockedLpShares &&
+    nextFeePolicy == feePolicy &&
+    pendingAndRent(2) >= CONST_MIN_RENT &&
+    realReserveErg > 0 &&
+    realReserveLit > 0 &&
+    nextRealReserveErg > 0 &&
+    nextRealReserveLit > 0 &&
+    lockedLpShares >= 0L &&
+    liveLpSupply >= 1000000L &&
+    nextAccumulators._1 == feeAccumulators._1 + totalPendingFeeErg * accScale / liveLpSupply &&
+    nextAccumulators._2 == feeAccumulators._2 + totalPendingFeeLit * accScale / liveLpSupply
+  }
+
+  val expectedPolicySize = if (CONST_CL) 6 else 9
+
+  sigmaProp(
+    sessionMeta.size == 3 &&
+    feePolicy.size == expectedPolicySize &&
+    validCowMatch &&
+    cowShareBps >= 0L &&
+    cowShareBps <= 10000L &&
+    pendingAndRent.size == 3 &&
+    nextPendingAndRent.size == 3 &&
+    pendingAndRent(0) >= 0L &&
+    pendingAndRent(1) >= 0L &&
+    pendingAndRent(2) == nextPendingAndRent(2) &&
+    nextPoolBox.propositionBytes == SELF.propositionBytes &&
+    nextPoolBox.tokens(0) == identityToken &&
+    (selfLitTotal == 0L || SELF.tokens(1)._1 == CONST_TOKEN_Y) &&
+    (nextLitTotal == 0L || nextPoolBox.tokens(1)._1 == CONST_TOKEN_Y) &&
+    SELF.R9[Coll[Byte]].isDefined == false &&
+    nextPoolBox.R9[Coll[Byte]].isDefined == false &&
+    feePolicy(1) > 0L &&
+    feePolicy(1) <= 10000L &&
+    feePolicy(2) >= 0L &&
+    feePolicy(2) <= 10000L - feePolicy(1) &&
+    lpBidShareBps >= 0L &&
+    lpBidShareBps <= 10000L &&
+    validPoolLayout &&
+    validSessionTransition &&
+    swapCheckAndFees._1 &&
+    nextPendingAndRent(0).toBigInt == pendingAndRent(0).toBigInt + totalPendingFeeErg &&
+    nextPendingAndRent(1).toBigInt == pendingAndRent(1).toBigInt + totalPendingFeeLit
+  )
 }

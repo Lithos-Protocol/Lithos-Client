@@ -38,27 +38,68 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
 
   private def offPool(result: => Result): Future[Result] = Future(result)(dexContext)
 
-  def listV2Pools(): Action[AnyContent] = Action.async(_ => offPool(respond(v2.pools())))
-  def getV2Pool(poolId: String): Action[AnyContent] = Action.async(_ => offPool(respond(v2.pool(poolId))))
-  def getV2Provision(boxId: String): Action[AnyContent] = Action.async(_ => offPool(respond(v2.provision(boxId))))
-  def quoteV2Swap(): Action[AnyContent] = Action.async(r => offPool(respond(v2.swap(body[JsObject](r), send = false))))
+  // ── LithosDex V2 endpoints (opt-in via lithosdex-v2.client.enabled) ──────
+
+  /** GET /dex/v2/pools */
+  def listV2Pools(): Action[AnyContent] = Action.async { _ =>
+    offPool(respond(v2.pools()))
+  }
+
+  /** GET /dex/v2/pools/:poolId */
+  def getV2Pool(poolId: String): Action[AnyContent] = Action.async { _ =>
+    offPool(respond(v2.pool(poolId)))
+  }
+
+  /** GET /dex/v2/hub/provisions/:boxId */
+  def getV2Provision(boxId: String): Action[AnyContent] = Action.async { _ =>
+    offPool(respond(v2.provision(boxId)))
+  }
+
+  /** POST /dex/v2/swap/check */
+  def quoteV2Swap(): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.swap(body[JsObject](request), send = false)))
+  }
+
+  /** POST /dex/v2/swap */
   def executeV2Swap(): Action[AnyContent] = withApiKey {
-    Action.async(r => offPool(respond(v2.swap(body[JsObject](r), send = true))))
+    Action.async { request =>
+      offPool(respond(v2.swap(body[JsObject](request), send = true)))
+    }
   }
+
+  /** POST /dex/v2/hub/:operation */
   def executeV2Hub(operation: String): Action[AnyContent] = withApiKey {
-    Action.async(r => offPool(respond(v2.hubOperation(operation, body[JsObject](r)))))
+    Action.async { request =>
+      offPool(respond(v2.hubOperation(operation, body[JsObject](request))))
+    }
   }
+
+  /** POST /dex/v2/positions/:positionId/:operation */
   def executeV2Position(positionId: String, operation: String): Action[AnyContent] = withApiKey {
-    Action.async(r => offPool(respond(v2.positionOperation(positionId, operation, body[JsObject](r)))))
+    Action.async { request =>
+      offPool(respond(v2.positionOperation(positionId, operation, body[JsObject](request))))
+    }
   }
+
+  /** POST /dex/v2/positions/mint */
   def fundV2Mint(): Action[AnyContent] = withApiKey {
-    Action.async(r => offPool(respond(v2.fundMint(body[JsObject](r)))))
+    Action.async { request =>
+      offPool(respond(v2.fundMint(body[JsObject](request))))
+    }
   }
+
+  /** POST /dex/v2/positions/mint/:requestId/execute */
   def finishV2Mint(requestId: String): Action[AnyContent] = withApiKey {
-    Action.async(_ => offPool(respond(v2.finishMint(requestId, refund = false))))
+    Action.async { _ =>
+      offPool(respond(v2.finishMint(requestId, refund = false)))
+    }
   }
+
+  /** POST /dex/v2/positions/mint/:requestId/refund */
   def refundV2Mint(requestId: String): Action[AnyContent] = withApiKey {
-    Action.async(_ => offPool(respond(v2.finishMint(requestId, refund = true))))
+    Action.async { _ =>
+      offPool(respond(v2.finishMint(requestId, refund = true)))
+    }
   }
 
   private lazy val canonicalNft = LDHelpers.getPoolNFT(nodeContext.getNetwork).toString

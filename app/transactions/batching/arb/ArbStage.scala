@@ -135,30 +135,47 @@ class ArbStage(nodeContext: NodeContext,
     case CandidateTxsDropped(_, _) => ()
   }
 
-  private def startBuild(request: RequestArbTxs, protectedRequest: Option[RequestProtectedArbTxs], replyTo: ActorRef): Unit = {
-    val height = request.blockHeight
-    if (request.limit <= 0) replyTo ! BlockTxsReady(height, Seq.empty)
-    else if (building) {
-      logger.info(s"An arb build is still running; offering no cycles for block $height")
-      replyTo ! BlockTxsReady(height, Seq.empty)
+  /**
+   * Run ordinary arbitrage cycles first on the arb worker, then optionally append one LithosDex V2
+   * protected close if genesis data was supplied and neither its hub nor venue conflicts with
+   * earlier basis or ordinary arb bundles.
+   */
+  private def startBuild(request: RequestArbTxs,
+                         protectedRequest: Option[RequestProtectedArbTxs],
+                         replyTo: ActorRef): Unit = {
+    val blockHeight = request.blockHeight
+    if (request.limit <= 0) {
+      replyTo ! BlockTxsReady(blockHeight, Seq.empty)
+    } else if (building) {
+      logger.info(s"An arb build is still running; offering no cycles for block $blockHeight")
+      replyTo ! BlockTxsReady(blockHeight, Seq.empty)
     } else {
       building = true
-      val (previous, previousBuild, previousPending) = (index, last, pendingView)
+      val (previousIndex, previousBuild, previousPending) = (index, last, pendingView)
+
       offMailbox {
-        val until = buildBudgetMs.milliseconds.fromNow
-        val ordinary = buildFor(previous, previousBuild, previousPending, height, request.limit, request.basis)
-        val protectedClose = Try {
+        val buildDeadline   = buildBudgetMs.milliseconds.fromNow
+        val ordinaryOutcome = buildFor(previousIndex, previousBuild, previousPending, blockHeight, request.limit, request.basis)
+
+        val protectedCloseOpt = Try {
           for {
-            work <- protectedRequest
-            source <- protectedSource
-            bundle <- source.build(work.parentId, height, work.genesis, request.basis ++ ordinary.bundles, until)(completions)
-          } yield bundle
+            protectedWork <- protectedRequest
+            v2ArbSource   <- protectedSource
+            closeBundle   <- v2ArbSource.build(
+              parent = protectedWork.parentId,
+              height = blockHeight,
+              genesis = protectedWork.genesis,
+              basis = request.basis ++ ordinaryOutcome.bundles,
+              until = buildDeadline
+            )(completions)
+          } yield closeBundle
         }.recover { case ex =>
-          logger.warn(s"Skipping the V2 close for block $height: ${ex.getMessage}")
+          logger.warn(s"Skipping the V2 close for block $blockHeight: ${ex.getMessage}")
           None
         }.get
-        ordinary.copy(bundles = ordinary.bundles ++ protectedClose)
-      }(result => Built(height, replyTo, result))
+
+        ordinaryOutcome.copy(bundles = ordinaryOutcome.bundles ++ protectedCloseOpt)
+      }(result => Built(blockHeight, replyTo, result))
     }
   }
 

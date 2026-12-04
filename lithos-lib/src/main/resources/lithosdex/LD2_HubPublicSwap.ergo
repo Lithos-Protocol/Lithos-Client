@@ -1,82 +1,161 @@
 {
-  // Offline ERG/LIT prototype, op 0. R6 includes the separately funded refresh buffer.
-  // R4 holds locked LP, R5 the fee and surge fields, and R6 [pendingX, pendingY, rentBuffer].
-  // R7 holds (accX, accY) and R8 the session and producer hash. R9 is absent.
-  // CTX_SUCC_IDX(1) is the output index of this pool's successor. The singleton pool NFT
-  // binds this output to SELF independently of transaction order. Genesis must mint one NFT.
-  val successor = OUTPUTS(getVar[Int](1).get)
-  val locked = SELF.R4[Long].get
-  val policy = SELF.R5[Coll[Long]].get
-  val balances = SELF.R6[Coll[Long]].get
-  val nextBalances = successor.R6[Coll[Long]].get
-  val accumulators = SELF.R7[(BigInt, BigInt)].get
-  val nextAccumulators = successor.R7[(BigInt, BigInt)].get
-  val session = SELF.R8[(Coll[Long], Coll[Byte])].get
-  val sessionFields = session._1
+  // LD2_HubPublicSwap (Op 0)
+  // Public constant-product swap against the full-range LithosDex V2 ERG/LIT hub.
+  // X is nanoERG and Y is raw LIT. Box ERG value holds realReserveErg + pendingErg + rentBuffer;
+  // LIT balance holds realReserveLit + pendingLit. Pending fees and the rent buffer are excluded
+  // from tradable reserves and are never traded against.
+  //
+  // TOKENS
+  // 0: singleton hub pool NFT (CONST_POOL_NFT, amount 1)
+  // 1: LIT token balance (CONST_TOKEN_Y, realReserveLit + pendingLit)
+  // 2: remaining provision token supply (CONST_PROV_TOKEN)
+  //
+  // REGISTERS
+  // R4: Long                   - locked LP shares (live supply = Long.MaxValue - R4, floor 1,000,000)
+  // R5: Coll[Long] (size 9)    - [publicFeeNum, lithosFeeNum, externalFeeBps, cowShareBps,
+  //                               firstFeeLpBps, arbRebateBps, surgeSlopeBps, surgeMaxTotalBps,
+  //                               surgeThresholdBps]
+  // R6: Coll[Long] (size 3)    - [pendingErg, pendingLit, rentBuffer]
+  // R7: (BigInt, BigInt)       - (accErg, accLit) cumulative fee-per-share accumulators at 1e27 scale
+  // R8: (Coll[Long], Coll[Byte]) - ([sessionHeight, phase, winningBid], producerHash)
+  // R9: absent
+  //
+  // CONSTANTS
+  // CONST_POOL_NFT, CONST_TOKEN_Y, CONST_PROV_TOKEN, CONST_MIN_RENT
+  //
+  // CONTEXT VARS
+  // CTX(1): Int - output index of the hub successor box (position-independent via singleton NFT)
 
-  val feeDenominator = 10000L
-  val scale = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L.toBigInt
-  val supply = 0x7fffffffffffffffL.toBigInt - locked
-  val publicFeeNum = policy(0)
-  val externalFeeBps = policy(2)
+  val nextPoolBox         = OUTPUTS(getVar[Int](1).get)
+  val lockedLpShares      = SELF.R4[Long].get
+  val feePolicy           = SELF.R5[Coll[Long]].get
+  val pendingAndRent      = SELF.R6[Coll[Long]].get
+  val nextPendingAndRent  = nextPoolBox.R6[Coll[Long]].get
+  val feeAccumulators     = SELF.R7[(BigInt, BigInt)].get
+  val nextFeeAccumulators = nextPoolBox.R7[(BigInt, BigInt)].get
+  val sessionState        = SELF.R8[(Coll[Long], Coll[Byte])].get
+  val sessionMeta         = sessionState._1
 
-  // Box totals include pending balances and the buffer, but neither can fund a trade.
-  val reserveX = SELF.value.toBigInt - balances(0) - balances(2)
-  val reserveY = SELF.tokens(1)._2.toBigInt - balances(1)
-  val nextReserveX = successor.value.toBigInt - nextBalances(0) - nextBalances(2)
-  val nextReserveY = successor.tokens(1)._2.toBigInt - nextBalances(1)
-  val deltaX = successor.value.toBigInt - SELF.value
-  val deltaY = successor.tokens(1)._2.toBigInt - SELF.tokens(1)._2
-  val xIn = deltaX > 0
-  val amountIn = if (xIn) deltaX else deltaY
-  val amountOut = if (xIn) -deltaY else -deltaX
-  val reserveIn = if (xIn) reserveX else reserveY
-  val reserveOut = if (xIn) reserveY else reserveX
-  val midIn = reserveIn + amountIn
-  val midOut = reserveOut - amountOut
+  val feeDenominator  = 10000L
+  val accScale        = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L.toBigInt // 1e27
+  val liveLpSupply    = 0x7fffffffffffffffL.toBigInt - lockedLpShares
+  val publicFeeNum    = feePolicy(0)
+  val externalFeeBps  = feePolicy(2)
 
-  val shape = SELF.tokens.size == 3 && successor.tokens.size == 3 &&
-    SELF.tokens(0)._1 == CONST_POOL_NFT && SELF.tokens(0)._2 == 1L && successor.tokens(0) == SELF.tokens(0) &&
-    SELF.tokens(1)._1 == CONST_TOKEN_Y && successor.tokens(1)._1 == CONST_TOKEN_Y &&
-    SELF.tokens(2)._1 == CONST_PROV_TOKEN && successor.tokens(2) == SELF.tokens(2) &&
-    successor.propositionBytes == SELF.propositionBytes &&
-    SELF.R9[Coll[Byte]].isDefined == false && successor.R9[Coll[Byte]].isDefined == false
-  val accounting = locked >= 0L && supply >= 1000000L && successor.R4[Long].get == locked &&
-    balances.size == 3 && nextBalances.size == 3 && balances(2) >= CONST_MIN_RENT && nextBalances(2) == balances(2) &&
-    balances(0) >= 0L && balances(1) >= 0L && accumulators._1 >= 0L && accumulators._2 >= 0L &&
-    reserveX > 0 && reserveY > 0 && nextReserveX > 0 && nextReserveY > 0
-  val terms = policy.size == 9 && successor.R5[Coll[Long]].get == policy &&
-    publicFeeNum > 0L && publicFeeNum <= feeDenominator && policy(1) >= publicFeeNum && policy(1) <= feeDenominator &&
-    externalFeeBps >= 0L && externalFeeBps <= feeDenominator - policy(1) &&
-    policy(3) >= 0L && policy(3) <= feeDenominator && policy(4) >= 0L && policy(4) <= feeDenominator &&
-    policy(5) >= 0L && policy(5) <= feeDenominator &&
-    policy(6) >= 0L && policy(6) <= 10000L && policy(7) >= feeDenominator - publicFeeNum && policy(7) <= 500L &&
-    policy(8) >= 0L && policy(8) <= 5000L
-  val idle = sessionFields.size == 3 && sessionFields(0) >= 0L && sessionFields(0) < HEIGHT &&
-    sessionFields(1) >= 0L && sessionFields(1) <= 2L && sessionFields(2) >= 0L &&
-    (session._2.size == 0 || session._2.size == 32) && successor.R8[(Coll[Long], Coll[Byte])].get == session
+  // Subtract pending fees and the storage-rent buffer so swaps only price against tradable liquidity.
+  val realReserveErg      = SELF.value.toBigInt - pendingAndRent(0) - pendingAndRent(2)
+  val realReserveLit      = SELF.tokens(1)._2.toBigInt - pendingAndRent(1)
+  val nextRealReserveErg  = nextPoolBox.value.toBigInt - nextPendingAndRent(0) - nextPendingAndRent(2)
+  val nextRealReserveLit  = nextPoolBox.tokens(1)._2.toBigInt - nextPendingAndRent(1)
 
-  if (shape && accounting && terms && idle && amountIn > 0 && amountOut > 0 && midIn > 0 && midOut > 0) {
-    // Assess only the portion above the threshold. Subtract the surcharge in weighted input units
-    // rather than flooring to whole basis points, so an exact-in quote stays monotone at raw-unit scale.
-    val excess = amountIn * feeDenominator - reserveIn * policy(8)
-    val surcharge = if (excess > 0 && policy(6) > 0L) {
-      val byImpact = amountIn * policy(6) * excess / (reserveIn * feeDenominator)
-      val byCap = amountIn * (policy(7) - feeDenominator + publicFeeNum)
-      if (byImpact < byCap) byImpact else byCap
+  // Net box balance deltas determine swap direction and gross input/output quantities.
+  val deltaErg            = nextPoolBox.value.toBigInt - SELF.value
+  val deltaLit            = nextPoolBox.tokens(1)._2.toBigInt - SELF.tokens(1)._2
+  val isErgIn             = deltaErg > 0
+  val amountIn            = if (isErgIn) deltaErg else deltaLit
+  val amountOut           = if (isErgIn) -deltaLit else -deltaErg
+  val reserveIn           = if (isErgIn) realReserveErg else realReserveLit
+  val reserveOut          = if (isErgIn) realReserveLit else realReserveErg
+  val postSwapInReserve   = reserveIn + amountIn
+  val postSwapOutReserve  = reserveOut - amountOut
+
+  // 1. Box identity, token slots, script preservation, and absence of extra R9 register.
+  val validBoxShape =
+    SELF.tokens.size == 3 &&
+    nextPoolBox.tokens.size == 3 &&
+    SELF.tokens(0)._1 == CONST_POOL_NFT &&
+    SELF.tokens(0)._2 == 1L &&
+    nextPoolBox.tokens(0) == SELF.tokens(0) &&
+    SELF.tokens(1)._1 == CONST_TOKEN_Y &&
+    nextPoolBox.tokens(1)._1 == CONST_TOKEN_Y &&
+    SELF.tokens(2)._1 == CONST_PROV_TOKEN &&
+    nextPoolBox.tokens(2) == SELF.tokens(2) &&
+    nextPoolBox.propositionBytes == SELF.propositionBytes &&
+    SELF.R9[Coll[Byte]].isDefined == false &&
+    nextPoolBox.R9[Coll[Byte]].isDefined == false
+
+  // 2. LP supply, rent floor preservation, non-negative pending/accumulators, and positive reserves.
+  val validAccounting =
+    lockedLpShares >= 0L &&
+    liveLpSupply >= 1000000L &&
+    nextPoolBox.R4[Long].get == lockedLpShares &&
+    pendingAndRent.size == 3 &&
+    nextPendingAndRent.size == 3 &&
+    pendingAndRent(2) >= CONST_MIN_RENT &&
+    nextPendingAndRent(2) == pendingAndRent(2) &&
+    pendingAndRent(0) >= 0L &&
+    pendingAndRent(1) >= 0L &&
+    feeAccumulators._1 >= 0L &&
+    feeAccumulators._2 >= 0L &&
+    realReserveErg > 0 &&
+    realReserveLit > 0 &&
+    nextRealReserveErg > 0 &&
+    nextRealReserveLit > 0
+
+  // 3. Fee and surge policy bounds and immutability across swaps.
+  val validPolicyTerms =
+    feePolicy.size == 9 &&
+    nextPoolBox.R5[Coll[Long]].get == feePolicy &&
+    publicFeeNum > 0L &&
+    publicFeeNum <= feeDenominator &&
+    feePolicy(1) >= publicFeeNum &&
+    feePolicy(1) <= feeDenominator &&
+    externalFeeBps >= 0L &&
+    externalFeeBps <= feeDenominator - feePolicy(1) &&
+    feePolicy(3) >= 0L &&
+    feePolicy(3) <= feeDenominator &&
+    feePolicy(4) >= 0L &&
+    feePolicy(4) <= feeDenominator &&
+    feePolicy(5) >= 0L &&
+    feePolicy(5) <= feeDenominator &&
+    feePolicy(6) >= 0L &&
+    feePolicy(6) <= 10000L &&
+    feePolicy(7) >= feeDenominator - publicFeeNum &&
+    feePolicy(7) <= 500L &&
+    feePolicy(8) >= 0L &&
+    feePolicy(8) <= 5000L
+
+  // 4. Public swaps are allowed only when no protected session is active or closed at HEIGHT.
+  val isSessionIdle =
+    sessionMeta.size == 3 &&
+    sessionMeta(0) >= 0L &&
+    sessionMeta(0) < HEIGHT &&
+    sessionMeta(1) >= 0L &&
+    sessionMeta(1) <= 2L &&
+    sessionMeta(2) >= 0L &&
+    (sessionState._2.size == 0 || sessionState._2.size == 32) &&
+    nextPoolBox.R8[(Coll[Long], Coll[Byte])].get == sessionState
+
+  if (validBoxShape && validAccounting && validPolicyTerms && isSessionIdle &&
+      amountIn > 0 && amountOut > 0 && postSwapInReserve > 0 && postSwapOutReserve > 0) {
+    // Public surge surcharge applies only to the portion of input exceeding thresholdBps (policy(8))
+    // of reserveIn. Subtracting the surcharge in weighted-input units (rather than flooring to
+    // whole basis points) keeps exact-input quotes monotone at raw-unit precision.
+    val excessImpactScaled = amountIn * feeDenominator - reserveIn * feePolicy(8)
+    val surgeSurchargeWeighted = if (excessImpactScaled > 0 && feePolicy(6) > 0L) {
+      val impactSurchargeWeighted = amountIn * feePolicy(6) * excessImpactScaled / (reserveIn * feeDenominator)
+      val cappedSurchargeWeighted = amountIn * (feePolicy(7) - feeDenominator + publicFeeNum)
+      if (impactSurchargeWeighted < cappedSurchargeWeighted) impactSurchargeWeighted else cappedSurchargeWeighted
     } else 0L.toBigInt
-    val effectiveIn = amountIn * publicFeeNum - surcharge
-    val curve = amountOut * (reserveIn * feeDenominator + effectiveIn) <= reserveOut * effectiveIn
-    // Floor the input fee first and then convert using the pre-extraction reserve ratio.
-    val feeIn = amountIn * externalFeeBps / (2L * feeDenominator)
-    val feeOut = feeIn * midOut / midIn
-    val feeX = if (xIn) feeIn else feeOut
-    val feeY = if (xIn) feeOut else feeIn
-    sigmaProp(curve &&
-      nextBalances(0).toBigInt == balances(0).toBigInt + feeX &&
-      nextBalances(1).toBigInt == balances(1).toBigInt + feeY &&
-      nextAccumulators._1 == accumulators._1 + feeX * scale / supply &&
-      nextAccumulators._2 == accumulators._2 + feeY * scale / supply)
+
+    val effectiveWeightedIn = amountIn * publicFeeNum - surgeSurchargeWeighted
+    val satisfiesAmmInvariant =
+      amountOut * (reserveIn * feeDenominator + effectiveWeightedIn) <= reserveOut * effectiveWeightedIn
+
+    // Externalized fee split: floor the input-side half first, then convert to the output asset
+    // using the post-swap pre-extraction reserve ratio so balanced extraction preserves spot price.
+    val externalFeeIn  = amountIn * externalFeeBps / (2L * feeDenominator)
+    val externalFeeOut = externalFeeIn * postSwapOutReserve / postSwapInReserve
+    val externalFeeErg = if (isErgIn) externalFeeIn else externalFeeOut
+    val externalFeeLit = if (isErgIn) externalFeeOut else externalFeeIn
+
+    sigmaProp(
+      satisfiesAmmInvariant &&
+      nextPendingAndRent(0).toBigInt == pendingAndRent(0).toBigInt + externalFeeErg &&
+      nextPendingAndRent(1).toBigInt == pendingAndRent(1).toBigInt + externalFeeLit &&
+      nextFeeAccumulators._1 == feeAccumulators._1 + externalFeeErg * accScale / liveLpSupply &&
+      nextFeeAccumulators._2 == feeAccumulators._2 + externalFeeLit * accScale / liveLpSupply
+    )
   } else {
     sigmaProp(false)
   }

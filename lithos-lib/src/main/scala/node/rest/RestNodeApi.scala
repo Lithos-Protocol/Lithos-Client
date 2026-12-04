@@ -178,16 +178,22 @@ class RestNodeApi(http: NodeHttp) extends NodeApi {
     postMany("/utxo/withPool/byIds", stringArray(boxIds).toString)(NodeCodecs.box)
 
   def boxesBinaryProof(boxIds: Seq[String]): Try[Option[BoxesBinaryProof]] = {
-    val path = "/utxo/getBoxesBinaryProof"
-    http.postJsonOpt(path, stringArray(boxIds).toString).flatMap {
-      case None    => Success(None)
-      case Some(e) => decode(path) {
-        if (e.isJsonPrimitive && e.getAsJsonPrimitive.isString) {
-          val proof = e.getAsString
-          require(proof.nonEmpty && proof.length % 2 == 0 && proof.forall(c =>
-            (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')), "Expected a base16 UTXO proof")
-          Some(BoxesBinaryProof(Seq.empty, proof, ""))
-        } else Some(NodeCodecs.boxesBinaryProof(obj(e)))
+    val endpointPath = "/utxo/getBoxesBinaryProof"
+    http.postJsonOpt(endpointPath, stringArray(boxIds).toString).flatMap {
+      case None => Success(None)
+      case Some(jsonElement) => decode(endpointPath) {
+        // Recent Ergo node versions return the hex-encoded AVL+ proof directly as a JSON string
+        // rather than wrapping it in a `{ boxIds, proof, digest }` object.
+        if (jsonElement.isJsonPrimitive && jsonElement.getAsJsonPrimitive.isString) {
+          val hexProof = jsonElement.getAsString
+          val isHex = hexProof.nonEmpty && hexProof.length % 2 == 0 && hexProof.forall { ch =>
+            (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+          }
+          require(isHex, "Expected a base16 UTXO proof")
+          Some(BoxesBinaryProof(Seq.empty, hexProof, ""))
+        } else {
+          Some(NodeCodecs.boxesBinaryProof(obj(jsonElement)))
+        }
       }
     }
   }
