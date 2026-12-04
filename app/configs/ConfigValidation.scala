@@ -197,7 +197,7 @@ object Configs {
     Seq(configs.CandidateSourceConfig.Rollups, configs.CandidateSourceConfig.Emissions,
       configs.CandidateSourceConfig.Rent, configs.CandidateSourceConfig.ErgoDex,
       configs.CandidateSourceConfig.LithosDex, configs.CandidateSourceConfig.Forwards, configs.CandidateSourceConfig.SigmaFi,
-      configs.CandidateSourceConfig.Arb).foreach { source =>
+      configs.CandidateSourceConfig.Arb, configs.CandidateSourceConfig.LithosDexV2Flush).foreach { source =>
       val enabled = v.bool(s"stratum.candidate.sources.$source.enabled")
       val maxTxs = v.range(s"stratum.candidate.sources.$source.maxTxs",
         v.int(s"stratum.candidate.sources.$source.maxTxs"), 0, CandidateSourceConfig.MaxTxs, "transactions inserted per block")

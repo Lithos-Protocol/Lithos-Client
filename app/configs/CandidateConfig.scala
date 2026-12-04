@@ -72,6 +72,8 @@ object CandidateConfig {
       CandidateSourceConfig.ErgoDex -> CandidateSourceConfig.Default.copy(maxTxs = 40),
       // On by default: LithosDex is the protocol's own DEX. Slots include placements and the flush.
       CandidateSourceConfig.LithosDex -> CandidateSourceConfig.Default.copy(enabled = true, maxTxs = 40),
+      CandidateSourceConfig.LithosDexV2Flush -> CandidateSourceConfig(enabled = false, maxTxs = 1,
+        maxBytes = 16384L, maxCost = 100000L),
       // On by default: recording difficulty keeps the protocol's forwards settleable. One recording and the
       // settlements chained after it.
       CandidateSourceConfig.Forwards -> CandidateSourceConfig.Default.copy(enabled = true, maxTxs = 10),

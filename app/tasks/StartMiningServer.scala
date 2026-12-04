@@ -8,6 +8,7 @@ import lfsm.LFSMHelpers
 import mining.MiningStratumServer
 import org.slf4j.{Logger, LoggerFactory}
 import play.api.Configuration
+import transactions.batching.lithosdex.{LD2ArbSource, LD2CandidateFlush}
 import transactions.rollups.{CommitmentTransactions, DataBoxSource}
 import stratum.data.{Data, Options}
 import utils.Globals
@@ -125,11 +126,28 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
         val forwardsSource = batcherSource(configs.CandidateSourceConfig.Forwards, forwardsBatcher)
         val sigmaFiSource = batcherSource(configs.CandidateSourceConfig.SigmaFi, sigmaFiBatcher)
 
+        val v2FlushName = CandidateSourceConfig.LithosDexV2Flush
+        val v2FlushLimits = stratumParams.candidate.limitsFor(v2FlushName)
+        val v2FlushSource =
+          if (!stratumParams.candidate.blockTransactions || !v2FlushLimits.enabled || v2FlushLimits.maxTxs <= 0) None
+          else Try(LD2ArbSource.configuredHub(config, nodeConfig)) match {
+            case Success(Some(hub)) =>
+              Some(mining.MiningMessages.CandidateSource(v2FlushName,
+                system.actorOf(akka.actor.Props(new LD2CandidateFlush(nodeConfig, hub, v2FlushLimits,
+                  transactions.batching.Batcher.buildBudgetMs(config))), "lithosdex-v2-candidate-flush")))
+            case Success(None) =>
+              logger.warn("V2 candidate flush enabled without a hub deployment, mining without V2 flushes")
+              None
+            case Failure(ex) =>
+              logger.warn(s"Ignoring invalid V2 candidate flush deployment: ${ex.getMessage}")
+              None
+          }
+
         // Started only while arb is active: off, no arb code runs and the arb address is never read
         val arbSource = if (!ArbConfig.active(config)) None else {
           val ergoDexBatching = BatchingConfig(config, configs.CandidateSourceConfig.ErgoDex)
           val denied = ergoDexBatching.deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools
-          val protectedSource = Try(transactions.batching.lithosdex.LD2ArbSource.configured(config, nodeConfig,
+          val protectedSource = Try(LD2ArbSource.configured(config, nodeConfig,
             emissionHandler, stratumParams.candidate.limitsFor(configs.CandidateSourceConfig.Arb).budget)) match {
             case Success(value) => value
             case Failure(ex) => logger.warn(s"Ignoring invalid V2 arbitrage deployment: ${ex.getMessage}"); None
@@ -164,7 +182,7 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
               configs.CandidateSourceConfig.Rollups, transactionProcessor),
             mining.MiningMessages.CandidateSource(
               configs.CandidateSourceConfig.Emissions, emissionHandler)) ++ rentSource ++ forwardsSource ++ sigmaFiSource ++
-            lithosDexSource ++ ergoDexSource ++ arbSource,
+            lithosDexSource ++ ergoDexSource ++ arbSource ++ v2FlushSource,
           rotateExtraNonceInterval = stratumParams.rotateExtraNonceInterval,
           niceHashMode = stratumParams.niceHashMode,
           statsCollector = if (statsConfig.enabled) Some(statsCollector) else None,

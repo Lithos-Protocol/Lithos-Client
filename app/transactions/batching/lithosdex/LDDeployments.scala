@@ -91,6 +91,12 @@ object LDDeployments {
       box.assets(1).tokenId.equalsIgnoreCase(contracts.tokenY.toString) && box.assets(1).amount > 0L &&
       box.assets(2).tokenId.equalsIgnoreCase(contracts.provisionToken.toString) && box.assets(2).amount > 0L
 
+  def verifyV2Vault(box: NodeBox, contracts: LD2Contracts.Hub): Boolean =
+    box.ergoTree.equalsIgnoreCase(contracts.feeVault.ergoTreeHex) &&
+      box.assets.headOption.exists(a => a.tokenId.equalsIgnoreCase(contracts.vaultNft.toString) && a.amount == 1L) &&
+      box.assets.size <= 2 && box.assets.lift(1).forall(a =>
+        a.tokenId.equalsIgnoreCase(contracts.tokenY.toString) && a.amount > 0L)
+
   /** The CL guard alone cannot establish provenance. Check the spent mint input and the original outputs. */
   def verifyV2Position(node: NodeApi, box: NodeBox, contracts: LD2Contracts.CL): Try[Boolean] = Try {
     val guard = contracts.pool.guard.ergoTreeHex

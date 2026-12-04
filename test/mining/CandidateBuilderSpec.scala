@@ -740,6 +740,26 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
     published.blockTxs.map(_.id) shouldBe Seq("ordinary")
   }
 
+  it should "include the V2 flush only after other sources have claimed their inputs" in {
+    val name = configs.CandidateSourceConfig.LithosDexV2Flush
+    val limits = configs.CandidateSourceConfig.Default.copy(maxTxs = 1)
+    for (arbSpendsHub <- Seq(false, true)) {
+      val arb = TestProbe()
+      val flush = TestProbe()
+      val f = fixture(sources = Seq(CandidateSource(name, flush.ref), CandidateSource("arb", arb.ref)),
+        config = collectingConfig.copy(sources = Map(name -> limits, "arb" -> limits)))
+      advanceTo(f, 100)
+      requested(flush)
+      flush.reply(BlockTxsReady(100, Seq(CandidateBundle(Vector(
+        CandidateTx("v2-flush", "{}", transactions.batching.lithosdex.LD2CandidateFlush.Kind, Set("hub", "vault")))))))
+      askedForArb(arb).basis shouldBe empty
+      arb.reply(BlockTxsReady(100, Seq(CandidateBundle(Vector(
+        CandidateTx("arb", "{}", "arb", Set(if (arbSpendsHub) "hub" else "another-pool")))))))
+      val pkg = f.parent.expectMsgType[BlockPackageReady](2.seconds).pkg
+      pkg.blockTxs.map(_.id) shouldBe (if (arbSpendsHub) Seq("arb") else Seq("arb", "v2-flush"))
+    }
+  }
+
   it should "have its profit folded into the holding top-up, after the batcher run it builds on" in {
     val ld = TestProbe()
     val ed = TestProbe()

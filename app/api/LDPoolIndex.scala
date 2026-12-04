@@ -136,10 +136,8 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
   }
 
   def v2Vault(ctx: BlockchainContext, contracts: LD2Contracts.Hub): Try[Option[InputUTXO]] =
-    v2Singleton(contracts.vaultNft) { (_, box) =>
-      box.ergoTree.equalsIgnoreCase(contracts.feeVault.ergoTreeHex) && box.assets.headOption.exists(a =>
-        a.tokenId.equalsIgnoreCase(contracts.vaultNft.toString) && a.amount == 1L)
-    }.map(_.map(_.toInputUTXO(ctx)))
+    v2Singleton(contracts.vaultNft)((_, box) => LDDeployments.verifyV2Vault(box, contracts))
+      .map(_.map(_.toInputUTXO(ctx)))
 
   private def v2Singleton(id: ErgoId)(authenticate: (NodeApi, NodeBox) => Boolean): Try[Option[NodeBox]] = Try {
     val node = nodeContext.getNodeApi

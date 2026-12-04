@@ -86,12 +86,22 @@ object LD2Custody {
   }
 
   def flush(ctx: BlockchainContext, hub: LD2Contracts.Hub, pool: LD2Swaps.Pool, vault: InputUTXO,
-            change: Address): Plan = {
+            change: Address): Plan =
+    flushPlan(ctx, hub, pool, vault, change, Fee)
+
+  /** Candidate-only flush. Both boxes preserve their combined value and no wallet input pays a fee. */
+  def candidateFlush(ctx: BlockchainContext, hub: LD2Contracts.Hub, pool: LD2Swaps.Pool, vault: InputUTXO,
+                     change: Address): UnsignedTransaction =
+    flushPlan(ctx, hub, pool, vault, change, 0L).build(Seq.empty)
+
+  private def flushPlan(ctx: BlockchainContext, hub: LD2Contracts.Hub, pool: LD2Swaps.Pool, vault: InputUTXO,
+                        change: Address, fee: Long): Plan = {
     require(pool.balances(0) > 0L || pool.balances(1) > 0L, "The V2 hub has no pending fees")
     val (nextPool, nextVault) = flushOutputs(pool, pool.input.toUTXO, vault, 0L, 0L)
     val spend = hubInput(pool, hub, 0, 2, 4 -> 1, 7 -> 1)
-    Plan(Fee, Seq.empty, funding =>
-      build(ctx, Seq(spend, op(vault, 1, 1 -> 0, 2 -> 1)) ++ funding, Seq(nextPool, nextVault), change))
+    Plan(fee, Seq.empty, funding =>
+      TxBuilder(ctx).setInputs((Seq(spend, op(vault, 1, 1 -> 0, 2 -> 1)) ++ funding): _*)
+        .setOutputs(nextPool, nextVault).buildTx(fee, change))
   }
 
   def claim(ctx: BlockchainContext, hub: LD2Contracts.Hub, vault: InputUTXO, p: Provision, change: Address): Plan = {

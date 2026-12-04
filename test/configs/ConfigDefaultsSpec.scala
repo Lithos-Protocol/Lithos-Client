@@ -78,6 +78,14 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
     defaults.sources(CandidateSourceConfig.ErgoDex).enabled shouldBe true
   }
 
+  it should "leave the separate V2 candidate flush source off by default" in {
+    val name = CandidateSourceConfig.LithosDexV2Flush
+    val defaults = CandidateConfig(Configuration.empty).sources(name)
+    CandidateConfig(shipped).sources(name) shouldBe defaults
+    defaults.enabled shouldBe false
+    defaults.maxTxs shouldBe 1
+  }
+
   "StratumConfig.DefaultReductionMultiplier" should "equal what the shipped application.conf parses" in {
     new StratumConfig(shipped).reductionMultiplier shouldEqual StratumConfig.DefaultReductionMultiplier
   }

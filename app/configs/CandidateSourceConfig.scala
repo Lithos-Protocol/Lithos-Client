@@ -26,6 +26,7 @@ object CandidateSourceConfig {
   final val Rent = "rent"
   final val ErgoDex = "ergodex"
   final val LithosDex = "lithosdex"
+  final val LithosDexV2Flush = "lithosdexV2Flush"
   final val Forwards = "forwards"
   final val SigmaFi = "sigmafi"
   final val Arb = "arb"

@@ -112,3 +112,11 @@ The client scans one page of 16 CL candidates and reads one extra entry to detec
 Configure `lithosdex-v2.maintenance.interval` to at least one minute and set a positive `minPendingNanoErg` or `minPendingRawLit` in that section to enable wallet-funded flushes. Set `lithosdex-v2.maintenance.refresh = true` to sweep aged hub or CL boxes whose rent bounty covers the fee and a change output. The refresh check runs on its own `maintenance.refreshInterval` schedule, which defaults to 24 hours. Each pass offers at most one maintenance transaction. Maintenance uses the DEX worker and existing wallet reservation and broadcast paths.
 
 279 tests passed across 17 suites. The run covered the wrapped close, candidate omission and fallback, hub and CL wallet signing, post-close public execution, wallet reservation and V1 regressions, and the V2 HTTP API-key boundary. The wrapped close measured 6,476 signed bytes and 26,998 evaluator cost in `LD2ArbSourceSpec`. The run log is `work/lithosdex-v2-tmp/milestones-verification-r2.log`.
+
+## Candidate flushes
+
+Set `stratum.candidate.sources.lithosdexV2Flush.enabled = true` to enable the candidate-only V2 hub flush. It uses the canonical deployment IDs at `batching.arb.lithosdexV2`. It works with arbitrage and mempool maintenance independently enabled or disabled.
+
+The source offers at most one fee-free flush for a confirmed idle hub with pending ERG or LIT. The vault update advances both fee checkpoints, and the transaction spends only the hub and vault. It skips the offer when it observes a mempool spend of either input and uses the candidate budget left after other work, including arbitrage and the holding top-up. A protected close takes priority when it spends the hub. A later candidate can flush the accrued fees once the hub is idle and both inputs are available.
+
+The V1 option `batching.lithosdex.autoFlush` appends a fee-free flush to a candidate order run. V2 candidate flushes and scheduled fee-paying mempool flushes have separate settings.

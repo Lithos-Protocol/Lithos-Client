@@ -56,7 +56,7 @@ class CandidateBuilder(client: ErgoClient,
 
   /**
    * The arb stage, when this client runs one. It is asked only once the DEX batchers have answered, builds on
-   * what they admitted, and is admitted after every other source, so it can only ever cost itself a bundle.
+   * what they admitted, and is admitted after ordinary sources but before the optional V2 flush.
    */
   private val arbStage: Option[MiningMessages.CandidateSource] =
     askedSources.find(_.name == configs.CandidateSourceConfig.Arb)
@@ -525,7 +525,9 @@ class CandidateBuilder(client: ErgoClient,
       // source cannot take the space a quieter one was given.
       enabledSources.zipWithIndex.foreach { case (source, index) =>
         val limits = limitsFor(source.name)
-        (source.ref ? RequestBlockTxs(height, limits.maxTxs, refresh))
+        val timeout = if (source.name == configs.CandidateSourceConfig.LithosDexV2Flush)
+          Timeout(math.min(sourceDeadlineMs, 1000).milliseconds) else askTimeout
+        (source.ref ? RequestBlockTxs(height, limits.maxTxs, refresh))(timeout)
           .mapTo[BlockTxsReady]
           .map { reply =>
             if (reply.blockHeight != height) Seq.empty[CandidateBundle]
@@ -634,8 +636,10 @@ class CandidateBuilder(client: ErgoClient,
           "the node left one of their transactions out")
       name -> kept
     }
-    // The arb stage last, so a cycle is admitted only after the batcher bundle it builds on
-    val offered = enabledSources.indices.flatMap(i => round.answers(i).map(withoutLeftOut(enabledSources(i).name, _))) ++
+    val answers = enabledSources.indices.flatMap(i => round.answers(i).map(withoutLeftOut(enabledSources(i).name, _)))
+    val (v2Flush, otherOffers) = answers.partition(_._1 == configs.CandidateSourceConfig.LithosDexV2Flush)
+    // A cycle is admitted only after the batcher bundle it builds on.
+    val offered = otherOffers ++
       arbStage.flatMap(stage => round.arbAnswer.map(withoutLeftOut(stage.name, _)))
     val late = (enabledSources.indices.filter(i => round.answers(i).isEmpty).map(i => enabledSources(i).name) ++
       arbStage.filter(_ => round.arbAnswer.isEmpty).map(_.name)).toSet
@@ -724,10 +728,23 @@ class CandidateBuilder(client: ErgoClient,
             }
           }
         logRefusals("package", height, refused)
+        // A flush can use only space and boxes left by the other work, including the holding top-up.
+        val (flushBundles, flushTxs) = if (v2Flush.forall(_._2.isEmpty)) (Vector.empty, Vector.empty)
+        else {
+          val earlier = txs ++ topUp
+          val spent = earlier.iterator.flatMap(_.inputIds).toSet ++ genesis.map(_.collateralId)
+          val remaining = budget.less(earlier.map(_.sizeBytes.toLong).sum, earlier.map(_.cost).sum)
+          val eligible = v2Flush.flatMap(_._2).filterNot(_.members.exists(_.inputIds.exists(spent)))
+          val (bundles, members, refused) = CandidateBundle.admit(eligible, totalTxLimit - txs.size, remaining)
+          logRefusals("V2 flush allowance", height, refused)
+          (bundles, members)
+        }
+        val withFlush = txs ++ flushTxs
         if (config.logBudgets)
-          logBudgets(height, offered, kept, txs, topUp, genesisBytes, genesisCost, blockBudget, packageBudget)
-        val selected = txs.iterator.map(_.id).toSet
-        val from = offered.collect {
+          logBudgets(height, offered ++ v2Flush, kept ++ flushBundles, withFlush, topUp,
+            genesisBytes, genesisCost, blockBudget, packageBudget)
+        val selected = withFlush.iterator.map(_.id).toSet
+        val from = (offered ++ v2Flush).collect {
           case (name, bundles) if bundles.exists(_.members.exists(tx => selected.contains(tx.id))) => name
         }.toSet
         // Revenue per member, credited to whichever transaction created the output, so these sum to
@@ -745,7 +762,7 @@ class CandidateBuilder(client: ErgoClient,
         }.filter(_.size > 1)
         // Carried so the served job can report what the packing was actually measured against.
         // Unbounded means the node's parameters could not be read, which is not a limit to publish.
-        BlockTxsCollected(attempt, txs ++ topUp, ledger.availableErg, from, late,
+        BlockTxsCollected(attempt, withFlush ++ topUp, ledger.availableErg, from, late,
           Some(blockBudget).filterNot(_ == CandidateBudget.Unbounded),
           Some(packageBudget).filterNot(_ == CandidateBudget.Unbounded), revenue, protocol, atomic)
       }.getOrElse(Future.failed(new java.util.concurrent.RejectedExecutionException(
