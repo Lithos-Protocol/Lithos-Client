@@ -528,7 +528,7 @@ class CandidateBuilder(client: ErgoClient,
         // Cap the V2 candidate flush wait at 1s so optional fee flushes never stretch block collection.
         val sourceTimeout =
           if (source.name == configs.CandidateSourceConfig.LithosDexV2Flush)
-            Timeout(math.min(sourceDeadlineMs, 1000).milliseconds)
+            Timeout(math.min(sourceDeadlineMs, transactions.batching.lithosdex.LD2CandidateFlush.MaxBuildMs).milliseconds)
           else askTimeout
         (source.ref ? RequestBlockTxs(height, limits.maxTxs, refresh))(sourceTimeout)
           .mapTo[BlockTxsReady]
@@ -663,15 +663,17 @@ class CandidateBuilder(client: ErgoClient,
         // Arb's floor: the sources before it leave it its share of the package, up to what it offered
         val arbOffered = arbStage.flatMap(stage => offered.find(_._1 == stage.name)).toSeq.flatMap(_._2)
         val bundles = offered.flatMap(_._2)
+        def unsecured(bundle: CandidateBundle): Seq[transactions.candidate.CapitalEntry] =
+          bundle.capital.filter(_.rollupConfig.isEmpty)
         def allCollected(l: CandidateCapital, tu: Option[CandidateTx]): Boolean =
-          l.entries.isEmpty || tu.exists(tx => l.entries.forall(e => tx.inputIds.contains(e.outputId)))
+          l.entries.forall(e => e.rollupConfig.nonEmpty || tu.exists(_.inputIds(e.outputId)))
         def admitWith(capBudget: CandidateBudget, candidateBundles: Seq[CandidateBundle],
                       candidateArb: Seq[CandidateBundle])
         : (Vector[CandidateBundle], Vector[CandidateTx], Vector[CandidateRefusal], CandidateCapital, Option[CandidateTx], Option[CandidateTx]) = {
           val res = CandidateBundle.reserve(capBudget, config.arbReservedShare, candidateArb)
           val (k, t, r) = CandidateBundle.admit(candidateBundles, totalTxLimit, capBudget,
             reserved = res, reservedFrom = candidateBundles.size - candidateArb.size)
-          val l = capitalFor(height, k)
+          val l = capitalFor(height, k, t.iterator.flatMap(_.inputIds).toSet)
           val (fittedTopUp, rawTopUp) = buildAndFitTopUp(height, l, t, budget, genesis)
           (k, t, r, l, fittedTopUp, rawTopUp)
         }
@@ -690,14 +692,14 @@ class CandidateBuilder(client: ErgoClient,
                   if (b.members.exists(tx => droppedTxIds.contains(tx.id)) ||
                       b.packageParents.exists(droppedTxIds.contains)) {
                     droppedTxIds ++= b.members.map(_.id)
-                    droppedTxIds ++= b.capital.map(_.parentTxId)
+                    droppedTxIds ++= unsecured(b).map(_.parentTxId)
                     false
-                  } else if (b.capital.isEmpty) true
-                  else if (seenCap + b.capital.size <= transactions.candidate.CandidateTopUp.MaxRevenueInputs) {
-                    seenCap += b.capital.size; true
+                  } else if (unsecured(b).isEmpty) true
+                  else if (seenCap + unsecured(b).size <= transactions.candidate.CandidateTopUp.MaxRevenueInputs) {
+                    seenCap += unsecured(b).size; true
                   } else {
                     droppedTxIds ++= b.members.map(_.id)
-                    droppedTxIds ++= b.capital.map(_.parentTxId)
+                    droppedTxIds ++= unsecured(b).map(_.parentTxId)
                     false
                   }
                 }
@@ -710,8 +712,8 @@ class CandidateBuilder(client: ErgoClient,
             if (allCollected(l2, tu2)) (k2, t2, r2, l2, tu2)
             else {
               logger.warn(s"Dropping uncollected SIGMA_TRUE revenue bundles for block $height because holding top-up could not cover all entries")
-              var droppedTxIds = bundles.iterator.filter(_.capital.nonEmpty)
-                .flatMap(b => b.members.iterator.map(_.id) ++ b.capital.iterator.map(_.parentTxId)).toSet
+              var droppedTxIds = bundles.iterator.filter(b => unsecured(b).nonEmpty)
+                .flatMap(b => b.members.iterator.map(_.id) ++ unsecured(b).iterator.map(_.parentTxId)).toSet
               var changed = true
               while (changed) {
                 changed = false
@@ -725,7 +727,7 @@ class CandidateBuilder(client: ErgoClient,
                 }
               }
               def isSafe(b: CandidateBundle): Boolean =
-                b.capital.isEmpty &&
+                unsecured(b).isEmpty &&
                 !b.members.exists(tx => droppedTxIds.contains(tx.id)) &&
                 !b.packageParents.exists(droppedTxIds.contains)
               val safeBundles = bundles.filter(isSafe)
@@ -733,7 +735,9 @@ class CandidateBuilder(client: ErgoClient,
               val safeRes = CandidateBundle.reserve(budget, config.arbReservedShare, safeArb)
               val (ks, ts, rs) = CandidateBundle.admit(safeBundles, totalTxLimit, budget,
                 reserved = safeRes, reservedFrom = safeBundles.size - safeArb.size)
-              (ks, ts, rs, CandidateCapital(height), None)
+              val safeLedger = capitalFor(height, ks, ts.iterator.flatMap(_.inputIds).toSet)
+              val (safeTopUp, _) = buildAndFitTopUp(height, safeLedger, ts, budget, genesis)
+              (ks, ts, rs, safeLedger, safeTopUp)
             }
           }
         logRefusals("package", height, refused)
@@ -789,8 +793,8 @@ class CandidateBuilder(client: ErgoClient,
   }
 
   /** Credits each admitted revenue output once. */
-  private def capitalFor(height: Int, kept: Seq[CandidateBundle]): CandidateCapital =
-    kept.flatMap(_.capital).foldLeft(CandidateCapital(height)) {
+  private def capitalFor(height: Int, kept: Seq[CandidateBundle], spent: Set[String]): CandidateCapital =
+    kept.flatMap(_.capital).filterNot(entry => spent(entry.outputId)).foldLeft(CandidateCapital(height)) {
       (ledger, entry) =>
         // Two sources naming one output is a defect in a source, and the box is spendable once
         // either way. Taking the first keeps the rest of the package rather than losing it here.

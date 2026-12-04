@@ -6,18 +6,18 @@
   // parent-state box (OpenArb, authenticating current-height Lithos genesis via CTX 10..13).
   // Transitions the position to Closed (phase == 2 at HEIGHT), fencing all further same-height spends.
   //
-  // Two settlement modes controlled by CTX(20):
+  // Settlement modes:
   // - Empty lot list: asset-preserving no-trade close (no external venue required).
-  // - 1..8 lot pairs: joint capital-free arbitrage against one authenticated V1 LithosDex ERG/LIT
-  //   venue occupying INPUTS(0)/OUTPUTS(0). Net proceeds are apportioned across members sorted
-  //   lexicographically by 32-byte position token ID using cumulative-prefix flooring so rounding
-  //   sums to exact proceeds. Each position must cover its own Lithos-tier exact-out base cost;
-  //   surplus splits into LP rebate (credited to pending fees in the proceeds asset) and producer reward.
-  //
+  // - One lot: SELF exchanges with the authenticated V1 ERG/LIT venue at slot 0.
+  //   The whole net venue output backs this position's exact-out base proceeds and LP rebate.
+  //   One venue swap cannot apportion proceeds across independent positions.
+  // - V2 group (CTX 27 set): ERG and LIT sellers exchange against one another. Each input
+  //   verifies its own state and proceeds, and the coordinator verifies the common accounting.
+
   // CONSTANTS
-  // CONST_CL (Boolean), CONST_TOKEN_Y, CONST_POOL_NFT, CONST_PROV_TOKEN (empty on CL),
+  // CONST_CL (Boolean), CONST_TOKEN_Y, CONST_MIN_RENT, CONST_POOL_NFT, CONST_PROV_TOKEN (empty on CL),
   // CONST_CONFIG_NFT, CONST_COLLAT_TOKEN, CONST_GATE_HASH,
-  // CONST_VENUE_NFT, CONST_VENUE_HASH, CONST_MINER_FEE, CONST_MINER_FEE_HASH
+  // CONST_VENUE_NFT, CONST_VENUE_HASH, CONST_ROLLUP_FEE_HASH
   //
   // CONTEXT VARS
   // CTX(1):  Int               - output index of this position's Closed successor box
@@ -25,9 +25,14 @@
   // CTX(11): Int               - data input index of the current-height genesis beacon (OpenArb only)
   // CTX(12): Int               - data input index of the emission config NFT box (OpenArb only)
   // CTX(13): Int               - data input index of the sibling genesis holding box (OpenArb only)
-  // CTX(20): Coll[(Int, Int)]  - canonically sorted (inputIdx, outputIdx) pairs for participating positions
-  // CTX(21): Int               - output index of the aggregated producer reward box tagged with venue.id
-  // CTX(22): Int               - output index of the ERG miner fee box (deducted once when proceeds are ERG)
+  // CTX(20): Coll[(Int, Int)]  - empty, or one (selfInputIdx, successorIdx) pair
+  // CTX(21): Int               - rollup fee output tagged with the venue or group coordinator input ID
+  // CTX(27): Int               - V2 coordinator input index, shared by all group members
+  // CTX(28): Int               - membership position in the coordinator's CTX(20), sorted by output index
+  // CTX(29): Coll[Byte]        - this input's dispatcher pins
+  // CTX(30): Coll[Long]        - [sells LIT (0 or 1), sold amount, exact base proceeds, LP rebate bps, prior base]
+  // CTX(31): Coll[Long]        - on coordinator: [ERG base, LIT base, ERG surplus, LIT surplus]
+  // CTX(32): Int               - on coordinator: producer co-spend input index
 
   val nextPoolBox        = OUTPUTS(getVar[Int](1).get)
   val lotMembers         = getVar[Coll[(Int, Int)]](20).get
@@ -38,6 +43,11 @@
   val nextProducerHash   = if (CONST_CL) nextPoolBox.R8[Coll[Byte]].get else nextPoolBox.R8[(Coll[Long], Coll[Byte])].get._2
   val pendingAndRent     = SELF.R6[Coll[Long]].get
   val nextPendingAndRent = nextPoolBox.R6[Coll[Long]].get
+  val bigZero            = 0L.toBigInt
+  val feePolicy          = if (CONST_CL) SELF.R4[Coll[Long]].get else SELF.R5[Coll[Long]].get
+  val virtualOffsets     = if (CONST_CL) SELF.R5[(BigInt, BigInt)].get else (bigZero, bigZero)
+  val coordinatorIndex   = getVar[Int](27).getOrElse(-1)
+  val isGroupedClose     = coordinatorIndex >= 0
 
   def boxLitBalance(box: Box): BigInt =
     if (box.tokens.size > 1) box.tokens(1)._2.toBigInt else 0L.toBigInt
@@ -79,15 +89,154 @@
   }
 
   // Producer co-spend authorization: at least one distinct input must match nextProducerHash.
-  val producerAuthorized = nextProducerHash.size == 32 && INPUTS.exists { (inputBox: Box) =>
-    inputBox.id != SELF.id && blake2b256(inputBox.propositionBytes) == nextProducerHash
+  val producerAuthorized = if (isGroupedClose) {
+    val producerIndex = CONTEXT.getVarFromInput[Int](coordinatorIndex.toShort, 32.toByte).get
+    val producerBox = INPUTS(producerIndex)
+    producerBox.id != SELF.id && nextProducerHash.size == 32 &&
+    blake2b256(producerBox.propositionBytes) == nextProducerHash
+  } else {
+    nextProducerHash.size == 32 && INPUTS.exists { (inputBox: Box) =>
+      inputBox.id != SELF.id && blake2b256(inputBox.propositionBytes) == nextProducerHash
+    }
   }
 
-  // Settlement accounting: returns (validSettlement, (rebateErg, rebateLit)).
-  val settlementResult = if (lotMembers.size == 0) {
+  // A member supplies the shared roster position and its exact-out curve terms. The coordinator
+  // verifies those terms' prefixed weights and sums once, while every member checks its own lot.
+  val settlementResult = if (isGroupedClose) {
+    val coordinator = INPUTS(coordinatorIndex)
+    val coordinatorSlot = coordinatorIndex.toShort
+    val roster = CONTEXT.getVarFromInput[Coll[(Int, Int)]](coordinatorSlot, 20.toByte).get
+    val totals = CONTEXT.getVarFromInput[Coll[Long]](coordinatorSlot, 31.toByte).get
+    val memberIndex = getVar[Int](28).get
+    val ownPins = getVar[Coll[Byte]](29).get
+    val ownTerms = getVar[Coll[Long]](30).get
+
+    // Substituting one constant reproduces the entire dispatcher. The core fingerprint
+    // and its corresponding close pin must both belong to the approved deployment list.
+    def approvedGuard(proof: (Box, Coll[Byte])): Boolean = {
+      val candidate = proof._1
+      val pins = proof._2
+      val coreHash = blake2b256(pins.slice(0, 96) ++ pins.slice(128, 192))
+      val closeHash = pins.slice(96, 128)
+      val knownCloses = ownPins.slice(192, ownPins.size)
+      val approved = CONST_GROUP_CORES.indices.exists { (familyIndex: Int) =>
+        val offset = familyIndex * 32
+        CONST_GROUP_CORES(familyIndex) == coreHash &&
+        knownCloses.slice(offset, offset + 32) == closeHash
+      }
+      pins.size == ownPins.size &&
+      pins.slice(192, pins.size) == knownCloses &&
+      approved &&
+      substConstants(SELF.propositionBytes, Coll(CONST_GUARD_PIN_INDEX), Coll(pins)) == candidate.propositionBytes
+    }
+
+    def lotReward(terms: Coll[Long]): BigInt = {
+      val assetIndex = if (terms(0) == 1L) 0 else 1
+      val prior = terms(4).toBigInt
+      val base = terms(2).toBigInt
+      val baseTotal = totals(assetIndex).toBigInt
+      val surplus = totals(assetIndex + 2).toBigInt
+      val share = ((prior + base) * surplus / baseTotal) - (prior * surplus / baseTotal)
+      share * (10000L - terms(3)) / 10000L
+    }
+
+    val termsValid =
+      ownTerms.size == 5 &&
+      totals.size == 4 &&
+      totals(0) > 0L && totals(1) > 0L &&
+      totals(2) >= 0L && totals(3) >= 0L &&
+      (totals(2) > 0L || totals(3) > 0L) &&
+      roster.size >= 2 && roster.size <= CONST_MAX_GROUP_MEMBERS &&
+      ownPins.size == (6 + CONST_GROUP_CORES.size) * 32 &&
+      memberIndex >= 0 && memberIndex < roster.size &&
+      coordinatorIndex <= 32767 &&
+      roster(memberIndex) == (CONTEXT.selfBoxIndex.toInt, getVar[Int](1).get) &&
+      substConstants(SELF.propositionBytes, Coll(CONST_GUARD_PIN_INDEX), Coll(ownPins)) == SELF.propositionBytes
+
+    if (termsValid) {
+      val sellsLit = ownTerms(0) == 1L
+      val assetIndex = if (sellsLit) 0 else 1
+      val sold = if (sellsLit) realReserveLit - nextRealReserveLit else realReserveErg - nextRealReserveErg
+      val paidBase = if (sellsLit) nextRealReserveErg - realReserveErg else nextRealReserveLit - realReserveLit
+      val shiftedPay = if (sellsLit) realReserveErg + virtualOffsets._1 else realReserveLit + virtualOffsets._2
+      val shiftedSell = if (sellsLit) nextRealReserveLit + virtualOffsets._2 else nextRealReserveErg + virtualOffsets._1
+      val divisor = shiftedSell * feePolicy(1)
+      val curveBase = if (divisor > 0) (sold * shiftedPay * 10000L + divisor - 1) / divisor else bigZero
+      val rebateBps = if (CONST_CL) feePolicy(4) else feePolicy(5)
+      val prior = ownTerms(4).toBigInt
+      val baseTotal = totals(assetIndex).toBigInt
+      val surplus = totals(assetIndex + 2).toBigInt
+      val exactShare = ((prior + curveBase) * surplus / baseTotal) - (prior * surplus / baseTotal)
+      val rebate = exactShare - lotReward(ownTerms)
+      val validLot =
+        (sellsLit || ownTerms(0) == 0L) &&
+        sold > 0 && sold == ownTerms(1) &&
+        divisor > 0 && feePolicy(1) > 0L && feePolicy(1) <= 10000L &&
+        curveBase > 0 && paidBase == curveBase && curveBase == ownTerms(2) &&
+        rebateBps >= 0L && rebateBps <= 10000L && rebateBps == ownTerms(3) &&
+        prior >= 0 && prior + curveBase <= baseTotal
+
+      val coordinatorValid = if (coordinatorIndex == CONTEXT.selfBoxIndex) {
+        // [row, last output, ERG sold, LIT sold, ERG base, LIT base, ERG reward, LIT reward]
+        val settled = roster.fold((true, Coll(bigZero, bigZero - 1L, bigZero, bigZero, bigZero, bigZero, bigZero, bigZero)),
+          { (state: (Boolean, Coll[BigInt]), slot: (Int, Int)) =>
+            val sums = state._2
+            val peerIndex = slot._1.toShort
+            val peer = INPUTS(slot._1)
+            val peerTerms = CONTEXT.getVarFromInput[Coll[Long]](peerIndex, 30.toByte).get
+            val peerPins = CONTEXT.getVarFromInput[Coll[Byte]](peerIndex, 29.toByte).get
+            val peerSellsLit = peerTerms(0) == 1L
+            val priorBase = if (peerSellsLit) sums(4) else sums(5)
+            val reward = lotReward(peerTerms)
+
+            // Increasing output indices guarantee unique successors. An input can only
+            // name one roster row, so it cannot appear twice even with different outputs.
+            val boundMember = slot._1 >= 0 && slot._1 <= 32767 && slot._2 > sums(1) &&
+              CONTEXT.getVarFromInput[Byte](peerIndex, 0.toByte).get == 3.toByte &&
+              CONTEXT.getVarFromInput[Int](peerIndex, 1.toByte).get == slot._2 &&
+              CONTEXT.getVarFromInput[Int](peerIndex, 27.toByte).get == coordinatorIndex &&
+              CONTEXT.getVarFromInput[Int](peerIndex, 28.toByte).get.toBigInt == sums(0) &&
+              priorBase == peerTerms(4) &&
+              approvedGuard((peer, peerPins))
+
+            (state._1 && boundMember, Coll(
+              sums(0) + 1L, slot._2.toLong.toBigInt,
+              sums(2) + (if (peerSellsLit) 0L else peerTerms(1)),
+              sums(3) + (if (peerSellsLit) peerTerms(1) else 0L),
+              sums(4) + (if (peerSellsLit) peerTerms(2) else 0L),
+              sums(5) + (if (peerSellsLit) 0L else peerTerms(2)),
+              sums(6) + (if (peerSellsLit) reward else bigZero),
+              sums(7) + (if (peerSellsLit) bigZero else reward)
+            ))
+          }
+        )
+        val group = settled._2
+        val paid = if (group(6) > 0 || group(7) > 0) {
+          val payout = OUTPUTS(getVar[Int](21).get)
+          val paidLit = payout.tokens.fold(bigZero, { (sum: BigInt, asset: (Coll[Byte], Long)) =>
+            sum + (if (asset._1 == CONST_TOKEN_Y) asset._2 else 0L)
+          })
+          payout.R4[Coll[Byte]].get == SELF.id &&
+          blake2b256(payout.propositionBytes) == CONST_ROLLUP_FEE_HASH &&
+          payout.value.toBigInt >= group(6) && paidLit == group(7) &&
+          payout.tokens.size == (if (group(7) > 0) 1 else 0)
+        } else true
+
+        settled._1 && group(4) == totals(0) && group(5) == totals(1) &&
+        group(2) - group(4) == totals(2) && group(3) - group(5) == totals(3) && paid
+      } else {
+        val coordinatorPins = CONTEXT.getVarFromInput[Coll[Byte]](coordinatorSlot, 29.toByte).get
+        CONTEXT.getVarFromInput[Byte](coordinatorSlot, 0.toByte).get == 3.toByte &&
+        CONTEXT.getVarFromInput[Int](coordinatorSlot, 27.toByte).get == coordinatorIndex &&
+        approvedGuard((coordinator, coordinatorPins))
+      }
+
+      (validLot && coordinatorValid, if (sellsLit) (rebate, bigZero) else (bigZero, rebate))
+    } else (false, (bigZero, bigZero))
+  } else if (lotMembers.size == 0) {
     // Asset-preserving no-trade close.
     (nextPoolBox.value == SELF.value && nextPoolBox.tokens == SELF.tokens && nextPendingAndRent == pendingAndRent, (0L.toBigInt, 0L.toBigInt))
-  } else if (lotMembers.size <= 8) {
+  } else if (lotMembers.size == 1) {
     // Authenticated legacy V1 LithosDex venue must occupy INPUTS(0) and OUTPUTS(0).
     val venueInBox    = INPUTS(0)
     val venueOutBox   = OUTPUTS(0)
@@ -96,14 +245,8 @@
     val isSellingLit  = venueDeltaLit > 0
     val totalLotSize  = if (isSellingLit) venueDeltaLit else venueDeltaErg
 
-    // When proceeds are ERG (isSellingLit), deduct the configured native miner fee once from proceeds.
-    // When proceeds are LIT, the producer sponsors the native ERG fee separately without conversion.
-    val feeOutputBox  = OUTPUTS.getOrElse(getVar[Int](22).getOrElse(-1), SELF)
-    val validFeeBox   = if (isSellingLit)
-      blake2b256(feeOutputBox.propositionBytes) == CONST_MINER_FEE_HASH &&
-      feeOutputBox.value == CONST_MINER_FEE
-    else true
-    val netProceeds   = if (isSellingLit) -venueDeltaErg - feeOutputBox.value else -venueDeltaLit
+    // This candidate-only close allocates the whole venue payout between the LP and rollup fee guard.
+    val netProceeds   = if (isSellingLit) -venueDeltaErg else -venueDeltaLit
 
     val validVenue =
       venueInBox.tokens(0) == (CONST_VENUE_NFT, 1L) &&
@@ -114,129 +257,70 @@
       venueOutBox.tokens(1)._1 == CONST_TOKEN_Y &&
       CONTEXT.getVarFromInput[Byte](0, 0).get == 0.toByte &&
       totalLotSize > 0 &&
-      netProceeds > 0 &&
-      validFeeBox
+      netProceeds > 0
 
     if (validVenue) {
-      // Fold over canonically sorted (inputIdx, outputIdx) pairs to verify unique lexicographical
-      // position IDs, compute each member's exact-out base cost and cumulative-prefix apportioned
-      // proceeds, sum the producer's share, and extract SELF's (base, lpRebate).
-      val settledLots = lotMembers.fold(
-        (true, (0L.toBigInt, (0L.toBigInt, (Coll[Byte](), (0L.toBigInt, 0L.toBigInt))))),
-        { (accState: (Boolean, (BigInt, (BigInt, (Coll[Byte], (BigInt, BigInt))))), memberPair: (Int, Int)) =>
-          val memberInIdx         = memberPair._1
-          val memberOutIdx        = memberPair._2
-          val memberInBox         = INPUTS(memberInIdx)
-          val memberOutBox        = OUTPUTS(memberOutIdx)
-          val positionTokenId     = memberInBox.tokens(0)._1
-          val prevPositionTokenId = accState._2._2._2._1
+      val selfSlot = lotMembers(0)
+      val soldAmount = if (isSellingLit) realReserveLit - nextRealReserveLit else realReserveErg - nextRealReserveErg
+      val shiftedPayReserve = if (isSellingLit) realReserveErg + virtualOffsets._1 else realReserveLit + virtualOffsets._2
+      val shiftedSellReserve = if (isSellingLit) nextRealReserveLit + virtualOffsets._2 else nextRealReserveErg + virtualOffsets._1
+      val divisor = shiftedSellReserve * feePolicy(1)
+      val baseProceeds = if (divisor > 0) (soldAmount * shiftedPayReserve * 10000L + divisor - 1) / divisor else 0L.toBigInt
+      val rebateBps = if (CONST_CL) feePolicy(4) else feePolicy(5)
+      val surplus = netProceeds - baseProceeds
+      val minerReward = surplus * (10000L - rebateBps) / 10000L
+      val lpRebate = surplus - minerReward
 
-          // Unsigned byte-wise lexicographical comparison enforcing strictly ascending token IDs.
-          val lexOrderCmp = prevPositionTokenId.zip(positionTokenId).fold(0, {
-            (cmp: Int, bytePair: (Byte, Byte)) =>
-              val leftUnsigned  = if (bytePair._1 < 0.toByte) bytePair._1.toInt + 256 else bytePair._1.toInt
-              val rightUnsigned = if (bytePair._2 < 0.toByte) bytePair._2.toInt + 256 else bytePair._2.toInt
-              if (cmp != 0) cmp else leftUnsigned - rightUnsigned
-          })
-
-          val isClPosition        = memberInBox.tokens(0)._2 == 2L
-          val memberPolicy        = if (isClPosition) memberInBox.R4[Coll[Long]].get else memberInBox.R5[Coll[Long]].get
-          val memberPendingRent   = memberInBox.R6[Coll[Long]].get
-          val memberOffsets       = if (isClPosition) memberInBox.R5[(BigInt, BigInt)].get else (0L.toBigInt, 0L.toBigInt)
-          val memberRealErg       = memberInBox.value.toBigInt - memberPendingRent(0) - memberPendingRent(2)
-          val memberRealLit       = boxLitBalance(memberInBox) - memberPendingRent(1)
-          val memberLotSize       = if (isSellingLit) boxLitBalance(memberInBox) - boxLitBalance(memberOutBox) else memberInBox.value.toBigInt - memberOutBox.value
-
-          // Exact-out ceiling base payment required by this position's shifted curve at its Lithos fee tier (policy(1)).
-          val shiftedPayReserve   = if (isSellingLit) memberRealErg + memberOffsets._1 else memberRealLit + memberOffsets._2
-          val shiftedRemReserve   = if (isSellingLit) memberRealLit + memberOffsets._2 - memberLotSize else memberRealErg + memberOffsets._1 - memberLotSize
-          val baseDivisor         = shiftedRemReserve * memberPolicy(1)
-          val requiredBaseProceeds = if (baseDivisor > 0) (memberLotSize * shiftedPayReserve * 10000L + baseDivisor - 1) / baseDivisor else 0L.toBigInt
-
-          // Cumulative-prefix apportionment guarantees integer shares sum exactly to netProceeds.
-          val cumulativeLotSize   = accState._2._1 + memberLotSize
-          val apportionedProceeds = netProceeds * cumulativeLotSize / totalLotSize - netProceeds * accState._2._1 / totalLotSize
-          val lpRebateBps         = if (isClPosition) memberPolicy(4) else memberPolicy(5)
-          val surplusProceeds     = apportionedProceeds - requiredBaseProceeds
-          // Floor producer share so rounding dust favors the LP's rebate.
-          val minerShare          = surplusProceeds * (10000L - lpRebateBps) / 10000L
-          val lpRebate            = surplusProceeds - minerShare
-
-          val sharesLotList       = CONTEXT.getVarFromInput[Coll[(Int, Int)]](memberInIdx.toShort, 20.toByte).get == lotMembers
-          val hasUniqueOutputIdx  = lotMembers.filter { (entry: (Int, Int)) => entry._2 == memberOutIdx }.size == 1
-          val isSelfMember        = memberInBox.id == SELF.id
-          val validSelfBinding    = if (isSelfMember) memberOutBox.tokens(0) == identityToken && memberOutIdx == getVar[Int](1).get else true
-
-          val memberValid =
-            memberInIdx > 0 &&
-            memberOutIdx > 0 &&
-            hasUniqueOutputIdx &&
-            (prevPositionTokenId.size == 0 || lexOrderCmp < 0) &&
-            positionTokenId.size == 32 &&
-            CONTEXT.getVarFromInput[Byte](memberInIdx.toShort, 0.toByte).get == 3.toByte &&
-            sharesLotList &&
-            validSelfBinding &&
-            memberInBox.tokens(0) == memberOutBox.tokens(0) &&
-            memberInBox.propositionBytes == memberOutBox.propositionBytes &&
-            memberLotSize > 0 &&
-            baseDivisor > 0 &&
-            requiredBaseProceeds > 0 &&
-            surplusProceeds >= 0 &&
-            lpRebateBps >= 0L &&
-            lpRebateBps <= 10000L
-
-          val selfBaseProceeds = if (isSelfMember) requiredBaseProceeds else accState._2._2._2._2._1
-          val selfLpRebate     = if (isSelfMember) lpRebate else accState._2._2._2._2._2
-
-          (
-            accState._1 && memberValid,
-            (cumulativeLotSize, (accState._2._2._1 + minerShare, (positionTokenId, (selfBaseProceeds, selfLpRebate))))
-          )
-        }
-      )
-
-      val selfBaseProceeds  = settledLots._2._2._2._2._1
-      val selfLpRebate      = settledLots._2._2._2._2._2
-      val totalMinerReward  = settledLots._2._2._1
-
-      // Aggregated producer reward output tagged with venue.id in R4.
-      val minerRewardPaid = if (totalMinerReward > 0) {
-        val minerPayoutBox = OUTPUTS(getVar[Int](21).get)
-        val paidRewardAmount = if (isSellingLit) minerPayoutBox.value.toBigInt else minerPayoutBox.tokens.fold(0L.toBigInt, {
+      val minerRewardPaid = if (minerReward > 0) {
+        val payoutBox = OUTPUTS(getVar[Int](21).get)
+        val paidReward = if (isSellingLit) payoutBox.value.toBigInt else payoutBox.tokens.fold(0L.toBigInt, {
           (litSum: BigInt, tokenEntry: (Coll[Byte], Long)) =>
             if (tokenEntry._1 == CONST_TOKEN_Y) litSum + tokenEntry._2 else litSum
         })
-        minerPayoutBox.R4[Coll[Byte]].get == venueInBox.id &&
-        blake2b256(minerPayoutBox.propositionBytes) == nextProducerHash &&
-        paidRewardAmount >= totalMinerReward
+        payoutBox.R4[Coll[Byte]].get == venueInBox.id &&
+        blake2b256(payoutBox.propositionBytes) == CONST_ROLLUP_FEE_HASH &&
+        (if (isSellingLit) paidReward >= minerReward && payoutBox.tokens.size == 0
+         else paidReward == minerReward && payoutBox.tokens.size == 1)
       } else true
 
-      // Confirm SELF received its exact base curve proceeds into tradable reserves while its sold asset decreased.
-      val validSelfProceeds =
-        if (isSellingLit) nextRealReserveErg - realReserveErg == selfBaseProceeds && nextRealReserveLit < realReserveLit
-        else nextRealReserveLit - realReserveLit == selfBaseProceeds && nextRealReserveErg < realReserveErg
+      val paidBase = if (isSellingLit) nextRealReserveErg - realReserveErg else nextRealReserveLit - realReserveLit
+      val settled =
+        selfSlot._1 == CONTEXT.selfBoxIndex &&
+        selfSlot._1 > 0 &&
+        selfSlot._2 == getVar[Int](1).get &&
+        selfSlot._2 > 0 &&
+        soldAmount == totalLotSize &&
+        feePolicy(1) > 0L &&
+        feePolicy(1) <= 10000L &&
+        divisor > 0 &&
+        baseProceeds > 0 &&
+        paidBase == baseProceeds &&
+        surplus >= 0 &&
+        rebateBps >= 0L &&
+        rebateBps <= 10000L &&
+        minerRewardPaid
 
-      (
-        settledLots._1 && settledLots._2._1 == totalLotSize && selfBaseProceeds > 0 && minerRewardPaid && validSelfProceeds,
-        if (isSellingLit) (selfLpRebate, 0L.toBigInt) else (0L.toBigInt, selfLpRebate)
-      )
+      (settled, if (isSellingLit) (lpRebate, 0L.toBigInt) else (0L.toBigInt, lpRebate))
     } else (false, (0L.toBigInt, 0L.toBigInt))
   } else (false, (0L.toBigInt, 0L.toBigInt))
 
   val creditedRebate = settlementResult._2
 
   // Guard typed register lookups because hub and CL store different register types at R4/R5/R7.
-  val bigZero          = 0L.toBigInt
   val lockedLpShares   = if (CONST_CL) 0L else SELF.R4[Long].get
   val nextLockedLp     = if (CONST_CL) 0L else nextPoolBox.R4[Long].get
   val feeAccumulators  = if (CONST_CL) (bigZero, bigZero) else SELF.R7[(BigInt, BigInt)].get
   val nextAccumulators = if (CONST_CL) (bigZero, bigZero) else nextPoolBox.R7[(BigInt, BigInt)].get
-  val feePolicy        = if (CONST_CL) SELF.R4[Coll[Long]].get else SELF.R5[Coll[Long]].get
   val nextFeePolicy    = if (CONST_CL) nextPoolBox.R4[Coll[Long]].get else nextPoolBox.R5[Coll[Long]].get
-  val virtualOffsets   = if (CONST_CL) SELF.R5[(BigInt, BigInt)].get else (bigZero, bigZero)
   val nextOffsets      = if (CONST_CL) nextPoolBox.R5[(BigInt, BigInt)].get else (bigZero, bigZero)
 
+  val rentFloor = if (CONST_CL) feePolicy(5) else CONST_MIN_RENT
+  val maxOffset = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL.toBigInt
+
   val validPoolLayout = if (CONST_CL) {
+    feePolicy.size == 6 &&
+    virtualOffsets._1 > 0 && virtualOffsets._1 <= maxOffset &&
+    virtualOffsets._2 > 0 && virtualOffsets._2 <= maxOffset &&
     identityToken._2 == 2L &&
     SELF.tokens.size <= 2 &&
     nextPoolBox.tokens.size <= 2 &&
@@ -260,12 +344,17 @@
     nextPoolBox.tokens(2) == SELF.tokens(2) &&
     nextLockedLp == lockedLpShares &&
     nextFeePolicy == feePolicy &&
+    feePolicy.size == 9 &&
+    lockedLpShares >= 0L &&
     liveLpSupply >= 1000000L &&
     nextAccumulators._1 == feeAccumulators._1 + creditedRebate._1 * accScale / liveLpSupply &&
     nextAccumulators._2 == feeAccumulators._2 + creditedRebate._2 * accScale / liveLpSupply
   }
 
   sigmaProp(
+    sessionMeta.size == 3 &&
+    pendingAndRent(0) >= 0L && pendingAndRent(1) >= 0L &&
+    rentFloor >= 0L && pendingAndRent(2) >= rentFloor &&
     validSessionTransition &&
     producerAuthorized &&
     validPoolLayout &&

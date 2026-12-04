@@ -189,7 +189,8 @@ object RollupTransactions {
                       holdingInput: InputUTXO,
                       revenueInputs: Seq[InputUTXO],
                       feeOutputs: Seq[UTXO],
-                      blockHeight: Int): SignedTransaction = {
+                      blockHeight: Int,
+                      dataInputs: Seq[InputUTXO] = Seq.empty): SignedTransaction = {
     val state = stateOf(holdingInput, LFSMPhase.HOLDING)
     require(blockHeight.toLong == state.genesisBlockHeight,
       s"a holding top-up is only valid in the rollup's own block (${state.genesisBlockHeight}), " +
@@ -220,6 +221,7 @@ object RollupTransactions {
 
     val uTx = TxBuilder(ctx)
       .setInputs((Seq(inputWithContext) ++ revenueInputs): _*)
+      .setDataInputs(dataInputs: _*)
       .setOutputs((Seq(output) ++ residueOutput ++ feeOutputs): _*)
       .setPreHeader(ctx.createPreHeader().height(blockHeight).build())
       .buildTx(0, wallet.p2pk)

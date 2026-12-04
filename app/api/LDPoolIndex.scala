@@ -1,21 +1,24 @@
 package api
 
 import akka.actor.ActorSystem
+import com.github.benmanes.caffeine.cache.Caffeine
 import configs.{Contexts, NodeContext, VerifiedPool, VerifiedRegistry}
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
-import lithosdex.v2.{LD2Contracts, LD2Swaps}
+import lithosdex.v2.{LD2Contracts, LD2Custody, LD2Swaps}
 import lithosdex.{LDGenesis, LDLiquidityPool, LDT2TGenesis, LDT2TLiquidityPool}
 import node.MutationConversions._
 import node.NodeApi
 import node.model.{IndexedBox, MempoolOptions, NodeBox, Paging, SortDirection}
-import org.ergoplatform.appkit.{BlockchainContext, NetworkType}
+import org.ergoplatform.appkit.{BlockchainContext, NetworkType, Parameters}
 import org.ergoplatform.sdk.ErgoId
 import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.lithosdex.LDDeployments
 import transactions.batching.tracking.{PoolDeployment, PoolTracker, TrackedBox, TrackedPools}
+import utils.PagedScan
 import work.lithos.mutations.InputUTXO
 
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ExecutionException}
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.{Inject, Singleton}
 import scala.collection.JavaConverters._
@@ -108,6 +111,10 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
 
   private val logger: Logger = LoggerFactory.getLogger("LDPoolIndex")
   private lazy val io = ioContext
+  private val positionMints = Caffeine.newBuilder()
+    .maximumSize(MaxCacheEntries.toLong)
+    .expireAfterWrite(5L, TimeUnit.MINUTES)
+    .build[(String, String), java.lang.Boolean]()
 
   // ── LithosDex V2 authenticated discovery ───────────────────────────────────
 
@@ -124,36 +131,76 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
   /** Load a single mint-proven V2 CL position box by its 32-byte position token ID. */
   def v2Position(ctx: BlockchainContext, positionId: ErgoId, contracts: LD2Contracts.CL): Try[Option[LD2Swaps.Pool]] =
     findAuthenticatedV2Singleton(positionId) { (node, box) =>
-      LDDeployments.verifyV2Position(node, box, contracts).get
+      LDDeployments.v2PositionIdentity(box, contracts).exists(id => verifiedPositionMint(node, id, contracts).get)
     }.flatMap {
       case Some(posBox) => Try(posBox.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, positionId)).map(Some(_))
       case None         => Success(None)
     }
 
-  /**
-   * Scan one bounded page of up to 16 unspent boxes at the CL guard tree (reading 17 to detect
-   * truncation), verify each box's confirmed `LD2_CLMint` provenance, and parse live positions.
-   */
-  def v2Positions(ctx: BlockchainContext, contracts: LD2Contracts.CL): Try[(Vector[LD2Swaps.Pool], Boolean)] = Try {
-    val maxScannedPositions = 16
-    val guardBoxes = nodeApi.unspentBoxesByErgoTree(
-      contracts.pool.guard.ergoTreeHex,
-      Paging(0, maxScannedPositions + 1),
-      SortDirection.Desc,
-      MempoolOptions.WithMempool
-    ).get
+  /** Return up to 16 mint-proven positions, checking both ends of a crowded index when necessary. */
+  def v2Positions(ctx: BlockchainContext, contracts: LD2Contracts.CL): Try[(Vector[LD2Swaps.Pool], Boolean)] = {
+    val allPositions = (_: LD2Swaps.Pool) => true
+    scanV2Positions(ctx, contracts, SortDirection.Desc, allPositions).map {
+      case (newest, true) if newest.size < MaxV2Positions =>
+        val seen = newest.iterator.map(_.input.tokens.head.id).toSet
+        val oldest = scanV2Positions(ctx, contracts, SortDirection.Asc, pool => !seen(pool.input.tokens.head.id))
+          .getOrElse(Vector.empty[LD2Swaps.Pool] -> true)._1
+        ((newest ++ oldest).take(MaxV2Positions), true)
+      case result => result
+    }
+  }
 
-    val verifiedPositions = guardBoxes.take(maxScannedPositions).iterator
-      .map(_.box)
-      .filter(LDDeployments.verifyV2Position(nodeApi, _, contracts).get)
-      .flatMap { positionBox =>
-        val positionId = ErgoId.create(positionBox.assets.head.tokenId)
-        LD2Swaps.position(positionBox.toInputUTXO(ctx), contracts, positionId).toOption
+  /** Search the oldest end of the CL index for positions that can pay for their own renewal. */
+  def v2PositionsForRefresh(ctx: BlockchainContext, contracts: LD2Contracts.CL): Try[Vector[LD2Swaps.Pool]] =
+    scanV2Positions(ctx, contracts, SortDirection.Asc, pool =>
+      ctx.getHeight.toLong - pool.input.input.getCreationHeight > LD2Custody.RefreshAge &&
+      pool.session.head < ctx.getHeight &&
+      pool.balances(2) - pool.policy(5) >= Parameters.MinFee
+    ).map(_._1)
+
+  private def verifiedPositionMint(node: NodeApi, positionId: String, contracts: LD2Contracts.CL): Try[Boolean] = Try {
+    positionMints.get(contracts.mint.ergoTreeHex -> positionId,
+      _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2PositionMint(node, positionId, contracts).get)).booleanValue()
+  }
+
+  private def scanV2Positions(ctx: BlockchainContext,
+                              contracts: LD2Contracts.CL,
+                              sort: SortDirection,
+                              eligible: LD2Swaps.Pool => Boolean): Try[(Vector[LD2Swaps.Pool], Boolean)] = Try {
+    val node = nodeApi
+    val found = scala.collection.mutable.LinkedHashMap.empty[String, LD2Swaps.Pool]
+    var provenanceReads = 0
+    var incomplete = false
+    val exhausted = PagedScan(MaxV2PositionScan)(PagedScan.byTree(
+      node, contracts.pool.guard.ergoTreeHex, sort, MempoolOptions.WithMempool
+    )) { indexed =>
+      if (found.size <= MaxV2Positions) {
+        val box = indexed.box
+        for {
+          id <- LDDeployments.v2PositionIdentity(box, contracts) if !found.contains(id)
+          pool <- Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, ErgoId.create(id))).toOption
+          if eligible(pool)
+        } {
+          val key = contracts.mint.ergoTreeHex -> id
+          val cached = positionMints.getIfPresent(key)
+          if (cached != null) {
+            if (cached.booleanValue()) found.put(id, pool)
+          } else if (provenanceReads < MaxV2ProvenanceReads) {
+            provenanceReads += 1
+            verifiedPositionMint(node, id, contracts) match {
+              case Success(true) => found.put(id, pool)
+              case Success(false) =>
+              case Failure(ex) =>
+                incomplete = true
+                logger.debug(s"Could not verify mint for V2 position $id", ex)
+            }
+          } else {
+            incomplete = true
+          }
+        }
       }
-      .toVector
-      .distinct
-
-    (verifiedPositions, guardBoxes.size > maxScannedPositions)
+    }
+    (found.valuesIterator.take(MaxV2Positions).toVector, incomplete || !exhausted || found.size > MaxV2Positions)
   }
 
   /** Load the live V2 fee vault box carrying `contracts.vaultNft` under `contracts.feeVault`. */
@@ -669,6 +716,10 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
 }
 
 object LDPoolIndex {
+
+  private val MaxV2Positions = 16
+  private val MaxV2PositionScan = 2 * PagedScan.PageSize
+  private val MaxV2ProvenanceReads = 24
 
   /** Most pool boxes indexed per template. Each new one costs a vault read and, unverified, a genesis check. */
   final val MaxPoolsPerKind = 512

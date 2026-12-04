@@ -5,16 +5,18 @@
   // Op 1 opens a protected session at HEIGHT by proving SELF existed in CONTEXT.LastBlockUtxoRootHash,
   // authenticating the current-height Lithos genesis beacon and sibling holding box via the emission
   // config NFT, verifying producer co-spend authorization, charging the winning priority bid split
-  // between LP pending ERG and the producer payout, optionally assessing CoW fees at the proven parent
-  // midpoint, and pricing any residual swap at the protected Lithos fee tier (policy(1), no public surge).
+  // between LP pending ERG and the rollup fee guard. Both paths assess CoW fees at the parent
+  // midpoint, compound the proportional LP share after the residual, and escrow protocol revenue.
   //
   // Op 2 continues an Active (phase == 1) session at HEIGHT while preserving sessionHeight, phase,
-  // winningBid, and producerHash, using a proven parent-state data input (CTX 18) for CoW midpoint checks.
+  // winningBid, and producerHash. It requires the same producer to co-spend and uses a proven
+  // parent-state data input (CTX 18) for CoW midpoint checks.
   //
   // CONSTANTS
   // CONST_CL (Boolean), CONST_OPEN (Boolean), CONST_TOKEN_Y, CONST_MIN_RENT,
   // CONST_POOL_NFT, CONST_PROV_TOKEN (empty on CL builds),
-  // CONST_CONFIG_NFT, CONST_COLLAT_TOKEN, CONST_GATE_HASH
+  // CONST_CONFIG_NFT, CONST_COLLAT_TOKEN, CONST_GATE_HASH, CONST_ROLLUP_FEE_HASH,
+  // CONST_COW_HOLDING_TENTHS_BPS and CONST_CL_COW_LP_TENTHS_BPS
   //
   // CONTEXT VARS
   // CTX(1):  Int        - output index of the pool/position successor box
@@ -24,11 +26,14 @@
   // CTX(13): Int        - data input index of the sibling genesis holding box (Op 1)
   // CTX(14): Int        - input index of the opening order box (Op 1)
   // CTX(15): Long       - winning first-place bid in nanoERG (Op 1)
-  // CTX(16): Int        - output index of the producer's bid payout box tagged with SELF.id (Op 1, if minerBid > 0)
+  // CTX(16): Int        - rollup fee output (if positive), tagged with SELF.id
   // CTX(17): Long       - opening target phase: 1 (Active) or 2 (Closed) (Op 1)
   // CTX(18): Int        - data input index of the proven parent-state pool box (Op 2)
   // CTX(23): Long       - optional gross CoW matched ERG volume (defaults to 0)
   // CTX(24): Long       - optional gross CoW matched LIT volume (defaults to 0)
+  // CTX(25/26): Int     - ERG and LIT order input slots (optional, -1 when absent)
+  // CTX(27): Long       - Holding CoW rate in tenths of a basis point, pinned by this operation
+  // Order CTX(3): Long  - opening priority bid; order CTX(4): Long - execution fee in nanoERG
 
   val nextPoolBox        = OUTPUTS(getVar[Int](1).get)
   val identityToken      = SELF.tokens(0)
@@ -63,11 +68,11 @@
     if (parentProofBytes.size > 0 && parentProofBytes.size <= 16384) parentUtxoRoot.contains(parentPoolBox.id, parentProofBytes)
     else false
 
-  // CoW matched volume clears at the proven parent midpoint (anchorShiftedLit / anchorShiftedErg)
-  // and pays cowShareBps of the protected curve fee (50% = 22.5 bps on a 45 bps hub) in each matched asset.
+  // Both CoW fees are charged in each matched asset. Integer rounding leaves dust with the orders.
   val grossCowErg        = getVar[Long](23).getOrElse(0L)
   val grossCowLit        = getVar[Long](24).getOrElse(0L)
-  val cowShareBps        = if (CONST_CL) 5000L else feePolicy(3)
+  val cowLpTenthsBps     = if (CONST_CL) CONST_CL_COW_LP_TENTHS_BPS else feePolicy(3)
+  val cowHoldingTenthsBps = getVar[Long](27).get
   val parentPendingRent  = parentPoolBox.R6[Coll[Long]].get
   val parentLitTotal     = if (parentPoolBox.tokens.size > 1) parentPoolBox.tokens(1)._2 else 0L
   val anchorShiftedErg   = parentPoolBox.value.toBigInt - parentPendingRent(0) - parentPendingRent(2) + virtualOffsets._1
@@ -76,8 +81,26 @@
     if (grossCowErg > 0L && grossCowLit > 0L && anchorShiftedErg > 0 && anchorShiftedLit > 0)
       grossCowLit.toBigInt == grossCowErg.toBigInt * anchorShiftedLit / anchorShiftedErg
     else grossCowErg == 0L && grossCowLit == 0L
-  val cowFeeErg          = grossCowErg.toBigInt * (10000L - feePolicy(1)) * cowShareBps / 100000000L
-  val cowFeeLit          = grossCowLit.toBigInt * (10000L - feePolicy(1)) * cowShareBps / 100000000L
+  val cowFeeErg          = grossCowErg.toBigInt * cowLpTenthsBps / 100000L
+  val cowFeeLit          = grossCowLit.toBigInt * cowLpTenthsBps / 100000L
+  val holdingCowErg      = grossCowErg.toBigInt * cowHoldingTenthsBps / 100000L
+  val holdingCowLit      = grossCowLit.toBigInt * cowHoldingTenthsBps / 100000L
+  val ergOrderIndex      = getVar[Int](25).getOrElse(-1)
+  val litOrderIndex      = getVar[Int](26).getOrElse(-1)
+  val ergExecutionFee    = if (ergOrderIndex < 0) 0L
+    else CONTEXT.getVarFromInput[Long](ergOrderIndex.toShort, 4.toByte).getOrElse(0L)
+  val litExecutionFee    = if (litOrderIndex < 0) 0L
+    else CONTEXT.getVarFromInput[Long](litOrderIndex.toShort, 4.toByte).getOrElse(0L)
+  val holdingErg         = winningBidNanoErg.toBigInt - lpBidNanoErg + holdingCowErg + ergExecutionFee + litExecutionFee
+  val holdingFeePaid     = if (holdingErg > 0 || holdingCowLit > 0) {
+    val feeBox = OUTPUTS.getOrElse(getVar[Int](16).getOrElse(-1), SELF)
+    val feeToken = feeBox.tokens.getOrElse(0, (Coll[Byte](), 0L))
+    blake2b256(feeBox.propositionBytes) == CONST_ROLLUP_FEE_HASH &&
+      feeBox.R4[Coll[Byte]].get == SELF.id &&
+      feeBox.value.toBigInt >= holdingErg &&
+      (if (holdingCowLit == 0) feeBox.tokens.size == 0 else
+        feeBox.tokens.size == 1 && feeToken._1 == CONST_TOKEN_Y && feeToken._2.toBigInt == holdingCowLit)
+  } else true
 
   // Session transition check: authenticate Lithos genesis and producer on Open (Op 1);
   // preserve active session and proven parent anchor identity on Continue (Op 2).
@@ -85,15 +108,10 @@
     val beaconBox     = CONTEXT.dataInputs(getVar[Int](11).get)
     val configBox     = CONTEXT.dataInputs(getVar[Int](12).get)
     val holdingBox    = CONTEXT.dataInputs(getVar[Int](13).get)
-    val openerBox     = INPUTS(getVar[Int](14).get)
+    val openerIndex   = getVar[Int](14).get
+    val openerBox     = INPUTS(openerIndex)
+    val openerBid     = CONTEXT.getVarFromInput[Long](openerIndex.toShort, 3.toByte).getOrElse(0L)
     val targetPhase   = getVar[Long](17).get
-    val minerBidErg   = winningBidNanoErg.toBigInt - lpBidNanoErg
-    val minerBidPaid  = if (minerBidErg > 0) {
-      val minerPayoutBox = OUTPUTS(getVar[Int](16).get)
-      blake2b256(minerPayoutBox.propositionBytes) == nextProducerHash &&
-      minerPayoutBox.R4[Coll[Byte]].get == SELF.id &&
-      minerPayoutBox.value >= minerBidErg
-    } else true
 
     // The collateral token + gate script authenticate the current-height beacon; matching the
     // 32-byte creating txId prefix binds the holding box to that exact genesis transaction.
@@ -105,6 +123,8 @@
     sessionMeta(0) < HEIGHT &&
     openerBox.id != SELF.id &&
     winningBidNanoErg >= 0L &&
+    openerBid == winningBidNanoErg &&
+    openerBox.value > winningBidNanoErg &&
     (targetPhase == 1L || targetPhase == 2L) &&
     beaconBox.tokens(0) == (CONST_COLLAT_TOKEN, 1L) &&
     blake2b256(beaconBox.propositionBytes) == CONST_GATE_HASH &&
@@ -117,12 +137,16 @@
     nextProducerHash.size == 32 &&
     nextProducerHash == holdingBox.R8[Coll[Byte]].get &&
     nextSessionMeta == Coll(HEIGHT.toLong, targetPhase, winningBidNanoErg) &&
-    isParentProven &&
-    minerBidPaid
+    isParentProven
   } else {
+    val producerCoSpent = INPUTS.exists { (inputBox: Box) =>
+      inputBox.id != SELF.id && blake2b256(inputBox.propositionBytes) == producerHash
+    }
+
     sessionMeta(0) == HEIGHT &&
     sessionMeta(1) == 1L &&
     producerHash.size == 32 &&
+    producerCoSpent &&
     parentPoolBox.tokens(0) == identityToken &&
     parentPoolBox.propositionBytes == SELF.propositionBytes &&
     isParentProven &&
@@ -160,9 +184,18 @@
     (residualDeltaErg == 0 && residualDeltaLit == 0, (0L.toBigInt, 0L.toBigInt))
   }
 
-  // Total fees entering pending balances (and hub fee-per-share accumulators).
-  val totalPendingFeeErg = swapCheckAndFees._2._1 + lpBidNanoErg + cowFeeErg
-  val totalPendingFeeLit = swapCheckAndFees._2._2 + cowFeeLit
+  // Compound at the post-residual shifted ratio, after external fee extraction.
+  val postSwapErg = realReserveErg + residualDeltaErg - swapCheckAndFees._2._1 + virtualOffsets._1
+  val postSwapLit = realReserveLit + residualDeltaLit - swapCheckAndFees._2._2 + virtualOffsets._2
+  val compound = if (cowFeeErg > 0 && cowFeeLit > 0 && postSwapErg > 0 && postSwapLit > 0) {
+    val ergIsLimiting = cowFeeErg * postSwapLit <= cowFeeLit * postSwapErg
+    val proportionalErg = if (ergIsLimiting) cowFeeErg else cowFeeLit * postSwapErg / postSwapLit
+    val proportionalLit = if (ergIsLimiting) cowFeeErg * postSwapLit / postSwapErg else cowFeeLit
+    if (proportionalErg > 0 && proportionalLit > 0) (proportionalErg, proportionalLit)
+    else (0L.toBigInt, 0L.toBigInt)
+  } else (0L.toBigInt, 0L.toBigInt)
+  val totalPendingFeeErg = swapCheckAndFees._2._1 + lpBidNanoErg + cowFeeErg - compound._1
+  val totalPendingFeeLit = swapCheckAndFees._2._2 + cowFeeLit - compound._2
 
   // Guard layout-specific register lookups because hub and CL store different types in R4/R5/R7.
   val bigZero         = 0L.toBigInt
@@ -217,8 +250,13 @@
     sessionMeta.size == 3 &&
     feePolicy.size == expectedPolicySize &&
     validCowMatch &&
-    cowShareBps >= 0L &&
-    cowShareBps <= 10000L &&
+    cowLpTenthsBps >= 0L &&
+    cowLpTenthsBps <= 10000L &&
+    cowHoldingTenthsBps == CONST_COW_HOLDING_TENTHS_BPS &&
+    ergOrderIndex <= 32767 && litOrderIndex <= 32767 &&
+    (ergOrderIndex < 0 || ergOrderIndex != litOrderIndex) &&
+    ergExecutionFee >= 0L && litExecutionFee >= 0L &&
+    holdingFeePaid &&
     pendingAndRent.size == 3 &&
     nextPendingAndRent.size == 3 &&
     pendingAndRent(0) >= 0L &&

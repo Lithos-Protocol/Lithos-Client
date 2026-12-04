@@ -22,6 +22,7 @@ object LD2Swaps {
 
   /** Gross ERG/LIT volume cleared via CoW at the proven parent midpoint. */
   final case class Matched(x: Long = 0L, y: Long = 0L)
+  private[v2] final case class CowFees(lp: Matched, holding: Matched)
 
   /**
    * Context parameters for opening a protected session (Op 1, `OpenCustomerBatch`).
@@ -34,7 +35,7 @@ object LD2Swaps {
    * @param openerIndex      input index of the opening customer order box
    * @param producer         designated producer script from holding R8
    * @param winningBid       opening winner's priority first-place bid in nanoERG
-   * @param minerPayoutIndex output index of the producer's bid share payout (tagged with SELF.id)
+   * @param rollupFeeIndex   output index of the rollup fee receipt (tagged with SELF.id)
    * @param close            true to seal directly into Closed (phase 2), false for Active (phase 1)
    * @param matched          optional CoW volume cleared at the parent midpoint
    */
@@ -46,7 +47,7 @@ object LD2Swaps {
                            openerIndex: Int,
                            producer: Contract,
                            winningBid: Long,
-                           minerPayoutIndex: Int,
+                           rollupFeeIndex: Int,
                            close: Boolean = false,
                            matched: Matched = Matched())
 
@@ -63,8 +64,14 @@ object LD2Swaps {
                                 configIndex: Int,
                                 holdingIndex: Int)
 
+  /** Per-position witness for a venue-free close. Only the coordinator carries aggregate terms. */
+  final case class GroupWitness(coordinator: Int,
+                                memberIndex: Int,
+                                terms: Vector[Long],
+                                totals: Option[Vector[Long]],
+                                producerInput: Int)
+
   private val MaxProofBytes: Int      = 16384
-  private val ClCowShareBps: Long     = 5000L
   private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue).pow(2)
 
   // ── Parsed pool representation ─────────────────────────────────────────────────────────────────
@@ -97,6 +104,13 @@ object LD2Swaps {
     /** LP arbitrage rebate share in basis points (`policy(5)` on hub, `policy(4)` on CL). */
     def rebateBps: Long = policy(if (accumulator.isDefined) 5 else 4)
 
+    private[v2] def groupPins: Vector[Byte] = scripts.groupPins
+    def rollupFee: Contract = scripts.rollupFee
+
+    /** Portion of the opening bid that goes to pending ERG. */
+    def lpPriorityBid(bid: Long): Long =
+      (BigInt(bid) * policy(if (accumulator.isDefined) 4 else 3) / LDHelpers.FEE_DENOM).toLong
+
     /** Quote an exact-input swap on the public tier (`lithos = false`, with hub surge) or protected Lithos tier. */
     def quote(amount: Long, xIn: Boolean, lithos: Boolean = false): Option[LD2SwapMath.Swap] = {
       val publicSurge =
@@ -119,8 +133,7 @@ object LD2Swaps {
         amount = amount,
         xIn = xIn,
         minOut = minOut,
-        lithos = false,
-        extraPendingFees = (0L, 0L)
+        lithos = false
       )
       Plan(bindOpLogic(0.toByte, successor, scripts.publicSwap), nextPoolBox, outputAmount)
     }
@@ -133,19 +146,17 @@ object LD2Swaps {
              opening: Opening): Try[Plan] = Try {
       require(session.head < opening.height && opening.winningBid >= 0L, "Invalid opening height or priority bid")
 
-      val protectedOps = scripts.protectedOps.getOrElse(
-        throw new IllegalArgumentException("Position has no protected operations")
-      )
-      val lpBidShareBps = policy(if (accumulator.isDefined) 4 else 3)
-      val lpBidNanoErg  = (BigInt(opening.winningBid) * lpBidShareBps / LDHelpers.FEE_DENOM).toLong
-      val (cowFeeErg, cowFeeLit) = computeCowFees(opening.matched, Some(this))
+      val protectedOps = scripts.protectedOps
+      val lpBidNanoErg = lpPriorityBid(opening.winningBid)
+      val cow = computeCowFees(opening.matched, Some(this))
 
       val (updatedPoolBox, outputAmount) = applySwapAndFees(
         amount = amount,
         xIn = xIn,
         minOut = minOut,
         lithos = true,
-        extraPendingFees = (Math.addExact(lpBidNanoErg, cowFeeErg), cowFeeLit)
+        priorityLpErg = lpBidNanoErg,
+        cowLp = cow.lp
       )
 
       val targetPhase    = if (opening.close) 2L else 1L
@@ -156,6 +167,7 @@ object LD2Swaps {
         else updatedPoolBox.withRegNum(7, sessionTerms).withRegNum(8, producerDigest)
 
       val openInput = attachMatchedVars(bindOpeningVars(successor, input, opening), opening.matched)
+        .withCtxVar(27.toByte, ErgoValue.of(scripts.cowHoldingFeeTenthsBps))
         .withCtxVar(64.toByte, encodeByteColl(protectedOps.open.valueBytes))
 
       Plan(openInput, stampedSuccessor, outputAmount)
@@ -170,9 +182,7 @@ object LD2Swaps {
       require(session.head == continuation.height && session(1) == 1L, "Position has no active session at this height")
       requireBoundedProof(continuation.proof)
 
-      val protectedOps = scripts.protectedOps.getOrElse(
-        throw new IllegalArgumentException("Position has no protected operations")
-      )
+      val protectedOps = scripts.protectedOps
       val cowFees = computeCowFees(continuation.matched, continuation.anchor)
 
       val (nextPoolBox, outputAmount) = applySwapAndFees(
@@ -180,7 +190,7 @@ object LD2Swaps {
         xIn = xIn,
         minOut = minOut,
         lithos = true,
-        extraPendingFees = cowFees
+        cowLp = cowFees.lp
       )
 
       val continueInput = input
@@ -190,6 +200,7 @@ object LD2Swaps {
         .withCtxVar(18.toByte, ErgoValue.of(continuation.anchorIndex))
 
       val boundInput = attachMatchedVars(continueInput, continuation.matched)
+        .withCtxVar(27.toByte, ErgoValue.of(scripts.cowHoldingFeeTenthsBps))
         .withCtxVar(64.toByte, encodeByteColl(protectedOps.continue.valueBytes))
 
       Plan(boundInput, nextPoolBox, outputAmount)
@@ -211,20 +222,19 @@ object LD2Swaps {
               base: Long,
               rebate: Long,
               genesis: Option[GenesisProof],
-              feeOutput: Int = -1): Try[Plan] = Try {
+              group: Option[GroupWitness] = None): Try[Plan] = Try {
       val isOpenArb = session.head < height
       require(
         isOpenArb == genesis.isDefined && (isOpenArb || (session.head == height && session(1) == 1L)),
         "A close requires the current active session or a fresh genesis and parent proof"
       )
       require(
-        lot >= 0L && base >= 0L && rebate >= 0L && (lot == 0L) == members.isEmpty,
+        lot >= 0L && base >= 0L && rebate >= 0L &&
+          (if (group.isDefined) lot > 0L else (lot == 0L) == members.isEmpty),
         "Invalid close accounting"
       )
 
-      val protectedOps = scripts.protectedOps.getOrElse(
-        throw new IllegalArgumentException("Position has no protected operations")
-      )
+      val protectedOps = scripts.protectedOps
       val grossProceeds = Math.addExact(base, rebate)
       val initialBox    = input.toUTXO
 
@@ -266,10 +276,21 @@ object LD2Swaps {
       val closeInput = genesisBoundSpend
         .withCtxVar(20.toByte, ErgoValue.of(Colls.fromArray(members.toArray), pairType))
         .withCtxVar(21.toByte, ErgoValue.of(payout))
-        .withCtxVar(22.toByte, ErgoValue.of(feeOutput))
         .withCtxVar(64.toByte, encodeByteColl(protectedOps.close.valueBytes))
 
-      Plan(closeInput, stampedSuccessor, lot)
+      val boundInput = group.fold(closeInput) { witness =>
+        val participant = closeInput
+          .withCtxVar(27, ErgoValue.of(witness.coordinator))
+          .withCtxVar(28, ErgoValue.of(witness.memberIndex))
+          .withCtxVar(29, encodeByteColl(groupPins.toArray))
+          .withCtxVar(30, encodeLongColl(witness.terms))
+
+        witness.totals.fold(participant) { totals =>
+          participant.withCtxVar(31, encodeLongColl(totals))
+            .withCtxVar(32, ErgoValue.of(witness.producerInput))
+        }
+      }
+      Plan(boundInput, stampedSuccessor, lot)
     }
 
     private def bindOpLogic(opCode: Byte, successorIndex: Int, logic: Contract): InputUTXO =
@@ -279,9 +300,9 @@ object LD2Swaps {
         .withCtxVar(64.toByte, encodeByteColl(logic.valueBytes))
 
     /** Validate CoW matched totals against the proven parent midpoint and compute floored ERG/LIT fees. */
-    private def computeCowFees(matched: Matched, anchorOpt: Option[Pool]): (Long, Long) = {
+    private[v2] def computeCowFees(matched: Matched, anchorOpt: Option[Pool]): CowFees = {
       if (matched.x == 0L && matched.y == 0L) {
-        (0L, 0L)
+        CowFees(Matched(), Matched())
       } else {
         val anchorPool = anchorOpt.getOrElse(
           throw new IllegalArgumentException("Matched flow needs the proven parent quote")
@@ -295,26 +316,27 @@ object LD2Swaps {
           "Matched amounts do not clear at the parent midpoint"
         )
 
-        val cowShareBps   = if (accumulator.isDefined) policy(3) else ClCowShareBps
-        val cowFeeNum     = BigInt(LDHelpers.FEE_DENOM - policy(1)) * cowShareBps
-        val cowFeeDenom   = BigInt(LDHelpers.FEE_DENOM).pow(2)
-
-        ((matched.x * cowFeeNum / cowFeeDenom).toLong, (matched.y * cowFeeNum / cowFeeDenom).toLong)
+        val lpRate = if (accumulator.isDefined) policy(3) else LD2Contracts.ClCowLpFeeTenthsBps
+        def fee(rate: Long): Matched = Matched(
+          (BigInt(matched.x) * rate / LD2Contracts.CowFeeDenominator).toLong,
+          (BigInt(matched.y) * rate / LD2Contracts.CowFeeDenominator).toLong)
+        CowFees(fee(lpRate), fee(scripts.cowHoldingFeeTenthsBps))
       }
     }
 
-    /** Apply an optional residual AMM swap plus extra pending fees (LP priority bid share and CoW fees). */
+    /** Apply the residual swap, then add the LP bid and proportional CoW liquidity at the resulting price. */
     private def applySwapAndFees(amount: Long,
                                  xIn: Boolean,
                                  minOut: Long,
                                  lithos: Boolean,
-                                 extraPendingFees: (Long, Long)): (UTXO, Long) = {
+                                 priorityLpErg: Long = 0L,
+                                 cowLp: Matched = Matched()): (UTXO, Long) = {
       require(amount >= 0L && minOut >= 0L, "Invalid input amount or minimum payout")
 
       val baseBox = input.toUTXO
-      val (swappedBox, outputAmount, swapFeeErg, swapFeeLit) =
+      val (swappedBox, outputAmount, swapFeeErg, swapFeeLit, postSwap) =
         if (lithos && amount == 0L) {
-          (baseBox, 0L, 0L, 0L)
+          (baseBox, 0L, 0L, 0L, reserves)
         } else {
           val swapQuote = quote(amount, xIn, lithos).getOrElse(
             throw new IllegalArgumentException("Amount has no executable quote")
@@ -327,12 +349,13 @@ object LD2Swaps {
               Math.addExact(existingLit, amount)
               baseBox.subValue(swapQuote.amountOut).addToken(Token(tokenY, amount))
             }
-          (updatedBox, swapQuote.amountOut, swapQuote.feeX, swapQuote.feeY)
+          (updatedBox, swapQuote.amountOut, swapQuote.feeX, swapQuote.feeY, swapQuote.reserves)
         }
 
       require(outputAmount >= minOut, "Pool quote falls below the minimum payout")
 
-      val (extraErg, extraLit) = extraPendingFees
+      val extraErg = Math.addExact(priorityLpErg, cowLp.x)
+      val extraLit = cowLp.y
       val withExtraErg = swappedBox.setValue(Math.addExact(swappedBox.value, extraErg))
       val withExtraAssets =
         if (extraLit == 0L) {
@@ -342,10 +365,11 @@ object LD2Swaps {
           withExtraErg.addToken(Token(tokenY, extraLit))
         }
 
+      val compounded = proportionalCow(cowLp, postSwap)
       val finalBox = creditPendingFees(
         output = withExtraAssets,
-        feeErg = Math.addExact(swapFeeErg, extraErg),
-        feeLit = Math.addExact(swapFeeLit, extraLit)
+        feeErg = Math.addExact(swapFeeErg, extraErg - compounded.x),
+        feeLit = Math.addExact(swapFeeLit, extraLit - compounded.y)
       )
       (finalBox, outputAmount)
     }
@@ -362,6 +386,19 @@ object LD2Swaps {
         val nextAccLit = accLit + LDHelpers.SCALE * feeLit / liveSupply
         updatedPending.withRegNum(7, ErgoValue.pairOf(ErgoValue.of(nextAccErg.bigInteger), ErgoValue.of(nextAccLit.bigInteger)))
       }
+    }
+  }
+
+  /** Add the largest available pair at the shifted post-swap ratio, rounding the other side down. */
+  private def proportionalCow(fees: Matched, reserves: LD2SwapMath.Reserves): Matched = {
+    val shiftedErg = reserves.virtualX + reserves.realX
+    val shiftedLit = reserves.virtualY + reserves.realY
+    if (fees.x == 0L || fees.y == 0L || shiftedErg <= 0 || shiftedLit <= 0) Matched()
+    else {
+      val ergIsLimiting = shiftedLit * fees.x <= shiftedErg * fees.y
+      val erg = if (ergIsLimiting) fees.x else (shiftedErg * fees.y / shiftedLit).toLong
+      val lit = if (ergIsLimiting) (shiftedLit * fees.x / shiftedErg).toLong else fees.y
+      if (erg == 0L || lit == 0L) Matched() else Matched(erg, lit)
     }
   }
 
@@ -501,7 +538,7 @@ object LD2Swaps {
       .withCtxVar(13.toByte, ErgoValue.of(opening.holdingIndex))
       .withCtxVar(14.toByte, ErgoValue.of(opening.openerIndex))
       .withCtxVar(15.toByte, ErgoValue.of(opening.winningBid))
-      .withCtxVar(16.toByte, ErgoValue.of(opening.minerPayoutIndex))
+      .withCtxVar(16.toByte, ErgoValue.of(opening.rollupFeeIndex))
       .withCtxVar(17.toByte, ErgoValue.of(if (opening.close) 2L else 1L))
   }
 

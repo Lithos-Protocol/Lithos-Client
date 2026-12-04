@@ -67,6 +67,8 @@ POST /dex/v2/swap/check                         controllers.LDPoolsApiController
 POST /dex/v2/swap                               controllers.LDPoolsApiController.executeV2Swap()
 + nocsrf
 POST /dex/v2/hub/:operation                     controllers.LDPoolsApiController.executeV2Hub(operation: String)
+POST /dex/v2/orders                            controllers.LDPoolsApiController.placeV2Order()
+POST /dex/v2/orders/:orderId/:operation         controllers.LDPoolsApiController.finishV2Order(orderId: String, operation: String)
 + nocsrf
 POST /dex/v2/positions/mint                     controllers.LDPoolsApiController.fundV2Mint()
 + nocsrf

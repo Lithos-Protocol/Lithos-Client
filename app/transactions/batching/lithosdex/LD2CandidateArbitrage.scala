@@ -3,9 +3,9 @@ package transactions.batching.lithosdex
 import lithosdex.v2.{LD2Arbitrage, LD2Swaps}
 import org.ergoplatform.appkit.SignedTransaction
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromPackage}
-import transactions.candidate.{CandidateBudget, CandidateBundle}
+import transactions.candidate.{CandidateBudget, CandidateBundle, CapitalOrigin}
+import work.lithos.mutations.{Contract, InputUTXO}
 
-import scala.annotation.tailrec
 import scala.concurrent.duration.Deadline
 import scala.util.Try
 
@@ -20,40 +20,33 @@ object LD2CandidateArbitrage {
   /** Transaction kind tag used by `CandidateBuilder` and `CandidateMaterialized` for omitted-close retries. */
   final val Kind: String = "lithosdex-v2-arb-close"
 
-  private val MaxLotsPerClose: Int = 8
-
   /**
    * Attempt to sign one atomic close within the candidate byte, cost, and time budgets.
    *
-   * Sorts lots canonically by position token ID, caps at 8 lots, and halves the lot prefix on any
-   * signing or budget failure until either a smaller close fits or no lots remain. Returning `None`
-   * leaves all legacy candidate work untouched. Must be invoked on an off-mailbox worker.
+   * Selects the first position in canonical token ID order and tries that lot alone.
+   * Call from an off-mailbox worker so signing cannot delay the mining actor.
    */
   def fit(lots: Vector[LD2Arbitrage.Lot],
           selectUntil: Deadline,
           buildUntil: Deadline,
           budget: CandidateBudget,
-          parents: Seq[String] = Seq.empty)
+          parents: Seq[String] = Seq.empty,
+          rollupFee: Option[(Contract, InputUTXO)] = None)
          (sign: Vector[LD2Arbitrage.Lot] => SignedTransaction): Option[CandidateBundle] = {
-    @tailrec
-    def attemptPrefix(selectedLots: Vector[LD2Arbitrage.Lot]): Option[CandidateBundle] = {
-      if (selectedLots.isEmpty || !selectUntil.hasTimeLeft() || !buildUntil.hasTimeLeft()) {
-        None
-      } else {
-        Try(CandidateTx.signed(sign(selectedLots), Kind)).toOption match {
-          case Some(signedTx)
-              if buildUntil.hasTimeLeft() &&
-                 signedTx.sizeBytes <= budget.maxBytes &&
-                 signedTx.cost <= budget.maxCost =>
-            Some(CandidateBundle(Vector(signedTx), parents.distinct.map(ChainFromPackage)))
-          case _ =>
-            attemptPrefix(selectedLots.take(selectedLots.size / 2))
-        }
+    val selected = lots.sortBy(_.position.input.tokens.head.id.toString).take(1)
+    if (selected.isEmpty || !selectUntil.hasTimeLeft() || !buildUntil.hasTimeLeft()) {
+      None
+    } else {
+      Try {
+        val signed = sign(selected)
+        val tx = CandidateTx.signed(signed, Kind)
+        val receipts = rollupFee.toVector.flatMap { case (guard, config) => CapitalOrigin.rollupFees(signed, guard, config) }
+        CandidateBundle(Vector(tx), parents.distinct.map(ChainFromPackage), receipts)
+      }.toOption.filter { bundle =>
+        val tx = bundle.members.head
+        buildUntil.hasTimeLeft() && tx.sizeBytes <= budget.maxBytes && tx.cost <= budget.maxCost
       }
     }
-
-    val canonicalLots = lots.sortBy(_.position.input.tokens.head.id.toString).take(MaxLotsPerClose)
-    attemptPrefix(canonicalLots)
   }
 
   /**
@@ -67,7 +60,7 @@ object LD2CandidateArbitrage {
                    config: Int,
                    holding: Int): Option[Vector[LD2Swaps.GenesisProof]] = {
     val cachedProofs = positions.map(pool => proofs.ready(parent, Seq(pool.input.id.toString)))
-    if (positions.isEmpty || positions.size > MaxLotsPerClose || cachedProofs.exists(_.isEmpty)) {
+    if (positions.size != 1 || cachedProofs.exists(_.isEmpty)) {
       None
     } else {
       Some(cachedProofs.flatten.map(LD2Swaps.GenesisProof(_, beacon, config, holding)))

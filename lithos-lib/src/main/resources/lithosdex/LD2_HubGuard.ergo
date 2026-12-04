@@ -1,29 +1,14 @@
 {
-  // LD2_HubGuard
-  // Shared operation dispatcher compiled separately for the V2 ERG/LIT hub and V2 CL positions.
-  // Keeping only the six operation hashes in the box script minimizes on-chain box size and
-  // storage rent; the full logic for the selected operation is supplied at spend time in CTX(64).
-  //
-  // CONSTANTS
-  // CONST_OP_HASHES (Coll[Coll[Byte]]): blake2b256 of each operation's serialized SigmaProp
-  //   value bytes, indexed by operation code:
-  //   0 - PublicSwap          (LD2_HubPublicSwap / LD2_CLPublicSwap)
-  //   1 - OpenCustomerBatch   (LD2_ProtectedSwap, CONST_OPEN = true)
-  //   2 - ContinueCustomer    (LD2_ProtectedSwap, CONST_OPEN = false)
-  //   3 - ArbAndClose         (LD2_ArbClose)
-  //   4 - Liquidity / Admin   (LD2_HubLiquidity / LD2_CLOwnerAdmin)
-  //   5 - Refresh             (LD2_HubRefresh / LD2_CLRefresh)
-  //
-  // CONTEXT VARS
-  // CTX(0):  Byte       - operation code in [0, 5]
-  // CTX(64): Coll[Byte] - serialized SigmaProp value bytes of the selected operation script
+  // Dispatcher for a V2 pool admitted to an atomic Op 3 settlement group.
+  // The first six 32-byte entries pin local operations. The remaining entries pin the
+  // group members' compatible Op 3 programs in the same order as their core fingerprints.
+  // The pool compiler segregates the whole table as one constant so peers can reproduce
+  // this exact dispatcher with another approved table.
+  val opCode = getVar[Byte](0).get.toInt
+  val logic = getVar[Coll[Byte]](64).get
 
-  val opCode          = getVar[Byte](0).get.toInt
-  val serializedLogic = getVar[Coll[Byte]](64).get
-
-  if (opCode < 0 || opCode >= 6 || CONST_OP_HASHES.size != 6) {
-    sigmaProp(false)
-  } else {
-    sigmaProp(blake2b256(serializedLogic) == CONST_OP_HASHES(opCode)) && executeFromVar[SigmaProp](64)
-  }
+  if (opCode >= 0 && opCode < 6) {
+    sigmaProp(blake2b256(logic) == CONST_GUARD_PINS.slice(opCode * 32, (opCode + 1) * 32)) &&
+    executeFromVar[SigmaProp](64)
+  } else sigmaProp(false)
 }

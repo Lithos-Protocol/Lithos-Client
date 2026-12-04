@@ -36,7 +36,8 @@ object LD2Routes {
     // allocating input past that edge buys zero additional output.
     val poolInputCaps = orderedPools.map { pool =>
       val availableOut = if (xIn) pool.reserves.realY else pool.reserves.realX
-      if (pool.reserves.virtualX == 0) Long.MaxValue
+      if (availableOut <= 0L) 0L
+      else if (pool.reserves.virtualX == 0) Long.MaxValue
       else pool.reserves.swapFor(availableOut, xIn, pool.policy.head, pool.policy(2)).fold(Long.MaxValue)(_.amountIn)
     }
 

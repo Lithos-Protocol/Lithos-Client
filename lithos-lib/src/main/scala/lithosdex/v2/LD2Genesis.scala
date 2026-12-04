@@ -4,7 +4,8 @@ import lithosdex.{LDGenesisBuilder, LDHelpers}
 import org.ergoplatform.appkit.scalaapi.{scalaByteType, scalaLongType}
 import org.ergoplatform.appkit.{Address, BlockchainContext, ErgoValue, Parameters, UnsignedTransaction}
 import org.ergoplatform.sdk.ErgoId
-import sigma.data.SigmaBoolean
+import sigma.ast.ErgoTree
+import sigma.data.{CSigmaProp, SigmaBoolean}
 import sigma.serialization.ErgoTreeSerializer
 import sigma.{Coll, Colls, SigmaProp}
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
@@ -21,11 +22,11 @@ object LD2Genesis {
   /**
    * Default 9-field hub fee policy:
    *   [publicFeeNum = 9955 (45 bps), lithosFeeNum = 9955 (45 bps), externalFeeBps = 15,
-   *    cowShareBps = 5000 (50% = 22.5 bps), firstFeeLpBps = 7500 (75%), arbRebateBps = 6000 (60%),
+   *    cowLpFeeTenthsBps = 150 (15 bps), firstFeeLpBps = 7500 (75%), arbRebateBps = 6000 (60%),
    *    surgeSlopeBps = 0 (disabled), surgeMaxTotalBps = 200 (2%), surgeThresholdBps = 500 (5%)].
    */
   private val DefaultErgLitHubPolicy: Vector[Long] =
-    Vector(9955L, 9955L, 15L, 5000L, 7500L, 6000L, 0L, 200L, 500L)
+    Vector(9955L, 9955L, 15L, 150L, 7500L, 6000L, 0L, 200L, 500L)
 
   private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue).pow(2)
 
@@ -53,6 +54,7 @@ object LD2Genesis {
    *
    * `poolNft` must occupy input 0 so its box ID mints the full `PROV_TOKEN_SUPPLY` of provision tokens
    * directly into the hub (less 1 unit handed to the creator's genesis provision).
+   * Use the returned hub's settlement family to compile a compatible CL mint.
    */
   def hub(ctx: BlockchainContext,
           poolNft: InputUTXO,
@@ -258,6 +260,14 @@ object LD2Genesis {
       name = decodeUtf8(rawMetadata._1),
       description = decodeUtf8(rawMetadata._2)
     )
+  }
+
+  /** Recover the refund proposition independently of the issuance script, reserves, and metadata. */
+  def clRefundContract(contracts: LD2Contracts.CL, request: InputUTXO): Contract = {
+    require(request.contract == contracts.mint, "Invalid CL mint request")
+    val (_, refund) = request.parseReg[(Coll[Byte], SigmaProp)](3)
+    val CSigmaProp(proposition) = refund
+    Contract(ErgoTree.fromSigmaBoolean(proposition))
   }
 
   // ── Encoding & validation helpers ──────────────────────────────────────────────────────────────

@@ -161,12 +161,15 @@ class ArbStage(nodeContext: NodeContext,
           for {
             protectedWork <- protectedRequest
             v2ArbSource   <- protectedSource
+            observation = if (v2ArbSource.customerOrdersEnabled) latestMempool(buildDeadline) else None
             closeBundle   <- v2ArbSource.build(
               parent = protectedWork.parentId,
               height = blockHeight,
               genesis = protectedWork.genesis,
               basis = request.basis ++ ordinaryOutcome.bundles,
-              until = buildDeadline
+              until = buildDeadline,
+              maxTransactions = request.limit - ordinaryOutcome.bundles.map(_.members.size).sum,
+              observation = observation
             )(completions)
           } yield closeBundle
         }.recover { case ex =>
@@ -174,10 +177,26 @@ class ArbStage(nodeContext: NodeContext,
           None
         }.get
 
-        ordinaryOutcome.copy(bundles = ordinaryOutcome.bundles ++ protectedCloseOpt)
+        val arbBundles = ordinaryOutcome.bundles ++ protectedCloseOpt
+        val feeBundle = for {
+          work <- protectedRequest
+          source <- protectedSource
+          fees <- source.buildFees(work.parentId, blockHeight, work.genesis, request.basis, arbBundles,
+            request.limit - arbBundles.map(_.members.size).sum, buildDeadline)
+        } yield fees
+        ordinaryOutcome.copy(bundles = arbBundles ++ feeBundle)
       }(result => Built(blockHeight, replyTo, result))
     }
   }
+
+  /** Reuse the mempool owner's completed observation within the optional arb worker's deadline. */
+  private def latestMempool(deadline: Deadline): Option[CompleteMempool.Observation] =
+    mempool.flatMap { ref =>
+      val wait = deadline.timeLeft min PendingObservationWaitMs.milliseconds
+      if (wait <= Duration.Zero) None
+      else Try(Await.result((ref ? CompleteMempool.Latest)(Timeout(wait)).mapTo[CompleteMempool.Observation], wait))
+        .toOption
+    }
 
   /** Cycles for `blockHeight`, on the pools as of its parent and the stake found unspent after that parent. */
   private def buildFor(previous: Option[ArbIndex], previousBuild: Option[LastBuild], previousPending: Option[ArbPending],

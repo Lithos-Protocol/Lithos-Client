@@ -22,6 +22,7 @@ import scala.util.{Failure, Success, Try}
  *     `minPendingNanoErg` or `minPendingRawLit` threshold is configured.
  *   - Pool rent renewals run on an independent `lithosdex-v2.maintenance.refreshInterval`
  *     (default 24 hours, >= 1 minute) when `lithosdex-v2.maintenance.refresh = true`.
+ *   - Wallet-owned provision renewals use the same interval when `maintenance.refreshProvisions = true`.
  */
 @Singleton
 class LD2Maintenance @Inject()(system: ActorSystem,
@@ -44,10 +45,13 @@ class LD2Maintenance @Inject()(system: ActorSystem,
         }
     }
 
-    if (config.getOptional[Boolean](configPrefix + "refresh").contains(true)) {
-      val refreshInterval = config.getOptional[FiniteDuration](configPrefix + "refreshInterval").getOrElse(1.day)
-      if (refreshInterval >= 1.minute) {
+    val refreshInterval = config.getOptional[FiniteDuration](configPrefix + "refreshInterval").getOrElse(1.day)
+    if (refreshInterval >= 1.minute) {
+      if (config.getOptional[Boolean](configPrefix + "refresh").contains(true)) {
         schedulePass("refresh", refreshInterval)(dex.maintain(None, None, refresh = true))
+      }
+      if (config.getOptional[Boolean](configPrefix + "refreshProvisions").contains(true)) {
+        schedulePass("refresh-provisions", refreshInterval)(dex.maintainProvisions())
       }
     }
   }

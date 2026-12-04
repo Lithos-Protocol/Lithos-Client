@@ -4,10 +4,11 @@ import akka.actor.{ActorRef, ActorSystem}
 import api.LDPoolIndex
 import api.LithosApiErrors._
 import configs.NodeContext
-import lithosdex.v2.{LD2CandidateContext, LD2Contracts, LD2Custody, LD2Genesis, LD2Routes, LD2SwapMath, LD2Swaps}
+import lithosdex.v2.{LD2CandidateContext, LD2Contracts, LD2Custody, LD2Genesis, LD2Orders, LD2Routes, LD2SwapMath, LD2Swaps}
 import lithosdex.{LDGenesisBuilder, LDHelpers}
 import node.MutationConversions._
 import node.NodeError
+import node.model.{MempoolOptions, Paging, SortDirection}
 import org.ergoplatform.appkit.{BlockchainContext, ErgoValue, Parameters}
 import org.ergoplatform.sdk.ErgoId
 import play.api.Configuration
@@ -37,6 +38,7 @@ class LD2Execution @Inject()(node: NodeContext,
                              @Named("transaction-engine") engine: ActorRef) {
 
   private val minerFee: Long = Parameters.MinFee
+  private val MaxProvisionRenewalReads: Int = 32
 
   private lazy val wallet  = node.getNodeWallet
   private lazy val funding = EngineFunding(engine, EngineFunding.askTimeout(config), system.dispatcher)
@@ -44,7 +46,7 @@ class LD2Execution @Inject()(node: NodeContext,
   private lazy val clContracts: LD2Contracts.CL = new LD2Contracts.CL(
     tokenY = LDHelpers.getTokenY(node.getNetwork),
     network = node.getNetwork,
-    protection = Some(LD2ArbSource.protection(node.getNetwork))
+    protection = Some(LD2ArbSource.configuredProtection(config, node.getNetwork))
   )
 
   private def nodeApi = node.getNodeApi
@@ -184,9 +186,67 @@ class LD2Execution @Inject()(node: NodeContext,
     if (send) withMutationLock("swap")(runSwap) else withUpcomingContext(runSwap)
   }
 
+  // ── Customer orders ──────────────────────────────────────────────────────────────────────────
+
+  /** Fund a wallet-owned order targeting one authenticated V2 pool. */
+  def placeOrder(body: JsObject): JsObject = withMutationLock("place order") { ctx =>
+    val pool = fetchAuthenticatedPool(ctx, requireField[String](body, "poolId"))
+    val sellsErg = requireField[String](body, "tokenIn") match {
+      case "ERG" => true
+      case token if token.equalsIgnoreCase(pool.tokenY.toString) => false
+      case _ => throw LithosBadRequest(s"tokenIn must be ERG or ${pool.tokenY}")
+    }
+    val terms = LD2Orders.Terms(
+      sellsErg, requirePositiveLong(body, "amountIn"), requirePositiveLong(body, "minOutput"),
+      optionalField[String](body, "executionFee").fold(minerFee)(parseRawLong(_, "executionFee")),
+      optionalField[String](body, "firstFee").fold(0L)(parseRawLong(_, "firstFee")),
+      optionalField[Boolean](body, "openerOnly").getOrElse(false),
+      optionalField[Int](body, "publicFallbackHeight").getOrElse(0),
+      requireField[Int](body, "expiryHeight")
+    )
+    require(terms.expiryHeight > ctx.getHeight, "Order expiry must be after the execution height")
+    val script = LD2Orders.contract(node.getNetwork, pool.tokenY, concentrated = pool.input.tokens.head.amount == 2L)
+    val orderBox = LD2Orders.fund(script, pool, wallet.contract, terms)
+    val plan = LD2Custody.Plan(Math.addExact(orderBox.value, minerFee), orderBox.tokens, inputs =>
+      TxBuilder(ctx).setInputs(inputs: _*).setOutputs(orderBox).buildTx(minerFee, wallet.p2pk)
+    )
+
+    reserveSignAndBroadcast(plan, "place-order", Vector("orderBoxId"))
+  }
+
+  /** Cancel, return a fully expired order, or execute its opted-in public fallback. */
+  def finishOrder(rawId: String, operation: String): JsObject = withMutationLock(s"order $operation") { ctx =>
+    val id = parseHexId(rawId).toString
+    if (nodeApi.unconfirmedInputByBoxId(id).get.nonEmpty) {
+      throw LithosStateChanged("The V2 order already has an unconfirmed spend")
+    }
+    val input = nodeApi.indexedBoxById(id).get.filterNot(_.isSpent).map(_.box)
+      .orElse(nodeApi.unconfirmedOutputByBoxId(id).get)
+      .map(_.toInputUTXO(ctx))
+      .getOrElse(throw LithosNotFound(s"No live V2 order $id"))
+    val tokenY = LDHelpers.getTokenY(node.getNetwork)
+    val hubOrder = LD2Orders.contract(node.getNetwork, tokenY)
+    val script = if (input.contract == hubOrder) hubOrder else LD2Orders.contract(node.getNetwork, tokenY, concentrated = true)
+    val order = LD2Orders.parse(input, script, tokenY).get
+
+    operation match {
+      case "cancel" | "expire" =>
+        val plan = LD2Custody.Plan(minerFee, Seq.empty,
+          inputs => LD2Orders.refund(ctx, order, expire = operation == "expire", inputs, wallet.p2pk))
+        reserveSignAndBroadcast(plan, s"order-$operation", Vector("payoutBoxId"))
+      case "fallback" =>
+        val pool = fetchAuthenticatedPool(ctx, order.target.toString)
+        val plan = LD2Custody.Plan(math.max(0L, minerFee - order.terms.executionFee), Seq.empty, inputs =>
+          LD2Orders.fill(ctx, pool, Vector(order), wallet.contract, wallet.p2pk, inputs, None, None, Seq.empty).get
+        )
+        reserveSignAndBroadcast(plan, "order-fallback", Vector("poolBoxId", "payoutBoxId"))
+      case _ => throw LithosNotFound(s"Unknown V2 order operation $operation")
+    }
+  }
+
   // ── Hub custody operations ─────────────────────────────────────────────────────────────────────
 
-  /** `POST /dex/v2/hub/:operation`: execute `deposit`, `resize`, `claim`, `redeem`, `flush`, or `refresh`. */
+  /** Execute a hub custody operation, including pool and provision renewal. */
   def hubOperation(operation: String, body: JsObject): JsObject = withMutationLock(operation) { ctx =>
     val contracts = requireHubContracts
     val change    = wallet.p2pk
@@ -222,6 +282,8 @@ class LD2Execution @Inject()(node: NodeContext,
         LD2Custody.flush(ctx, contracts, loadExpectedIdleHub(), loadAuthenticatedVault(), change)
       case "refresh" =>
         LD2Custody.refresh(ctx, contracts.pool, loadExpectedIdleHub(), LDHelpers.MIN_RENT, change)
+      case "refresh-provision" =>
+        LD2Custody.refreshProvision(ctx, contracts, loadTargetProvision(), change)
       case _ =>
         throw LithosNotFound(s"Unknown V2 hub operation $operation")
     }
@@ -231,7 +293,11 @@ class LD2Execution @Inject()(node: NodeContext,
       case "deposit" => Vector("poolBoxId", "provisionBoxId", "ownerBoxId")
       case "resize"  => Vector("poolBoxId", "ownerBoxId", "provisionBoxId", "vaultBoxId")
       case "claim"   => Vector("ownerBoxId", "vaultBoxId", "provisionBoxId")
-      case _         => Vector.empty
+      case "redeem"  => Vector("poolBoxId", "payoutBoxId", "ownerBoxId")
+      case "flush"   => Vector("poolBoxId", "vaultBoxId")
+      case "refresh" => Vector("poolBoxId")
+      case "refresh-provision" => Vector("provisionBoxId")
+      case _ => Vector.empty
     }
 
     reserveSignAndBroadcast(custodyPlan, s"hub-$operation", namedOutputs)
@@ -251,7 +317,7 @@ class LD2Execution @Inject()(node: NodeContext,
         case "resize" =>
           LD2Custody.resizePosition(ctx, clContracts, livePosition, requireBigInt(body, "virtualX"), change)
         case "configure" =>
-          val newFees = requireField[Vector[String]](body, "fees").map(parseRawLong(_, "fees"))
+          val newFees = requirePolicy(body, "fees", 5)
           LD2Custody.reconfigurePosition(
             ctx, clContracts, livePosition,
             requireBigInt(body, "virtualX"), requireBigInt(body, "virtualY"), newFees, change
@@ -266,7 +332,13 @@ class LD2Execution @Inject()(node: NodeContext,
           throw LithosNotFound(s"Unknown V2 position operation $operation")
       }
 
-      reserveSignAndBroadcast(custodyPlan, s"position-$operation")
+      val namedOutputs = operation match {
+        case "refresh" => Vector("poolBoxId")
+        case "exit"    => Vector("ownerBoxId", "payoutBoxId")
+        case "sweep"   => Vector("ownerBoxId", "poolBoxId", "payoutBoxId")
+        case _         => Vector("ownerBoxId", "poolBoxId")
+      }
+      reserveSignAndBroadcast(custodyPlan, s"position-$operation", namedOutputs)
     }
 
   /** `POST /dex/v2/positions/mint`: create a funded `LD2_CLMint` request box owned by this wallet. */
@@ -277,7 +349,7 @@ class LD2Execution @Inject()(node: NodeContext,
       virtualX = requireBigInt(body, "virtualX"),
       virtualY = requireBigInt(body, "virtualY")
     )
-    val policy = requireField[Vector[String]](body, "policy").map(parseRawLong(_, "policy"))
+    val policy = requirePolicy(body, "policy", 6)
     val seed   = LD2Genesis.CLSeed(reserves, requirePositiveLong(body, "rentBuffer"), policy)
 
     val description  = requireField[String](body, "description")
@@ -313,17 +385,18 @@ class LD2Execution @Inject()(node: NodeContext,
         .filter(_.contract == clContracts.mint)
         .getOrElse(throw LithosNotFound(s"No live V2 mint request $requestBoxId"))
 
-      val mintTerms = LD2Genesis.clTerms(clContracts, requestBox)
       val custodyPlan =
         if (refund) {
-          require(wallet.signableTrees(mintTerms.owner.ergoTreeHex), "The mint request does not belong to this wallet")
+          val refundContract = LD2Genesis.clRefundContract(clContracts, requestBox)
+          require(wallet.signableTrees(refundContract.ergoTreeHex), "The mint refund key does not belong to this wallet")
           LD2Custody.Plan(minerFee, Seq.empty, fundingInputs =>
             TxBuilder(ctx)
               .setInputs((requestBox.withCtxVar(0, ErgoValue.of(1.toByte)) +: fundingInputs): _*)
-              .setOutputs(UTXO(mintTerms.owner, requestBox.value, requestBox.tokens))
+              .setOutputs(UTXO(refundContract, requestBox.value, requestBox.tokens))
               .buildTx(minerFee, wallet.p2pk)
           )
         } else {
+          val mintTerms = LD2Genesis.clTerms(clContracts, requestBox)
           val ownerNftValue = LDGenesisBuilder.nftBox(mintTerms.owner, requestBox.id, mintTerms.name, mintTerms.description).value
           LD2Custody.Plan(Math.addExact(ownerNftValue, minerFee), Seq.empty, fundingInputs =>
             LD2Genesis.clMint(
@@ -366,13 +439,13 @@ class LD2Execution @Inject()(node: NodeContext,
           None
         } else {
           val hubEntries = liveHubOpt.toVector.map { case (hub, hubPool) => (hubPool, hub.pool, LDHelpers.MIN_RENT) }
-          val clEntries  = index.v2Positions(ctx, clContracts).get._1.map(pos => (pos, clContracts.pool, pos.policy(5)))
+          val clEntries  = index.v2PositionsForRefresh(ctx, clContracts).get.map(pos => (pos, clContracts.pool, pos.policy(5)))
 
-          // Require the rent buffer above floor to fund both the tx fee and a valid change output (no wallet ERG spent).
+          // The rent buffer covers the fee. The builder leaves sub-minimum change in the buffer.
           (hubEntries ++ clEntries)
             .filter { case (pool, _, minRentFloor) =>
               pool.session.head < ctx.getHeight &&
-              pool.balances(2) - minRentFloor >= minerFee + UTXO.MIN_CHANGE &&
+              pool.balances(2) - minRentFloor >= minerFee &&
               ctx.getHeight.toLong - pool.input.input.getCreationHeight > LD2Custody.RefreshAge
             }
             .sortBy(_._1.input.input.getCreationHeight)
@@ -383,6 +456,29 @@ class LD2Execution @Inject()(node: NodeContext,
         }
       }
     }
+
+  /** Renew at most one aged provision whose bearer NFT is held by this wallet. */
+  def maintainProvisions(): Option[JsObject] = withMutationLock("provision maintenance") { ctx =>
+    hubContractsOpt.flatMap { hub =>
+      val confirmedAndUnspent = MempoolOptions(excludeMempoolSpent = true)
+      val oldest = nodeApi.unspentBoxesByTokenId(hub.provisionToken.toString, Paging(0, MaxProvisionRenewalReads),
+        SortDirection.Asc, confirmedAndUnspent).get
+      val eligible = oldest.iterator
+        .filter(entry => ctx.getHeight.toLong - entry.box.creationHeight > LD2Custody.ProvisionRefreshAge)
+        .flatMap(entry => Try(LD2Custody.provision(entry.box.toInputUTXO(ctx), hub)).toOption)
+        .find { provision =>
+          nodeApi.unspentBoxesByTokenId(provision.ownerId.toString, Paging(0, 2), SortDirection.Desc,
+            confirmedAndUnspent).toOption.exists(_.exists { entry =>
+            wallet.signableTrees(entry.ergoTree) &&
+              entry.assets.exists(asset => asset.tokenId == provision.ownerId.toString && asset.amount == 1L)
+          })
+        }
+      eligible.map { provision =>
+        val plan = LD2Custody.refreshProvision(ctx, hub, provision, wallet.p2pk)
+        reserveSignAndBroadcast(plan, "scheduled-refresh-provision", Vector("provisionBoxId"))
+      }
+    }
+  }
 
   // ── Internal lookups, wallet submission & JSON validation helpers ──────────────────────────────
 
@@ -515,7 +611,16 @@ class LD2Execution @Inject()(node: NodeContext,
 
   private def requireBigInt(body: JsObject, key: String): BigInt = {
     val rawDigits = requireField[String](body, key)
-    require(rawDigits.length <= 40 && rawDigits.forall(_.isDigit), s"Invalid $key")
+    require(rawDigits.nonEmpty && rawDigits.length <= 40 && rawDigits.forall(c => c >= '0' && c <= '9'), s"Invalid $key")
     BigInt(rawDigits)
+  }
+
+  private def requirePolicy(body: JsObject, key: String, size: Int): Vector[Long] = {
+    val fields = requireField[JsArray](body, key)
+    require(fields.value.size == size, s"$key must contain $size fields")
+    fields.value.iterator.map {
+      case JsString(rawValue) => parseRawLong(rawValue, key)
+      case _                  => throw LithosBadRequest(s"$key requires raw amounts as strings")
+    }.toVector
   }
 }

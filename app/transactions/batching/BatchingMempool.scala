@@ -72,7 +72,8 @@ object BatchingMempool {
   /** Collect a placement and all its parents in spend order, within the available transaction slots. */
   def placementChain(tx: CompleteMempool.MempoolTx,
                      creators: Map[String, CompleteMempool.MempoolTx],
-                     limit: Int): Option[Vector[CompleteMempool.MempoolTx]] = {
+                     limit: Int,
+                     includeDataInputs: Boolean = false): Option[Vector[CompleteMempool.MempoolTx]] = {
     var visited = Set.empty[String]
     var visiting = Set.empty[String]
     var ordered = Vector.empty[CompleteMempool.MempoolTx]
@@ -80,11 +81,13 @@ object BatchingMempool {
       if (visiting.contains(current.id)) false
       else if (visited.contains(current.id)) true
       else if (visited.size >= limit || current.body.inputs.isEmpty ||
-        current.body.inputs.size > MaxPlacementInputs || current.body.dataInputs.nonEmpty) false
+        current.body.inputs.size > MaxPlacementInputs || current.body.dataInputs.size > MaxPlacementInputs ||
+        (!includeDataInputs && current.body.dataInputs.nonEmpty)) false
       else {
         visited += current.id
         visiting += current.id
-        val valid = current.body.inputs.flatMap(input => creators.get(input.boxId)).forall(visit)
+        val dependencies = current.body.inputs.map(_.boxId) ++ current.body.dataInputs.map(_.boxId)
+        val valid = dependencies.flatMap(creators.get).forall(visit)
         visiting -= current.id
         if (valid) ordered :+= current
         valid

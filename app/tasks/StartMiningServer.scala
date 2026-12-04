@@ -140,7 +140,7 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
                     nodeConfig,
                     hubContracts,
                     v2FlushLimits,
-                    transactions.batching.Batcher.buildBudgetMs(config)
+                    math.min(transactions.batching.Batcher.buildBudgetMs(config), LD2CandidateFlush.MaxBuildMs.toLong)
                   )),
                   "lithosdex-v2-candidate-flush"
                 )

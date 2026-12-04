@@ -82,6 +82,9 @@ object LD2CandidateFlush {
   /** Transaction kind tag assigned to candidate-only V2 hub flushes. */
   final val Kind: String = "lithosdex-v2-flush"
 
+  /** Both the build and collection windows use this cap for the optional flush. */
+  final val MaxBuildMs: Int = 1000
+
   /**
    * Build one fee-free, two-input (`[hub, vault]`) candidate flush bundle if both boxes are
    * confirmed, authenticated, idle at `height`, unspent in the mempool, and fit within `budget`.

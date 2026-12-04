@@ -1,0 +1,12 @@
+/.idea/
+/.bsp/
+/.lithos/
+/.claude/
+ERGOSCRIPT_RULES.MD
+
+/lithos-lib/target
+/test/contracts/sandbox/
+/test/contracts/old/
+/target
+/lithos-lib/target/
+/project/target/

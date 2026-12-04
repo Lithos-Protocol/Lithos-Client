@@ -6,13 +6,12 @@ import api.{IndexedPool, LDPoolIndex}
 import configs.{LithosDexOrdersConfig, NodeContext}
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
 import lithosdex.states.{LDFeeValue, LDT2TFeeValue}
-import lithosdex.v2.{LD2Contracts, LD2Swaps}
 import lithosdex.{LDHelpers, LDLiquidityPool, LDT2TLiquidityPool}
 import mutations.NodeWallet
 import node.MutationConversions._
 import node.NodeApi
 import node.model.MempoolOptions
-import org.ergoplatform.appkit.{BlockchainContext, Parameters}
+import org.ergoplatform.appkit.BlockchainContext
 import org.ergoplatform.sdk.ErgoId
 import state.synchronization.CompleteMempool
 import transactions.batching.lithosdex._
@@ -48,56 +47,6 @@ class DexPoolExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   protected def mutationWaitMs: Long = 15000L
 
   // ── swap ──────────────────────────────────────────────────────────────────
-
-  /** Execute a single-pool direct public swap against an authenticated LithosDex V2 hub. */
-  def swapV2Hub(deployment: LD2Contracts.Hub, request: LDPoolDirectSwapRequest): LDPoolDirectResult =
-    executeV2DirectSwap(deployment.poolNft, request)(ctx => index.v2Hub(ctx, deployment).get)
-
-  /** Execute a single-pool direct public swap against a mint-proven LithosDex V2 CL position. */
-  def swapV2Position(positionId: ErgoId, deployment: LD2Contracts.CL, request: LDPoolDirectSwapRequest): LDPoolDirectResult =
-    executeV2DirectSwap(positionId, request)(ctx => index.v2Position(ctx, positionId, deployment).get)
-
-  private def executeV2DirectSwap(poolId: ErgoId, request: LDPoolDirectSwapRequest)
-                                 (loadPool: BlockchainContext => Option[LD2Swaps.Pool]): LDPoolDirectResult =
-    DexAPIExecution.mutating("this V2 swap", mutationWaitMs) {
-      nodeContext.getClient.execute { ctx =>
-        val pool = loadPool(ctx).getOrElse(throw LithosNotFound(s"no authenticated LithosDex V2 pool with id $poolId"))
-        expectBox("pool", request.expectedPoolBoxId, pool.input, box => LithosStateChanged(_, poolBoxId = Some(box)))
-
-        val amountIn   = positive("amountIn", request.amountIn)
-        val minOutput  = positive("minOutput", request.minOutput)
-        val isErgIn    = request.tokenIn.equalsIgnoreCase("ERG")
-        if (!isErgIn && !request.tokenIn.equalsIgnoreCase(pool.tokenY.toString)) {
-          throw LithosBadRequest(s"'tokenIn' must be ERG or ${pool.tokenY}")
-        }
-
-        val quote = pool.quote(amountIn, isErgIn).filter(_.amountOut >= minOutput).getOrElse(
-          throw LithosUnprocessable("the current V2 quote is below the minimum payout")
-        )
-        if (pool.session.head >= ctx.getHeight) {
-          throw LithosUnprocessable("the V2 pool already opened a protected session")
-        }
-
-        val neededErg    = if (isErgIn) Math.addExact(amountIn, 2L * Parameters.MinFee) else 2L * Parameters.MinFee
-        val neededTokens = if (isErgIn) Seq.empty else Seq(Token(pool.tokenY, amountIn))
-
-        require(alive(), "engine attempt was superseded")
-        val fundingAllocation = walletSelector.reserve(neededErg, neededTokens)
-        val signedTx = try {
-          val unsignedTx = LD2Swaps.direct(ctx, pool, amountIn, isErgIn, minOutput, fundingAllocation.inputs, wallet.p2pk, wallet.p2pk).get
-          require(alive(), "engine attempt was superseded before signing")
-          wallet.sign(unsignedTx)
-        } catch {
-          case NonFatal(ex) =>
-            fundingAllocation.release()
-            throw ex
-        }
-
-        val broadcastResult = new EngineBroadcast(walletSelector.walletRef, nodeApi)
-          .send(signedTx, Seq(fundingAllocation), s"dex-v2:$poolId", alive)
-        LDPoolDirectResult(broadcastResult.outcome, broadcastResult.txId, poolId.toString, "SWAP", LDAmounts(amountIn), LDAmounts(quote.amountOut))
-      }
-    }
 
   def checkSwap(poolNft: String, request: LDPoolSwapRequest): LDPoolSwapQuote = withPool(poolNft) { (ctx, live) =>
     swapQuote(live, request.tokenIn, positive("amountIn", request.amountIn), orderFees(request.executorFee,

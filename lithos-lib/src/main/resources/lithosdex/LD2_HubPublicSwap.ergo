@@ -12,7 +12,7 @@
   //
   // REGISTERS
   // R4: Long                   - locked LP shares (live supply = Long.MaxValue - R4, floor 1,000,000)
-  // R5: Coll[Long] (size 9)    - [publicFeeNum, lithosFeeNum, externalFeeBps, cowShareBps,
+  // R5: Coll[Long] (size 9)    - [publicFeeNum, lithosFeeNum, externalFeeBps, cowLpFeeTenthsBps,
   //                               firstFeeLpBps, arbRebateBps, surgeSlopeBps, surgeMaxTotalBps,
   //                               surgeThresholdBps]
   // R6: Coll[Long] (size 3)    - [pendingErg, pendingLit, rentBuffer]

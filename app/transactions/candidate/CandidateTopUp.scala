@@ -1,5 +1,6 @@
 package transactions.candidate
 
+import lithosdex.v2.LD2RollupFees
 import mutations.NodeWallet
 import org.ergoplatform.appkit.BlockchainContext
 import org.slf4j.{Logger, LoggerFactory}
@@ -44,7 +45,7 @@ object CandidateTopUp {
             genesis: CollateralData,
             capital: CandidateCapital,
             blockHeight: Int): Option[CandidateTx] = {
-    val available = capital.entries
+    val available = capital.entries.filter(entry => entry.rollupConfig.isEmpty || entry.tokens.isEmpty)
     if (available.isEmpty) None
     else genesis.holdingOutput match {
       case None =>
@@ -52,8 +53,10 @@ object CandidateTopUp {
           s"${capital.availableErg} nanoERG of candidate revenue cannot be topped up")
         None
       case Some(holding) =>
-        val revenue = available.sortBy(_.value)(Ordering[Long].reverse)
-          .take(MaxRevenueInputs).map(_.box)
+        // Prioritize unguarded entries. Uncollected V2 receipts are safe until another Lithos block.
+        val chosen = available.sortBy(entry => (entry.rollupConfig.nonEmpty, -entry.value)).take(MaxRevenueInputs)
+        val (locked, ordinary) = chosen.partition(_.rollupConfig.nonEmpty)
+        val revenue = locked.map(entry => LD2RollupFees.sweepInput(entry.box)) ++ ordinary.map(_.box)
         if (revenue.size < available.size)
           logger.info(s"Topping up with ${revenue.size} of ${available.size} candidate outputs; " +
             "the rest stay spendable in a later block")
@@ -63,8 +66,12 @@ object CandidateTopUp {
           // stays on outputs this miner can still spend in a later block.
           logger.info(s"Skipping holding top-up for ${genesis.txId.take(8)}: it would add ${plan.added}")
           None
-        } else Try(RollupTransactions.genHoldingTopUp(
-          ctx, wallet, holding, revenue, Seq.empty[UTXO], blockHeight)) match {
+        } else Try {
+          val data = locked.headOption.toSeq.flatMap { entry =>
+            Seq(genesis.beaconOutput.get, entry.rollupConfig.get)
+          }
+          RollupTransactions.genHoldingTopUp(ctx, wallet, holding, revenue, Seq.empty[UTXO], blockHeight, data)
+        } match {
           case Success(sTx) =>
             Some(CandidateTx.signed(sTx, Kind))
           case Failure(ex) =>

@@ -2,7 +2,7 @@ package contracts.specs.lithosdex
 
 import contracts.specs.harness.ContractSpecBase
 import com.google.gson.{JsonArray, JsonParser}
-import lithosdex.v2.{LD2CandidateContext, LD2Contracts, LD2Custody, LD2Genesis, LD2Routes, LD2Swaps}
+import lithosdex.v2.{LD2CandidateContext, LD2Contracts, LD2Custody, LD2Genesis, LD2Orders, LD2Routes, LD2Swaps}
 import lithosdex.v2.LD2SwapMath.Reserves
 import lithosdex.{LDGenesisBuilder, LDHelpers}
 import org.ergoplatform.appkit._
@@ -20,7 +20,7 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
   private val erg = Parameters.OneErg
   private val rent = 2L * erg
   private val clPolicy = Seq(9925L, 9970L, 15L, 7500L, 6000L, 50000000L)
-  private val hubPolicy = Seq(9955L, 9955L, 15L, 5000L, 7500L, 6000L, 0L, 200L, 500L)
+  private val hubPolicy = Seq(9955L, 9955L, 15L, 150L, 7500L, 6000L, 0L, 200L, 500L)
   private val hubSeed = LD2Genesis.HubSeed(100L * erg, 200L * erg, rent, hubPolicy)
   private val clSeed = LD2Genesis.CLSeed(Reserves(10L * erg, 20L * erg, 30L * erg, 60L * erg), rent, clPolicy)
 
@@ -86,6 +86,17 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
       val canceled = build(ctx, Seq(vars(request, 1)), Seq(UTXO(tree, request.value - Parameters.MinFee, request.tokens)), owner.getAddress)
       accepts(owner, canceled)
       rejectsAtSigning(sponsor, canceled)
+
+      val refundScript = contractOf(sponsor)
+      val rawMetadata = ErgoValue.pairOf(bytes(Array(0xff.toByte)), bytes(Array(0xfe.toByte)))
+      val distinctRefund = LD2Genesis.clRequest(cl, clSeed, tree, refundScript.sigmaBoolean.get, "CL", "Refund fixture")
+        .withRegNum(8, rawMetadata)
+      val distinctRequest = inputAt(distinctRefund, ctx, 2)
+      LD2Genesis.clRefundContract(cl, distinctRequest) shouldBe refundScript
+      val distinctCancel = build(ctx, Seq(vars(distinctRequest, 1)),
+        Seq(UTXO(refundScript, distinctRequest.value - Parameters.MinFee, distinctRequest.tokens)), sponsor.getAddress)
+      accepts(sponsor, distinctCancel)
+      rejectsAtSigning(owner, distinctCancel)
     }
   }
 
@@ -134,6 +145,31 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
         burn = Seq(Token(request.id, 3L))))
       rejectsAtSigning(owner, build(ctx, Seq(output(sweptTx, 0), exit, source(ctx, owner)), Seq(cash), owner.getAddress,
         burn = Seq(Token(request.id, 2L))))
+    }
+  }
+
+  property("A CL customer order signs against the CL register layout and recovers its full public-fallback bid") {
+    withCtx { ctx =>
+      val trader = miner(ctx)
+      val sponsor = proverWith(ctx, otherSecret)
+      val recipient = contractOf(trader)
+      val request = inputAt(LD2Genesis.clRequest(cl, clSeed, recipient, recipient.sigmaBoolean.get,
+        "CL", "Order fixture"), ctx, 0)
+      val mint = LD2Genesis.clMint(ctx, cl, request, Seq(source(ctx, sponsor)), clSeed,
+        recipient, "CL", "Order fixture", sponsor.getAddress)
+      val position = output(accepts(sponsor, mint), 1)
+      val pool = LD2Swaps.position(position, cl, request.id).get
+      val orderScript = LD2Orders.contract(ctx.getNetworkType, lit, concentrated = true)
+      val fee = Parameters.MinFee
+      val terms = LD2Orders.Terms(sellsErg = true, erg, 1L, fee, 9L * fee,
+        openerOnly = false, ctx.getHeight, ctx.getHeight + 3)
+      val orderInput = inputAt(LD2Orders.fund(orderScript, pool, recipient, terms), ctx, 2)
+      val order = LD2Orders.parse(orderInput, orderScript, lit).get
+      val fallback = LD2Orders.fill(ctx, pool, Vector(order), contractOf(sponsor), sponsor.getAddress,
+        Seq.empty, None, None, Seq.empty).get
+      val payout = output(accepts(sponsor, fallback), 1)
+      payout.value shouldBe 10L * fee
+      payout.tokens shouldBe Seq(Token(lit, pool.quote(erg, xIn = true).get.amountOut))
     }
   }
 
@@ -295,6 +331,26 @@ class LD2OfflinePoolSpec extends AnyPropSpec with ContractSpecBase {
       val renewed = clOld.setCreationHeight(height).subValue(10000000L).withRegNum(6, longs(0L, 0L, rent - 10000000L))
       accepts(h.user, buildAt(ctx, height, Seq(clIn), Seq(renewed), h.user.getAddress))
       rejectsAtSigning(h.user, buildAt(ctx, height, Seq(clIn), Seq(renewed.withRegNum(6, longs(1L, 0L, rent - 10000000L))), h.user.getAddress))
+    }
+  }
+
+  property("A manual refresh leaves a sub-minimum bounty remainder in the rent buffer") {
+    val (deployment, poolBox) = withCtx { ctx =>
+      val h = hub(ctx)
+      h.contracts -> h.pool.toUTXO
+    }
+    withRefreshHeight { ctx =>
+      val owner = miner(ctx)
+      val smallRent = LDHelpers.MIN_RENT + Parameters.MinFee + 1L
+      val old = inputAt(poolBox.subValue(rent - smallRent).withRegNum(6, longs(0L, 0L, smallRent))
+        .setCreationHeight(ctx.getHeight - LD2Custody.RefreshAge - 1), ctx, 0)
+      val pool = LD2Swaps.hub(old, deployment).get
+      val plan = LD2Custody.refresh(ctx, deployment.pool, pool, LDHelpers.MIN_RENT, owner.getAddress)
+      plan.erg shouldBe 0L
+      val signed = accepts(owner, plan.build(Seq.empty))
+      signed.getOutputsToSpend.size shouldBe 2
+      output(signed, 0).value shouldBe old.value - Parameters.MinFee
+      output(signed, 0).parseCollReg[Long](2).toVector shouldBe Vector(0L, 0L, LDHelpers.MIN_RENT + 1L)
     }
   }
 

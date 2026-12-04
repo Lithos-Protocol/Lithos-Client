@@ -67,6 +67,20 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     }
   }
 
+  /** Fund a V2 customer order using the local wallet. */
+  def placeV2Order(): Action[AnyContent] = withApiKey {
+    Action.async { request =>
+      offPool(respond(v2.placeOrder(body[JsObject](request))))
+    }
+  }
+
+  /** Cancel, expire, or publicly execute a funded V2 order. */
+  def finishV2Order(orderId: String, operation: String): Action[AnyContent] = withApiKey {
+    Action.async { _ =>
+      offPool(respond(v2.finishOrder(orderId, operation)))
+    }
+  }
+
   /** POST /dex/v2/hub/:operation */
   def executeV2Hub(operation: String): Action[AnyContent] = withApiKey {
     Action.async { request =>

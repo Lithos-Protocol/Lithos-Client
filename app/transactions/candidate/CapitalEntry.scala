@@ -1,6 +1,9 @@
 package transactions.candidate
 
-import work.lithos.mutations.{InputUTXO, Token}
+import org.ergoplatform.appkit.SignedTransaction
+import work.lithos.mutations.{Contract, InputUTXO, Token}
+
+import scala.collection.JavaConverters._
 
 /**
  * Where the ERG on a candidate-created output came from.
@@ -19,6 +22,14 @@ object CapitalOrigin {
 
   /** What an arb cycle in this miner's own block returned above the stake it put in. */
   case object Arbitrage extends CapitalOrigin
+
+  /** Receipt already covenanted to Holding, anchored by this parent emission configuration. */
+  final case class RollupFee(config: InputUTXO) extends CapitalOrigin
+
+  /** Read the designated fee outputs from a transaction built by the local source. */
+  def rollupFees(tx: SignedTransaction, guard: Contract, config: InputUTXO): Vector[CapitalEntry] =
+    tx.getOutputsToSpend.asScala.iterator.map(InputUTXO(_)).filter(_.contract == guard)
+      .map(box => CapitalEntry(RollupFee(config), box, BlockTxMessages.CandidateTx.txId(tx))).toVector
 }
 
 /**
@@ -36,4 +47,8 @@ final case class CapitalEntry(origin: CapitalOrigin,
   def outputId: String = box.id.toString
   def value: Long = box.value
   def tokens: Seq[Token] = box.tokens
+  def rollupConfig: Option[InputUTXO] = origin match {
+    case CapitalOrigin.RollupFee(config) => Some(config)
+    case _ => None
+  }
 }

@@ -112,36 +112,33 @@ object LDDeployments {
    * equals a spent `LD2_CLMint` request box whose confirmed spending transaction issued exactly 1 unit
    * to output 0 (owner bearer NFT), 2 units to output 1 under the CL guard, and 0 units elsewhere.
    */
-  def verifyV2Position(node: NodeApi, box: NodeBox, contracts: LD2Contracts.CL): Try[Boolean] = Try {
-    val expectedGuardHex = contracts.pool.guard.ergoTreeHex
-    val positionTokenIdOpt = box.assets.headOption
-      .filter(_.amount == 2L)
-      .map(_.tokenId.toLowerCase(java.util.Locale.ROOT))
+  def verifyV2Position(node: NodeApi, box: NodeBox, contracts: LD2Contracts.CL): Try[Boolean] =
+    v2PositionIdentity(box, contracts).fold(Try(false))(verifyV2PositionMint(node, _, contracts))
 
-    val hasValidTokenSlots =
-      box.assets.size == 1 ||
-      (box.assets.size == 2 &&
-        box.assets(1).tokenId.equalsIgnoreCase(contracts.tokenY.toString) &&
-        box.assets(1).amount > 0L)
+  /** Cheap structural screening before parsing registers or making mint-provenance RPCs. */
+  def v2PositionIdentity(box: NodeBox, contracts: LD2Contracts.CL): Option[String] =
+    for {
+      identity <- box.assets.headOption
+      if box.ergoTree.equalsIgnoreCase(contracts.pool.guard.ergoTreeHex)
+      if identity.amount == 2L && identity.tokenId.matches("[0-9a-fA-F]{64}")
+      if box.assets.size <= 2 && !identity.tokenId.equalsIgnoreCase(contracts.tokenY.toString)
+      if box.assets.lift(1).forall(asset => asset.tokenId.equalsIgnoreCase(contracts.tokenY.toString) && asset.amount > 0L)
+    } yield identity.tokenId.toLowerCase(java.util.Locale.ROOT)
 
-    if (!box.ergoTree.equalsIgnoreCase(expectedGuardHex) || !hasValidTokenSlots) {
-      false
-    } else {
-      positionTokenIdOpt.exists { positionTokenId =>
-        node.indexedBoxById(positionTokenId).get.exists { mintRequestBox =>
-          mintRequestBox.boxId.equalsIgnoreCase(positionTokenId) &&
-          mintRequestBox.ergoTree.equalsIgnoreCase(contracts.mint.ergoTreeHex) &&
-          mintRequestBox.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists { mintTx =>
-            mintTx.numConfirmations > 0 &&
-            mintTx.inputs.headOption.exists(_.boxId.equalsIgnoreCase(positionTokenId)) &&
-            mintTx.outputs.headOption.exists(_.assets.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 1L)) &&
-            mintTx.outputs.lift(1).exists { positionOutput =>
-              positionOutput.ergoTree.equalsIgnoreCase(expectedGuardHex) &&
-              positionOutput.assets.headOption.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 2L)
-            } &&
-            !mintTx.outputs.drop(2).exists(_.assets.exists(_.tokenId.equalsIgnoreCase(positionTokenId)))
-          }
-        }
+  /** Verify the confirmed issuance transaction for a position ID that passed the local checks. */
+  def verifyV2PositionMint(node: NodeApi, positionTokenId: String, contracts: LD2Contracts.CL): Try[Boolean] = Try {
+    node.indexedBoxById(positionTokenId).get.exists { mintRequestBox =>
+      mintRequestBox.boxId.equalsIgnoreCase(positionTokenId) &&
+      mintRequestBox.ergoTree.equalsIgnoreCase(contracts.mint.ergoTreeHex) &&
+      mintRequestBox.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists { mintTx =>
+        mintTx.numConfirmations > 0 &&
+        mintTx.inputs.headOption.exists(_.boxId.equalsIgnoreCase(positionTokenId)) &&
+        mintTx.outputs.headOption.exists(_.assets.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 1L)) &&
+        mintTx.outputs.lift(1).exists { positionOutput =>
+          positionOutput.ergoTree.equalsIgnoreCase(contracts.pool.guard.ergoTreeHex) &&
+          positionOutput.assets.headOption.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 2L)
+        } &&
+        !mintTx.outputs.drop(2).exists(_.assets.exists(_.tokenId.equalsIgnoreCase(positionTokenId)))
       }
     }
   }

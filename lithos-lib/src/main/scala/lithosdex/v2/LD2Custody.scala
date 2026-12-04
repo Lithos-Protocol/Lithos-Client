@@ -19,6 +19,9 @@ object LD2Custody {
   /** Minimum age in blocks (~2 years) before hub or CL pool rent renewal opens. */
   val RefreshAge: Int = 525600
 
+  /** A V2 hub provision can be renewed after this many blocks. */
+  val ProvisionRefreshAge: Int = 788400
+
   /** Maximum nanoERG bounty (0.01 ERG) that a permissionless pool refresh may draw from the rent buffer. */
   val MaxBounty: Long = 10000000L
 
@@ -374,8 +377,13 @@ object LD2Custody {
     require(ctx.getHeight.toLong - pool.input.input.getCreationHeight > RefreshAge, "The position is too recent to refresh")
 
     val Vector(pendingErg, pendingLit, rentBuffer) = pool.balances
-    val bountyNanoErg = math.min(rentBuffer - minRent, MaxBounty)
-    require(bountyNanoErg >= 0, "The position's rent buffer is below its floor")
+    val availableBounty = math.min(rentBuffer - minRent, MaxBounty)
+    require(availableBounty >= 0, "The position's rent buffer is below its floor")
+
+    // Keep sub-minimum change in the pool's rent buffer so a self-funded refresh can balance exactly.
+    val bountyNanoErg =
+      if (availableBounty > MinerFee && availableBounty < MinerFee + UTXO.MIN_CHANGE) MinerFee
+      else availableBounty
 
     val refreshInput = attachOpLogic(bindOpVars(pool.input, opCode = 5, 1 -> 0), scripts.refresh)
     val nextPoolBox  = pool.input.toUTXO
@@ -385,6 +393,21 @@ object LD2Custody {
     Plan(math.max(MinerFee - bountyNanoErg, 0L), Seq.empty, funding =>
       buildWalletTx(ctx, refreshInput +: funding, Seq(nextPoolBox), change)
     )
+  }
+
+  /** Renew the provision with a wallet-funded fee while preserving its value and all LP entitlements. */
+  def refreshProvision(ctx: BlockchainContext,
+                       hub: LD2Contracts.Hub,
+                       provision: Provision,
+                       change: Address): Plan = {
+    require(
+      ctx.getHeight.toLong - provision.box.input.getCreationHeight > ProvisionRefreshAge,
+      "The provision is too recent to refresh"
+    )
+    val refreshInput = buildProvisionInput(provision, hub, opCode = 2, 1 -> 0)
+    val successor    = provision.box.toUTXO.setCreationHeight(ctx.getHeight)
+
+    Plan(MinerFee, Seq.empty, funding => buildWalletTx(ctx, refreshInput +: funding, Seq(successor), change))
   }
 
   // ── Internal builders & arithmetic helpers ─────────────────────────────────────────────────────

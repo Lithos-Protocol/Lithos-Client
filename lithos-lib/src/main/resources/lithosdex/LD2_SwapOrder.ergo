@@ -1,0 +1,145 @@
+{
+  // LD2_SwapOrder
+  // All-or-nothing ERG/LIT order for an exact V2 pool. LD2Orders supplies the three typed
+  // register expressions for the pool layout before compilation. One order per direction may settle
+  // in a protected transaction. The order verifies its own share of the parent-midpoint
+  // cross, residual pool deltas, tagged payout, and unused priority escrow.
+  //
+  // R4: Coll[Byte]  - hash of the recipient's ErgoTree
+  // R5: Coll[Byte]  - target pool or position token ID
+  // R6: Coll[Long]  - [sellErg, sellAmount, minOut, execFee, firstFee, openerOnly, fallbackHeight, expiryHeight]
+  //                   Heights and amounts are raw. A fallback height of zero disables public fills.
+  // R7: Coll[Byte]  - hash of the target guard
+  // R8: SigmaProp   - cancellation authorization
+  // R9: Coll[Byte]  - recipient ErgoTree for builders, committed by the R4 hash
+  //
+  // CTX(0): Byte - 0 fill, 1 owner cancel, 2 permissionless full expiry refund
+  // CTX(1): Int  - pool input index (fill only)
+  // CTX(2): Int  - tagged recipient output index (fill and expiry)
+  // CTX(3): Long - own bid, read by the pool when this order opens the session
+  // CTX(4): Long - for a protected fill, own execution fee due to the rollup guard
+  // Pool CTX(25/26): Int - designated ERG/LIT order input index, or -1 when absent
+
+  val mode = getVar[Byte](0).get
+  // The compiler can lift shared input reads above the mode switch. Cancellation and expiry
+  // therefore need safe defaults even though only a fill authenticates a pool.
+  val poolIndex = getVar[Int](1).getOrElse(-1)
+  val pool = INPUTS.getOrElse(poolIndex, SELF)
+  val poolToken = pool.tokens.getOrElse(0, (Coll[Byte](), 0L))
+
+  if (mode == 1.toByte) {
+    SELF.R8[SigmaProp].get
+  } else {
+    val recipient = SELF.R4[Coll[Byte]].get
+    val terms = SELF.R6[Coll[Long]].get
+    val payout = OUTPUTS(getVar[Int](2).get)
+    val attributed =
+      recipient.size == 32 &&
+      blake2b256(payout.propositionBytes) == recipient &&
+      payout.R4[Coll[Byte]].get == SELF.id
+
+    if (mode == 2.toByte) {
+      sigmaProp(terms.size == 8 && HEIGHT >= terms(7) && attributed &&
+        payout.value >= SELF.value && payout.tokens == SELF.tokens)
+    } else if (mode == 0.toByte && poolIndex >= 0 && poolIndex < INPUTS.size &&
+        poolIndex <= 32767 && pool.id != SELF.id && terms.size == 8 && HEIGHT < terms(7)) {
+      val poolOp = CONTEXT.getVarFromInput[Byte](poolIndex.toShort, 0.toByte).get
+      val successor = OUTPUTS(CONTEXT.getVarFromInput[Int](poolIndex.toShort, 1.toByte).get)
+      val target = SELF.R5[Coll[Byte]].get
+      val sellsErg = terms(0) == 1L
+      val amount = terms(1).toBigInt
+      val minOut = terms(2)
+      val execFee = terms(3)
+      val bid = terms(4)
+      val isProtected = poolOp == 1.toByte || poolOp == 2.toByte
+      val isOpening = poolOp == 1.toByte
+      val openerIndex = if (isOpening) CONTEXT.getVarFromInput[Int](poolIndex.toShort, 14.toByte).get else -1
+      val isOpener = openerIndex == CONTEXT.selfBoxIndex
+      val session = if (isProtected) POOL_SUCCESSOR_SESSION else Coll(0L, 0L, 0L)
+      val winningBid = session(2)
+      val bidPaid = if (isOpener) bid else 0L
+      val policy = POOL_FEE_POLICY
+      val offsets = POOL_VIRTUAL_OFFSETS
+      val designatedInput = CONTEXT.getVarFromInput[Int](poolIndex.toShort, if (sellsErg) 25.toByte else 26.toByte).get
+
+      val grossErg = if (isProtected) CONTEXT.getVarFromInput[Long](poolIndex.toShort, 23.toByte).getOrElse(0L) else 0L
+      val grossLit = if (isProtected) CONTEXT.getVarFromInput[Long](poolIndex.toShort, 24.toByte).getOrElse(0L) else 0L
+      val lpRate = if (CONST_CL) CONST_CL_COW_LP_TENTHS_BPS else policy(3)
+      val holdingRate = if (isProtected) CONTEXT.getVarFromInput[Long](poolIndex.toShort, 27.toByte).get else 0L
+      val cowFeeErg = grossErg.toBigInt * lpRate / 100000L
+      val cowFeeLit = grossLit.toBigInt * lpRate / 100000L
+      val holdingFeeErg = grossErg.toBigInt * holdingRate / 100000L
+      val holdingFeeLit = grossLit.toBigInt * holdingRate / 100000L
+      val lpBid = if (isOpening) winningBid.toBigInt * (if (CONST_CL) policy(3) else policy(4)) / 10000L else 0L.toBigInt
+
+      def litBalance(box: Box): BigInt =
+        if (box.tokens.size > 1) box.tokens(1)._2.toBigInt else 0L.toBigInt
+
+      val deltaErg = successor.value.toBigInt - pool.value - lpBid - cowFeeErg
+      val deltaLit = litBalance(successor) - litBalance(pool) - cowFeeLit
+      val matchedIn = if (sellsErg) grossErg.toBigInt else grossLit.toBigInt
+      val matchedOut = if (sellsErg) grossLit.toBigInt - cowFeeLit - holdingFeeLit
+        else grossErg.toBigInt - cowFeeErg - holdingFeeErg
+      val residualIn = amount - matchedIn
+      val sideDelta = if (sellsErg) deltaErg else deltaLit
+      val otherDelta = if (sellsErg) deltaLit else deltaErg
+      val residualOut = if (residualIn > 0) -otherDelta else 0L.toBigInt
+      val boughtAmount = matchedOut + residualOut
+
+      // For a matched fill, the other designated input is itself executing this contract on this pool.
+      val validCounterparty = if (matchedIn > 0) {
+        val peerIndex = CONTEXT.getVarFromInput[Int](poolIndex.toShort, if (sellsErg) 26.toByte else 25.toByte).get
+        val peer = INPUTS(peerIndex)
+        peerIndex != CONTEXT.selfBoxIndex &&
+        peer.propositionBytes == SELF.propositionBytes &&
+        peer.R5[Coll[Byte]].get == target &&
+        peer.R6[Coll[Long]].get(0) == (if (sellsErg) 0L else 1L) &&
+        CONTEXT.getVarFromInput[Byte](peerIndex.toShort, 0.toByte).get == 0.toByte &&
+        CONTEXT.getVarFromInput[Int](peerIndex.toShort, 1.toByte).get == poolIndex
+      } else grossErg == 0L && grossLit == 0L
+
+      val qualifyingPriority = if (isOpener) {
+        val balances = pool.R6[Coll[Long]].get
+        val realErg = pool.value.toBigInt - balances(0) - balances(2)
+        val realLit = litBalance(pool) - balances(1)
+        val shiftedIn = if (sellsErg) realErg + offsets._1 else realLit + offsets._2
+        val shiftedOut = if (sellsErg) realLit + offsets._2 else realErg + offsets._1
+        val realOut = if (sellsErg) realLit else realErg
+        val weightedIn = amount * policy(1)
+        val curveOut = shiftedOut * weightedIn / (shiftedIn * 10000L + weightedIn)
+        boughtAmount >= (if (curveOut < realOut) curveOut else realOut)
+      } else true
+
+      val principalErg = if (sellsErg) amount else 0L.toBigInt
+      val refundErg = SELF.value.toBigInt - principalErg - execFee - bidPaid
+      val validPriority = if (isOpener) bid == winningBid && qualifyingPriority
+        else if (isProtected) terms(5) == 0L && bid <= winningBid
+        else poolOp == 0.toByte && terms(5) == 0L && terms(6) > 0L && HEIGHT >= terms(6)
+      val validFunding = amount > 0 && minOut > 0L && bid >= 0L && execFee >= 0L &&
+        (terms(0) == 0L || terms(0) == 1L) &&
+        (terms(5) == 0L || terms(5) == 1L) &&
+        SELF.value.toBigInt > principalErg + execFee + bid &&
+        (if (sellsErg) SELF.tokens.size == 0 else SELF.tokens == Coll((CONST_TOKEN_Y, terms(1))))
+      val boughtLit = if (sellsErg) payout.tokens.fold(0L.toBigInt, {
+        (sum: BigInt, token: (Coll[Byte], Long)) => if (token._1 == CONST_TOKEN_Y) sum + token._2 else sum
+      }) else 0L.toBigInt
+
+      val bidCommitted = getVar[Long](3).get == bid
+      val executionFeeCommitted = if (isProtected) getVar[Long](4).get == execFee else true
+      sigmaProp(
+        attributed &&
+        designatedInput == CONTEXT.selfBoxIndex &&
+        target.size == 32 &&
+        poolToken._1 == target && poolToken._2 == (if (CONST_CL) 2L else 1L) &&
+        blake2b256(pool.propositionBytes) == SELF.R7[Coll[Byte]].get &&
+        successor.propositionBytes == pool.propositionBytes && successor.tokens(0) == poolToken &&
+        bidCommitted && executionFeeCommitted && validFunding && validPriority && validCounterparty &&
+        residualIn >= 0 && residualOut >= 0 &&
+        (if (residualIn > 0) sideDelta == residualIn && residualOut > 0 else sideDelta <= 0) &&
+        boughtAmount >= minOut &&
+        payout.value.toBigInt >= refundErg + (if (sellsErg) 0L.toBigInt else boughtAmount) &&
+        (!sellsErg || boughtLit >= boughtAmount)
+      )
+    } else sigmaProp(false)
+  }
+}

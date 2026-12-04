@@ -2,6 +2,7 @@ package contracts.specs.lithosdex
 
 import lfsm.ScriptGenerator
 import lithosdex.LDHelpers
+import lithosdex.v2.LD2Contracts
 import lithosdex.v2.LD2SwapMath.{Reserves, Surge, Swap => SwapQuote}
 import org.ergoplatform.ErgoLikeTransactionSerializer
 import org.ergoplatform.appkit._
@@ -15,44 +16,24 @@ import work.lithos.mutations.{Contract, InputUTXO, Token, UTXO}
 object LD2PoolPublicSwapSpec {
   import LithosDexSpecBase.tokenY
 
-  final case class Scripts(guard: Contract, swap: Contract, disabled: Contract)
+  final case class Scripts(guard: Contract, swap: Contract)
 
   val hubNft: ErgoId = ErgoId.create("10" * 32)
   val hubProvisionToken: ErgoId = ErgoId.create("11" * 32)
-  private var hub: Option[Scripts] = None
-  private var cl: Option[Scripts] = None
+  private val hubVaultNft = ErgoId.create("14" * 32)
 
-  def hubScripts(ctx: BlockchainContext): Scripts = synchronized {
-    hub.getOrElse {
-      val constants = ConstantsBuilder.create()
-        .item("CONST_POOL_NFT", Colls.fromArray(hubNft.getBytes))
-        .item("CONST_PROV_TOKEN", Colls.fromArray(hubProvisionToken.getBytes))
-        .item("CONST_TOKEN_Y", Colls.fromArray(tokenY.getBytes))
-        .item("CONST_MIN_RENT", LDHelpers.MIN_RENT)
-        .build()
-      val scripts = compile(ctx, constants, "LD2_HubPublicSwap")
-      hub = Some(scripts)
-      scripts
-    }
+  private def hubContracts(network: NetworkType): LD2Contracts.Hub =
+    new LD2Contracts.Hub(hubNft, hubVaultNft, hubProvisionToken, tokenY, network)
+
+  def hubScripts(ctx: BlockchainContext): Scripts = {
+    val pool = hubContracts(ctx.getNetworkType).pool
+    Scripts(pool.guard, pool.publicSwap)
   }
 
-  def clScripts(ctx: BlockchainContext): Scripts = synchronized {
-    cl.getOrElse {
-      val constants = ConstantsBuilder.create().item("CONST_TOKEN_Y", Colls.fromArray(tokenY.getBytes)).build()
-      val scripts = compile(ctx, constants, "LD2_CLPublicSwap")
-      cl = Some(scripts)
-      scripts
-    }
-  }
-
-  private def compile(ctx: BlockchainContext, constants: Constants, publicSwap: String): Scripts = {
-    val swap = Contract.fromErgoScript(ctx, constants, ScriptGenerator.mkLithosDexScript(publicSwap))
-    val disabled = Contract.fromErgoScript(ctx, ConstantsBuilder.empty(), "{ sigmaProp(false) }")
-    val hashes = (swap +: Seq.fill(5)(disabled)).map(op => Colls.fromArray(op.hashedValueBytes)).toArray
-    val guardConstants = ConstantsBuilder.create().item("CONST_OP_HASHES", Colls.fromArray(hashes)).build()
-    // The CL guard compiles the same dispatcher with a separate operation pin set.
-    val guard = Contract.fromErgoScript(ctx, guardConstants, ScriptGenerator.mkLithosDexScript("LD2_HubGuard"))
-    Scripts(guard, swap, disabled)
+  def clScripts(ctx: BlockchainContext): Scripts = {
+    val hub = hubContracts(ctx.getNetworkType)
+    val pool = new LD2Contracts.CL(tokenY, ctx.getNetworkType, Some(hub.settlementFamily)).pool
+    Scripts(pool.guard, pool.publicSwap)
   }
 }
 
@@ -60,7 +41,7 @@ class LD2PoolPublicSwapSpec extends AnyPropSpec with LithosDexSpecBase {
   import LD2PoolPublicSwapSpec.{clScripts, hubNft, hubProvisionToken, hubScripts}
   import LithosDexSpecBase.tokenY
 
-  private val policy = Array(9955L, 9955L, 15L, 5000L, 7500L, 6000L, 0L, 200L, 500L)
+  private val policy = Array(9955L, 9955L, 15L, 150L, 7500L, 6000L, 0L, 200L, 500L)
   private val supply = 1000000L
   private val rent = 2L * Parameters.OneErg
 
@@ -168,14 +149,14 @@ class LD2PoolPublicSwapSpec extends AnyPropSpec with LithosDexSpecBase {
     }
   }
 
-  property("The guard rejects a mismatched successor, foreign operation bytes and the disabled operation pins") {
+  property("The guard rejects a mismatched successor and foreign logic for every operation pin") {
     withCtx { ctx =>
       val next = initial.swap(xIn = true)
       val scripts = hubScripts(ctx)
       rejectsAtSigning(miner(ctx), tx(ctx, initial, next, outputIndex = 0))
       val foreignLogic = ScriptGenerator.mkSigTrue(ctx)
       rejectsAtSigning(miner(ctx), tx(ctx, initial, next, logic = Some(foreignLogic)))
-      (1 to 5).foreach(op => rejectsAtSigning(miner(ctx), tx(ctx, initial, next, op = op.toByte, logic = Some(scripts.disabled))))
+      (1 to 5).foreach(op => rejectsAtSigning(miner(ctx), tx(ctx, initial, next, op = op.toByte, logic = Some(foreignLogic))))
       rejectsAtSigning(miner(ctx), tx(ctx, initial, next, op = 6.toByte))
     }
   }
