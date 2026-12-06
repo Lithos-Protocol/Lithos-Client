@@ -1,5 +1,4 @@
-import lithosdex.LDHelpers
-import lithosdex.v2.{LD2Contracts, LD2Orders}
+import lithosdex.v2.LD2Scripts
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit.NetworkType
 import org.ergoplatform.sdk.ErgoId
@@ -8,50 +7,102 @@ import work.lithos.mutations.Contract
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 
-/** Export exact ErgoTrees and operation pins for the default ERG/LIT deployment policy. */
+/**
+ * Export exact ErgoTrees, template bytes, hashes, sizes and operation pin tables for the
+ * settlement-design LithosDex V2 contract set ([[LD2Scripts]]).
+ *
+ * Usage:
+ *   LD2ContractPins <output.tsv> <settlementNFT> [<poolNFT> <vaultNFT> <provisionToken> [<tokenXOrErg> <tokenY>]]
+ */
 object LD2ContractPins {
   def main(args: Array[String]): Unit = {
-    require(args.length == 1 || args.length == 4,
-      "Usage: LD2ContractPins <output.tsv> [<poolNFT> <vaultNFT> <provisionToken>]")
-    val deployment = args.drop(1).map(ErgoId.create) match {
-      case Array(pool, vault, provision) => Some(LD2Contracts.HubDeployment(pool, vault, provision))
+    require(args.length == 2 || args.length == 5 || args.length == 7,
+      "Usage: LD2ContractPins <output.tsv> <settlementNFT> [<poolNFT> <vaultNFT> <provisionToken> [<tokenXOrErg> <tokenY>]]")
+    val settlementNft = ErgoId.create(args(1))
+    val poolDeployment: Option[(ErgoId, ErgoId, ErgoId, Option[Option[ErgoId]], Option[ErgoId])] = args.drop(2) match {
+      case Array(pool, vault, provision) =>
+        Some((ErgoId.create(pool), ErgoId.create(vault), ErgoId.create(provision), None, None))
+      case Array(pool, vault, provision, tokenX, tokenY) =>
+        val parsedX = if (tokenX.equalsIgnoreCase("ERG") || tokenX.isEmpty) None else Some(ErgoId.create(tokenX))
+        Some((ErgoId.create(pool), ErgoId.create(vault), ErgoId.create(provision), Some(parsedX), Some(ErgoId.create(tokenY))))
       case _ => None
     }
-    val header = Seq("network", "family", "hub_pool_nft", "hub_vault_nft", "hub_provision_token", "lit_token",
-      "contract", "operation", "proposition_hash", "value_hash", "tree_bytes", "op_and_family_pins",
-      "template_hex", "ergo_tree_hex")
+
+    val header = Seq(
+      "network", "settlement_nft", "scope", "pool_nft", "vault_nft", "provision_token", "token_x", "token_y", "lit_token",
+      "contract", "operation", "proposition_hash", "value_hash", "tree_bytes", "value_bytes",
+      "op_pins", "template_hex", "ergo_tree_hex"
+    )
+
     val rows = Seq(NetworkType.MAINNET, NetworkType.TESTNET).flatMap { network =>
-      val lit = LDHelpers.getTokenY(network)
-      Seq(None, deployment).distinct.flatMap { hubDeployment =>
-        val protection = LD2Contracts.networkProtection(network, hubDeployment.toVector)
-        val cl = new LD2Contracts.CL(lit, network, Some(protection))
-        val hub = hubDeployment.map(ids => new LD2Contracts.Hub(ids.poolNft, ids.vaultNft, ids.provisionToken,
-          lit, network, Some(protection)))
-        val family = hubDeployment.fold(Seq("cl-only", "", "", ""))(ids =>
-          Seq("hub-and-cl", ids.poolNft.toString, ids.vaultNft.toString, ids.provisionToken.toString))
-        val prefix = network.toString +: (family :+ lit.toString)
+      val protocol = LD2Scripts.Protocol.forNetwork(network, settlementNft)
+      val lit      = protocol.litId
+      val scripts  = LD2Scripts(network, protocol)
 
-        def row(name: String, contract: Contract, op: String = "", pins: String = ""): Seq[String] =
-          prefix ++ Seq(name, op, contract.hashedPropBytesHex, Hex.toHexString(contract.hashedValueBytes),
-            contract.propBytes.length.toString, pins, Hex.toHexString(contract.ergoTree.template), contract.ergoTreeHex)
+      val sharedPrefix = Seq(network.toString, settlementNft.toString, "protocol", "", "", "", "", "", lit.toString)
 
-        def poolRows(name: String, pool: LD2Contracts.PoolScripts): Seq[Seq[String]] = {
-          val ops = Seq("PublicSwap" -> pool.publicSwap, "OpenCustomerBatch" -> pool.protectedOps.open,
-            "ContinueCustomer" -> pool.protectedOps.continue, "ArbAndClose" -> pool.protectedOps.close,
-            "Admin" -> pool.admin, "Refresh" -> pool.refresh)
-          require(pool.groupPins.take(6 * 32) == ops.flatMap(_._2.hashedValueBytes), s"Wrong dispatcher pins for $name")
-          row(s"$name.Guard", pool.guard, pins = Hex.toHexString(pool.groupPins.toArray)) +:
-            ops.zipWithIndex.map { case ((operation, contract), index) => row(s"$name.$operation", contract, index.toString) }
-        }
+      def row(prefix: Seq[String], name: String, contract: Contract, op: String = "", pins: String = ""): Seq[String] =
+        prefix ++ Seq(
+          name,
+          op,
+          contract.hashedPropBytesHex,
+          Hex.toHexString(contract.hashedValueBytes),
+          contract.propBytes.length.toString,
+          contract.valueBytes.length.toString,
+          pins,
+          Hex.toHexString(contract.ergoTree.template),
+          contract.ergoTreeHex
+        )
 
-        val clRows = poolRows("CL", cl.pool) ++ Seq(row("CL.Mint", cl.mint),
-          row("CL.SwapOrder", LD2Orders.contract(network, lit, concentrated = true)), row("RollupFee", cl.pool.rollupFee))
-        clRows ++ hub.toSeq.flatMap { contracts =>
-          poolRows("Hub", contracts.pool) ++ Seq(row("Hub.FeeVault", contracts.feeVault), row("Hub.Provision", contracts.provision),
-            row("Hub.ProvisionLogic", contracts.provisionLogic), row("Hub.SwapOrder", LD2Orders.contract(network, lit)))
-        }
+      def poolRows(name: String, ops: LD2Scripts.PoolOps): Seq[Seq[String]] = {
+        val table = Seq(
+          "PublicSwap" -> ops.publicSwap,
+          "Settle"     -> ops.settle,
+          "Admin"      -> ops.admin,
+          "Refresh"    -> ops.refresh
+        )
+        val pins = table.flatMap(_._2.hashedValueBytes).toArray
+        require(pins.length == 4 * 32, s"Expected 4 pinned operations for $name")
+        row(sharedPrefix, s"$name.Guard", ops.guard, pins = Hex.toHexString(pins)) +:
+          table.zipWithIndex.map { case ((opName, contract), idx) =>
+            row(sharedPrefix, s"$name.$opName", contract, idx.toString)
+          }
       }
+
+      val protocolRows =
+        poolRows("FullRange", scripts.fullRange) ++
+        poolRows("CL", scripts.cl) ++
+        Seq(
+          row(sharedPrefix, "PositionMint", scripts.positionMint, pins = scripts.cl.guard.hashedPropBytesHex),
+          row(sharedPrefix, "Settlement", scripts.settlement,
+            pins = Hex.toHexString(scripts.settlementLogic.hashedValueBytes)),
+          row(sharedPrefix, "SettlementLogic", scripts.settlementLogic),
+          row(sharedPrefix, "RollupFeeBox", scripts.rollupFeeBox),
+          row(sharedPrefix, "Order", scripts.order)
+        )
+
+      val hubRows = poolDeployment.toSeq.flatMap { case (poolNft, vaultNft, provToken, optX, optY) =>
+        val tokenX = optX.getOrElse(None)
+        val tokenY = optY.getOrElse(lit)
+        val ids = LD2Scripts.FullRangeIds(poolNft, vaultNft, provToken, tokenX, tokenY)
+        val fr  = scripts.fullRangePool(ids)
+        val scope = if (tokenX.isEmpty && tokenY == lit) "full-range-hub" else "full-range-pool"
+        val hubPrefix = Seq(
+          network.toString, settlementNft.toString, scope,
+          poolNft.toString, vaultNft.toString, provToken.toString,
+          tokenX.fold("ERG")(_.toString), tokenY.toString, lit.toString
+        )
+        Seq(
+          row(hubPrefix, "FullRange.Vault", fr.vault),
+          row(hubPrefix, "FullRange.ProvisionLogic", fr.provisionLogic),
+          row(hubPrefix, "FullRange.ProvisionGuard", fr.provisionGuard,
+            pins = Hex.toHexString(fr.provisionLogic.hashedValueBytes))
+        )
+      }
+
+      protocolRows ++ hubRows
     }
+
     val lines = (header +: rows).map(_.mkString("\t")).mkString("", "\n", "\n")
     Files.write(Paths.get(args(0)), lines.getBytes(UTF_8))
   }

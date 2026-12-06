@@ -11,14 +11,15 @@
   //
   // Batch, every later spend: fills the orders of one pair at one price per side.
   //   1. Orders cross at the pair's previous-block midpoint (CoW): the price of each listed venue
-  //      charging at most the parameter-7 fee, weighted by its real X reserve. Each side pays 0.30%
-  //      of what it receives, split between the CoW LP fee and the rollup (parameters 3 and 4).
-  //   2. The uncrossed residual trades through venue legs. Leg output up to the residual times the
-  //      best spot rate among the legs taking it counts as routed: its saving over the best direct
-  //      quote from one listed venue at previous-block reserves splits 65/20/15 between the traders,
-  //      the rollup and the V2 pools on the route (parameters 1 and 2). Output above that, and every
-  //      venue leg's surplus when there is no residual, is arb surplus and splits by the rebate
-  //      (parameter 0) between those pools and the rollup.
+  //      charging at most the parameter-7 fee, weighted by the X value of its smaller real side.
+  //      Each side pays 0.30% of what it receives, split between the CoW LP fee and the rollup
+  //      (parameters 3 and 4).
+  //   2. The uncrossed residual trades through venue legs, and every leg takes the residual's input:
+  //      a batch with a residual carries no arb. The route's saving over the best direct quote from
+  //      one listed venue at previous-block reserves splits 65/20/15 between the traders, the
+  //      rollup and the V2 pools on the route (parameters 1 and 2). With no residual, venue legs are
+  //      an arb and their surplus splits by the rebate (parameter 0) between those pools and the
+  //      rollup.
   //   3. Best execution: after the batch, every leg that took the residual's input is no worse at
   //      the margin than any other usable listed venue on the pair, within parameter 10.
   //   4. The rollup fee box's tokens of this pair sell as orders with maxDropBps of parameter 6:
@@ -27,6 +28,7 @@
   //      on the pair. Against a legacy venue that disagrees with another legacy venue by more than
   //      their band, it only has to sit between the two. Legacy venues thinner than parameter 8
   //      are left out of this check, as venues and as bounds; best execution still counts them.
+  //      A CL position a leg emptied is checked on the side it was pushed toward.
   // Every recipient is checked against a lower bound. The transaction must balance, so whoever
   // builds it funds any rounding, and nothing it could keep is left unassigned.
 
@@ -244,6 +246,7 @@
         pending1 >= 0L &&
         (shapeErgX || shapeBox.value == rentHeld)
 
+      val shapeProv = shapeIds.getOrElse(3, Coll[Byte]())
       val fullRangeShape =
         shapeIds.size == 5 &&
         shapeIds.slice(2, 5).forall { (frId: Coll[Byte]) => frId.size == 32 } &&
@@ -254,7 +257,12 @@
         fee3 >= 0L && fee3 <= 10000L - fee1 &&
         tokenCount == (if (shapeErgX) 3 else 4) &&
         firstToken._2 == 1L &&
-        shapeTokens.getOrElse(tokenCount - 1, (Coll[Byte](), 0L))._1 == shapeIds.getOrElse(3, Coll[Byte]()) &&
+        firstToken._1 != shapeX &&
+        firstToken._1 != shapeY &&
+        firstToken._1 != shapeProv &&
+        shapeProv != shapeX &&
+        shapeProv != shapeY &&
+        shapeTokens.getOrElse(tokenCount - 1, (Coll[Byte](), 0L))._1 == shapeProv &&
         shapeTokens.getOrElse(tokenCount - 2, (Coll[Byte](), 0L))._1 == shapeY &&
         (shapeErgX || shapeTokens.getOrElse(1, (Coll[Byte](), 0L))._1 == shapeX) &&
         rentHeld >= CONST_MIN_RENT &&
@@ -286,9 +294,15 @@
         shapeReal(1) >= 0L &&
         shapeReal(2) >= 0L
 
+      val lpToken = shapeTokens.getOrElse(1, (Coll[Byte](), 0L))._1
       val legacyShape =
         tokenCount == (if (shapeKind == 2) 3 else 4) &&
         firstToken._2 == 1L &&
+        firstToken._1 != lpToken &&
+        firstToken._1 != shapePair._1 &&
+        firstToken._1 != shapePair._2 &&
+        lpToken != shapePair._1 &&
+        lpToken != shapePair._2 &&
         shapeFee > 0 && shapeFee <= 1000 &&
         shapePair._1 != shapePair._2 &&
         shapeReal(1) > 0L &&
@@ -344,23 +358,37 @@
     val soldY    = sold(1).toBigInt
 
     // Legs: each matches its listed state, runs a listed venue type, and is the only input of
-    // that venue type it stands for. V2 legs run Op 1, the settlement leg, which is the op that
-    // checks the declared terms this logic reads. ErgoDEX legs swap: their LP reserve is unchanged.
+    // that venue type it stands for. V2 legs run Op 1 pointing at the leg's own successor output.
+    // ErgoDEX legs swap along their exact floor curve without minting LP tokens, with a sole output.
     val legEntries = legs.map { (leg: (Int, (Int, Int))) => entries(leg._1) }
     val validLegs = legs.indices.forall { (n: Int) =>
-      val leg      = legs(n)
-      val listed   = entries(leg._1)
-      val legIn    = INPUTS(leg._2._1)
-      val legOut   = OUTPUTS(leg._2._2)
-      val legOp    = CONTEXT.getVarFromInput[Byte](leg._2._1.toShort, 0.toByte).getOrElse(-1.toByte)
-      val lpBefore = legIn.tokens.getOrElse(1, (CONST_ERG_ID, 0L))
-      val lpAfter  = legOut.tokens.getOrElse(1, (CONST_ERG_ID, 0L))
+      val leg       = legs(n)
+      val listed    = entries(leg._1)
+      val legKind   = kindOf(listed)
+      val legIn     = INPUTS(leg._2._1)
+      val legOut    = OUTPUTS(leg._2._2)
+      val legOp     = CONTEXT.getVarFromInput[Byte](leg._2._1.toShort, 0.toByte).getOrElse(-1.toByte)
+      val legNext   = CONTEXT.getVarFromInput[Int](leg._2._1.toShort, 1.toByte).getOrElse(-1)
+      val lpBefore  = legIn.tokens.getOrElse(1, (CONST_ERG_ID, 0L))
+      val lpAfter   = legOut.tokens.getOrElse(1, (CONST_ERG_ID, 0L))
+      val dexBefore = if (legKind >= 2) venueNumbers((legIn, legKind)) else Coll(0L, 1L, 1L, 0L, 0L)
+      val dexAfter  = if (legKind >= 2) venueNumbers((legOut, legKind)) else Coll(0L, 1L, 1L, 0L, 0L)
+      val dA        = dexAfter(1).toBigInt - dexBefore(1)
+      val dB        = dexAfter(2).toBigInt - dexBefore(2)
+      val dexFee    = dexBefore(0).toBigInt
+      val dexSwap   =
+        if (dA > 0) dB < 0 && (big0 - dB) == dexBefore(2).toBigInt * dA * dexFee / (dexBefore(1).toBigInt * 10000L + dA * dexFee)
+        else if (dB > 0) dA < 0 && (big0 - dA) == dexBefore(1).toBigInt * dB * dexFee / (dexBefore(2).toBigInt * 10000L + dB * dexFee)
+        else false
+      val soleOut   = OUTPUTS.indices.forall { (oi: Int) =>
+        oi == leg._2._2 || OUTPUTS(oi).tokens.forall { (ot: (Coll[Byte], Long)) => ot._1 != idOf(listed) }
+      }
       xOf(listed) == tokenX && yOf(listed) == tokenY &&
       blake2b256(legIn.bytesWithoutRef) == stateOf(listed) &&
-      blake2b256(legIn.propositionBytes) == types(kindOf(listed)) &&
+      blake2b256(legIn.propositionBytes) == types(legKind) &&
       legOut.propositionBytes == legIn.propositionBytes &&
-      legOut.tokens(0)._1 == idOf(listed) &&
-      (if (kindOf(listed) < 2) legOp == 1.toByte else lpAfter == lpBefore) &&
+      legOut.tokens(0) == legIn.tokens(0) &&
+      (if (legKind < 2) legOp == 1.toByte && legNext == leg._2._2 else (lpAfter == lpBefore && dexSwap && soleOut)) &&
       legs.indices.forall { (m: Int) => m == n || (legs(m)._1 != leg._1 && legs(m)._2._1 != leg._2._1) }
     }
     val venueInputs = INPUTS.filter { (venueIn: Box) =>
@@ -406,8 +434,9 @@
     val totalY = orderedY + soldY
 
     // 1. CoW at the pair's previous-block midpoint: refY / refX, the mean of the listed venues'
-    //    prices weighted by their real X reserves. Real reserves, not shifted ones, so weight
-    //    costs capital. Venues out of range at the previous block quote no price, and venues
+    //    prices, each weighted by the X value of its smaller real side at its own price. A CL
+    //    position sets its price through its offsets, so weight must take real reserves of both
+    //    currencies. Venues out of range at the previous block quote no price, and venues
     //    charging more than parameter 7 can hold an off-market price without being arbed; both
     //    are skipped. For full-range and ErgoDEX pools this is the price of their reserves merged
     //    into one pool.
@@ -415,12 +444,19 @@
       longAt((pricedEntry, 137)) > 0L && longAt((pricedEntry, 145)) > 0L &&
       feeOf(pricedEntry) >= 10000L - params(7)
     }
-    val refX = priced.fold(big0, { (sumRX: BigInt, weighed: Coll[Byte]) => sumRX + longAt((weighed, 137)) })
-    val refY = priced.fold(big0, { (sumRY: BigInt, valued: Coll[Byte]) =>
-      val shiftedX = longAt((valued, 137)).toBigInt + longAt((valued, 153))
-      val shiftedY = longAt((valued, 145)).toBigInt + longAt((valued, 161))
-      if (shiftedX > 0) sumRY + longAt((valued, 137)).toBigInt * shiftedY / shiftedX else sumRY
+    // (X, Y) weight of each venue: min(realX, realY / p) and min(realX * p, realY), p its shifted price.
+    val refs = priced.fold((big0, big0), { (refSums: (BigInt, BigInt), weighed: Coll[Byte]) =>
+      val midRealX  = longAt((weighed, 137)).toBigInt
+      val midRealY  = longAt((weighed, 145)).toBigInt
+      val midShiftX = midRealX + longAt((weighed, 153))
+      val midShiftY = midRealY + longAt((weighed, 161))
+      val xSmaller  = midRealX * midShiftY <= midRealY * midShiftX
+      val yOfX      = if (xSmaller) midRealX * midShiftY / midShiftX else midRealY
+      val xOfY      = if (xSmaller) midRealX else midRealY * midShiftX / midShiftY
+      (refSums._1 + xOfY, refSums._2 + yOfX)
     })
+    val refX = refs._1
+    val refY = refs._2
     val validRef = refX > 0 && refY > 0
     val xHeavy  = totalX * refY >= totalY * refX
     val crossY  = if (xHeavy) totalY else (if (refX > 0) totalX * refY / refX else big0)
@@ -432,12 +468,14 @@
     val cowRollX = crossX * params(4) / 100000L
     val cowRollY = crossY * params(4) / 100000L
 
-    // 2. The residual's saving over the best direct quote, capped at the residual times the best
-    //    spot rate among the legs that take it. Leg output above the cap, or every leg's surplus
-    //    with no residual, is arb surplus.
+    // 2. The residual's saving over the best direct quote. No leg pays out the residual's input, so
+    //    every leg takes it and pays at most its spot rate on what it took: a routed batch holds no
+    //    cycle and no arb surplus. With no residual, every leg's surplus is arb surplus.
     val routed     = residualX > 0 || residualY > 0
-    val residualIn = if (residualX > 0) residualX else residualY
-    val v2Legs     = legEntries.filter { (v2Entry: Coll[Byte]) => kindOf(v2Entry) < 2 }
+    val v2Moved    = legs.indices.fold(big0, { (movedSum: BigInt, movedLeg: Int) =>
+      val movedX = flows(movedLeg)(0)
+      if (kindOf(legEntries(movedLeg)) < 2) movedSum + (if (movedX < 0) (big0 - movedX) else movedX) else movedSum
+    })
     val routeOut   = if (residualX > 0) (big0 - netY) else (big0 - netX)
     val direct     = onPair.fold(big0, { (best: BigInt, quoted: Coll[Byte]) =>
       val offered = if (residualX > 0) quote((quoted, (residualX, true))) else quote((quoted, (residualY, false)))
@@ -452,25 +490,19 @@
     }
     // How much of the residual's input a leg took.
     def takenBy(taking: Int): BigInt = if (residualX > 0) flows(taking)(0) else flows(taking)(1)
-    val routedCap = legs.indices.fold(big0, { (capSoFar: BigInt, capLeg: Int) =>
-      val capTerms = spotTerms(legEntries(capLeg))
-      val legCap   = if (takenBy(capLeg) > 0 && capTerms._2 > 0) residualIn * capTerms._1 / capTerms._2 else big0
-      if (legCap > capSoFar) legCap else capSoFar
-    })
+    val oneWay    = !routed || legs.indices.forall { (wayLeg: Int) => takenBy(wayLeg) >= 0 }
     val validFlow =
       if (residualX > 0) netX == residualX && netY <= 0
       else if (residualY > 0) netY == residualY && netX <= 0
       else netX <= 0 && netY <= 0
-    val capped     = if (routeOut < routedCap) routeOut else routedCap
-    val saving     = if (routed && capped > direct) capped - direct else big0
-    val excess     = if (routed && routeOut > routedCap) routeOut - routedCap else big0
-    val lpRouted   = if (v2Legs.size > 0) saving * params(1) / 10000L else big0
-    val rollRouted = saving * params(2) / 10000L + (if (v2Legs.size > 0) big0 else saving * params(1) / 10000L)
-    val traderRouted = if (routed) capped - lpRouted - rollRouted else big0
-    val surplusX = if (routed) (if (residualY > 0) excess else big0) else (big0 - netX)
-    val surplusY = if (routed) (if (residualX > 0) excess else big0) else (big0 - netY)
-    val lpArbX   = if (v2Legs.size > 0) surplusX * params(0) / 10000L else big0
-    val lpArbY   = if (v2Legs.size > 0) surplusY * params(0) / 10000L else big0
+    val saving     = if (routed && routeOut > direct) routeOut - direct else big0
+    val lpRouted   = if (v2Moved > 0) saving * params(1) / 10000L else big0
+    val rollRouted = saving * params(2) / 10000L + (if (v2Moved > 0) big0 else saving * params(1) / 10000L)
+    val traderRouted = if (routed) routeOut - lpRouted - rollRouted else big0
+    val surplusX = if (routed) big0 else (big0 - netX)
+    val surplusY = if (routed) big0 else (big0 - netY)
+    val lpArbX   = if (v2Moved > 0) surplusX * params(0) / 10000L else big0
+    val lpArbY   = if (v2Moved > 0) surplusY * params(0) / 10000L else big0
 
     // What each side receives in total, before the per-order split.
     val owedToXSellers = crossY - cowLpY - cowRollY + (if (residualX > 0) traderRouted else big0)
@@ -524,8 +556,8 @@
       (soldX == 0 || !ySoldBefore) &&
       (soldY == 0 || !xSoldBefore)
     val soldAfter = soldList ++
-      (if (soldX > 0) Coll(tokenX) else Coll[Coll[Byte]]()) ++
-      (if (soldY > 0) Coll(tokenY) else Coll[Coll[Byte]]())
+      (if (soldX > 0 && !xSoldBefore) Coll(tokenX) else Coll[Coll[Byte]]()) ++
+      (if (soldY > 0 && !ySoldBefore) Coll(tokenY) else Coll[Coll[Byte]]())
 
     // LP income. The CoW LP fee goes to the eligible V2 venues on the pair that are legs, by
     // previous-block real reserves; an eligible venue holding parameter 9 of both currencies'
@@ -545,10 +577,6 @@
     val paidY = paidEligible.fold(big0, { (sumPY: BigInt, py: Coll[Byte]) => sumPY + longAt((py, 145)) })
     val cowUnownedX = if (paidX > 0) big0 else cowLpX
     val cowUnownedY = if (paidY > 0) big0 else cowLpY
-    val v2Moved = legs.indices.fold(big0, { (movedSum: BigInt, movedLeg: Int) =>
-      val movedX = flows(movedLeg)(0)
-      if (kindOf(legEntries(movedLeg)) < 2) movedSum + (if (movedX < 0) (big0 - movedX) else movedX) else movedSum
-    })
     def cowShare(shared: (Coll[Byte], Boolean)): BigInt = {
       val inShare  = paidEligible.exists { (member: Coll[Byte]) => idOf(member) == idOf(shared._1) }
       val reserve  = longAt((shared._1, if (shared._2) 137 else 145)).toBigInt
@@ -682,7 +710,11 @@
 
     // 5. No-gap: each traded V2 venue against every listed venue on the pair, at the reserves this
     //    batch leaves. A venue out of range on either side cannot be arbed and is skipped, and so
-    //    is a legacy venue holding less real X than parameter 8 of the traded venue's.
+    //    is a legacy venue holding less real X than parameter 8 of the traded venue's. A leg that
+    //    swapped and emptied its output side is checked on the side it was pushed toward: emptied
+    //    of Y by taking X, it may not sit below another venue's band; emptied of X, not above.
+    //    Otherwise an arb batch could empty a producer's off-market position and leave the surplus
+    //    in it. A leg with no swap that sits out of range is skipped.
     def priceTerms(priced: Coll[Byte]): (BigInt, BigInt) =
       (longAt((priced, 169)).toBigInt + longAt((priced, 153)), longAt((priced, 177)).toBigInt + longAt((priced, 161)))
     def inRange(ranged: Coll[Byte]): Boolean = longAt((ranged, 169)) > 0L && longAt((ranged, 177)) > 0L
@@ -701,15 +733,18 @@
       val b = priceTerms(compared._2)
       a._2 * b._1 * feeOf(compared._1) * feeOf(compared._2) > b._2 * a._1 * 100000000L
     }
-    val noGap = legs.forall { (gapLeg: (Int, (Int, Int))) =>
-      val traded     = updated(gapLeg._1)
+    val noGap = legs.indices.forall { (gapIdx: Int) =>
+      val traded     = updated(legs(gapIdx)._1)
       val tradedLive = inRange(traded)
-      kindOf(traded) >= 2 || !tradedLive || updatedPair.forall { (other: Coll[Byte]) =>
+      val gapFlow    = flows(gapIdx)
+      val emptiedY   = gapFlow(0) > 0 && longAt((traded, 177)) == 0L
+      val emptiedX   = gapFlow(1) > 0 && longAt((traded, 169)) == 0L
+      kindOf(traded) >= 2 || !(tradedLive || emptiedY || emptiedX) || updatedPair.forall { (other: Coll[Byte]) =>
         val legacyOther = kindOf(other) >= 2
         val otherLive   = inRange(other)
         val otherDeep   = deepEnough((other, traded))
-        val high = above((traded, other))
-        val low  = above((other, traded))
+        val high = !emptiedY && above((traded, other))
+        val low  = !emptiedX && above((other, traded))
         idOf(other) == idOf(traded) || !otherLive || !otherDeep || (!high && !low) ||
         (legacyOther && updatedPair.exists { (bound: Coll[Byte]) =>
           kindOf(bound) >= 2 && inRange(bound) && deepEnough((bound, traded)) &&
@@ -725,6 +760,7 @@
       validLegs &&
       venueInputs.size == legs.size &&
       validFlow &&
+      oneWay &&
       pairedOrders &&
       validOrders &&
       rollupLimits &&

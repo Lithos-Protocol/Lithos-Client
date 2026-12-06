@@ -134,11 +134,12 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
             None
           } else {
             Try(LD2ArbSource.configuredHub(config, nodeConfig)) match {
-              case Success(Some(hubContracts)) =>
+              case Success(Some((scripts, hubIds))) =>
                 val flushActor = system.actorOf(
                   akka.actor.Props(new LD2CandidateFlush(
                     nodeConfig,
-                    hubContracts,
+                    scripts,
+                    hubIds,
                     v2FlushLimits,
                     math.min(transactions.batching.Batcher.buildBudgetMs(config), LD2CandidateFlush.MaxBuildMs.toLong)
                   )),

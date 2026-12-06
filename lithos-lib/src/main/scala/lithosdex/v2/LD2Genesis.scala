@@ -2,7 +2,7 @@ package lithosdex.v2
 
 import lithosdex.{LDGenesisBuilder, LDHelpers}
 import org.ergoplatform.appkit.scalaapi.{scalaByteType, scalaLongType}
-import org.ergoplatform.appkit.{Address, BlockchainContext, ErgoValue, Parameters, UnsignedTransaction}
+import org.ergoplatform.appkit.{Address, BlockchainContext, ErgoType, ErgoValue, Parameters, UnsignedTransaction}
 import org.ergoplatform.sdk.ErgoId
 import sigma.ast.ErgoTree
 import sigma.data.{CSigmaProp, SigmaBoolean}
@@ -13,145 +13,169 @@ import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 import java.nio.charset.StandardCharsets.UTF_8
 
 /**
- * Unsigned genesis and mint transaction builders for the LithosDex V2 ERG/LIT hub and CL positions.
+ * Unsigned genesis and mint transaction builders for LithosDex V2 full-range pools, CL positions,
+ * and the settlement singleton under [[LD2Scripts]].
  *
- * All reserve and rent amounts are in raw units (nanoERG for X, raw LIT for Y).
+ * All reserve and rent amounts are in raw units. Works for both ERG/token (`tokenX = None`) and
+ * token/token (`tokenX = Some(id)`) pairs.
  */
 object LD2Genesis {
 
   /**
-   * Default 9-field hub fee policy:
-   *   [publicFeeNum = 9955 (45 bps), lithosFeeNum = 9955 (45 bps), externalFeeBps = 15,
-   *    cowLpFeeTenthsBps = 150 (15 bps), firstFeeLpBps = 7500 (75%), arbRebateBps = 6000 (60%),
-   *    surgeSlopeBps = 0 (disabled), surgeMaxTotalBps = 200 (2%), surgeThresholdBps = 500 (5%)].
+   * Default 4-field launch hub policy:
+   *   `[publicFeeNum = 9900 (1.00%), protectedFeeNum = 9955 (0.45%),
+   *     publicPaidOutBps = 20 (0.20%), protectedPaidOutBps = 15 (0.15%)]`.
    */
-  private val DefaultErgLitHubPolicy: Vector[Long] =
-    Vector(9955L, 9955L, 15L, 150L, 7500L, 6000L, 0L, 200L, 500L)
+  val DefaultFullRangePolicy: Vector[Long] = Vector(9900L, 9955L, 20L, 15L)
 
-  private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue).pow(2)
+  /** How far a V2 LIT/X pool's public fee sits above its protected fee by default, in bps. */
+  val DefaultPublicFeeGapBps: Long = 55L
 
-  /** Starting reserves, rent buffer, and 9-element R5 fee/surge policy for a new V2 hub. */
-  final case class HubSeed(realX: Long,
-                           realY: Long,
-                           rentBuffer: Long,
-                           policy: Seq[Long] = DefaultErgLitHubPolicy)
+  /**
+   * A full-range policy with the public fee `publicGapBps` above `protectedFeeNum`. Outside Lithos
+   * blocks one transaction can route across the hub, V2 LIT/X pools and an ErgoDEX pool and pay
+   * nothing to LPs or the rollup, so every V2 pool charges more there. The defaults give the hub's
+   * policy: 0.45% protected, 1% public.
+   */
+  def fullRangePolicy(protectedFeeNum: Long = 9955L,
+                      publicGapBps: Long = DefaultPublicFeeGapBps,
+                      publicPaidOutBps: Long = 20L,
+                      protectedPaidOutBps: Long = 15L): Vector[Long] = {
+    require(publicGapBps > 0L && protectedFeeNum - publicGapBps >= 1L && protectedFeeNum <= 10000L,
+      "The public fee must sit above the protected fee and below 100%")
+    Vector(protectedFeeNum - publicGapBps, protectedFeeNum, publicPaidOutBps, protectedPaidOutBps)
+  }
 
-  /** Starting reserves, virtual offsets, rent buffer, and 6-element R4 policy for a new CL position. */
-  final case class CLSeed(reserves: LD2SwapMath.Reserves,
+  private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue)
+
+  /** Starting pair, reserves, rent buffer, and 4-element R4 policy for a new V2 full-range pool. */
+  final case class FullRangeSeed(tokenX: Option[ErgoId],
+                                 tokenY: ErgoId,
+                                 realX: Long,
+                                 realY: Long,
+                                 rentBuffer: Long,
+                                 policy: Seq[Long] = DefaultFullRangePolicy)
+
+  /** Starting pair, reserves, virtual offsets, rent buffer, and 5-element R4 policy for a new CL position. */
+  final case class CLSeed(tokenX: Option[ErgoId],
+                          tokenY: ErgoId,
+                          reserves: LD2SwapMath.Reserves,
                           rentBuffer: Long,
                           policy: Seq[Long])
 
-  /** Decoded terms recovered from a funded `LD2_CLMint` request box. */
+  /** Decoded terms recovered from a funded `LD2_PositionMint` request box. */
   final case class CLTerms(seed: CLSeed,
                            owner: Contract,
                            name: String,
                            description: String)
 
-  // ── Full-range hub genesis ─────────────────────────────────────────────────────────────────────
+  // ── Full-range pool genesis ────────────────────────────────────────────────────────────────────
 
   /**
-   * Build the unsigned genesis transaction for a V2 ERG/LIT hub deployment and return its compiled contracts.
+   * Build the unsigned genesis transaction for a V2 full-range pool (ERG/token or token/token).
    *
-   * `poolNft` must occupy input 0 so its box ID mints the full `PROV_TOKEN_SUPPLY` of provision tokens
-   * directly into the hub (less 1 unit handed to the creator's genesis provision).
-   * Use the returned hub's settlement family to compile a compatible CL mint.
+   * `poolNft` occupies input 0 so its box ID mints the full `PROV_TOKEN_SUPPLY` of provision tokens
+   * directly into the pool (less 1 unit handed to the creator's genesis provision).
    */
-  def hub(ctx: BlockchainContext,
-          poolNft: InputUTXO,
-          vaultNft: InputUTXO,
-          ownerNft: InputUTXO,
-          funding: Seq[InputUTXO],
-          tokenY: ErgoId,
-          owner: Contract,
-          seed: HubSeed,
-          change: Address,
-          protection: Option[LD2Contracts.ProtectedConfig] = None): (UnsignedTransaction, LD2Contracts.Hub) = {
+  def fullRange(ctx: BlockchainContext,
+                scripts: LD2Scripts.Compiled,
+                poolNft: InputUTXO,
+                vaultNft: InputUTXO,
+                ownerNft: InputUTXO,
+                funding: Seq[InputUTXO],
+                owner: Contract,
+                seed: FullRangeSeed,
+                change: Address): (UnsignedTransaction, LD2Scripts.FullRangeIds, LD2Scripts.FullRangeScripts) = {
     require(
       seed.realX > 0L && seed.realY > 0L && seed.rentBuffer >= LDHelpers.MIN_RENT,
-      "Invalid hub reserves or rent buffer"
+      "Invalid full-range reserves or rent buffer"
     )
     require(
-      seed.policy.size == 9 &&
-      validFeeTier(seed.policy.take(6), publicMin = 1L, publicMax = 10000L) &&
-      inRange(seed.policy(3), 0L, 10000L) &&
-      inRange(seed.policy(4), 0L, 10000L) &&
-      inRange(seed.policy(5), 0L, 10000L) &&
-      LD2SwapMath.Surge(seed.policy(6), seed.policy(7), seed.policy(8)).valid(seed.policy.head),
-      "Invalid hub fee policy"
+      seed.policy.size == 4 &&
+      inRange(seed.policy(0), 1L, 10000L) &&
+      inRange(seed.policy(1), seed.policy(0), 10000L) &&
+      inRange(seed.policy(2), 0L, 10000L - seed.policy(0)) &&
+      inRange(seed.policy(3), 0L, 10000L - seed.policy(1)),
+      "Invalid full-range fee policy"
     )
 
     val ownerNftId = singletonNftId(ownerNft)
-    val contracts = new LD2Contracts.Hub(
+    val ids = LD2Scripts.FullRangeIds(
       poolNft = singletonNftId(poolNft),
       vaultNft = singletonNftId(vaultNft),
       provisionToken = poolNft.id,
-      tokenY = tokenY,
-      network = ctx.getNetworkType,
-      protection = protection
+      tokenX = seed.tokenX,
+      tokenY = seed.tokenY
     )
     require(
-      !Set(contracts.poolNft, contracts.vaultNft, contracts.provisionToken, tokenY)(ownerNftId),
+      !Set(Some(ids.poolNft), Some(ids.vaultNft), Some(ids.provisionToken), ids.tokenX, Some(ids.tokenY)).flatten.contains(ownerNftId),
       "Owner NFT must be distinct"
     )
 
-    // Output 0: V2 hub pool box (R4 locked LP, R5 policy, R6 [0, 0, rentBuffer], R7 (0, 0), R8 idle session).
-    val hubBox = UTXO(
-      contract = contracts.pool.guard,
-      value = Math.addExact(seed.realX, seed.rentBuffer),
-      tokens = Seq(
-        Token(contracts.poolNft, 1L),
-        Token(tokenY, seed.realY),
-        Token(contracts.provisionToken, LDHelpers.PROV_TOKEN_SUPPLY - 1L)
+    val poolScripts = scripts.fullRangePool(ids)
+    val xBytes      = seed.tokenX.fold(Array.emptyByteArray)(_.getBytes)
+    val poolValue   = if (seed.tokenX.isEmpty) Math.addExact(seed.realX, seed.rentBuffer) else seed.rentBuffer
+    val xToken      = seed.tokenX.map(Token(_, seed.realX)).toSeq
+
+    // Output 0: V2 full-range pool box (R4 policy, R5 (0, 0), R6 [0, 0, rent], R7 identity, R8 lockedLp).
+    val poolBox = UTXO(
+      contract = scripts.fullRange.guard,
+      value = poolValue,
+      tokens = Seq(Token(ids.poolNft, 1L)) ++ xToken ++ Seq(
+        Token(ids.tokenY, seed.realY),
+        Token(ids.provisionToken, LDHelpers.PROV_TOKEN_SUPPLY - 1L)
       ),
       registers = Seq(
-        ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY),
         encodeLongColl(seed.policy),
-        encodeLongColl(Seq(0L, 0L, seed.rentBuffer)),
         ErgoValue.pairOf(bigZeroValue, bigZeroValue),
-        ErgoValue.pairOf(encodeLongColl(Seq(0L, 0L, 0L)), encodeByteColl(Array.emptyByteArray))
+        encodeLongColl(Seq(0L, 0L, seed.rentBuffer)),
+        encodeByteColls(Seq(xBytes, ids.tokenY.getBytes, ids.vaultNft.getBytes,
+          ids.provisionToken.getBytes, poolScripts.provisionGuard.hashedPropBytes)),
+        ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY)
       )
     )
 
-    // Output 1: standing V2 fee vault initialized with zero accumulators and VAULT_MIN nanoERG.
+    // Output 1: standing V2 vault initialized with zero accumulators and VAULT_MIN nanoERG.
     val vaultBox = UTXO(
-      contract = contracts.feeVault,
+      contract = poolScripts.vault,
       value = LDHelpers.VAULT_MIN,
-      tokens = Seq(Token(contracts.vaultNft, 1L)),
+      tokens = Seq(Token(ids.vaultNft, 1L)),
       registers = Seq(bigZeroValue, bigZeroValue)
     )
 
     // Outputs 2 & 3: creator's genesis provision and its EIP-4 bearer owner NFT.
-    val genesisProvisionBox = LDGenesisBuilder.genesisProvision(contracts.provision, contracts.provisionToken, ownerNftId)
+    val genesisProvisionBox = LDGenesisBuilder.genesisProvision(poolScripts.provisionGuard, ids.provisionToken, ownerNftId)
     val ownerBearerBox = LDGenesisBuilder.nftBox(
       owner,
       ownerNftId,
       "LithosDex V2 provision",
-      "Owner unit for a LithosDex V2 hub provision"
+      "Owner unit for a LithosDex V2 full-range provision"
     )
 
     val unsignedTx = TxBuilder(ctx)
       .setInputs((Seq(poolNft, vaultNft, ownerNft) ++ funding): _*)
-      .setOutputs(hubBox, vaultBox, genesisProvisionBox, ownerBearerBox)
+      .setOutputs(poolBox, vaultBox, genesisProvisionBox, ownerBearerBox)
       .buildTx(Parameters.MinFee, change)
 
-    (unsignedTx, contracts)
+    (unsignedTx, ids, poolScripts)
   }
 
   // ── Concentrated-liquidity (CL) mint request & execution ───────────────────────────────────────
 
   /**
-   * Construct a funded `LD2_CLMint` request box carrying the initial position reserves and rent buffer.
+   * Construct a funded `LD2_PositionMint` request box carrying initial reserves and rent buffer.
    *
    * Execution fees and the owner bearer NFT box's minimum ERG value are funded separately when
    * [[clMint]] spends this box as input 0.
    */
-  def clRequest(contracts: LD2Contracts.CL,
+  def clRequest(scripts: LD2Scripts.Compiled,
                 seed: CLSeed,
                 owner: Contract,
                 refund: SigmaBoolean,
                 name: String,
                 description: String): UTXO = {
     val reserves = seed.reserves
+    require(!seed.tokenX.contains(seed.tokenY), "CL pair tokens must be distinct")
     require(
       reserves.realX >= 0L && reserves.realY >= 0L && (reserves.realX > 0L || reserves.realY > 0L) &&
       reserves.virtualX > 0 && reserves.virtualY > 0 &&
@@ -159,11 +183,13 @@ object LD2Genesis {
       "Invalid CL reserves or offsets"
     )
     require(
-      validFeeTier(seed.policy, publicMin = 9500L, publicMax = 9990L) &&
-      inRange(seed.policy(3), 0L, 10000L) &&
+      seed.policy.size == 5 &&
+      inRange(seed.policy(0), 9500L, 9990L) &&
+      inRange(seed.policy(1), seed.policy(0), 10000L) &&
+      inRange(seed.policy(2), 0L, 10000L - seed.policy(1)) &&
+      seed.policy(3) >= LDHelpers.MIN_RENT &&
       inRange(seed.policy(4), 0L, 10000L) &&
-      seed.policy(5) >= LDHelpers.MIN_RENT &&
-      seed.rentBuffer >= seed.policy(5),
+      seed.rentBuffer >= seed.policy(3),
       "Invalid CL fee policy or rent buffer"
     )
 
@@ -174,30 +200,34 @@ object LD2Genesis {
       "Invalid position metadata length"
     )
 
-    val litTokens = if (reserves.realY == 0L) Seq.empty else Seq(Token(contracts.tokenY, reserves.realY))
+    val xBytes = seed.tokenX.fold(Array.emptyByteArray)(_.getBytes)
+    val value  = if (seed.tokenX.isEmpty) Math.addExact(reserves.realX, seed.rentBuffer) else seed.rentBuffer
+    val tokens = seed.tokenX.filter(_ => reserves.realX > 0L).map(Token(_, reserves.realX)).toSeq ++
+      (if (reserves.realY > 0L) Seq(Token(seed.tokenY, reserves.realY)) else Seq.empty)
 
     UTXO(
-      contract = contracts.mint,
-      value = Math.addExact(reserves.realX, seed.rentBuffer),
-      tokens = litTokens,
+      contract = scripts.positionMint,
+      value = value,
+      tokens = tokens,
       registers = Seq(
         encodeLongColl(seed.policy),
         ErgoValue.pairOf(ErgoValue.of(reserves.virtualX.bigInteger), ErgoValue.of(reserves.virtualY.bigInteger)),
         ErgoValue.of(seed.rentBuffer),
         ErgoValue.pairOf(encodeByteColl(owner.propBytes), ErgoValue.of(refund)),
-        ErgoValue.pairOf(encodeByteColl(nameBytes), encodeByteColl(descriptionBytes))
+        ErgoValue.pairOf(encodeByteColl(nameBytes), encodeByteColl(descriptionBytes)),
+        encodeByteColls(Seq(xBytes, seed.tokenY.getBytes))
       )
     )
   }
 
   /**
-   * Build the unsigned CL mint execution transaction (Op 0 on `LD2_CLMint`).
+   * Build the unsigned CL mint execution transaction (Op 0 on `LD2_PositionMint`).
    *
    * `request` occupies input 0 so `request.id` mints 3 units of the position identity token:
    * 1 unit to output 0 (owner EIP-4 bearer unit) and 2 units to output 1 (canonical CL position box).
    */
   def clMint(ctx: BlockchainContext,
-             contracts: LD2Contracts.CL,
+             scripts: LD2Scripts.Compiled,
              request: InputUTXO,
              funding: Seq[InputUTXO],
              seed: CLSeed,
@@ -205,22 +235,22 @@ object LD2Genesis {
              name: String,
              description: String,
              change: Address): UnsignedTransaction = {
-    require(request.contract == contracts.mint, "Mint request must use the expected position mint contract")
+    require(request.contract == scripts.positionMint, "Mint request must use the expected position mint contract")
 
     val reserves     = seed.reserves
     val ownerUnitBox = LDGenesisBuilder.nftBox(owner, request.id, name, description)
-    val litTokens    = if (reserves.realY == 0L) Seq.empty else Seq(Token(contracts.tokenY, reserves.realY))
+    val xBytes       = seed.tokenX.fold(Array.emptyByteArray)(_.getBytes)
 
+    // Preserve the exact request token list after the two position units, as LD2_PositionMint checks.
     val positionBox = UTXO(
-      contract = contracts.pool.guard,
-      value = Math.addExact(reserves.realX, seed.rentBuffer),
-      tokens = Token(request.id, 2L) +: litTokens,
+      contract = scripts.cl.guard,
+      value = request.value,
+      tokens = Token(request.id, 2L) +: request.tokens,
       registers = Seq(
         encodeLongColl(seed.policy),
         ErgoValue.pairOf(ErgoValue.of(reserves.virtualX.bigInteger), ErgoValue.of(reserves.virtualY.bigInteger)),
         encodeLongColl(Seq(0L, 0L, seed.rentBuffer)),
-        encodeLongColl(Seq(0L, 0L, 0L)),
-        encodeByteColl(Array.emptyByteArray)
+        encodeByteColls(Seq(xBytes, seed.tokenY.getBytes))
       )
     )
 
@@ -231,21 +261,31 @@ object LD2Genesis {
       .buildTx(Parameters.MinFee, change)
   }
 
-  /** Decode committed position terms and EIP-4 metadata from a live `LD2_CLMint` request box. */
-  def clTerms(contracts: LD2Contracts.CL, request: InputUTXO): CLTerms = {
+  /** Decode committed position terms and EIP-4 metadata from a live `LD2_PositionMint` request box. */
+  def clTerms(scripts: LD2Scripts.Compiled, request: InputUTXO): CLTerms = {
     require(
-      request.contract == contracts.mint &&
-      request.registers.size == 5 &&
-      request.tokens.size <= 1 &&
-      request.tokens.forall(_.id == contracts.tokenY),
+      request.contract == scripts.positionMint &&
+      request.registers.size == 6 &&
+      request.tokens.size <= 2,
       "Invalid CL mint request"
     )
 
+    val identity = request.parseCollReg[Coll[Byte]](5).toVector.map(_.toArray)
+    require(identity.size == 2 && identity(1).length == 32 && (identity(0).isEmpty || identity(0).length == 32),
+      "Invalid CL mint pair identity")
+    val tokenX = if (identity(0).isEmpty) None else Some(new ErgoId(identity(0)))
+    val tokenY = new ErgoId(identity(1))
+    require(request.tokens.forall(t => tokenX.contains(t.id) || t.id == tokenY), "Unexpected token in CL mint request")
+
     val rawOffsets = request.parseReg[(sigma.BigInt, sigma.BigInt)](1)
     val rentBuffer = request.parseReg[Long](2)
+    val realX =
+      if (tokenX.isEmpty) Math.subtractExact(request.value, rentBuffer)
+      else request.tokens.filter(_.id == tokenX.get).map(_.amount).sum
+    val realY = request.tokens.filter(_.id == tokenY).map(_.amount).sum
     val reserves = LD2SwapMath.Reserves(
-      realX = Math.subtractExact(request.value, rentBuffer),
-      realY = request.tokens.headOption.fold(0L)(_.amount),
+      realX = realX,
+      realY = realY,
       virtualX = BigInt(rawOffsets._1.toBytes.toArray),
       virtualY = BigInt(rawOffsets._2.toBytes.toArray)
     )
@@ -255,7 +295,7 @@ object LD2Genesis {
     val rawMetadata    = request.parseReg[(Coll[Byte], Coll[Byte])](4)
 
     CLTerms(
-      seed = CLSeed(reserves, rentBuffer, request.parseCollReg[Long](0).toVector),
+      seed = CLSeed(tokenX, tokenY, reserves, rentBuffer, request.parseCollReg[Long](0).toVector),
       owner = ownerContract,
       name = decodeUtf8(rawMetadata._1),
       description = decodeUtf8(rawMetadata._2)
@@ -263,11 +303,52 @@ object LD2Genesis {
   }
 
   /** Recover the refund proposition independently of the issuance script, reserves, and metadata. */
-  def clRefundContract(contracts: LD2Contracts.CL, request: InputUTXO): Contract = {
-    require(request.contract == contracts.mint, "Invalid CL mint request")
+  def clRefundContract(scripts: LD2Scripts.Compiled, request: InputUTXO): Contract = {
+    require(request.contract == scripts.positionMint, "Invalid CL mint request")
     val (_, refund) = request.parseReg[(Coll[Byte], SigmaProp)](3)
     val CSigmaProp(proposition) = refund
     Contract(ErgoTree.fromSigmaBoolean(proposition))
+  }
+
+  // ── Settlement singleton genesis ───────────────────────────────────────────────────────────────
+
+  /**
+   * Create the initial `LD2_Settlement` singleton box from an existing 1-unit settlement NFT box.
+   *
+   * `venueTypes` normally starts with `scripts.poolTypes` followed by the ErgoDEX N2T and T2T
+   * proposition hashes (`[frGuardHash, clGuardHash, ergoDexN2THash, ergoDexT2THash]`).
+   */
+  def singleton(ctx: BlockchainContext,
+                scripts: LD2Scripts.Compiled,
+                settlementNftBox: InputUTXO,
+                funding: Seq[InputUTXO],
+                params: LD2Settlement.Params,
+                venueTypes: Seq[Array[Byte]],
+                exclusions: Seq[Array[Byte]] = Seq.empty,
+                change: Address,
+                value: Long = Parameters.OneErg): UnsignedTransaction = {
+    val nftId = singletonNftId(settlementNftBox)
+    require(nftId == scripts.protocol.settlementNft, "NFT input does not match the compiled settlement NFT")
+    require(venueTypes.size >= 2 && venueTypes.forall(_.length == 32), "Venue types must be 32-byte proposition hashes")
+
+    val singletonBox = UTXO(
+      contract = scripts.settlement,
+      value = value,
+      tokens = Seq(Token(nftId, 1L)),
+      registers = Seq(
+        encodeLongColl(params.toSeq),
+        encodeByteColls(exclusions),
+        encodeByteColls(venueTypes),
+        encodeByteColl(scripts.settlementLogic.hashedValueBytes),
+        ErgoValue.pairOf(ErgoValue.of(0), encodeByteColl(LD2Settlement.stateHash(Seq.empty))),
+        encodeByteColl(Array.fill[Byte](32)(0))
+      )
+    )
+
+    TxBuilder(ctx)
+      .setInputs((settlementNftBox +: funding): _*)
+      .setOutputs(singletonBox)
+      .buildTx(Parameters.MinFee, change)
   }
 
   // ── Encoding & validation helpers ──────────────────────────────────────────────────────────────
@@ -286,13 +367,9 @@ object LD2Genesis {
   private def inRange(value: Long, minInclusive: Long, maxInclusive: Long): Boolean =
     value >= minInclusive && value <= maxInclusive
 
-  private def validFeeTier(policy: Seq[Long], publicMin: Long, publicMax: Long): Boolean =
-    policy.size == 6 &&
-    inRange(policy.head, publicMin, publicMax) &&
-    inRange(policy(1), policy.head, 10000L) &&
-    inRange(policy(2), 0L, 10000L - policy(1))
-
   private def encodeLongColl(values: Seq[Long]) = ErgoValue.of(Colls.fromArray(values.toArray), scalaLongType)
   private def encodeByteColl(values: Array[Byte]) = ErgoValue.of(Colls.fromArray(values), scalaByteType)
+  private def encodeByteColls(values: Seq[Array[Byte]]) =
+    ErgoValue.of(Colls.fromArray(values.map(Colls.fromArray(_)).toArray), ErgoType.collType(scalaByteType))
   private def bigZeroValue = ErgoValue.of(java.math.BigInteger.ZERO)
 }

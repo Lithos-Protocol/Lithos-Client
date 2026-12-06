@@ -5,7 +5,7 @@ import akka.testkit.{TestKit, TestProbe}
 import configs.VerifiedPool
 import lithosdex.LDGenesisBuilder.{N2TSeed, T2TSeed}
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
-import lithosdex.v2.{LD2Contracts, LD2Custody}
+import lithosdex.v2.{LD2Custody, LD2Genesis, LD2Scripts}
 import lithosdex.{LDGenesisBuilder, LDHelpers, LDLiquidityPool}
 import node.MutationConversions._
 import node.NodeApi
@@ -151,10 +151,12 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
 
   "V2 position discovery" should "skip malformed guard boxes, isolate provenance failures and find aged positions" in {
     val (node, api, wallet) = FakeNodeContext(numAddresses = 1)
-    val contracts = new LD2Contracts.CL(litId, node.getNetwork)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("71" * 32)))
     val index = new LDPoolIndex(node, system.dispatcher, (_, _) => (), () => None)
     node.getClient.execute { ctx =>
       def longs(values: Long*) = ErgoValue.of(Colls.fromArray(values.toArray), scalaLongType)
+      def byteColls(values: Seq[Array[Byte]]) =
+        ErgoValue.of(Colls.fromArray(values.map(Colls.fromArray(_)).toArray), org.ergoplatform.appkit.ErgoType.collType(scalaByteType))
       def indexed(box: NodeBox) = IndexedBox(box, "", box.creationHeight, 0L)
       val positionId = "81" * 32
       val unreadId = "82" * 32
@@ -162,17 +164,16 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
       val positionTokens = Seq(Token(ErgoId.create(positionId), 2L), Token(litId, Parameters.OneErg))
       val value = 2L * Parameters.OneErg
       val registers = Seq(
-        longs(9955L, 9955L, 15L, 7500L, 6000L, LDHelpers.MIN_RENT),
+        longs(9925L, 9970L, 10L, LDHelpers.MIN_RENT, 5000L),
         ErgoValue.pairOf(ErgoValue.of(BigInt(value).bigInteger), ErgoValue.of(BigInt(value).bigInteger)),
         longs(0L, 0L, Parameters.OneErg),
-        longs(0L, 0L, 0L),
-        ErgoValue.of(Colls.fromArray(Array.emptyByteArray), scalaByteType)
+        byteColls(Seq(Array.emptyByteArray, litId.getBytes))
       )
-      val pool = LDNodeFixtures.nodeBox(ctx, UTXO(contracts.pool.guard, value, positionTokens, registers)
+      val pool = LDNodeFixtures.nodeBox(ctx, UTXO(scripts.cl.guard, value, positionTokens, registers)
         .setCreationHeight(1000), index = 1, txId = mintTxId)
       val owner = LDNodeFixtures.nodeBox(ctx, LDGenesisBuilder.nftBox(wallet.contract, ErgoId.create(positionId),
         "CL", "Discovery fixture"), index = 0, txId = mintTxId)
-      val request = indexed(pool.copy(boxId = positionId, ergoTree = contracts.mint.ergoTreeHex))
+      val request = indexed(pool.copy(boxId = positionId, ergoTree = scripts.positionMint.ergoTreeHex))
         .copy(spentTransactionId = Some(mintTxId))
       val tx = IndexedTransaction(mintTxId, Seq(request), Seq.empty, Seq(indexed(owner), indexed(pool)),
         pool.creationHeight, 100, "ff" * 32, 0L, 0, 0L, 100)
@@ -180,23 +181,88 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
       val dust = Vector.fill(20)(indexed(pool.copy(assets = Seq.empty, additionalRegisters = NodeRegisters.empty)))
 
       val paging = Paging(0, utils.PagedScan.PageSize)
-      when(api.unspentBoxesByErgoTree(contracts.pool.guard.ergoTreeHex, paging, SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, paging, SortDirection.Desc,
         MempoolOptions.WithMempool)).thenReturn(Success(dust ++ Seq(unread, indexed(pool), indexed(pool))))
-      when(api.unspentBoxesByErgoTree(contracts.pool.guard.ergoTreeHex, paging, SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, paging, SortDirection.Asc,
         MempoolOptions.WithMempool)).thenReturn(Success(Seq(indexed(pool)) ++ dust))
       when(api.indexedBoxById(unreadId)).thenReturn(Failure(new IllegalStateException("mint read unavailable")))
       when(api.indexedBoxById(positionId)).thenReturn(Success(Some(request)))
       when(api.indexedTransactionById(mintTxId)).thenReturn(Success(Some(tx)))
 
-      val (positions, truncated) = index.v2Positions(ctx, contracts).get
+      val (positions, truncated) = index.v2Positions(ctx, scripts).get
       truncated shouldBe true
       positions.map(_.input.id.toString) shouldBe Vector(pool.boxId)
       val agedContext = spy(ctx)
       when(agedContext.getHeight).thenReturn(pool.creationHeight + LD2Custody.RefreshAge + 1)
-      index.v2PositionsForRefresh(agedContext, contracts).get.map(_.input.id.toString) shouldBe Vector(pool.boxId)
+      index.v2PositionsForRefresh(agedContext, scripts).get.map(_.input.id.toString) shouldBe Vector(pool.boxId)
       verify(api, times(1)).indexedBoxById(positionId)
       verify(api, times(1)).indexedTransactionById(mintTxId)
     }
+  }
+
+  "V2 full-range discovery" should "find a LIT/X pool whose genesis is proven, and refuse one with a forged provision supply" in {
+    val (node, api, wallet) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("71" * 32)))
+    val index = new LDPoolIndex(node, system.dispatcher, (_, _) => (), () => None)
+    node.getClient.execute { ctx =>
+      def longs(values: Long*) = ErgoValue.of(Colls.fromArray(values.toArray), scalaLongType)
+      def byteColls(values: Seq[Array[Byte]]) =
+        ErgoValue.of(Colls.fromArray(values.map(Colls.fromArray(_)).toArray), org.ergoplatform.appkit.ErgoType.collType(scalaByteType))
+      def indexed(box: NodeBox) = IndexedBox(box, "", box.creationHeight, 0L)
+      val zero = ErgoValue.of(java.math.BigInteger.ZERO)
+      val tokenX = ErgoId.create("94" * 32)
+      val rent = Parameters.OneErg
+
+      // A LIT/X pool as LD2Genesis builds it: the provision token is the genesis's first input.
+      def genesis(poolNft: ErgoId, vaultNft: ErgoId, seedId: String, txId: String, provisionMinted: Long) = {
+        val ids = LD2Scripts.FullRangeIds(poolNft, vaultNft, ErgoId.create(seedId), Some(litId), tokenX)
+        val poolScripts = scripts.fullRangePool(ids)
+        val pool = LDNodeFixtures.nodeBox(ctx, UTXO(scripts.fullRange.guard, rent,
+          Seq(Token(poolNft, 1L), Token(litId, 500L * Parameters.OneErg), Token(tokenX, 2000L),
+            Token(ids.provisionToken, LDHelpers.PROV_TOKEN_SUPPLY - 1L)),
+          Seq(longs(LD2Genesis.fullRangePolicy(): _*), ErgoValue.pairOf(zero, zero), longs(0L, 0L, rent),
+            byteColls(Seq(litId.getBytes, tokenX.getBytes, vaultNft.getBytes, ids.provisionToken.getBytes,
+              poolScripts.provisionGuard.hashedPropBytes)),
+            ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY))).setCreationHeight(1000), index = 0, txId = txId)
+        val vault = LDNodeFixtures.nodeBox(ctx, UTXO(poolScripts.vault, LDHelpers.VAULT_MIN, Seq(Token(vaultNft, 1L)),
+          Seq(zero, zero)).setCreationHeight(1000), index = 1, txId = txId)
+        val provision = LDNodeFixtures.nodeBox(ctx, UTXO(poolScripts.provisionGuard, LDHelpers.PROVISION_MIN,
+          Seq(Token(ids.provisionToken, provisionMinted - (LDHelpers.PROV_TOKEN_SUPPLY - 1L))))
+          .setCreationHeight(1000), index = 2, txId = txId)
+        val seed = indexed(pool.copy(boxId = seedId, assets = Seq(NodeAsset(poolNft.toString, 1L))))
+          .copy(spentTransactionId = Some(txId))
+        val tx = IndexedTransaction(txId, Seq(seed), Seq.empty, Seq(indexed(pool), indexed(vault), indexed(provision)),
+          1000, 100, "ff" * 32, 0L, 0, 0L, 100)
+        Seq(poolNft, vaultNft).foreach { nft =>
+          when(api.tokenById(nft.toString)).thenReturn(Success(Some(TokenInfo(nft.toString, seedId, 1L, "", "", 0))))
+        }
+        when(api.indexedBoxById(seedId)).thenReturn(Success(Some(seed)))
+        when(api.indexedTransactionById(txId)).thenReturn(Success(Some(tx)))
+        when(api.unspentBoxesByTokenId(vaultNft.toString, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly))
+          .thenReturn(Success(Seq(indexed(vault))))
+        when(api.unspentBoxesByTokenId(poolNft.toString, Paging(0, 3), SortDirection.Desc, MempoolOptions.WithMempool))
+          .thenReturn(Success(Seq(indexed(pool))))
+        pool
+      }
+
+      val sound  = genesis(ErgoId.create("91" * 32), ErgoId.create("92" * 32), "93" * 32, "95" * 32, LDHelpers.PROV_TOKEN_SUPPLY)
+      val forged = genesis(ErgoId.create("a1" * 32), ErgoId.create("a2" * 32), "a3" * 32, "a5" * 32, 2L * LDHelpers.PROV_TOKEN_SUPPLY)
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions.WithMempool)).thenReturn(Success(Seq(indexed(sound), indexed(forged))))
+
+      val (pools, truncated) = index.v2FullRanges(ctx, scripts).get
+      truncated shouldBe false
+      pools.map(_.id.toString) shouldBe Vector("91" * 32)
+      pools.head.tokenX shouldBe Some(litId)
+      index.v2FullRange(ctx, ErgoId.create("91" * 32), scripts).get.map(_.input.id.toString) shouldBe Some(sound.boxId)
+      index.v2FullRange(ctx, ErgoId.create("a1" * 32), scripts).get shouldBe None
+    }
+  }
+
+  "LD2Genesis.fullRangePolicy" should "put the public fee 0.55% above the protected fee, the hub's policy by default" in {
+    LD2Genesis.fullRangePolicy() shouldBe LD2Genesis.DefaultFullRangePolicy
+    LD2Genesis.fullRangePolicy(protectedFeeNum = 9970L) shouldBe Vector(9915L, 9970L, 20L, 15L)
+    an[IllegalArgumentException] should be thrownBy LD2Genesis.fullRangePolicy(protectedFeeNum = 50L)
   }
 
   "The pool index" should "list ERG:LIT, an ERG/token pool and a token/token pool, verified first" in {

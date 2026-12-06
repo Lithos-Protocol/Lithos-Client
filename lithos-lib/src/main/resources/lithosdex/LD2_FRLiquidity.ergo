@@ -107,6 +107,11 @@
     SELF.tokens.size == tokenCount &&
     nextPool.tokens.size == tokenCount &&
     SELF.tokens(0)._2 == 1L &&
+    SELF.tokens(0)._1 != tokenX &&
+    SELF.tokens(0)._1 != tokenY &&
+    SELF.tokens(0)._1 != provisionToken &&
+    provisionToken != tokenX &&
+    provisionToken != tokenY &&
     nextPool.tokens(0) == SELF.tokens(0) &&
     (xIsErg || (SELF.tokens(1)._1 == tokenX && nextPool.tokens(1)._1 == tokenX)) &&
     SELF.tokens(yIndex)._1 == tokenY &&

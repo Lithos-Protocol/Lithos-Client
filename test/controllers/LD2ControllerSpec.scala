@@ -36,8 +36,8 @@ class LD2ControllerSpec extends TestKit(ActorSystem("LD2ControllerSpec"))
   "V2 routes" should "keep quotes public and require the API key for every wallet mutation" in {
     val v2 = mock[LD2Execution]
     val c = controller(v2)
-    val mutations = Seq(c.executeV2Swap(), c.executeV2Hub("flush"), c.fundV2Mint(),
-      c.finishV2Mint("01" * 32), c.refundV2Mint("02" * 32), c.executeV2Position("03" * 32, "sweep"),
+    val mutations = Seq(c.executeV2Swap(), c.executeV2Hub("flush"), c.executeV2Hub("refresh-vault"),
+      c.fundV2Mint(), c.finishV2Mint("01" * 32), c.refundV2Mint("02" * 32), c.executeV2Position("03" * 32, "sweep"),
       c.placeV2Order(), c.finishV2Order("04" * 32, "cancel"), c.finishV2Order("04" * 32, "expire"),
       c.finishV2Order("04" * 32, "fallback"), c.executeV2Hub("refresh-provision"))
     mutations.foreach(action => status(action.apply(request)) shouldBe FORBIDDEN)

@@ -17,8 +17,8 @@ final class LD2ParentProofs(node: NodeApi) {
 
   private case class CacheKey(parentHeaderId: String, boxIds: Vector[String])
 
-  private val MaxKeysPerProof: Int  = 8
-  private val MaxProofHexChars: Int = 32768 // 16,384 raw bytes matching the on-chain script cap
+  private val MaxKeysPerProof: Int  = 64
+  private val MaxProofHexChars: Int = 98304 // 48 KiB raw proof cap for multi-venue settlement init
   private val MaxCachedProofs: Long = 128L
 
   private val proofCache = Caffeine.newBuilder().maximumSize(MaxCachedProofs).build[CacheKey, Array[Byte]]()
@@ -34,7 +34,7 @@ final class LD2ParentProofs(node: NodeApi) {
   def fetch(parent: String, boxes: Seq[String]): Try[Array[Byte]] = Try {
     require(
       boxes.nonEmpty && boxes.size <= MaxKeysPerProof && boxes.distinct.size == boxes.size,
-      "One to eight distinct proof keys are required"
+      s"One to $MaxKeysPerProof distinct proof keys are required"
     )
 
     val cacheKey = CacheKey(parent, boxes.toVector)

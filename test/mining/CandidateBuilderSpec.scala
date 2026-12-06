@@ -1076,19 +1076,28 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
   it should "draw from the 10 highest bids and the 10 oldest boxes when the pick's lender key is excluded" in {
     // Bids rise with inclusion height, so the highest bids are the newest boxes and the two sets are disjoint.
     val boxes = boxesWith((1 to 30).map(i => (i * 1000000L, 100 + i, i * 100000L)))
-    val fallback = CandidateTxBuilder.excludedFallback(boxes).map(_.id).toSet
-    fallback shouldBe (boxes.takeRight(10) ++ boxes.take(10)).map(_.id).toSet
+    val excluded: CollateralCandidate => Boolean = _.id == boxes.last.id
+    val fallback = CandidateTxBuilder.excludedFallback(boxes, excluded).map(_.id).toSet
+    fallback shouldBe (boxes.slice(19, 29) ++ boxes.take(10)).map(_.id).toSet
     val random = new scala.util.Random(7)
     val drawn = (1 to 400).map(_ =>
-      CandidateTxBuilder.draw(boxes, 140, cfg.clearanceAge, CandidateConfig.HighestFee,
-        _.id == boxes.last.id, random).id).toSet
-    drawn should contain allElementsOf fallback.filterNot(_ == boxes.last.id)
-    drawn.subsetOf(fallback) shouldBe true
+      CandidateTxBuilder.draw(boxes, 140, cfg.clearanceAge, CandidateConfig.HighestFee, excluded, random).id).toSet
+    drawn shouldBe fallback
+  }
+
+  it should "leave high bids on excluded keys out of the fallback's highest bids, but not out of its oldest" in {
+    // The 10 highest bids are on an excluded key; so is the oldest box.
+    val boxes = boxesWith((1 to 30).map(i => (i * 1000000L, 100 + i, i * 100000L)))
+    val excludedIds = (boxes.takeRight(10) :+ boxes.head).map(_.id).toSet
+    val fallback = CandidateTxBuilder.excludedFallback(boxes, c => excludedIds(c.id)).map(_.id).toSet
+    fallback shouldBe (boxes.slice(10, 20) ++ boxes.take(10)).map(_.id).toSet
+    fallback should not contain boxes.last.id
+    fallback should contain(boxes.head.id)
   }
 
   it should "count a box once when it is both a highest bid and one of the oldest" in {
     val boxes = boxesWith((1 to 12).map(i => (i * 1000000L, 100 + i, (13 - i) * 100000L)))
-    CandidateTxBuilder.excludedFallback(boxes).map(_.id) shouldBe boxes.take(10).map(_.id)
+    CandidateTxBuilder.excludedFallback(boxes, _ => false).map(_.id) shouldBe boxes.take(10).map(_.id)
   }
 
   it should "tie every box in the highest bid step, whatever its age" in {

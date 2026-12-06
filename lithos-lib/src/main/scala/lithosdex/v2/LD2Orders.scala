@@ -1,222 +1,260 @@
 package lithosdex.v2
 
-import lfsm.ScriptGenerator
 import org.ergoplatform.appkit._
-import org.ergoplatform.appkit.scalaapi.scalaByteType
+import org.ergoplatform.appkit.scalaapi.{scalaByteType, scalaLongType}
 import org.ergoplatform.sdk.ErgoId
-import sigma.Colls
+import sigma.data.SigmaBoolean
 import sigma.serialization.ErgoTreeSerializer
+import sigma.{Coll, Colls}
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 import scala.util.Try
 
 /**
- * Builds ERG/LIT order funding and atomic fills against an authenticated V2 pool.
+ * Builders and parsers for all-or-nothing swap orders under `LD2_Order` (`LD2Scripts.Compiled.order`).
  *
- * Orders commit a minimum net payout, target pool identity and guard, priority escrow and
- * expiry. An optional public fallback unlocks at the chosen height. Protected settlement
- * can cross two opposing orders at the parent price before routing one residual to the pool.
+ * One order script handles every pair (ERG/token and token/token). In Lithos blocks orders settle
+ * inside batches built by [[LD2SettlementBuilder]]; outside Lithos blocks an order with a positive
+ * `fallbackHeight` can execute publicly via [[publicFallback]].
  */
 object LD2Orders {
-  private val scripts = new java.util.concurrent.ConcurrentHashMap[(NetworkType, ErgoId, Boolean), Contract]()
 
-  /** Full-fill terms. Heights are block heights and amounts use nanoERG or raw LIT. */
-  final case class Terms(sellsErg: Boolean,
-                         amount: Long,
-                         minimum: Long,
-                         executionFee: Long,
-                         bid: Long,
-                         openerOnly: Boolean,
+  /** Mode codes passed in `CTX(0)` of `LD2_Order`. */
+  final val ModeSettle: Byte   = 0
+  final val ModeCancel: Byte   = 1
+  final val ModeExpire: Byte   = 2
+  final val ModeFallback: Byte = 3
+
+  /**
+   * Full-fill order terms. Heights are block heights and amounts are raw units.
+   * `tokenIn` / `tokenOut` use `None` for ERG and `Some(id)` for a token.
+   */
+  final case class Terms(tokenIn: Option[ErgoId],
+                         tokenOut: Option[ErgoId],
+                         amountIn: Long,
+                         minOut: Long,
+                         maxDropBps: Long,
+                         execFeeErg: Long,
+                         execFeeLit: Long,
                          fallbackHeight: Int,
-                         expiryHeight: Int) {
-    require(amount > 0L && minimum > 0L && executionFee >= 0L && bid >= 0L, "Invalid order amounts")
+                         expiryHeight: Int,
+                         venues: Vector[ErgoId]) {
+    require(tokenIn != tokenOut, "Order input and output assets must be distinct")
+    require(amountIn > 0L && minOut > 0L, "Order input and minimum output must be positive")
+    require(maxDropBps >= 0L && maxDropBps <= 10000L, "maxDropBps must be between 0 and 10000")
+    require(execFeeErg >= 0L && execFeeLit >= 0L, "Execution fees must be nonnegative")
     require(fallbackHeight >= 0 && expiryHeight > fallbackHeight, "Invalid order heights")
-    require(!openerOnly || fallbackHeight == 0, "An opener-only order cannot use public fallback")
+    require(venues.nonEmpty, "An order must name at least one venue")
 
-    private[v2] def fields: Array[Long] =
-      Array(if (sellsErg) 1L else 0L, amount, minimum, executionFee, bid,
-        if (openerOnly) 1L else 0L, fallbackHeight.toLong, expiryHeight.toLong)
+    def fields: Array[Long] =
+      Array(amountIn, minOut, maxDropBps, execFeeErg, execFeeLit, fallbackHeight.toLong, expiryHeight.toLong)
 
-    private[v2] def principalErg: Long = if (sellsErg) amount else 0L
-    private[v2] def inputTokens(tokenY: ErgoId): Seq[Token] =
-      if (sellsErg) Seq.empty else Seq(Token(tokenY, amount))
+    def principalErg: Long = if (tokenIn.isEmpty) amountIn else 0L
+
+    /** Canonical `(tokenX, tokenY)` pair bytes and whether this order sells canonical `tokenX`. */
+    def canonicalSide: ((Array[Byte], Array[Byte]), Boolean) = {
+      val inBytes  = LD2Settlement.canon(tokenIn)
+      val outBytes = LD2Settlement.canon(tokenOut)
+      if (LD2Settlement.canonical(inBytes, outBytes)) ((inBytes, outBytes), true)
+      else ((outBytes, inBytes), false)
+    }
+
+    /** Tokens held by a properly funded order box, merging `tokenIn` and `execFeeLit` when selling LIT. */
+    def fundedTokens(litId: ErgoId): Seq[Token] = {
+      val sellsLit = tokenIn.contains(litId)
+      if (sellsLit) {
+        Seq(Token(litId, Math.addExact(amountIn, execFeeLit)))
+      } else {
+        tokenIn.map(Token(_, amountIn)).toSeq ++
+          (if (execFeeLit > 0L) Seq(Token(litId, execFeeLit)) else Seq.empty)
+      }
+    }
   }
 
-  final case class Order(input: InputUTXO, target: ErgoId, guardHash: Array[Byte], terms: Terms)
+  /** Parsed live `LD2_Order` box. */
+  final case class Order(input: InputUTXO, recipient: Contract, terms: Terms) {
 
-  /** Compile the pair and pool register layout. The customer chooses the pool identity and guard. */
-  def contract(network: NetworkType, tokenY: ErgoId, concentrated: Boolean = false): Contract =
-    scripts.computeIfAbsent((network, tokenY, concentrated), _ => {
-      val constants = ConstantsBuilder.create()
-        .item("CONST_TOKEN_Y", Colls.fromArray(tokenY.getBytes))
-        .item("CONST_CL", concentrated)
-        .item("CONST_CL_COW_LP_TENTHS_BPS", LD2Contracts.ClCowLpFeeTenthsBps)
-        .build()
-      // Each layout must contain only its own typed register reads in the compiled expression.
-      val source = ScriptGenerator.mkLithosDexScript("LD2_SwapOrder")
-        .replace("POOL_SUCCESSOR_SESSION", if (concentrated) "successor.R7[Coll[Long]].get"
-          else "successor.R8[(Coll[Long], Coll[Byte])].get._1")
-        .replace("POOL_FEE_POLICY", if (concentrated) "pool.R4[Coll[Long]].get" else "pool.R5[Coll[Long]].get")
-        .replace("POOL_VIRTUAL_OFFSETS", if (concentrated) "pool.R5[(BigInt, BigInt)].get" else "(0L.toBigInt, 0L.toBigInt)")
-      Contract.fromErgoScript(network, constants, source, Seq.empty)
-    })
+    /** ERG returned to the recipient alongside bought assets on settlement or public fallback. */
+    def refundErg: Long = Math.subtractExact(Math.subtractExact(input.value, terms.principalErg), terms.execFeeErg)
 
-  /** Build a funded, cancellable order. R9 carries the recipient tree for permissionless builders. */
-  def fund(script: Contract, pool: LD2Swaps.Pool, recipient: Contract, terms: Terms): UTXO = {
-    val cancellation = recipient.sigmaBoolean.getOrElse(
-      throw new IllegalArgumentException("Order cancellation needs a wallet proposition")
+    /** Canonical `(tokenX, tokenY)` pair bytes. */
+    def canonicalPair: (Array[Byte], Array[Byte]) = terms.canonicalSide._1
+
+    /** True when this order sells canonical `tokenX` for canonical `tokenY`. */
+    def sellsCanonicalX: Boolean = terms.canonicalSide._2
+
+    /** Bind this order as a settlement fill (mode 0) beside singleton input `singletonIdx`. */
+    def settleInput(singletonIdx: Int, payoutOutIdx: Int): InputUTXO =
+      input
+        .withCtxVar(0.toByte, ErgoValue.of(ModeSettle))
+        .withCtxVar(1.toByte, ErgoValue.of(singletonIdx))
+        .withCtxVar(2.toByte, ErgoValue.of(payoutOutIdx))
+
+    /** Attributed payout box carrying `refundErg` plus `bought` units of `terms.tokenOut`. */
+    def payoutBox(bought: Long): UTXO = {
+      require(bought >= terms.minOut, "Order payout falls below minOut")
+      terms.tokenOut match {
+        case None =>
+          UTXO(recipient, Math.addExact(refundErg, bought), Seq.empty, Seq(bytes(input.id.getBytes)))
+        case Some(outId) =>
+          UTXO(recipient, refundErg, Seq(Token(outId, bought)), Seq(bytes(input.id.getBytes)))
+      }
+    }
+  }
+
+  /** Build a funded, cancellable `LD2_Order` output box. */
+  def fund(scripts: LD2Scripts.Compiled,
+           recipient: Contract,
+           cancelProp: SigmaBoolean,
+           terms: Terms,
+           refundErg: Long = Parameters.MinFee): UTXO = {
+    require(refundErg >= Parameters.MinFee, "Order refundErg must cover a valid payout box")
+    val totalErg = Math.addExact(terms.principalErg, Math.addExact(terms.execFeeErg, refundErg))
+    val inBytes  = terms.tokenIn.fold(Array.emptyByteArray)(_.getBytes)
+    val outBytes = terms.tokenOut.fold(Array.emptyByteArray)(_.getBytes)
+    UTXO(
+      contract = scripts.order,
+      value = totalErg,
+      tokens = terms.fundedTokens(scripts.protocol.litId),
+      registers = Seq(
+        bytes(recipient.propBytes),
+        byteColls(terms.venues.map(_.getBytes)),
+        ErgoValue.of(Colls.fromArray(terms.fields), scalaLongType),
+        ErgoValue.pairOf(bytes(inBytes), bytes(outBytes)),
+        ErgoValue.of(cancelProp)
+      )
     )
-    val amount = Math.addExact(terms.principalErg,
-      Math.addExact(Parameters.MinFee, Math.addExact(terms.executionFee, terms.bid)))
-    UTXO(script, amount, terms.inputTokens(pool.tokenY), Seq(
-      bytes(recipient.hashedPropBytes),
-      bytes(pool.input.tokens.head.id.getBytes),
-      ErgoValue.of(Colls.fromArray(terms.fields), org.ergoplatform.appkit.scalaapi.scalaLongType),
-      bytes(pool.input.contract.hashedPropBytes),
-      ErgoValue.of(cancellation),
-      bytes(recipient.propBytes)
-    ))
   }
 
-  def parse(input: InputUTXO, script: Contract, tokenY: ErgoId): Try[Order] = Try {
-    require(input.contract == script && input.registers.size == 6, "Invalid V2 order")
-    val raw = input.parseCollReg[Long](2)
-    require(raw.size == 8 && Set(0L, 1L)(raw(0)) && Set(0L, 1L)(raw(5)), "Invalid V2 order terms")
-    val terms = Terms(raw(0) == 1L, raw(1), raw(2), raw(3), raw(4), raw(5) == 1L,
-      Math.toIntExact(raw(6)), Math.toIntExact(raw(7)))
-    val recipientTree = recipient(input)
-    require(java.util.Arrays.equals(recipientTree.hashedPropBytes, input.parseCollReg[Byte](0)), "Invalid order recipient")
-    val guard = input.parseCollReg[Byte](3)
-    require(guard.length == 32 && input.tokens == terms.inputTokens(tokenY), "Invalid order assets")
-    require(BigInt(input.value) > BigInt(terms.principalErg) + terms.executionFee + terms.bid, "Order is underfunded")
-    val target = input.parseCollReg[Byte](1)
-    require(target.length == 32, "Invalid order target")
-    Order(input, new ErgoId(target), guard, terms)
+  /** Parse and validate a live `LD2_Order` input box against `scripts.order`. */
+  def parse(input: InputUTXO, scripts: LD2Scripts.Compiled): Try[Order] = Try {
+    require(input.contract == scripts.order && input.registers.size == 5, "Invalid V2 order")
+
+    val recipientBytes = input.parseCollReg[Byte](0)
+    val recipient      = Contract(ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(recipientBytes))
+    val rawVenues      = input.parseCollReg[Coll[Byte]](1).toVector.map(_.toArray)
+    require(rawVenues.nonEmpty && rawVenues.forall(_.length == 32), "Invalid V2 order venue list")
+    val venues = rawVenues.map(new ErgoId(_))
+
+    val rawTerms = input.parseCollReg[Long](2)
+    require(rawTerms.size == 7, "Invalid V2 order terms")
+
+    val (rawIn, rawOut) = input.parseReg[(Coll[Byte], Coll[Byte])](3)
+    val inArr  = rawIn.toArray
+    val outArr = rawOut.toArray
+    require((inArr.isEmpty || inArr.length == 32) && (outArr.isEmpty || outArr.length == 32), "Invalid V2 order pair")
+    val tokenIn  = if (inArr.isEmpty) None else Some(new ErgoId(inArr))
+    val tokenOut = if (outArr.isEmpty) None else Some(new ErgoId(outArr))
+
+    val terms = Terms(
+      tokenIn = tokenIn,
+      tokenOut = tokenOut,
+      amountIn = rawTerms(0),
+      minOut = rawTerms(1),
+      maxDropBps = rawTerms(2),
+      execFeeErg = rawTerms(3),
+      execFeeLit = rawTerms(4),
+      fallbackHeight = Math.toIntExact(rawTerms(5)),
+      expiryHeight = Math.toIntExact(rawTerms(6)),
+      venues = venues
+    )
+
+    val litId      = scripts.protocol.litId
+    val heldLit    = tokenSum(input, litId)
+    val heldIn     = tokenIn.fold(0L)(tokenSum(input, _))
+    val sellsLit   = tokenIn.contains(litId)
+    val expectedLit = Math.addExact(terms.execFeeLit, if (sellsLit) terms.amountIn else 0L)
+    require(
+      input.tokens.forall(t => tokenIn.contains(t.id) || t.id == litId) &&
+      heldLit == expectedLit &&
+      (tokenIn.isEmpty || sellsLit || heldIn == terms.amountIn),
+      "Order tokens do not match its declared input and LIT fee"
+    )
+
+    val refund = BigInt(input.value) - terms.principalErg - terms.execFeeErg
+    require(refund >= Parameters.MinFee, "Order ERG balance is insufficient to fund a payout")
+
+    Order(input, recipient, terms)
   }
 
-  /** Build an owner cancellation or a permissionless full refund at expiry. The caller funds the fee. */
-  def refund(ctx: BlockchainContext,
-             order: Order,
-             expire: Boolean,
+  /**
+   * Build an owner cancellation transaction (mode 1). Works on any `LD2_Order` box whose `R8`
+   * cancellation proposition this wallet can sign, even if the box's other fields are malformed.
+   */
+  def cancel(ctx: BlockchainContext,
+             orderInput: InputUTXO,
+             recipient: Contract,
              funding: Seq[InputUTXO],
              change: Address): UnsignedTransaction = {
-    require(!expire || ctx.getHeight >= order.terms.expiryHeight, "The order has not expired")
-    val input = order.input.withCtxVar(0, ErgoValue.of(if (expire) 2.toByte else 1.toByte))
-      .withCtxVar(2, ErgoValue.of(0))
-    val payout = orderPayout(order, order.input.value, order.input.tokens)
-    TxBuilder(ctx).setInputs((input +: funding): _*).setOutputs(payout).buildTx(Parameters.MinFee, change)
+    val spent  = orderInput.withCtxVar(0.toByte, ErgoValue.of(ModeCancel))
+    val payout = UTXO(recipient, orderInput.value, orderInput.tokens, Seq(bytes(orderInput.id.getBytes)))
+    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout).buildTx(Parameters.MinFee, change)
   }
 
-  /** Fill an opening, continuing, or public single-order transaction. */
-  def fill(ctx: BlockchainContext,
-           pool: LD2Swaps.Pool,
-           orders: Vector[Order],
-           producer: Contract,
-           change: Address,
-           funding: Seq[InputUTXO],
-           opening: Option[LD2Swaps.GenesisProof],
-           continuation: Option[(LD2Swaps.Pool, Array[Byte])],
-           data: Seq[InputUTXO],
-           closeOpening: Boolean = false): Try[UnsignedTransaction] = Try {
-    require(orders.nonEmpty && orders.size <= 2 && orders.map(_.terms.sellsErg).distinct.size == orders.size,
-      "Select at most one order per asset")
-    require(opening.isEmpty || continuation.isEmpty, "Choose one pool session transition")
+  /** Build a permissionless full refund after `expiryHeight` (mode 2). The caller funds the miner fee. */
+  def expire(ctx: BlockchainContext,
+             order: Order,
+             funding: Seq[InputUTXO],
+             change: Address): UnsignedTransaction = {
+    require(ctx.getHeight >= order.terms.expiryHeight, "The order has not expired")
+    val spent = order.input
+      .withCtxVar(0.toByte, ErgoValue.of(ModeExpire))
+      .withCtxVar(2.toByte, ErgoValue.of(0))
+    val payout = UTXO(order.recipient, order.input.value, order.input.tokens, Seq(bytes(order.input.id.getBytes)))
+    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout).buildTx(Parameters.MinFee, change)
+  }
 
-    val protectedFill = opening.nonEmpty || continuation.nonEmpty
-    val height        = ctx.getHeight
-    val ordered       = orders.sortBy(order => (-order.terms.bid, order.input.id.toString))
-    val opener        = ordered.head
-    val winningBid    = if (opening.nonEmpty) opener.terms.bid else pool.session(2)
-    val positionId    = pool.input.tokens.head.id
-    ordered.zipWithIndex.foreach { case (order, index) =>
-      val terms = order.terms
-      require(order.target == positionId && order.guardHash.sameElements(pool.input.contract.hashedPropBytes),
-        "Order targets another pool")
-      require(height < terms.expiryHeight, "Order is expired")
-      if (protectedFill && (opening.isEmpty || index != 0)) {
-        require(!terms.openerOnly && terms.bid <= winningBid, "Order exceeds the bid ceiling or requires priority")
-      }
-      if (!protectedFill) {
-        require(orders.size == 1 && !terms.openerOnly && terms.fallbackHeight > 0 && height >= terms.fallbackHeight,
-          "Order is unavailable for public execution")
-      }
-    }
+  /**
+   * Build a public fallback fill (mode 3) against one authenticated V2 pool outside a Lithos block.
+   *
+   * Data inputs: `[0: emissionBox, 1: singletonBox]`.
+   * Outputs: `[0: poolSuccessor, 1: orderPayout]`. Any execution fees above the miner fee return
+   * to `change`.
+   */
+  def publicFallback(ctx: BlockchainContext,
+                     order: Order,
+                     pool: LD2Swaps.Pool,
+                     emissionBox: InputUTXO,
+                     singletonBox: InputUTXO,
+                     funding: Seq[InputUTXO],
+                     change: Address): Try[UnsignedTransaction] = Try {
+    val terms  = order.terms
+    val height = ctx.getHeight
+    require(terms.fallbackHeight > 0 && height >= terms.fallbackHeight && height < terms.expiryHeight,
+      "Order is unavailable for public fallback at this height")
 
-    val anchor = continuation.map(_._1).getOrElse(pool)
-    val sellErg = ordered.find(_.terms.sellsErg).fold(0L)(_.terms.amount)
-    val sellLit = ordered.find(!_.terms.sellsErg).fold(0L)(_.terms.amount)
-    val matched = if (orders.size == 2) LD2Swaps.matchAtParent(anchor, sellErg, sellLit) else LD2Swaps.Matched()
-    val residualErg = sellErg - matched.x
-    val residualLit = sellLit - matched.y
-    require(residualErg == 0L || residualLit == 0L, "The selected orders do not form one executable residual")
-    val residualSellsErg = residualErg > 0L
-    val residualAmount = math.max(residualErg, residualLit)
-    val cow = pool.computeCowFees(matched, Some(anchor))
-    val poolPlan = opening match {
-      case Some(proof) =>
-        pool.open(residualAmount, residualSellsErg, 0L, 0, LD2Swaps.Opening(
-          height, proof.proof, proof.beaconIndex, proof.configIndex, proof.holdingIndex, 1,
-          producer, winningBid, ordered.size + 1, closeOpening, matched
-        )).get
-      case None =>
-        continuation match {
-          case Some((parent, proof)) =>
-            require(data.headOption.exists(_.id == parent.input.id), "Continuation needs the proven parent at data slot 0")
-            pool.continue(residualAmount, residualSellsErg, 0L, 0,
-              LD2Swaps.Continuation(height, proof, 0, Some(parent), matched)).get
-          case None => pool.publicSwap(height, residualAmount, residualSellsErg, opener.terms.minimum, 0).get
-        }
-    }
+    val xIn =
+      if (order.terms.tokenIn == pool.tokenX && order.terms.tokenOut.contains(pool.tokenY)) true
+      else if (order.terms.tokenIn.contains(pool.tokenY) && order.terms.tokenOut == pool.tokenX) false
+      else throw new IllegalArgumentException("Pool pair does not match order pair")
 
-    val orderInputs = ordered.zipWithIndex.map { case (order, index) =>
-      order.input.withCtxVar(0, ErgoValue.of(0.toByte))
-        .withCtxVar(1, ErgoValue.of(0))
-        .withCtxVar(2, ErgoValue.of(index + 1))
-        .withCtxVar(3, ErgoValue.of(order.terms.bid))
-        .withCtxVar(4, ErgoValue.of(order.terms.executionFee))
-    }
-    val ergIndex = ordered.indexWhere(_.terms.sellsErg)
-    val litIndex = ordered.indexWhere(!_.terms.sellsErg)
-    val poolInput = poolPlan.input
-      .withCtxVar(25, ErgoValue.of(if (ergIndex < 0) -1 else ergIndex + 1))
-      .withCtxVar(26, ErgoValue.of(if (litIndex < 0) -1 else litIndex + 1))
-    val creditedPoolInput = if (continuation.nonEmpty) poolInput.withCtxVar(16, ErgoValue.of(ordered.size + 1))
-      else poolInput
-    val payouts = ordered.zipWithIndex.map { case (order, index) =>
-      val terms = order.terms
-      val crossed = if (terms.sellsErg) matched.y - cow.lp.y - cow.holding.y
-        else matched.x - cow.lp.x - cow.holding.x
-      val residualOutput = if (terms.sellsErg == residualSellsErg) poolPlan.outputAmount else 0L
-      val bought = Math.addExact(crossed, residualOutput)
-      require(bought >= terms.minimum, "Order minimum payout cannot be met")
-      val isOpener = opening.nonEmpty && index == 0
-      if (isOpener) {
-        require(pool.quote(terms.amount, terms.sellsErg, lithos = true).forall(_.amountOut <= bought),
-          "Opening order would receive less than the parent quote")
-      }
-      val ergRefund = order.input.value - terms.principalErg - terms.executionFee - (if (isOpener) terms.bid else 0L)
-      if (terms.sellsErg) orderPayout(order, ergRefund, Seq(Token(pool.tokenY, bought)))
-      else orderPayout(order, Math.addExact(ergRefund, bought), Seq.empty)
-    }
-    val minerBid = if (opening.nonEmpty) winningBid - pool.lpPriorityBid(winningBid) else 0L
-    val executionFees = ordered.foldLeft(0L)((sum, order) => Math.addExact(sum, order.terms.executionFee))
-    val feeOutput = if (protectedFill) LD2RollupFees.receipt(pool.rollupFee, pool.input.id,
-      Math.addExact(Math.addExact(executionFees, minerBid), cow.holding.x), pool.tokenY, cow.holding.y)
-    else Vector.empty
-    val fee = if (protectedFill) 0L else math.max(Parameters.MinFee, executionFees)
+    val poolPlan = pool.publicSwap(
+      amount = terms.amountIn,
+      xIn = xIn,
+      minOut = terms.minOut,
+      successor = 0,
+      emissionDataIdx = 0,
+      singletonDataIdx = 1
+    ).get
 
+    val orderInput = order.input
+      .withCtxVar(0.toByte, ErgoValue.of(ModeFallback))
+      .withCtxVar(2.toByte, ErgoValue.of(1))
+      .withCtxVar(3.toByte, ErgoValue.of(0))
+      .withCtxVar(4.toByte, ErgoValue.of(1))
+
+    val payout = order.payoutBox(poolPlan.outputAmount)
     TxBuilder(ctx)
-      .setInputs((creditedPoolInput +: orderInputs) ++ funding: _*)
-      .setOutputs((poolPlan.successor +: payouts) ++ feeOutput: _*)
-      .setDataInputs(data: _*)
-      .buildTx(fee, change)
+      .setInputs((Seq(poolPlan.input, orderInput) ++ funding): _*)
+      .setDataInputs(emissionBox, singletonBox)
+      .setOutputs(poolPlan.successor, payout)
+      .buildTx(Parameters.MinFee, change)
   }
 
-  private def recipient(input: InputUTXO): Contract =
-    Contract(ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(input.parseCollReg[Byte](5)))
-
-  private def orderPayout(order: Order, erg: Long, tokens: Seq[Token]): UTXO =
-    UTXO(recipient(order.input), erg, tokens, Seq(bytes(order.input.id.getBytes)))
+  private def tokenSum(box: InputUTXO, tokenId: ErgoId): Long =
+    box.tokens.foldLeft(0L)((sum, t) => if (t.id == tokenId) Math.addExact(sum, t.amount) else sum)
 
   private def bytes(value: Array[Byte]) = ErgoValue.of(Colls.fromArray(value), scalaByteType)
+  private def byteColls(values: Seq[Array[Byte]]) =
+    ErgoValue.of(Colls.fromArray(values.map(Colls.fromArray(_)).toArray), ErgoType.collType(scalaByteType))
 }

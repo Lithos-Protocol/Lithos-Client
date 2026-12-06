@@ -178,11 +178,20 @@ class LD2PoolOpsSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
-  property("A settlement leg's real reserve deltas must match its declared terms") {
+  property("A settlement leg's real reserve deltas must match its declared terms and exact curve output") {
     withCtx { ctx =>
       val b = Block(ctx)
       rejectsAtSigning(b.trader, hubLeg(b, declared = _ - 1))
       rejectsAtSigning(b.trader, hubLeg(b, declared = _ + 1))
+      // Under-taking by 1 raw unit (reserves matching the lower output) cannot skim output into the pool.
+      val pool = hubErgLit
+      val quote = pool.reserves.swap(erg, xIn = true, HubPolicy(1), HubPolicy(3)).get
+      val underOut = quote.amountOut - 1L
+      val underNext = pool.copy(
+        reserves = Reserves(quote.reserves.realX, pool.reserves.realY - underOut - quote.feeY, 0, 0)
+      ).advance(quote.feeX, quote.feeY)
+      rejectsAtSigning(b.trader, settleLeg(b, pool.box(ctx), underNext.box(ctx), v2(ctx).fullRange,
+        Seq(1L, erg, underOut, 0L, 0L), b.paid(payoutValue, Seq(Token(litId, underOut))), b.funding(3L * erg)))
     }
   }
 
@@ -243,6 +252,35 @@ class LD2PoolOpsSpec extends AnyPropSpec with LD2SettlementSpecBase {
         Seq(1L, erg, quote.amountOut, depositX, depositY), payout, funding))
       rejectsAtSigning(b.trader, settleLeg(b, position.box(ctx), next.box(ctx), v2(ctx).cl,
         Seq(1L, erg, quote.amountOut, depositX, depositY), payout, funding, singletonOp = 1))
+    }
+  }
+
+  // A position holding 1 raw LIT and no ERG at an extreme price (Vx = 1, Vy = 2^62): 1 nanoERG
+  // empties it, and every larger input would pay the same 1 LIT.
+  private val dustPosition = Position(ErgLit, Reserves(0L, 1L, BigInt(1), BigInt(1L << 62)))
+
+  property("A CL settlement leg that empties a position takes exactly the least input that empties it (A)") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      def drain(position: Position, amountIn: Long): UnsignedTransaction = {
+        val quote = position.reserves.swap(amountIn, xIn = true, ClPolicy(1), ClPolicy(2)).get
+        val out = position.reserves.realY
+        assert(quote.amountOut == out, "the input empties the position")
+        val next = position.copy(reserves = quote.reserves, pendingX = quote.feeX, pendingY = quote.feeY)
+        settleLeg(b, position.box(ctx), next.box(ctx), v2(ctx).cl, Seq(1L, amountIn, out, 0L, 0L),
+          b.paid(payoutValue, Seq(Token(litId, out))), b.funding(12L * erg))
+      }
+      def least(position: Position): Long =
+        position.reserves.swapFor(position.reserves.realY, xIn = true, ClPolicy(1), ClPolicy(2)).get.amountIn
+      assert(least(dustPosition) == 1L)
+      accepts(b.trader, drain(dustPosition, 1L))
+      // 10 ERG for the same 1 LIT would park an arb's surplus in a position the producer owns.
+      rejectsAtSigning(b.trader, drain(dustPosition, 10L * erg))
+      rejectsAtSigning(b.trader, drain(dustPosition, 2L))
+      // A position near the market emptied at its range edge, the least input and one more.
+      val shallow = Position(ErgLit, Reserves(10L * erg, 2L * erg, BigInt(30L * erg), BigInt(94L * erg)))
+      accepts(b.trader, drain(shallow, least(shallow)))
+      rejectsAtSigning(b.trader, drain(shallow, least(shallow) + 1))
     }
   }
 

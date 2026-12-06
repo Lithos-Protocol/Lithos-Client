@@ -310,15 +310,21 @@ object LithosDexT2TArbPool {
 }
 
 /**
- * A LithosDex V2 hub or CL position at its public tier, for a block at `height`. `reserves` are what the swaps priced
- * since `state` leave. Its contract also checks fee balances and accumulators, so a leg's input and successor are planned
- * from the box it spends. The contract reads `height` as the block it is mined in, so a leg signs for the block after the tip.
+ * A LithosDex V2 full-range pool or CL position at its public tier (`OpPublicSwap`), for a
+ * non-Lithos block at `height`. `emissionBox` and `singletonBox` are attached as data inputs 0
+ * and 1 for Lithos-block detection.
  */
-final case class LithosDexV2ArbPool(state: LD2Swaps.Pool, reserves: LD2SwapMath.Reserves, nft: String, boxId: String,
-                                    y: ArbAsset, height: Int) extends ArbPool {
+final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
+                                    reserves: LD2SwapMath.Reserves,
+                                    nft: String,
+                                    boxId: String,
+                                    x: ArbAsset,
+                                    y: ArbAsset,
+                                    emissionBox: InputUTXO,
+                                    singletonBox: InputUTXO,
+                                    height: Int) extends ArbPool {
 
   override def kind: ArbPoolKind = ArbPoolKind.LithosDexV2
-  override def x: ArbAsset = ArbAsset.Erg
   override def legOnly: Boolean = true
 
   override def quote(amountIn: Long, xIn: Boolean): Long = priced(amountIn, xIn).fold(0L)(_.amountOut)
@@ -332,39 +338,57 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool, reserves: LD2SwapMath.
   override def marginal(xIn: Boolean): Double = {
     val shiftedX = (reserves.virtualX + reserves.realX).toDouble
     val shiftedY = (reserves.virtualY + reserves.realY).toDouble
-    val rate = state.policy.head.toDouble / LDHelpers.FEE_DENOM
+    val rate = state.publicFeeNum.toDouble / LDHelpers.FEE_DENOM
     if ((if (xIn) reserves.realY else reserves.realX) <= 0L) 0.0
     else if (xIn) rate * shiftedY / shiftedX else rate * shiftedX / shiftedY
   }
 
   override def withBox(boxId: String): ArbPool = copy(boxId = boxId)
 
-  /** This position as `box` holds it, when the block at `height` can trade it. */
+  /** This pool or position as `box` holds it. */
   def at(box: InputUTXO): Option[LithosDexV2ArbPool] =
-    state.follow(box).toOption.filter(_.publicReadyAt(height)).map(LithosDexV2ArbPool(_, height))
+    state.follow(box).toOption.map(LithosDexV2ArbPool(_, emissionBox, singletonBox, height))
 
   override def input(poolBox: InputUTXO): InputUTXO = unplanned
   override def successor(poolBox: InputUTXO, after: ArbPool): UTXO = unplanned
 
+  override def dataInputs(ctx: BlockchainContext): Seq[InputUTXO] = Seq(emissionBox, singletonBox)
   override def legInput(poolBox: InputUTXO, swap: ArbSwap, feesAt: Seq[Int]): InputUTXO = plan(poolBox, swap).input
   override def legSuccessor(poolBox: InputUTXO, swap: ArbSwap): UTXO = plan(poolBox, swap).successor
   override def legContext(ctx: BlockchainContext, wallet: NodeWallet): BlockchainContext =
     LD2CandidateContext.upcoming(ctx, wallet.p2pk.getPublicKeyGE)
 
-  private def priced(amountIn: Long, xIn: Boolean): Option[LD2SwapMath.Swap] = state.quote(amountIn, xIn, from = reserves)
+  private def priced(amountIn: Long, xIn: Boolean): Option[LD2SwapMath.Swap] =
+    state.quote(amountIn, xIn, settle = false, from = reserves)
 
   private def plan(poolBox: InputUTXO, swap: ArbSwap): LD2Swaps.Plan =
-    state.follow(poolBox).flatMap(_.publicSwap(height, swap.amountIn, swap.xIn, swap.amountOut, successor = 0)).get
+    state.follow(poolBox).flatMap(_.publicSwap(
+      amount = swap.amountIn,
+      xIn = swap.xIn,
+      minOut = swap.amountOut,
+      successor = 0,
+      emissionDataIdx = 0,
+      singletonDataIdx = 1
+    )).get
 
   private def unplanned: Nothing =
     throw new UnsupportedOperationException(s"V2 position $nft is spent only by a leg planned from its swap")
 }
 
 object LithosDexV2ArbPool {
-  /** The position `state` as it stands, for a block at `height`. */
-  def apply(state: LD2Swaps.Pool, height: Int): LithosDexV2ArbPool =
-    LithosDexV2ArbPool(state, state.reserves, state.input.tokens.head.id.toString, state.input.id.toString,
-      ArbAsset.token(state.tokenY.toString), height)
+  /** The pool or position `state` as it stands, for a non-Lithos block at `height`. */
+  def apply(state: LD2Swaps.Pool, emissionBox: InputUTXO, singletonBox: InputUTXO, height: Int): LithosDexV2ArbPool =
+    LithosDexV2ArbPool(
+      state = state,
+      reserves = state.reserves,
+      nft = state.id.toString,
+      boxId = state.input.id.toString,
+      x = state.tokenX.fold[ArbAsset](ArbAsset.Erg)(id => ArbAsset.token(id.toString)),
+      y = ArbAsset.token(state.tokenY.toString),
+      emissionBox = emissionBox,
+      singletonBox = singletonBox,
+      height = height
+    )
 }
 
 /**

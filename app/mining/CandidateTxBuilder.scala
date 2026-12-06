@@ -50,22 +50,27 @@ object CandidateTxBuilder {
 
   /**
    * The box this client draws. Under `highestFee`, a pick whose lender key is on the exclusion list
-   * gives way to a random pick from the 10 highest bids and the 10 oldest boxes. A high bid on an
-   * excluded key then cannot take every block, and the box still spends in time.
+   * gives way to a random pick from the 10 highest bids on keys not excluded and the 10 oldest
+   * boxes. A high bid on an excluded key then cannot take every block, and the box still spends in time.
    */
   def draw(candidates: Seq[CollateralCandidate], blockHeight: Int, clearanceAge: Int, strategy: String,
            excluded: CollateralCandidate => Boolean, random: scala.util.Random): CollateralCandidate = {
     val eligible = selectionPool(candidates, blockHeight, clearanceAge, strategy)
     val pick = eligible(random.nextInt(eligible.size))
     if (strategy == CandidateConfig.HighestFee && excluded(pick)) {
-      val fallback = excludedFallback(candidates)
+      val fallback = excludedFallback(candidates, excluded)
       fallback(random.nextInt(fallback.size))
     } else pick
   }
 
-  /** The 10 highest bids and the 10 oldest boxes, each box once. */
-  def excludedFallback(candidates: Seq[CollateralCandidate]): Seq[CollateralCandidate] = {
-    val highest = candidates.sortBy(c => (-c.finderFee, c.inclusionHeight, c.id)).take(ExcludedFallbackDepth)
+  /**
+   * The 10 highest bids on keys not excluded and the 10 oldest boxes, each box once. Boxes on
+   * excluded keys still clear by age, but high bids on them buy no share of the draws.
+   */
+  def excludedFallback(candidates: Seq[CollateralCandidate],
+                       excluded: CollateralCandidate => Boolean): Seq[CollateralCandidate] = {
+    val highest = candidates.filterNot(excluded)
+      .sortBy(c => (-c.finderFee, c.inclusionHeight, c.id)).take(ExcludedFallbackDepth)
     val oldest  = candidates.sortBy(c => (c.inclusionHeight, -c.finderFee, c.id)).take(ExcludedFallbackDepth)
     highest ++ oldest.filterNot(old => highest.exists(_.id == old.id))
   }

@@ -1,0 +1,380 @@
+package contracts.specs.lithosdex
+
+import com.google.gson.JsonParser
+import lithosdex.LDHelpers
+import lithosdex.v2._
+import lithosdex.v2.LD2SwapMath.Reserves
+import org.bouncycastle.util.encoders.Hex
+import org.ergoplatform.appkit._
+import org.ergoplatform.appkit.scalaapi._
+import org.ergoplatform.sdk.ErgoId
+import org.scalatest.propspec.AnyPropSpec
+import sigma.Colls
+import work.lithos.mutations.{Contract, InputUTXO, Mutator, Token, TxBuilder, UTXO}
+
+import java.math.BigInteger
+import scala.collection.JavaConverters._
+import scala.io.Source
+
+/**
+ * End-to-end verification of all Step 3 client builders against the real compiled [[LD2Scripts]]
+ * contracts: genesis, custody, public swaps/routes, orders, rollup fee boxes, initialization,
+ * equal-marginal-rate residual splitting, multi-batch `soldList` chaining, arbitrage, and 3-of-5
+ * singleton votes.
+ */
+class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
+  import LD2SettlementSpecBase._
+
+  private val erg      = Parameters.OneErg
+  private val tokenB   = ErgoId.create("58" * 32)
+  private val legacyNft = ErgoId.create("69" * 32)
+  private val lpNft     = ErgoId.create("68" * 32)
+  private val ownerNft  = ErgoId.create("6d" * 32)
+
+  private def script(ctx: BlockchainContext, body: String): Contract =
+    Contract.fromErgoScript(ctx.getNetworkType, ConstantsBuilder.empty(), body, Seq.empty[Mutator])
+
+  private def legacyTypes(ctx: BlockchainContext): Seq[Contract] =
+    Seq(script(ctx, "{ sigmaProp(HEIGHT > 2) }"), script(ctx, "{ sigmaProp(HEIGHT > 3) }"))
+
+  private def venueTypes(ctx: BlockchainContext): Vector[Array[Byte]] =
+    v2(ctx).poolTypes ++ legacyTypes(ctx).map(_.hashedPropBytes)
+
+  private def readResource(path: String): String = {
+    val resource = Source.fromResource("mockwebserver/node_responses/" + path)
+    try resource.mkString finally resource.close()
+  }
+
+  private def withParent[A](digest: Array[Byte])(run: BlockchainContext => A): A = {
+    val headers  = new JsonParser().parse(readResource("response_LastHeaders_v6.json")).getAsJsonArray
+    val nodeInfo = readResource("response_NodeInfo_v6.json")
+    val height   = new JsonParser().parse(nodeInfo).getAsJsonObject.get("fullHeight").getAsInt
+    val tip      = headers.iterator().asScala.map(_.getAsJsonObject).find(_.get("height").getAsInt == height).get
+    tip.addProperty("stateRoot", Hex.toHexString(digest))
+    new FileMockedErgoClient(Seq(nodeInfo, headers.toString).asJava, Seq.empty[String].asJava, true).execute(ctx => run(ctx))
+  }
+
+  private def guardBlock(ctx: BlockchainContext, height: Int, lender: ErgoProver, producer: ErgoProver)
+  : LD2SettlementBuilder.GuardData = {
+    val gate = v2(ctx).protocol.gate
+    val holdingScript = contractOf(proverWith(ctx, BigInteger.valueOf(4004L)))
+    val emission = inputAt(emissionBox(ctx, Seq(entryOf(lender))), ctx, 0, "72" * 32)
+    val beacon = inputAt(UTXO(gate, erg, Seq(Token(collatToken, 1L))).setCreationHeight(height), ctx, 5)
+    val config = inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)),
+      Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)), ctx, 9, "76" * 32)
+    val holding = inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
+      Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 6)
+    LD2SettlementBuilder.GuardData(emission, beacon, config, holding)
+  }
+
+  property("LD2Genesis, LD2Swaps, LD2Routes, LD2Custody and LD2Orders sign cleanly for ERG/LIT and token/token") {
+    withCtx { ctx =>
+      val scripts = v2(ctx)
+      val user    = proverWith(ctx, funderSecret)
+      val nonLithosMiner = proverWith(ctx, otherSecret)
+      val height  = ctx.getHeight
+
+      // 1. Full-range genesis (ERG/LIT) + parse + public swap + deposit + flush + claim + resize + redeem + refresh
+      val poolNftIn  = inputAt(UTXO(contractOf(user), erg, Seq(Token(poolNft, 1L))), ctx, 0, "11" * 32)
+      val vaultNftIn = inputAt(UTXO(contractOf(user), erg, Seq(Token(vaultNft, 1L))), ctx, 1, "12" * 32)
+      val ownerNftIn = inputAt(UTXO(contractOf(user), erg, Seq(Token(ownerNft, 1L))), ctx, 2, "13" * 32)
+      val fundIn     = inputAt(UTXO(contractOf(user), 200L * erg, Seq(Token(litId, 500L * erg))), ctx, 3, "14" * 32)
+
+      val seed = LD2Genesis.FullRangeSeed(None, litId, 100L * erg, 200L * erg, Rent)
+      val (genTx, ids, frScripts) = LD2Genesis.fullRange(
+        ctx, scripts, poolNftIn, vaultNftIn, ownerNftIn, Seq(fundIn), contractOf(user), seed, user.getAddress
+      )
+      val signedGen = accepts(user, genTx)
+      val genOuts   = signedGen.getOutputsToSpend.asScala.map(InputUTXO(_)).toVector
+      val liveHub   = LD2Swaps.fullRange(genOuts(0), scripts).get
+      val liveVault = genOuts(1)
+      val liveProv  = LD2Custody.provision(genOuts(2), frScripts, ids)
+      val liveOwner = genOuts(3)
+      assert(liveHub.reserves == Reserves(100L * erg, 200L * erg, 0, 0))
+
+      // Singleton genesis + parse
+      val sNftIn = inputAt(UTXO(contractOf(user), 2L * erg, Seq(Token(settlementNft, 1L))), ctx, 0, "15" * 32)
+      val singTx = LD2Genesis.singleton(ctx, scripts, sNftIn, Seq.empty, LD2Settlement.Params(), venueTypes(ctx), Seq.empty, user.getAddress)
+      val liveSingBox = InputUTXO(accepts(user, singTx).getOutputsToSpend.get(0))
+      val liveSing = LD2SettlementBuilder.Singleton.parse(liveSingBox, scripts).get
+      assert(liveSing.params == LD2Settlement.Params())
+
+      // Public swap outside Lithos block via LD2Swaps.direct & LD2Routes
+      val emBox = inputAt(emissionBox(ctx, Seq(entryOf(miner(ctx)))), ctx, 0, "16" * 32)
+      val swapFund = inputAt(UTXO(contractOf(user), 20L * erg), ctx, 1, "17" * 32)
+      val directTx = LD2Swaps.direct(ctx, liveHub, 5L * erg, xIn = true, 1L, Seq(swapFund), emBox, liveSingBox,
+        user.getAddress, user.getAddress).get
+      val directSigned = accepts(user, directTx)
+      val swappedHub = liveHub.follow(InputUTXO(directSigned.getOutputsToSpend.get(0))).get
+      assert(swappedHub.balances(0) > 0L && swappedHub.balances(1) > 0L)
+
+      // Deposit -> Flush -> Claim -> Resize -> Redeem
+      val depPlan = LD2Custody.deposit(ctx, swappedHub, 100000000L, user.getAddress)
+      val depFund = inputAt(UTXO(contractOf(user), depPlan.erg + erg, depPlan.tokens), ctx, 0, "18" * 32)
+      val depSigned = accepts(user, depPlan.build(Seq(depFund)))
+      val hubAfterDep = swappedHub.follow(InputUTXO(depSigned.getOutputsToSpend.get(0))).get
+
+      val flushTx = LD2Custody.candidateFlush(ctx, hubAfterDep, liveVault, user.getAddress)
+      val flushSigned = accepts(user, flushTx)
+      val hubAfterFlush = hubAfterDep.follow(InputUTXO(flushSigned.getOutputsToSpend.get(0))).get
+      val vaultAfterFlush = InputUTXO(flushSigned.getOutputsToSpend.get(1))
+      assert(hubAfterFlush.balances(0) == 0L && hubAfterFlush.balances(1) == 0L)
+
+      val claimPlan = LD2Custody.claim(ctx, frScripts, ids, vaultAfterFlush, liveProv, user.getAddress)
+      val claimFund = inputAt(UTXO(contractOf(user), claimPlan.erg + erg), ctx, 4, "19" * 32)
+      val claimSigned = accepts(user, claimPlan.build(Seq(liveOwner, claimFund)))
+      val ownerAfterClaim = InputUTXO(claimSigned.getOutputsToSpend.get(0))
+      val vaultAfterClaim = InputUTXO(claimSigned.getOutputsToSpend.get(1))
+      val provAfterClaim  = LD2Custody.provision(InputUTXO(claimSigned.getOutputsToSpend.get(2)), frScripts, ids)
+
+      val resizePlan = LD2Custody.resize(ctx, hubAfterFlush, vaultAfterClaim, provAfterClaim,
+        provAfterClaim.shares + 50000000L, user.getAddress)
+      val resizeFund = inputAt(UTXO(contractOf(user), resizePlan.erg + erg, resizePlan.tokens), ctx, 5, "1a" * 32)
+      val resizeSigned = accepts(user, resizePlan.build(Seq(ownerAfterClaim, resizeFund)))
+      val hubAfterResize   = hubAfterFlush.follow(InputUTXO(resizeSigned.getOutputsToSpend.get(0))).get
+      val ownerAfterResize = InputUTXO(resizeSigned.getOutputsToSpend.get(1))
+      val provAfterResize  = LD2Custody.provision(InputUTXO(resizeSigned.getOutputsToSpend.get(2)), frScripts, ids)
+
+      val redeemPlan = LD2Custody.redeem(ctx, hubAfterResize, provAfterResize, user.getAddress)
+      val redeemFund = inputAt(UTXO(contractOf(user), redeemPlan.erg + erg), ctx, 6, "1b" * 32)
+      accepts(user, redeemPlan.build(Seq(ownerAfterResize, redeemFund)))
+
+      // 2. CL mint request -> clTerms -> clMint -> resize -> reconfigure -> sweep -> exit
+      val clSeed = LD2Genesis.CLSeed(None, litId, Reserves(20L * erg, 40L * erg, BigInt(60L * erg), BigInt(120L * erg)),
+        100000000L, ClPolicy.toVector)
+      val reqBox = LD2Genesis.clRequest(scripts, clSeed, contractOf(user), user.getAddress.getSigmaBoolean, "CL1", "Test CL")
+      val reqIn  = inputAt(reqBox, ctx, 0, "1c" * 32)
+      val decoded = LD2Genesis.clTerms(scripts, reqIn)
+      assert(decoded.seed == clSeed && decoded.name == "CL1")
+      assert(LD2Genesis.clRefundContract(scripts, reqIn) == contractOf(user))
+      val mintFund = inputAt(UTXO(contractOf(user), 2L * erg), ctx, 1, "1d" * 32)
+      val mintSigned = accepts(user, LD2Genesis.clMint(ctx, scripts, reqIn, Seq(mintFund), clSeed,
+        contractOf(user), "CL1", "Test CL", user.getAddress))
+      val clOwner = InputUTXO(mintSigned.getOutputsToSpend.get(0))
+      val liveCl  = LD2Swaps.position(InputUTXO(mintSigned.getOutputsToSpend.get(1)), scripts, reqIn.id).get
+
+      // Multi-pool public route across hub + CL
+      val routeLegs = LD2Routes.select(Vector(hubAfterFlush, liveCl), 6L * erg, xIn = true).get
+      assert(routeLegs.size == 2)
+      val routeFund = inputAt(UTXO(contractOf(user), 10L * erg), ctx, 2, "1e" * 32)
+      accepts(user, LD2Routes.build(ctx, routeLegs, xIn = true, Seq(routeFund), emBox, liveSingBox, user.getAddress))
+
+      // CL reconfigure (3 fee fields) & exit
+      val reconfPlan = LD2Custody.reconfigurePosition(ctx, liveCl, BigInt(55L * erg), BigInt(110L * erg),
+        Vector(9930L, 9975L, 10L), user.getAddress)
+      val reconfFund = inputAt(UTXO(contractOf(user), reconfPlan.erg + erg), ctx, 3, "1f" * 32)
+      val reconfSigned = accepts(user, reconfPlan.build(Seq(clOwner, reconfFund)))
+      val clOwner2 = InputUTXO(reconfSigned.getOutputsToSpend.get(0))
+      val liveCl2  = liveCl.follow(InputUTXO(reconfSigned.getOutputsToSpend.get(1))).get
+      assert(liveCl2.policy == Vector(9930L, 9975L, 10L, ClPolicy(3), ClPolicy(4)))
+
+      val exitPlan = LD2Custody.exitPosition(ctx, liveCl2, user.getAddress)
+      val exitFund = inputAt(UTXO(contractOf(user), exitPlan.erg + erg), ctx, 4, "20" * 32)
+      accepts(user, exitPlan.build(Seq(clOwner2, exitFund)))
+
+      // 3. Orders: fund, parse, public fallback, cancel (even malformed), expire
+      val oTerms = LD2Orders.Terms(None, Some(litId), 2L * erg, 1L, 1000L, Parameters.MinFee, 0L,
+        fallbackHeight = height, expiryHeight = height + 100, venues = Vector(ids.poolNft))
+      val oIn = inputAt(LD2Orders.fund(scripts, contractOf(user), user.getAddress.getSigmaBoolean, oTerms), ctx, 0, "21" * 32)
+      val parsedOrder = LD2Orders.parse(oIn, scripts).get
+      assert(parsedOrder.terms == oTerms)
+
+      val fbFund = inputAt(UTXO(contractOf(user), erg), ctx, 2, "22" * 32)
+      accepts(user, LD2Orders.publicFallback(ctx, parsedOrder, hubAfterFlush, emBox, liveSingBox, Seq(fbFund), user.getAddress).get)
+
+      // Cancel works even on a malformed order box holding only R8
+      val malformedOrder = inputAt(UTXO(scripts.order, erg, Seq.empty,
+        Seq(bytes(Array.emptyByteArray), byteColls(Seq.empty), longs(0L),
+          ErgoValue.pairOf(bytes(Array.emptyByteArray), bytes(Array.emptyByteArray)),
+          ErgoValue.of(user.getAddress.getSigmaBoolean))), ctx, 0, "23" * 32)
+      val cancelFund = inputAt(UTXO(contractOf(user), erg), ctx, 1, "24" * 32)
+      accepts(user, LD2Orders.cancel(ctx, malformedOrder, contractOf(user), Seq(cancelFund), user.getAddress))
+
+      // 4. Token/token full-range genesis + parse + canonical pair flipping
+      val t2tSeed = LD2Genesis.FullRangeSeed(Some(tokenB), tokenA, 50L * erg, 100L * erg, Rent)
+      val p2In = inputAt(UTXO(contractOf(user), erg, Seq(Token(pairPoolNft, 1L))), ctx, 0, "25" * 32)
+      val v2In = inputAt(UTXO(contractOf(user), erg, Seq(Token(pairVaultNft, 1L))), ctx, 1, "26" * 32)
+      val o2In = inputAt(UTXO(contractOf(user), erg, Seq(Token(ErgoId.create("6e" * 32), 1L))), ctx, 2, "27" * 32)
+      val f2In = inputAt(UTXO(contractOf(user), 10L * erg, Seq(Token(tokenB, 60L * erg), Token(tokenA, 120L * erg))), ctx, 3, "28" * 32)
+      val (t2tTx, _, _) = LD2Genesis.fullRange(ctx, scripts, p2In, v2In, o2In, Seq(f2In), contractOf(user), t2tSeed, user.getAddress)
+      val t2tHub = LD2Swaps.fullRange(InputUTXO(accepts(user, t2tTx).getOutputsToSpend.get(0)), scripts).get
+      // tokenB ("58"*32) > tokenA ("57"*32), so native (tokenB, tokenA) flips to canonical (tokenA, tokenB)!
+      assert(t2tHub.canonicalFlipped)
+      val (cx, cy) = t2tHub.canonicalPair
+      assert(LD2Settlement.canonical(cx, cy) && cx.sameElements(tokenA.getBytes) && cy.sameElements(tokenB.getBytes))
+      assert(t2tHub.toEntry.prevX == 100L * erg && t2tHub.toEntry.prevY == 50L * erg)
+    }
+  }
+
+  property("LD2SettlementBuilder initializes, splits at equal margins, chains multi-batch soldList, and plans arb") {
+    val (seedBoxes, tree) = withCtx { ctx =>
+      val scripts = v2(ctx)
+      val hubErgLit = FullRange(ErgLit, Reserves(500L * erg, 1000L * erg, 0, 0))
+      val cl1 = Position(ErgLit, Reserves(80L * erg, 160L * erg, BigInt(240L * erg), BigInt(480L * erg)), id = positionId)
+      val cl2 = Position(ErgLit, Reserves(40L * erg, 80L * erg, BigInt(120L * erg), BigInt(240L * erg)), id = ErgoId.create("6b" * 32))
+      // Pair 2: ERG / tokenA
+      val hubErgA = FullRange(Pair(None, tokenA), Reserves(300L * erg, 600L * erg, 0, 0),
+        nft = pairPoolNft, vault = pairVaultNft, provision = pairProvToken)
+      // ErgoDEX pool on ERG / LIT slightly better than hub to exercise single-ErgoDEX water-filling
+      val dexErgLit = UTXO(legacyTypes(ctx).head, 200L * erg,
+        Seq(Token(legacyNft, 1L), Token(lpNft, 1000L), Token(litId, 401L * erg)), Seq(ErgoValue.of(997)))
+
+      val raw = Seq(
+        inputAt(hubErgLit.box(ctx), ctx, 0, "a1" * 32),
+        inputAt(cl1.box(ctx), ctx, 1, "a2" * 32),
+        inputAt(cl2.box(ctx), ctx, 2, "a3" * 32),
+        inputAt(hubErgA.box(ctx), ctx, 3, "a4" * 32),
+        inputAt(dexErgLit, ctx, 4, "a5" * 32)
+      )
+      (raw, treeWith(raw.map(in => in.id.getBytes -> in.bytes)))
+    }
+    val digest = tree.digest
+
+    withParent(digest) { parentCtx =>
+      val scripts  = v2(parentCtx)
+      val lender   = miner(parentCtx)
+      val producer = proverWith(parentCtx, funderSecret)
+      val trader   = proverWith(parentCtx, otherSecret)
+      val height   = parentCtx.getHeight + 1
+      val child    = LD2CandidateContext.child(parentCtx, height, lender.getAddress.getPublicKeyGE)
+      val ctx      = child.context
+      val guard    = guardBlock(ctx, height, lender, producer)
+
+      val venues: Vector[LD2SettlementBuilder.Venue] = Vector(
+        LD2SettlementBuilder.V2Venue(LD2Swaps.fullRange(seedBoxes(0), scripts).get),
+        LD2SettlementBuilder.V2Venue(LD2Swaps.position(seedBoxes(1), scripts, positionId).get),
+        LD2SettlementBuilder.V2Venue(LD2Swaps.position(seedBoxes(2), scripts, ErgoId.create("6b" * 32)).get),
+        LD2SettlementBuilder.V2Venue(LD2Swaps.fullRange(seedBoxes(3), scripts).get),
+        LD2SettlementBuilder.LegacyVenue.parse(seedBoxes(4), LD2Settlement.KindErgoDexN2T).get
+      ).sortBy(_.idHex)
+
+      val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
+        bytes(scripts.settlementLogic.hashedValueBytes),
+        ErgoValue.pairOf(ErgoValue.of(height - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
+        bytes(Array.fill[Byte](32)(0)))), ctx, 0, "b0" * 32)
+      val sing = LD2SettlementBuilder.Singleton.parse(singBox, scripts).get
+      val prodIn = inputAt(UTXO(contractOf(producer), 10L * erg), ctx, 1, "b1" * 32)
+
+      // 1. Initialization
+      val proof = tree.lookUp(venues.map(_.input.id.getBytes): _*).proof.ergoValue.getValue.asInstanceOf[sigma.Coll[Byte]].toArray
+      val (initTx, initEntries) = LD2SettlementBuilder.initialize(
+        ctx, scripts, sing, guard, venues, proof, Seq(prodIn), producer.getAddress, height, Some(child.preHeader)
+      ).get
+      val signedInit = accepts(producer, initTx)
+      val state0 = LD2SettlementBuilder.ChainState(sing, initEntries, venues.map(v => v.idHex -> v).toMap, Vector.empty)
+        .advance(signedInit, scripts, initEntries, Vector.empty).get
+      val prodAfterInit = InputUTXO(signedInit.getOutputsToSpend.get(1))
+
+      // 2. Batch 1 on ERG/tokenA: rollup sells 5 tokenA for ERG (populates soldList = [tokenA])
+      val feeBoxA = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg, Seq(Token(tokenA, 5L * erg))), ctx, 5, "b2" * 32)
+      val pairA = LD2SettlementBuilder.canonicalPair(None, Some(tokenA))
+      val batch1 = LD2SettlementBuilder.buildBatch(
+        ctx, scripts, state0, guard, pairA, Seq.empty, Seq(feeBoxA),
+        soldX = 0L, soldY = 5L * erg, Seq(prodAfterInit), producer.getAddress, height, preHeader = Some(child.preHeader)
+      ).get
+      assert(batch1.soldAfter.size == 1 && batch1.soldAfter.head.sameElements(tokenA.getBytes))
+      val signedB1 = accepts(producer, batch1.tx)
+      val state1 = state0.advance(signedB1, scripts, batch1.updatedEntries, batch1.soldAfter).get
+      val prodAfterB1 = signedB1.getOutputsToSpend.asScala.map(InputUTXO(_))
+        .find(b => b.contract == contractOf(producer) && b.registers.isEmpty && b.tokens.isEmpty).get
+
+      // Attempting to buy back tokenA in a subsequent batch is rejected by builder
+      assert(LD2SettlementBuilder.buildBatch(
+        ctx, scripts, state1, guard, LD2SettlementBuilder.canonicalPair(Some(tokenA), Some(litId)),
+        Seq.empty, Seq.empty, soldX = 0L, soldY = erg, Seq(prodAfterB1), producer.getAddress, height,
+        preHeader = Some(child.preHeader)
+      ).isFailure)
+
+      // 3. Batch 2 on ERG/LIT carrying soldList=[tokenA]: CoW + equal-margin residual split across hub + CLs + ErgoDEX + rollup LIT sale
+      val pairLit = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val o1 = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
+        LD2Orders.Terms(None, Some(litId), 20L * erg, 1L, 1000L, Parameters.MinFee, 0L, 0, height + 50,
+          Vector(poolNft, positionId))), ctx, 6, "b3" * 32), scripts).get
+      val o2 = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
+        LD2Orders.Terms(Some(litId), None, 10L * erg, 1L, 1000L, Parameters.MinFee, 0L, 0, height + 50,
+          Vector(poolNft))), ctx, 7, "b4" * 32), scripts).get
+      val feeBoxLit = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg, Seq(Token(litId, 4L * erg))), ctx, 8, "b5" * 32)
+
+      val batch2 = LD2SettlementBuilder.buildBatch(
+        ctx, scripts, state1, guard, pairLit, Seq(o1, o2), Seq(feeBoxLit),
+        soldX = 0L, soldY = 4L * erg, Seq(prodAfterB1), producer.getAddress, height, preHeader = Some(child.preHeader)
+      ).get
+      assert(batch2.plan.crossX > 0 && batch2.plan.residualX > 0)
+      assert(batch2.soldAfter.size == 2)
+      val signedB2 = accepts(producer, batch2.tx)
+
+      // Fee box outputs hold one token ID each, so Merge can take them, and the ERG sits apart so
+      // Settle can pay it into the Holding. Here the rollup keeps its CoW and routed LIT.
+      val feeOuts = signedB2.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == scripts.rollupFeeBox)
+      assert(feeOuts.forall(_.tokens.size <= 1))
+      assert(feeOuts.count(_.tokens.isEmpty) == 1 && feeOuts.exists(_.tokens.exists(_.id == litId)))
+      assert(feeOuts.filter(_.tokens.nonEmpty).forall(_.value == Parameters.MinFee))
+
+      // 4. Pure arbitrage planning when a CL position sits off-market
+      val cheapCl = Position(ErgLit, Reserves(10L * erg, 26L * erg, BigInt(30L * erg), BigInt(78L * erg)), id = positionId)
+      val vHub = LD2SettlementBuilder.V2Venue(LD2Swaps.fullRange(seedBoxes(0), scripts).get)
+      val vCheap = LD2SettlementBuilder.V2Venue(LD2Swaps.position(inputAt(cheapCl.box(ctx), ctx, 9, "b6" * 32), scripts, positionId).get)
+      val arbLegs = LD2SettlementBuilder.planArbitrage(LD2Settlement.Params(), Seq(vHub.entry, vCheap.entry), Seq(vHub, vCheap)).get
+      assert(arbLegs.size == 2)
+      val arbPlan = LD2Settlement.batch(LD2Settlement.Params(), Seq(vHub.entry, vCheap.entry), 0, 0, 0, 0, arbLegs.map(_.toSettlementLeg))
+      assert(arbPlan.surplusX > 0 && arbPlan.lpArbX > 0)
+    }
+  }
+
+  property("LD2SettlementBuilder builds valid 3-of-5 singleton votes: exclusions, recordVote and enactVote") {
+    withCtx { ctx =>
+      val scripts = v2(ctx)
+      val voter   = proverWith(ctx, funderSecret)
+      val height  = ctx.getHeight
+      val votesIn = Seq(inputAt(UTXO(contractOf(voter), erg, Seq(Token(voteToken, 3L))), ctx, 1, "c1" * 32))
+      val fundIn  = Seq(inputAt(UTXO(contractOf(voter), 2L * erg), ctx, 2, "c2" * 32))
+      val sing0Box = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
+        bytes(scripts.settlementLogic.hashedValueBytes),
+        ErgoValue.pairOf(ErgoValue.of(0), bytes(LD2Settlement.stateHash(Seq.empty))),
+        bytes(Array.fill[Byte](32)(0)))), ctx, 0, "c0" * 32)
+      val sing0 = LD2SettlementBuilder.Singleton.parse(sing0Box, scripts).get
+
+      // 1. Immediate exclusion list vote
+      val exclHash = Array.fill[Byte](32)(9)
+      val exclTx = LD2SettlementBuilder.voteExclusions(ctx, scripts, sing0, votesIn, Seq(exclHash), fundIn, voter.getAddress)
+      val exclSigned = accepts(voter, exclTx)
+      val sing1 = LD2SettlementBuilder.Singleton.parse(InputUTXO(exclSigned.getOutputsToSpend.get(0)), scripts).get
+      assert(sing1.exclusions.size == 1 && sing1.exclusions.head.sameElements(exclHash))
+
+      // 2. Record a parameter change with voteChange and pendingR7
+      val nextParams = LD2Settlement.Params(bestExecutionBps = 15L).toSeq
+      val recTx = LD2SettlementBuilder.recordVote(
+        ctx, scripts, sing1, votesIn, scripts.settlement, nextParams, sing1.venueTypes, sing1.logicHash, fundIn, voter.getAddress
+      )
+      val recSigned = accepts(voter, recTx)
+      val sing2 = LD2SettlementBuilder.Singleton.parse(InputUTXO(recSigned.getOutputsToSpend.get(0)), scripts).get
+      assert(sing2.pendingVote.exists(_._2 == height.toLong))
+
+      // 3. Enact after VoteDelay (2,160 blocks); refused 1 block early
+      val enactHeight = height + LD2Settlement.VoteDelay
+      val earlyCtx = org.mockito.Mockito.spy(ctx)
+      org.mockito.Mockito.when(earlyCtx.getHeight).thenReturn(enactHeight - 1)
+      assertThrows[IllegalArgumentException](
+        LD2SettlementBuilder.enactVote(earlyCtx, scripts, sing2, votesIn, scripts.settlement,
+          nextParams, sing2.venueTypes, sing2.logicHash, fundIn, voter.getAddress)
+      )
+
+      // Construct an enact tx using a real pending record recorded VoteDelay blocks in the past
+      val pastR7 = LD2Settlement.pendingR7(
+        sing2.logicHash,
+        LD2Settlement.voteChange(scripts.settlement.propBytes, nextParams, sing2.venueTypes, sing2.logicHash),
+        height - LD2Settlement.VoteDelay
+      )
+      val pastSingBox = inputAt(sing0Box.toUTXO.withRegNum(7, bytes(pastR7)), ctx, 0, "c3" * 32)
+      val pastSing = LD2SettlementBuilder.Singleton.parse(pastSingBox, scripts).get
+      val enactTx = LD2SettlementBuilder.enactVote(
+        ctx, scripts, pastSing, votesIn, scripts.settlement, nextParams, pastSing.venueTypes, pastSing.logicHash,
+        fundIn, voter.getAddress
+      )
+      val enactedSing = LD2SettlementBuilder.Singleton.parse(InputUTXO(accepts(voter, enactTx).getOutputsToSpend.get(0)), scripts).get
+      assert(enactedSing.params.bestExecutionBps == 15L && enactedSing.pendingVote.isEmpty)
+    }
+  }
+}

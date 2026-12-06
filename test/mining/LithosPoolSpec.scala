@@ -752,15 +752,15 @@ class LithosPoolSpec extends TestKit(ActorSystem("lithos-pool-spec", LithosPoolS
     }
   }
 
-  it should "retry a node candidate without its omitted V2 close and retain the ordinary transactions" in {
+  it should "retry a node candidate without its omitted V2 settlement and retain the ordinary transactions" in {
     val f = fixture(cfg.copy(blockTransactions = true))
     genesis(f)
-    val close = member("v2-close", transactions.batching.lithosdex.LD2CandidateArbitrage.Kind)
-    val offered = pkg().withBlockTxs(Seq(transform, close))
+    val settle = member("v2-settle", transactions.batching.lithosdex.LD2ArbSource.SettlementKind)
+    val offered = pkg().withBlockTxs(Seq(transform, settle))
     f.pool ! BlockPackageReady(offered)
     val call = nextCall(f)
-    call.response.complete(leaving(response(call, 2), "v2-close"))
-    f.builder.expectMsg(BlockTxsLeftOut(100, offered.identity, Set(close.id)))
+    call.response.complete(leaving(response(call, 2), "v2-settle"))
+    f.builder.expectMsg(BlockTxsLeftOut(100, offered.identity, Set(settle.id)))
     val fallback = nextCall(f)
     fallback.txs should have size 1
     fallback.response.complete(response(fallback, 3))
@@ -768,21 +768,21 @@ class LithosPoolSpec extends TestKit(ActorSystem("lithos-pool-spec", LithosPoolS
 
     f.pool ! BlockPackageReady(offered.copy(blockTxs = Seq(transform), revision = offered.revision + 1))
     val retry = nextCall(f)
-    retry.txs.mkString should (include("transform") and not include "v2-close")
+    retry.txs.mkString should (include("transform") and not include "v2-settle")
     retry.response.complete(response(retry, 4))
     f.miner.expectMsgType[BroadcastJob]
   }
 
-  it should "report an omitted V2 public fallback even when its no-trade close appears in the node proof" in {
+  it should "report an omitted V2 settlement batch even when its initialization appears in the node proof" in {
     val f = fixture(cfg.copy(blockTransactions = true))
     genesis(f)
-    val close = member("v2-close", transactions.batching.lithosdex.LD2CandidateArbitrage.Kind)
-    val publicFill = member("v2-public", transactions.batching.lithosdex.LD2ArbSource.PublicFallbackKind)
-    val offered = pkg().withBlockTxs(Seq(transform, close, publicFill))
+    val init = member("v2-init", transactions.batching.lithosdex.LD2ArbSource.SettlementKind)
+    val batch = member("v2-batch", transactions.batching.lithosdex.LD2ArbSource.SettlementKind)
+    val offered = pkg().withBlockTxs(Seq(transform, init, batch))
     f.pool ! BlockPackageReady(offered)
     val call = nextCall(f)
-    call.response.complete(leaving(response(call, 2), "v2-public"))
-    f.builder.expectMsg(BlockTxsLeftOut(100, offered.identity, Set(publicFill.id)))
+    call.response.complete(leaving(response(call, 2), "v2-batch"))
+    f.builder.expectMsg(BlockTxsLeftOut(100, offered.identity, Set(batch.id)))
     val fallback = nextCall(f)
     fallback.txs should have size 1
     fallback.response.complete(response(fallback, 3))

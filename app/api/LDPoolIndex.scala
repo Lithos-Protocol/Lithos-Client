@@ -4,7 +4,7 @@ import akka.actor.ActorSystem
 import com.github.benmanes.caffeine.cache.Caffeine
 import configs.{Contexts, NodeContext, VerifiedPool, VerifiedRegistry}
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
-import lithosdex.v2.{LD2Contracts, LD2Custody, LD2Swaps}
+import lithosdex.v2.{LD2Custody, LD2Scripts, LD2SettlementBuilder, LD2Swaps}
 import lithosdex.{LDGenesis, LDLiquidityPool, LDT2TGenesis, LDT2TLiquidityPool}
 import node.MutationConversions._
 import node.NodeApi
@@ -118,32 +118,120 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
 
   // ── LithosDex V2 authenticated discovery ───────────────────────────────────
 
-  /** Load the live V2 hub box if its guard matches `contracts` and its standing fee vault is confirmed. */
-  def v2Hub(ctx: BlockchainContext, contracts: LD2Contracts.Hub): Try[Option[LD2Swaps.Pool]] =
-    findAuthenticatedV2Singleton(contracts.poolNft) { (node, box) =>
-      LDDeployments.verifyV2Hub(box, contracts) &&
-        LDDeployments.checkVault(node, contracts.vaultNft.toString, contracts.feeVault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
+  /** Load the live V2 settlement singleton box if uniquely authenticated under `scripts.settlement`. */
+  def v2Singleton(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Try[Option[LD2SettlementBuilder.Singleton]] =
+    findAuthenticatedV2Singleton(scripts.protocol.settlementNft)((_, box) => LDDeployments.verifyV2Singleton(box, scripts))
+      .flatMap {
+        case Some(box) => Try(box.toInputUTXO(ctx)).flatMap(LD2SettlementBuilder.Singleton.parse(_, scripts)).map(Some(_))
+        case None      => Success(None)
+      }
+
+  /** Load the live emission box referenced by `scripts.protocol.emissionNft` for public swap detection. */
+  def v2Emission(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Try[Option[InputUTXO]] =
+    findAuthenticatedV2Singleton(scripts.protocol.emissionNft)((_, box) =>
+      box.assets.headOption.exists(a => a.tokenId.equalsIgnoreCase(scripts.protocol.emissionNft.toString) && a.amount == 1L)
+    ).map(_.map(_.toInputUTXO(ctx)))
+
+  /** Load the live V2 full-range pool box if its guard matches `scripts` and its standing vault is confirmed. */
+  def v2Hub(ctx: BlockchainContext,
+            scripts: LD2Scripts.Compiled,
+            ids: LD2Scripts.FullRangeIds): Try[Option[LD2Swaps.Pool]] = {
+    val poolScripts = scripts.fullRangePool(ids)
+    findAuthenticatedV2Singleton(ids.poolNft) { (node, box) =>
+      LDDeployments.verifyV2FullRange(box, scripts, ids) &&
+        LDDeployments.checkVault(node, ids.vaultNft.toString, poolScripts.vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
     }.flatMap {
-      case Some(hubBox) => Try(hubBox.toInputUTXO(ctx)).flatMap(LD2Swaps.hub(_, contracts)).map(Some(_))
+      case Some(hubBox) => Try(hubBox.toInputUTXO(ctx)).flatMap(LD2Swaps.fullRange(_, scripts)).map(Some(_))
       case None         => Success(None)
     }
+  }
+
+  /**
+   * Load one genesis-proven V2 full-range pool by its pool NFT, for pools anyone can create such as
+   * LIT/X. The pool must be the only box holding its NFT and its vault must stand.
+   */
+  def v2FullRange(ctx: BlockchainContext,
+                  poolId: ErgoId,
+                  scripts: LD2Scripts.Compiled): Try[Option[LD2Swaps.Pool]] =
+    findAuthenticatedV2Singleton(poolId) { (node, box) =>
+      box.ergoTree.equalsIgnoreCase(scripts.fullRange.guard.ergoTreeHex)
+    }.flatMap {
+      case Some(poolBox) =>
+        Try(poolBox.toInputUTXO(ctx)).flatMap(LD2Swaps.fullRange(_, scripts)).map(Some(_))
+          .map(_.filter(pool => pool.fullRangeIds.exists(fullRangeStands(nodeApi, scripts, poolBox, _))))
+      case None => Success(None)
+    }
+
+  /**
+   * Up to 16 genesis-proven V2 full-range pools with standing vaults, newest first. The second
+   * value is true when the scan could not cover every candidate.
+   */
+  def v2FullRanges(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Try[(Vector[LD2Swaps.Pool], Boolean)] = Try {
+    val node = nodeApi
+    val found = scala.collection.mutable.LinkedHashMap.empty[String, LD2Swaps.Pool]
+    var provenanceReads = 0
+    var incomplete = false
+    val exhausted = PagedScan(MaxV2PositionScan)(PagedScan.byTree(
+      node, scripts.fullRange.guard.ergoTreeHex, SortDirection.Desc, MempoolOptions.WithMempool
+    )) { indexed =>
+      if (found.size <= MaxV2Positions) {
+        val box = indexed.box
+        for {
+          pool <- Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.fullRange(_, scripts)).toOption
+          ids  <- pool.fullRangeIds if !found.contains(pool.id.toString)
+        } {
+          // Each check reads the vault, and the genesis unless its verdict is cached.
+          if (provenanceReads < MaxV2ProvenanceReads) {
+            provenanceReads += 1
+            Try(fullRangeStands(node, scripts, box, ids)) match {
+              case Success(true)  => found.put(pool.id.toString, pool)
+              case Success(false) =>
+              case Failure(ex) =>
+                incomplete = true
+                logger.debug(s"Could not verify genesis for V2 pool ${ids.poolNft}", ex)
+            }
+          } else {
+            incomplete = true
+          }
+        }
+      }
+    }
+    (found.valuesIterator.take(MaxV2Positions).toVector, incomplete || !exhausted || found.size > MaxV2Positions)
+  }
+
+  /**
+   * A full-range pool box stands when it matches its derived IDs, its genesis is proven and its
+   * vault stands. The genesis verdict is cached with the CL mint verdicts.
+   */
+  private def fullRangeStands(node: NodeApi,
+                              scripts: LD2Scripts.Compiled,
+                              box: NodeBox,
+                              ids: LD2Scripts.FullRangeIds): Boolean = {
+    val poolScripts = scripts.fullRangePool(ids)
+    LDDeployments.verifyV2FullRange(box, scripts, ids) &&
+      positionMints.get(scripts.fullRange.guard.ergoTreeHex -> ids.poolNft.toString,
+        _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2FullRangeGenesis(node, ids, scripts).get)).booleanValue() &&
+      LDDeployments.checkVault(node, ids.vaultNft.toString, poolScripts.vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
+  }
 
   /** Load a single mint-proven V2 CL position box by its 32-byte position token ID. */
-  def v2Position(ctx: BlockchainContext, positionId: ErgoId, contracts: LD2Contracts.CL): Try[Option[LD2Swaps.Pool]] =
+  def v2Position(ctx: BlockchainContext,
+                 positionId: ErgoId,
+                 scripts: LD2Scripts.Compiled): Try[Option[LD2Swaps.Pool]] =
     findAuthenticatedV2Singleton(positionId) { (node, box) =>
-      LDDeployments.v2PositionIdentity(box, contracts).exists(id => verifiedPositionMint(node, id, contracts).get)
+      LDDeployments.v2PositionIdentity(box, scripts).exists(id => verifiedPositionMint(node, id, scripts).get)
     }.flatMap {
-      case Some(posBox) => Try(posBox.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, positionId)).map(Some(_))
+      case Some(posBox) => Try(posBox.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, scripts, positionId)).map(Some(_))
       case None         => Success(None)
     }
 
   /** Return up to 16 mint-proven positions, checking both ends of a crowded index when necessary. */
-  def v2Positions(ctx: BlockchainContext, contracts: LD2Contracts.CL): Try[(Vector[LD2Swaps.Pool], Boolean)] = {
+  def v2Positions(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Try[(Vector[LD2Swaps.Pool], Boolean)] = {
     val allPositions = (_: LD2Swaps.Pool) => true
-    scanV2Positions(ctx, contracts, SortDirection.Desc, allPositions).map {
+    scanV2Positions(ctx, scripts, SortDirection.Desc, allPositions).map {
       case (newest, true) if newest.size < MaxV2Positions =>
-        val seen = newest.iterator.map(_.input.tokens.head.id).toSet
-        val oldest = scanV2Positions(ctx, contracts, SortDirection.Asc, pool => !seen(pool.input.tokens.head.id))
+        val seen = newest.iterator.map(_.id).toSet
+        val oldest = scanV2Positions(ctx, scripts, SortDirection.Asc, pool => !seen(pool.id))
           .getOrElse(Vector.empty[LD2Swaps.Pool] -> true)._1
         ((newest ++ oldest).take(MaxV2Positions), true)
       case result => result
@@ -151,20 +239,19 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
   }
 
   /** Search the oldest end of the CL index for positions that can pay for their own renewal. */
-  def v2PositionsForRefresh(ctx: BlockchainContext, contracts: LD2Contracts.CL): Try[Vector[LD2Swaps.Pool]] =
-    scanV2Positions(ctx, contracts, SortDirection.Asc, pool =>
+  def v2PositionsForRefresh(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Try[Vector[LD2Swaps.Pool]] =
+    scanV2Positions(ctx, scripts, SortDirection.Asc, pool =>
       ctx.getHeight.toLong - pool.input.input.getCreationHeight > LD2Custody.RefreshAge &&
-      pool.session.head < ctx.getHeight &&
-      pool.balances(2) - pool.policy(5) >= Parameters.MinFee
+      pool.balances(2) - pool.minRent >= Parameters.MinFee
     ).map(_._1)
 
-  private def verifiedPositionMint(node: NodeApi, positionId: String, contracts: LD2Contracts.CL): Try[Boolean] = Try {
-    positionMints.get(contracts.mint.ergoTreeHex -> positionId,
-      _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2PositionMint(node, positionId, contracts).get)).booleanValue()
+  private def verifiedPositionMint(node: NodeApi, positionId: String, scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
+    positionMints.get(scripts.positionMint.ergoTreeHex -> positionId,
+      _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2PositionMint(node, positionId, scripts).get)).booleanValue()
   }
 
   private def scanV2Positions(ctx: BlockchainContext,
-                              contracts: LD2Contracts.CL,
+                              scripts: LD2Scripts.Compiled,
                               sort: SortDirection,
                               eligible: LD2Swaps.Pool => Boolean): Try[(Vector[LD2Swaps.Pool], Boolean)] = Try {
     val node = nodeApi
@@ -172,22 +259,22 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
     var provenanceReads = 0
     var incomplete = false
     val exhausted = PagedScan(MaxV2PositionScan)(PagedScan.byTree(
-      node, contracts.pool.guard.ergoTreeHex, sort, MempoolOptions.WithMempool
+      node, scripts.cl.guard.ergoTreeHex, sort, MempoolOptions.WithMempool
     )) { indexed =>
       if (found.size <= MaxV2Positions) {
         val box = indexed.box
         for {
-          id <- LDDeployments.v2PositionIdentity(box, contracts) if !found.contains(id)
-          pool <- Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, contracts, ErgoId.create(id))).toOption
+          id <- LDDeployments.v2PositionIdentity(box, scripts) if !found.contains(id)
+          pool <- Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, scripts, ErgoId.create(id))).toOption
           if eligible(pool)
         } {
-          val key = contracts.mint.ergoTreeHex -> id
+          val key = scripts.positionMint.ergoTreeHex -> id
           val cached = positionMints.getIfPresent(key)
           if (cached != null) {
             if (cached.booleanValue()) found.put(id, pool)
           } else if (provenanceReads < MaxV2ProvenanceReads) {
             provenanceReads += 1
-            verifiedPositionMint(node, id, contracts) match {
+            verifiedPositionMint(node, id, scripts) match {
               case Success(true) => found.put(id, pool)
               case Success(false) =>
               case Failure(ex) =>
@@ -203,10 +290,14 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
     (found.valuesIterator.take(MaxV2Positions).toVector, incomplete || !exhausted || found.size > MaxV2Positions)
   }
 
-  /** Load the live V2 fee vault box carrying `contracts.vaultNft` under `contracts.feeVault`. */
-  def v2Vault(ctx: BlockchainContext, contracts: LD2Contracts.Hub): Try[Option[InputUTXO]] =
-    findAuthenticatedV2Singleton(contracts.vaultNft)((_, box) => LDDeployments.verifyV2Vault(box, contracts))
+  /** Load the live V2 fee vault box carrying `ids.vaultNft` under its per-pool vault script. */
+  def v2Vault(ctx: BlockchainContext,
+              scripts: LD2Scripts.Compiled,
+              ids: LD2Scripts.FullRangeIds): Try[Option[InputUTXO]] = {
+    val poolScripts = scripts.fullRangePool(ids)
+    findAuthenticatedV2Singleton(ids.vaultNft)((_, box) => LDDeployments.verifyV2Vault(box, poolScripts, ids))
       .map(_.map(_.toInputUTXO(ctx)))
+  }
 
   /** Look up a singleton V2 box by token ID (mempool-aware) and return it only if uniquely authenticated. */
   private def findAuthenticatedV2Singleton(tokenId: ErgoId)

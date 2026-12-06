@@ -288,10 +288,14 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     pendingX = -1000000000000000L, pendingY = -1000000000000000L, rentBuffer = 100000000L)
 
   property("Initialization refuses a venue box its own script would refuse to spend (H7-04)") {
+    val aliasedHub = hub.copy(provision = litId, provisionGuardHash = Some(Array.fill[Byte](32)(9)))
+    val aliasedLegacy = (ctx: BlockchainContext) =>
+      UTXO(legacyTypes(ctx).head, 50L * erg, Seq(Token(legacyNft2, 1L), Token(litId, 1000L), Token(litId, 100L * erg)),
+        Seq(ErgoValue.of(997)))
     initialized(ctx => Seq(hub.box(ctx), fakeReserves.box(ctx),
       capPosition.copy(id = positionId2).box(ctx).copy(tokens = Seq(Token(positionId2, 1L), Token(litId, 20L * erg))),
-      legacyPool(ctx, 50L * erg, 100L * erg, fee = 0))) { init =>
-      val Seq(hubIn, fakeIn, oneUnitIn, freeIn) = init.venues
+      legacyPool(ctx, 50L * erg, 100L * erg, fee = 0), aliasedHub.box(ctx), aliasedLegacy(ctx))) { init =>
+      val Seq(hubIn, fakeIn, oneUnitIn, freeIn, aliasHubIn, aliasDexIn) = init.venues
       val hubE = hubEntry(hubIn, hub)
       accepts(init.b.producer, init.tx(Seq(hubE), Seq(hubIn)))
       rejectsAtSigning(init.b.producer, init.tx(Seq(hubE, clEntry(fakeIn, fakeReserves)), Seq(hubIn, fakeIn)))
@@ -299,6 +303,11 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
         init.tx(Seq(hubE, clEntry(oneUnitIn, capPosition.copy(id = positionId2))), Seq(hubIn, oneUnitIn)))
       rejectsAtSigning(init.b.producer,
         init.tx(Seq(hubE, legacyEntry(freeIn, 50L * erg, 100L * erg, fee = 0)), Seq(hubIn, freeIn)))
+      rejectsAtSigning(init.b.producer,
+        init.tx(Seq(hubE, hubEntry(aliasHubIn, aliasedHub.copy(reserves = Reserves(100L * erg, 200L * erg + 1000L, 0, 0)))),
+          Seq(hubIn, aliasHubIn)))
+      rejectsAtSigning(init.b.producer,
+        init.tx(Seq(hubE, legacyEntry(aliasDexIn, 50L * erg, 100L * erg + 1000L, legacyNft2)), Seq(hubIn, aliasDexIn)))
     }
   }
 
@@ -527,7 +536,7 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(routed.plan.bestExecution(routed.after), "both legs end at equal marginal rates")
       val saving = routed.plan.lpRouted + routed.plan.rollRouted + (routed.plan.traderRouted - routed.plan.direct)
       assert(routed.plan.lpRouted > 0 && routed.plan.lpRouted * 10000 / saving == 1499 || routed.plan.lpRouted * 10000 / saving == 1500)
-      assert(routed.plan.surplusY == 0, "a genuine route stays under the cap")
+      assert(routed.plan.oneWay && routed.plan.surplusY == 0, "a routed batch carries no arb surplus")
       accepts(b.producer, routed.tx)
       rejectsAtSigning(b.producer, routedBatch(b, split, clShort = 1L).tx)
       rejectsAtSigning(b.producer, routedBatch(b, split, rollShort = 1L).tx)
@@ -651,10 +660,62 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
-  private val majorPosition = basePosition
+  // A producer's position that held 1 nanoERG and 1 raw LIT at the previous block, at 1.8e10 LIT per
+  // nanoERG, and that a 1-nanoERG order emptied of its LIT earlier in this block. Out of range now,
+  // it is skipped by the no-gap check, but the midpoint still reads its previous-block reserves.
+  private val dustMid: Entry = Entry(positionId2.getBytes, Array.fill[Byte](32)(5), ErgId, lit, LD2Settlement.KindCL,
+    ClPolicy(1), 1L, 1L, 1L, 36000000000L, 2L, 0L)
+
+  /**
+   * A 20 ERG seller and a 10 LIT seller beside the hub and `dustMid`, the ERG residual through the
+   * hub. With `realXWeights`, the payouts follow a midpoint weighing each venue by its real X alone:
+   * the dust then counts as 18 LIT, as a full-range pool holding 1 nanoERG and 18 LIT would.
+   */
+  private def dustMidBatch(b: Block, realXWeights: Boolean): (UnsignedTransaction, LD2Settlement.Batch) = {
+    val ctx = b.ctx
+    val pool = hub
+    val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
+    val hubE = hubEntry(hubIn, pool)
+    val listed = Seq(hubE, dustMid)
+    val planned = if (realXWeights) Seq(hubE, dustMid.copy(prevY = 18000000000L, virtualX = 0L, virtualY = 0L)) else listed
+    val (ergIn, litIn) = (20L * erg, 10L * erg)
+    val residual = LD2Settlement.batch(params, planned, BigInt(ergIn), BigInt(litIn), 0, 0, Seq.empty).residualX.toLong
+    val quoteOut = pool.reserves.swap(residual, xIn = true, pool.policy(1), pool.policy(3)).get.amountOut
+    val leg = Leg(hubE, residual, -quoteOut)
+    val plan = LD2Settlement.batch(params, planned, BigInt(ergIn), BigInt(litIn), 0, 0, Seq(leg))
+    val (dueX, dueY) = plan.lpDue(leg)
+    val (nextPool, out) = pool.swapped(residual, xIn = true, pool.policy(1), pool.policy(3), extra = (dueX.toLong, dueY.toLong))
+    val nextBox = nextPool.box(ctx).setCreationHeight(b.height)
+    val orders = Seq(ergLitOrder(b, ergIn, sellsErg = true, 1000L, 2), ergLitOrder(b, litIn, sellsErg = false, 1000L, 3))
+    val spent = b.spend(b.singleton(b.height, stateHash(listed)), 0, batchVars(listed, Seq((0, (1, 1)))): _*)
+    val payouts = Seq(paid(b, orders(0), Some(litId), plan.owedFor(BigInt(ergIn), sellsX = true)),
+      paid(b, orders(1), None, plan.owedFor(BigInt(litIn), sellsX = false)))
+    val (rollX, rollY) = plan.rollup
+    val tx = b.mined(Seq(spent, legInput(hubIn, xIn = true, residual, out)) ++
+        orders.zipWithIndex.map { case (o, i) => filled(o, 2 + i) } :+ b.producerInput(5L * erg),
+      Seq(b.successor(spent, stateHash(Seq(moved(hubE, ctx, nextBox, nextPool.reserves), dustMid))), nextBox) ++
+        payouts :+ rollupBox(ctx, 2L * feeErg + rollX, litId -> rollY))
+    (tx, plan)
+  }
+
+  property("A dust CL position at an absurd price cannot set the CoW midpoint (D)") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      // Weighted by its smaller real side, the dust adds 1 raw LIT and no ERG.
+      assert(LD2Settlement.midpoint(params, Seq(hubE0, dustMid)) == ((BigInt(200L * erg + 1), BigInt(100L * erg))))
+      val (honest, plan) = dustMidBatch(b, realXWeights = false)
+      accepts(b.producer, honest)
+      val (skewed, skewedPlan) = dustMidBatch(b, realXWeights = true)
+      assert(skewedPlan.crossX * 100 < plan.crossX * 93,
+        "weighted by real X alone, the dust moves the cross price 9% against the LIT seller, inside its maxDropBps")
+      rejectsAtSigning(b.producer, skewed)
+    }
+  }
+
+  private val majorPosition = Position(ErgLit, Reserves(12L * erg, 24L * erg, BigInt(36L * erg), BigInt(72L * erg)))
   private val minorPosition = Position(ErgLit, Reserves(4L * erg, 8L * erg, BigInt(12L * erg), BigInt(24L * erg)))
-  // 9% of the eligible ERG but 0.2% of the LIT: short of the minimum share in one currency.
-  private val skewedPosition = Position(ErgLit, Reserves(10L * erg, 400000000L, BigInt(30L * erg), BigInt(79600000000L)))
+  // 10.7% of the eligible ERG but 0.2% of the LIT: short of the minimum share in one currency.
+  private val skewedPosition = Position(ErgLit, Reserves(12L * erg, 400000000L, BigInt(36L * erg), BigInt(95600000000L)))
   private val bigPosition = Position(ErgLit, Reserves(100L * erg, 200L * erg, BigInt(300L * erg), BigInt(600L * erg)))
   // Out of range at the previous block: no real LIT. At 2.25 LIT per ERG it would move the midpoint.
   private val emptyPosition = Position(ErgLit, Reserves(10L * erg, 0L, BigInt(30L * erg), BigInt(90L * erg)))
@@ -798,15 +859,18 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     Routed(tx, after, plan)
   }
 
+  /** The ERG into the dear position at which the arb leaves it closest to the hub's price. */
+  private lazy val balancedArbErg: Long = (1 to 60).map(_ * erg / 10).minBy { a =>
+    val c = dearPosition.reserves.swap(a, xIn = true, ClPolicy(1), ClPolicy(2)).get
+    val h = hub.reserves.swap(c.amountOut, xIn = false, hub.policy(1), hub.policy(3)).get.reserves
+    val clPrice = BigDecimal(c.reserves.realY + c.reserves.virtualY) / BigDecimal(c.reserves.realX + c.reserves.virtualX)
+    (BigDecimal(h.realY) / BigDecimal(h.realX) - clPrice).abs
+  }
+
   property("With no orders, venue legs are an arb whose surplus splits by the rebate between the pools and the rollup") {
     withCtx { ctx =>
       val b = Block(ctx)
-      val ergIn = (1 to 60).map(_ * erg / 10).minBy { a =>
-        val c = dearPosition.reserves.swap(a, xIn = true, ClPolicy(1), ClPolicy(2)).get
-        val h = hub.reserves.swap(c.amountOut, xIn = false, hub.policy(1), hub.policy(3)).get.reserves
-        val clPrice = BigDecimal(c.reserves.realY + c.reserves.virtualY) / BigDecimal(c.reserves.realX + c.reserves.virtualX)
-        (BigDecimal(h.realY) / BigDecimal(h.realX) - clPrice).abs
-      }
+      val ergIn = balancedArbErg
       val arb = arbBatch(b, ergIn)
       assert(inBand(arb.after), "the arb leaves the hub and the position inside each other's band")
       accepts(b.producer, arb.tx)
@@ -816,68 +880,137 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
   }
 
   /**
-   * The same arb beside the producer's own 1-nanoERG order. `litIn` LIT goes into the hub, the ERG it
-   * pays plus the order's nanoERG into the dear position, so the surplus comes out in LIT. With
-   * `fiveRule`, everything above the direct quote is paid as routed saving, 65% to the order, as
-   * handoff 7's finding 5 had it.
+   * The dear-position arb run the other way round: `litIn` LIT into the hub and the ERG it pays into
+   * the dear position, the surplus coming out in LIT. With `orderErg`, the producer's ERG order of
+   * that size rides along and its nanoERG goes into the position too, so the batch has a residual
+   * and the whole LIT output counts as routed for the order.
    */
-  private def dustArb(b: Block, litIn: Long, fiveRule: Boolean = false): Routed = {
+  private def reverseArb(b: Block, litIn: Long, orderErg: Long): Routed = {
     val ctx = b.ctx
     val pool = hub
     val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
     val clIn = poolInput(ctx, dearPosition.box(ctx), v2(ctx).cl, OpSettle, 2, 2)
     val hubE = hubEntry(hubIn, pool)
     val clE = clEntry(clIn, dearPosition)
-    val (hubLeg, clLeg, plan, hubQuote, clQuote) = dustPlan(hubE, clE, litIn)
+    val (hubLeg, clLeg, plan, hubQuote, clQuote) = reversePlan(hubE, clE, litIn, orderErg)
     val ergOut = hubQuote.amountOut
-    val (hubDue, clDue, rollY, owed) =
-      if (fiveRule) {
-        val saving = plan.routeOut - plan.direct
-        val lp = saving * params.routedLpBps / 10000
-        val roll = saving * params.routedRollupBps / 10000
-        val moved = hubLeg.movedX + clLeg.movedX
-        (lp * hubLeg.movedX / moved, lp * clLeg.movedX / moved, roll, plan.routeOut - lp - roll)
-      } else (plan.lpDue(hubLeg)._2, plan.lpDue(clLeg)._2, plan.rollup._2, plan.owedFor(1, sellsX = true))
-    val (nextPool, _) = pool.swapped(litIn, xIn = false, pool.policy(1), pool.policy(3), extra = (0L, hubDue.toLong))
-    val nextPos = dearPosition.copy(reserves = clQuote.reserves, pendingX = clQuote.feeX, pendingY = clQuote.feeY + clDue.toLong)
+    val (nextPool, _) = pool.swapped(litIn, xIn = false, pool.policy(1), pool.policy(3),
+      extra = (0L, plan.lpDue(hubLeg)._2.toLong))
+    val nextPos = dearPosition.copy(reserves = clQuote.reserves, pendingX = clQuote.feeX,
+      pendingY = clQuote.feeY + plan.lpDue(clLeg)._2.toLong)
     val nextHub = nextPool.box(ctx).setCreationHeight(b.height)
     val nextCl = nextPos.box(ctx).setCreationHeight(b.height)
     val after = Seq(moved(hubE, ctx, nextHub, nextPool.reserves), moved(clE, ctx, nextCl, nextPos.reserves))
-    val o = ergLitOrder(b, 1L, sellsErg = true, 1000L, 3, Seq(poolNft, positionId))
+    val o = if (orderErg > 0) Some(ergLitOrder(b, orderErg, sellsErg = true, 1000L, 3, Seq(poolNft, positionId))) else None
     val spent = b.spend(b.singleton(b.height, stateHash(Seq(hubE, clE))), 0,
       batchVars(Seq(hubE, clE), Seq((0, (1, 1)), (1, (2, 2)))): _*)
     val tx = b.mined(Seq(spent, legInput(hubIn, xIn = false, litIn, ergOut),
-        legInput(clIn, xIn = true, ergOut + 1, clQuote.amountOut), filled(o, 3), b.producerInput(5L * erg)),
-      Seq(b.successor(spent, stateHash(after)), nextHub, nextCl, paid(b, o, Some(litId), owed),
-        rollupBox(ctx, feeErg + plan.rollup._1, litId -> rollY)))
+        legInput(clIn, xIn = true, ergOut + orderErg, clQuote.amountOut)) ++ o.map(filled(_, 3)).toSeq :+
+        b.producerInput(5L * erg),
+      Seq(b.successor(spent, stateHash(after)), nextHub, nextCl) ++
+        o.map(paid(b, _, Some(litId), plan.owedFor(BigInt(orderErg), sellsX = true))).toSeq :+
+        rollupBox(ctx, feeErg + plan.rollup._1, litId -> plan.rollup._2))
     Routed(tx, after, plan)
   }
 
-  private def dustPlan(hubE: Entry, clE: Entry, litIn: Long) = {
+  private def reversePlan(hubE: Entry, clE: Entry, litIn: Long, orderErg: Long) = {
     val hubQuote = hub.reserves.swap(litIn, xIn = false, hub.policy(1), hub.policy(3)).get
-    val ergIn = hubQuote.amountOut + 1
+    val ergIn = hubQuote.amountOut + orderErg
     val clQuote = dearPosition.reserves.swap(ergIn, xIn = true, ClPolicy(1), ClPolicy(2)).get
     val hubLeg = Leg(hubE, -hubQuote.amountOut, litIn)
     val clLeg = Leg(clE, ergIn, -clQuote.amountOut)
-    (hubLeg, clLeg, LD2Settlement.batch(params, Seq(hubE, clE), 1, 0, 0, 0, Seq(hubLeg, clLeg)), hubQuote, clQuote)
+    (hubLeg, clLeg, LD2Settlement.batch(params, Seq(hubE, clE), BigInt(orderErg), 0, 0, 0, Seq(hubLeg, clLeg)),
+      hubQuote, clQuote)
   }
 
-  property("A producer's 1-nanoERG order beside an arb gets nothing of its surplus (H7-07)") {
+  property("A batch with a residual carries no arb: a 1-nanoERG order beside an arb fails, the arb alone settles (R4′)") {
     withCtx { ctx =>
       val b = Block(ctx)
       val clE = clEntryOf(dearPosition)
       // An arb size that leaves both venues in band and the position no worse at the margin.
       val litIn = (1 to 300).map(_ * erg / 20).find { l =>
-        val (_, _, plan, hubQuote, clQuote) = dustPlan(hubE0, clE, l)
+        val (_, _, plan, hubQuote, clQuote) = reversePlan(hubE0, clE, l, 1L)
         val after = Seq(hubE0.copy(curX = hubQuote.reserves.realX, curY = hubQuote.reserves.realY),
           clE.copy(curX = clQuote.reserves.realX, curY = clQuote.reserves.realY))
         inBand(after) && plan.bestExecution(after)
       }.getOrElse(fail("no balanced arb size"))
-      val capped = dustArb(b, litIn)
-      assert(capped.plan.residualX == 1 && capped.plan.traderRouted <= 2 && capped.plan.surplusY > erg / 100,
-        "the order gets its nanoERG's worth at the best spot rate; the rest is arb surplus")
-      accepts(b.producer, capped.tx)
-      rejectsAtSigning(b.producer, dustArb(b, litIn, fiveRule = true).tx)
+      // Without the rule, the order would take 65% of the arb's surplus as routed saving: every
+      // other check passes, and the hub paying out the residual's ERG is all that refuses it.
+      val beside = reverseArb(b, litIn, 1L)
+      assert(beside.plan.residualX == 1 && beside.plan.traderRouted > erg / 100 && beside.plan.validFlow &&
+        beside.plan.noGap(beside.after) && beside.plan.bestExecution(beside.after) && !beside.plan.oneWay)
+      rejectsAtSigning(b.producer, beside.tx)
+      val alone = reverseArb(b, litIn, 0L)
+      assert(alone.plan.surplusY > erg / 100 && alone.plan.lpArbY > 0)
+      accepts(b.producer, alone.tx)
+    }
+  }
+
+  /**
+   * A batch with no orders: each CL position in `takers` takes its ERG (None: exactly the least input
+   * that empties it of LIT) and the hub takes every LIT they pay. The ERG surplus splits by the rebate.
+   */
+  private def clArb(b: Block, takers: Seq[(Position, Option[Long])]): Routed = {
+    val ctx = b.ctx
+    val pool = hub
+    val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
+    val hubE = hubEntry(hubIn, pool)
+    val placed = takers.zipWithIndex.map { case ((position, amount), i) =>
+      val in = poolInput(ctx, position.box(ctx), v2(ctx).cl, OpSettle, 2 + i, 2 + i)
+      val ergIn = amount.getOrElse(position.reserves.swapFor(position.reserves.realY, xIn = true,
+        position.policy(1), position.policy(2)).get.amountIn)
+      (position, in, clEntry(in, position), ergIn, position.reserves.swap(ergIn, xIn = true, position.policy(1), position.policy(2)).get)
+    }
+    val litIn = placed.map(_._5.amountOut).sum
+    val ergOut = pool.reserves.swap(litIn, xIn = false, pool.policy(1), pool.policy(3)).get.amountOut
+    val hubLeg = Leg(hubE, -ergOut, litIn)
+    val clLegs = placed.map { case (_, _, entry, ergIn, quote) => Leg(entry, ergIn, -quote.amountOut) }
+    val listed = hubE +: placed.map(_._3)
+    val plan = LD2Settlement.batch(params, listed, 0, 0, 0, 0, hubLeg +: clLegs)
+    val (nextPool, _) = pool.swapped(litIn, xIn = false, pool.policy(1), pool.policy(3),
+      extra = (plan.lpDue(hubLeg)._1.toLong, 0L))
+    val nextHub = nextPool.box(ctx).setCreationHeight(b.height)
+    val nexts = placed.zip(clLegs).map { case ((position, _, _, _, quote), leg) =>
+      position.copy(reserves = quote.reserves, pendingX = position.pendingX + quote.feeX + plan.lpDue(leg)._1.toLong,
+        pendingY = position.pendingY + quote.feeY)
+    }
+    val nextBoxes = nexts.map(_.box(ctx).setCreationHeight(b.height))
+    val after = moved(hubE, ctx, nextHub, nextPool.reserves) +:
+      placed.indices.map(i => moved(placed(i)._3, ctx, nextBoxes(i), nexts(i).reserves))
+    val spent = b.spend(b.singleton(b.height, stateHash(listed)), 0,
+      batchVars(listed, listed.indices.map(i => (i, (1 + i, 1 + i)))): _*)
+    val legInputs = placed.map { case (_, in, _, ergIn, quote) => legInput(in, xIn = true, ergIn, quote.amountOut) }
+    val tx = b.mined(Seq(spent, legInput(hubIn, xIn = false, litIn, ergOut)) ++ legInputs :+ b.producerInput(5L * erg),
+      Seq(b.successor(spent, stateHash(after)), nextHub) ++ nextBoxes :+ rollupBox(ctx, plan.rollup._1))
+    Routed(tx, after, plan)
+  }
+
+  /**
+   * A producer's position priced far below the market, holding 1,000 raw LIT and no ERG, its offsets
+   * set so the least ERG that empties it is about half of `surplus`.
+   */
+  private def offMarket(surplus: Long): Position =
+    Position(ErgLit, Reserves(0L, 1000L, BigInt(surplus / 2) * 997000, BigInt(erg)), id = positionId2)
+
+  property("A leg that empties a position stays in the no-gap check on the side it was pushed toward (B)") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val honest = clArb(b, Seq(dearPosition -> Some(balancedArbErg)))
+      accepts(b.producer, honest.tx)
+      // The same arb also empties the producer's off-market position, which keeps half its surplus
+      // as reserves the owner withdraws. Out of range afterwards, it used to be skipped.
+      val off = offMarket(honest.plan.surplusX.toLong)
+      val parked = clArb(b, Seq(dearPosition -> Some(balancedArbErg), off -> None))
+      val offAfter = parked.after(2)
+      assert(offAfter.curY == 0L && offAfter.curX > honest.plan.surplusX.toLong / 3 && parked.plan.surplusX > 0)
+      assert(LD2Settlement.bandAbove(parked.after.head, offAfter) && !parked.plan.noGap(parked.after))
+      rejectsAtSigning(b.producer, parked.tx)
+      // A position near the market that the arb empties ends at its range edge on the side it was
+      // pushed toward, still above the hub, and passes.
+      val shallow = Position(ErgLit, Reserves(10L * erg, 2L * erg, BigInt(30L * erg), BigInt(94L * erg)))
+      val emptied = clArb(b, Seq(shallow -> None))
+      assert(emptied.after(1).curY == 0L && emptied.plan.surplusX > 0 && emptied.plan.noGap(emptied.after))
+      accepts(b.producer, emptied.tx)
     }
   }
 
@@ -1077,8 +1210,115 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(inBand(balanced.after), "the balanced split leaves the hub and the ErgoDEX pool inside each other's band")
       assert(balanced.plan.bestExecution(balanced.after))
       accepts(b.producer, balanced.tx)
-      // LIT skimmed from the ErgoDEX leg counts as route output, owed to the trader, the hub and the rollup.
+      // LIT skimmed from the ErgoDEX leg fails the exact floor curve check.
       rejectsAtSigning(b.producer, legacyRoute(b, split, skim = 1000L).tx)
+      // Under-taking 1 raw LIT on the ErgoDEX leg (donating to the pool to skim saving) also fails.
+      val underDex = {
+        val pool = hub
+        val amount = 20L * erg
+        val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
+        val legacyIn = inputAt(legacyPool(ctx, halfDepthDex.ergReserve, halfDepthDex.litReserve, halfDepthDex.nft, halfDepthDex.fee), ctx, 2, "62" * 32)
+        val hubE = hubEntry(hubIn, pool)
+        val legacyE = legacyEntry(legacyIn, halfDepthDex.ergReserve, halfDepthDex.litReserve, halfDepthDex.nft, halfDepthDex.fee)
+        val legacyShare = amount - split
+        val underOut = ergoDexOut(halfDepthDex.ergReserve, halfDepthDex.litReserve, legacyShare, halfDepthDex.fee) - 1L
+        val hubOut = pool.reserves.swap(split, xIn = true, pool.policy(1), pool.policy(3)).get.amountOut
+        val hubLeg = Leg(hubE, split, -hubOut)
+        val plan = LD2Settlement.batch(params, Seq(hubE, legacyE), BigInt(amount), 0, 0, 0, Seq(hubLeg, Leg(legacyE, legacyShare, -underOut)))
+        val (dueX, dueY) = plan.lpDue(hubLeg)
+        val (nextPool, _) = pool.swapped(split, xIn = true, pool.policy(1), pool.policy(3), extra = (dueX.toLong, dueY.toLong))
+        val nextHub = nextPool.box(ctx).setCreationHeight(b.height)
+        val nextLegacy = legacyPool(ctx, halfDepthDex.ergReserve + legacyShare, halfDepthDex.litReserve - underOut,
+          halfDepthDex.nft, halfDepthDex.fee).setCreationHeight(b.height)
+        val after = Seq(moved(hubE, ctx, nextHub, nextPool.reserves),
+          legacyE.copy(state = LD2Settlement.stateOf(inputAt(nextLegacy, ctx, 0)),
+            curX = halfDepthDex.ergReserve + legacyShare, curY = halfDepthDex.litReserve - underOut))
+        val o = ergLitOrder(b, amount, sellsErg = true, 1000L, 3, Seq(poolNft, halfDepthDex.nft))
+        val spent = b.spend(b.singleton(b.height, stateHash(Seq(hubE, legacyE))), 0,
+          batchVars(Seq(hubE, legacyE), Seq((0, (1, 1)), (1, (2, 2)))): _*)
+        val (rollX, rollY) = plan.rollup
+        b.mined(Seq(spent, legInput(hubIn, xIn = true, split, hubOut), legacyIn, filled(o, 3), b.producerInput(5L * erg)),
+          Seq(b.successor(spent, stateHash(after)), nextHub, nextLegacy,
+            paid(b, o, Some(litId), plan.owedFor(BigInt(amount), sellsX = true)), rollupBox(ctx, feeErg + rollX, litId -> rollY)))
+      }
+      rejectsAtSigning(b.producer, underDex)
+    }
+  }
+
+  property("A V2 leg output must match the pool's own CTX(1) successor, blocking a 1-unit CL decoy") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val pool = hub
+      val amount = 20L * erg
+      val split = hubClSplit(amount, sellsErg = true)
+      val clShare = amount - split
+      val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
+      val clIn = poolInput(ctx, basePosition.box(ctx), v2(ctx).cl, OpSettle, 2, 2)
+      val hubE = hubEntry(hubIn, pool)
+      val clE = clEntry(clIn, basePosition)
+      val hubQuote = pool.reserves.swap(split, xIn = true, pool.policy(1), pool.policy(3)).get
+      val clQuote = basePosition.reserves.swap(clShare, xIn = true, ClPolicy(1), ClPolicy(2)).get
+      val hubLeg = Leg(hubE, split, -hubQuote.amountOut)
+      val clLeg = Leg(clE, clShare, -clQuote.amountOut)
+      val plan = LD2Settlement.batch(params, Seq(hubE, clE), BigInt(amount), 0, 0, 0, Seq(hubLeg, clLeg))
+      val (hubDueX, hubDueY) = plan.lpDue(hubLeg)
+      val (clDueX, clDueY) = plan.lpDue(clLeg)
+      val (nextPool, _) = pool.swapped(split, xIn = true, pool.policy(1), pool.policy(3), extra = (hubDueX.toLong, hubDueY.toLong))
+      val realClNoLp = basePosition.copy(reserves = clQuote.reserves, pendingX = clQuote.feeX, pendingY = clQuote.feeY)
+      val decoyCl = basePosition.copy(reserves = clQuote.reserves, pendingX = clQuote.feeX + clDueX.toLong,
+        pendingY = clQuote.feeY + clDueY.toLong).box(ctx).setCreationHeight(b.height)
+      val decoyOneUnit = decoyCl.copy(tokens = Token(positionId, 1L) +: decoyCl.tokens.tail)
+      val nextHub = nextPool.box(ctx).setCreationHeight(b.height)
+      val nextRealCl = realClNoLp.box(ctx).setCreationHeight(b.height)
+      val after = Seq(moved(hubE, ctx, nextHub, nextPool.reserves), moved(clE, ctx, decoyOneUnit, clQuote.reserves))
+      val o = ergLitOrder(b, amount, sellsErg = true, 1000L, 3, Seq(poolNft, positionId))
+      val ownerUnitIn = b.producerInput(30L * erg, Seq(Token(positionId, 1L), Token(litId, 30L * erg)))
+      val spent = b.spend(b.singleton(b.height, stateHash(Seq(hubE, clE))), 0,
+        batchVars(Seq(hubE, clE), Seq((0, (1, 1)), (1, (2, 3)))): _*)
+      val (rollX, rollY) = plan.rollup
+      val decoyTx = b.mined(Seq(spent, legInput(hubIn, xIn = true, split, hubQuote.amountOut),
+          legInput(clIn, xIn = true, clShare, clQuote.amountOut), filled(o, 4), ownerUnitIn),
+        Seq(b.successor(spent, stateHash(after)), nextHub, nextRealCl, decoyOneUnit,
+          paid(b, o, Some(litId), plan.owedFor(BigInt(amount), sellsX = true)),
+          rollupBox(ctx, feeErg + rollX, litId -> rollY)))
+      rejectsAtSigning(b.producer, decoyTx)
+    }
+  }
+
+  property("A zero-move V2 leg does not divert routed LP shares away from the rollup") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      // Hub holds a 0-swap deposit leg beside an ErgoDEX leg that improved after an earlier batch.
+      val dexBefore = Dex(50L * erg, 110L * erg) // curY=110 > prevY=100, so routeOut > direct
+      val nearHub = FullRange(ErgLit, Reserves(100L * erg, 210L * erg, 0, 0))
+      val nearIn = poolInput(ctx, nearHub.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
+      val dexIn = inputAt(legacyPool(ctx, dexBefore.ergReserve, dexBefore.litReserve, dexBefore.nft, dexBefore.fee), ctx, 2, "62" * 32)
+      val nearE = hubEntry(nearIn, nearHub).copy(prevX = 100L * erg, prevY = 200L * erg)
+      val dexE = legacyEntry(dexIn, dexBefore.ergReserve, dexBefore.litReserve, dexBefore.nft, dexBefore.fee)
+        .copy(prevX = 50L * erg, prevY = 100L * erg)
+      val amount = erg
+      val dexOut = ergoDexOut(dexBefore.ergReserve, dexBefore.litReserve, amount, dexBefore.fee)
+      val nearPlan = LD2Settlement.batch(params, Seq(nearE, dexE), BigInt(amount), 0, 0, 0,
+        Seq(Leg(nearE, 0, 0), Leg(dexE, amount, -dexOut)))
+      assert(nearPlan.lpRouted == 0 && nearPlan.rollRouted > 0, "with v2Moved == 0, the rollup takes the full 35% of the saving")
+      val nearNextHub = nearHub.box(ctx).setCreationHeight(b.height)
+      val nextDex = legacyPool(ctx, dexBefore.ergReserve + amount, dexBefore.litReserve - dexOut, dexBefore.nft, dexBefore.fee)
+        .setCreationHeight(b.height)
+      val nearAfter = Seq(moved(nearE, ctx, nearNextHub, nearHub.reserves),
+        dexE.copy(state = LD2Settlement.stateOf(inputAt(nextDex, ctx, 0)),
+          curX = dexBefore.ergReserve + amount, curY = dexBefore.litReserve - dexOut))
+      assert(inBand(nearAfter) && nearPlan.bestExecution(nearAfter))
+      def nearTx(rollLit: BigInt) = {
+        val o = ergLitOrder(b, amount, sellsErg = true, 1000L, 3, Seq(poolNft, dexBefore.nft))
+        val spent = b.spend(b.singleton(b.height, stateHash(Seq(nearE, dexE))), 0,
+          batchVars(Seq(nearE, dexE), Seq((0, (1, 1)), (1, (2, 2)))): _*)
+        b.mined(Seq(spent, legInput(nearIn, xIn = true, 0L, 0L), dexIn, filled(o, 3), b.producerInput(5L * erg)),
+          Seq(b.successor(spent, stateHash(nearAfter)), nearNextHub, nextDex,
+            paid(b, o, Some(litId), nearPlan.owedFor(BigInt(amount), sellsX = true)),
+            rollupBox(ctx, feeErg + nearPlan.rollup._1, litId -> rollLit)))
+      }
+      accepts(b.producer, nearTx(nearPlan.rollup._2))
+      rejectsAtSigning(b.producer, nearTx(nearPlan.rollup._2 - 1))
     }
   }
 

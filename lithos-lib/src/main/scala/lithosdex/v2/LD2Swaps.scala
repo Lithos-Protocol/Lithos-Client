@@ -10,563 +10,443 @@ import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 import scala.util.Try
 
 /**
- * Pool state parsing and swap/session transition builders for authenticated LithosDex V2 boxes.
+ * Pool state parsing and swap builders for authenticated LithosDex V2 full-range pools and
+ * concentrated-liquidity (CL) positions under [[LD2Scripts]].
  *
- * Callers must authenticate the hub deployment or CL mint provenance via `LDDeployments` before
- * wrapping an input box into a [[Pool]]. All amounts are in raw units (nanoERG for X, raw LIT for Y).
+ * Works uniformly for both ERG/token pairs (`tokenX = None`) and token/token pairs
+ * (`tokenX = Some(id)`). All amounts are in raw asset units.
  */
 object LD2Swaps {
 
   /** One prepared pool spend: context-bound input, successor box, and gross swap output amount. */
   final case class Plan(input: InputUTXO, successor: UTXO, outputAmount: Long)
 
-  /** Gross ERG/LIT volume cleared via CoW at the proven parent midpoint. */
-  final case class Matched(x: Long = 0L, y: Long = 0L)
-  private[v2] final case class CowFees(lp: Matched, holding: Matched)
+  /** Full-range pool identity and fee-per-share accounting metadata from R5, R7 and R8. */
+  final case class FullRangeMeta(vaultNft: ErgoId,
+                                 provisionToken: ErgoId,
+                                 provisionGuardHash: Array[Byte],
+                                 accX: BigInt,
+                                 accY: BigInt,
+                                 liveSupply: Long)
+
+  private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue)
 
   /**
-   * Context parameters for opening a protected session (Op 1, `OpenCustomerBatch`).
+   * Validated snapshot of one live V2 full-range pool or CL position box.
    *
-   * @param height           candidate block height being opened
-   * @param proof            AVL+ parent UTXO membership proof bytes for this pool box
-   * @param beaconIndex      data input index of the current-height genesis beacon
-   * @param configIndex      data input index of the emission config NFT box
-   * @param holdingIndex     data input index of the sibling genesis holding box
-   * @param openerIndex      input index of the opening customer order box
-   * @param producer         designated producer script from holding R8
-   * @param winningBid       opening winner's priority first-place bid in nanoERG
-   * @param rollupFeeIndex   output index of the rollup fee receipt (tagged with SELF.id)
-   * @param close            true to seal directly into Closed (phase 2), false for Active (phase 1)
-   * @param matched          optional CoW volume cleared at the parent midpoint
-   */
-  final case class Opening(height: Int,
-                           proof: Array[Byte],
-                           beaconIndex: Int,
-                           configIndex: Int,
-                           holdingIndex: Int,
-                           openerIndex: Int,
-                           producer: Contract,
-                           winningBid: Long,
-                           rollupFeeIndex: Int,
-                           close: Boolean = false,
-                           matched: Matched = Matched())
-
-  /** Context parameters for continuing an Active protected session (Op 2, `ContinueCustomer`). */
-  final case class Continuation(height: Int,
-                                proof: Array[Byte],
-                                anchorIndex: Int,
-                                anchor: Option[Pool] = None,
-                                matched: Matched = Matched())
-
-  /** Parent proof and genesis data-input indices required when closing directly from idle (`OpenArb`). */
-  final case class GenesisProof(proof: Array[Byte],
-                                beaconIndex: Int,
-                                configIndex: Int,
-                                holdingIndex: Int)
-
-  /** Per-position witness for a venue-free close. Only the coordinator carries aggregate terms. */
-  final case class GroupWitness(coordinator: Int,
-                                memberIndex: Int,
-                                terms: Vector[Long],
-                                totals: Option[Vector[Long]],
-                                producerInput: Int)
-
-  private val MaxProofBytes: Int      = 16384
-  private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue).pow(2)
-
-  // ── Parsed pool representation ─────────────────────────────────────────────────────────────────
-
-  /**
-   * Validated snapshot of one live V2 hub or CL position box.
+   * `tokenX`, `tokenY`, `reserves` and `balances` stay in the box's native orientation. Use
+   * [[toEntry]] to obtain the canonically oriented [[LD2Settlement.Entry]] for settlement batches.
    *
-   * @param input       on-chain input box carrying the pool NFT (hub) or 2 position units (CL)
-   * @param tokenY      paired token ID (LIT)
-   * @param reserves    tradable reserves excluding pending fees and rent buffer, plus virtual offsets
-   * @param policy      9-field hub R5 policy or 6-field CL R4 policy
-   * @param balances    R6 `[pendingErg, pendingLit, rentBuffer]`
-   * @param session     `[sessionHeight, phase, winningBid]`
-   * @param scripts     compiled guard and operation scripts for this pool
-   * @param accumulator `Some((accErg, accLit, liveSupply))` for the hub, `None` for CL positions
+   * @param input     on-chain input box carrying the pool NFT (1 unit) or CL position token (2 units)
+   * @param tokenX    `None` when X is ERG, `Some(id)` for a token/token pool
+   * @param tokenY    32-byte Y token ID
+   * @param reserves  tradable reserves excluding pending fees and rent buffer, plus virtual offsets
+   * @param policy    4-field full-range R4 policy or 5-field CL R4 policy
+   * @param balances  R6 `[pendingX, pendingY, rentBuffer]`
+   * @param scripts   compiled [[LD2Scripts.Compiled]] deployment set
+   * @param fullRange `Some` for full-range pools, `None` for CL positions
    */
   final class Pool private[LD2Swaps](val input: InputUTXO,
+                                     val tokenX: Option[ErgoId],
                                      val tokenY: ErgoId,
                                      val reserves: LD2SwapMath.Reserves,
                                      val policy: Vector[Long],
                                      val balances: Vector[Long],
-                                     val session: Vector[Long],
-                                     scripts: LD2Contracts.PoolScripts,
-                                     accumulator: Option[(BigInt, BigInt, Long)],
-                                     parse: InputUTXO => Try[Pool]) {
+                                     val scripts: LD2Scripts.Compiled,
+                                     val fullRange: Option[FullRangeMeta],
+                                     parseNext: InputUTXO => Try[Pool]) {
 
-    /** Read `box` as a later state of this same position. */
-    def follow(box: InputUTXO): Try[Pool] = parse(box)
+    /** Pool NFT (full-range) or position token ID (CL). */
+    def id: ErgoId = input.tokens.head.id
 
-    /** Hub fee-per-share accumulators `(accErg, accLit)` at 1e27 scale and live LP share supply. */
-    def hubAccounting: (BigInt, BigInt, Long) =
-      accumulator.getOrElse(throw new IllegalArgumentException("Position is not a hub"))
+    def isFullRange: Boolean = fullRange.isDefined
+    def isCL: Boolean = fullRange.isEmpty
+    def xIsErg: Boolean = tokenX.isEmpty
 
-    /** LP arbitrage rebate share in basis points (`policy(5)` on hub, `policy(4)` on CL). */
-    def rebateBps: Long = policy(if (accumulator.isDefined) 5 else 4)
+    /** Compiled guard and op scripts for this pool kind. */
+    def ops: LD2Scripts.PoolOps = if (isFullRange) scripts.fullRange else scripts.cl
 
-    private[v2] def groupPins: Vector[Byte] = scripts.groupPins
-    def rollupFee: Contract = scripts.rollupFee
+    /** Per-pool full-range identities, for compiling its vault and provision scripts. */
+    def fullRangeIds: Option[LD2Scripts.FullRangeIds] = fullRange.map { meta =>
+      LD2Scripts.FullRangeIds(id, meta.vaultNft, meta.provisionToken, tokenX, tokenY)
+    }
 
-    /** Portion of the opening bid that goes to pending ERG. */
-    def lpPriorityBid(bid: Long): Long =
-      (BigInt(bid) * policy(if (accumulator.isDefined) 4 else 3) / LDHelpers.FEE_DENOM).toLong
+    /** Rent buffer floor enforced by the pool ops (`MIN_RENT` for full-range, `policy(3)` for CL). */
+    def minRent: Long = if (isFullRange) LDHelpers.MIN_RENT else policy(3)
+
+    /** Public swap fee numerator over 10,000 (`R4(0)`). */
+    def publicFeeNum: Long = policy(0)
+
+    /** Protected settlement fee numerator over 10,000 (`R4(1)`). */
+    def protectedFeeNum: Long = policy(1)
+
+    /** Paid-out fee rate in bps for public (`settle = false`) or settlement (`settle = true`) swaps. */
+    def paidOutBps(settle: Boolean): Long =
+      if (isCL) policy(2) else if (settle) policy(3) else policy(2)
+
+    /** CL compounding preference from `R4(4)`, or `None` on full-range pools. */
+    def compoundShareBps: Option[Long] = if (isCL) Some(policy(4)) else None
+
+    /** Full-range fee-per-share accumulators `(accX, accY)` at 1e27 scale and live LP share supply. */
+    def hubAccounting: (BigInt, BigInt, Long) = fullRange match {
+      case Some(meta) => (meta.accX, meta.accY, meta.liveSupply)
+      case None       => throw new IllegalArgumentException("Position is not a full-range pool")
+    }
+
+    /** Read `box` as a later state of this same pool or position. */
+    def follow(box: InputUTXO): Try[Pool] = parseNext(box)
+
+    /** Whether this pool's native `(tokenX, tokenY)` order is inverted relative to [[LD2Settlement.canonical]]. */
+    def canonicalFlipped: Boolean = !LD2Settlement.canonical(LD2Settlement.canon(tokenX), tokenY.getBytes)
+
+    /** Canonical `(X, Y)` pair bytes for settlement batches. */
+    def canonicalPair: (Array[Byte], Array[Byte]) = {
+      val cx = LD2Settlement.canon(tokenX)
+      val cy = tokenY.getBytes
+      if (canonicalFlipped) (cy, cx) else (cx, cy)
+    }
+
+    /** Build a settlement venue entry with previous and current reserves set from this box. */
+    def toEntry: LD2Settlement.Entry = {
+      val flipped = canonicalFlipped
+      val (cx, cy) = canonicalPair
+      val kind = if (isFullRange) LD2Settlement.KindFullRange else LD2Settlement.KindCL
+      val realX = if (flipped) reserves.realY else reserves.realX
+      val realY = if (flipped) reserves.realX else reserves.realY
+      val virtX = (if (flipped) reserves.virtualY else reserves.virtualX).toLong
+      val virtY = (if (flipped) reserves.virtualX else reserves.virtualY).toLong
+      LD2Settlement.Entry(
+        id = id.getBytes,
+        state = LD2Settlement.stateOf(input),
+        tokenX = cx,
+        tokenY = cy,
+        kind = kind,
+        feeNum = protectedFeeNum,
+        prevX = realX,
+        prevY = realY,
+        virtualX = virtX,
+        virtualY = virtY,
+        curX = realX,
+        curY = realY
+      )
+    }
 
     /**
-     * Quote an exact-input swap on the public tier (`lithos = false`, with hub surge) or protected Lithos tier.
-     * `from` prices a later trade on the reserves an earlier quote leaves.
+     * Quote an exact-input swap on the public tier (`settle = false`) or protected settlement tier
+     * (`settle = true`). `xIn` uses this box's native orientation.
      */
     def quote(amount: Long,
               xIn: Boolean,
-              lithos: Boolean = false,
+              settle: Boolean = false,
               from: LD2SwapMath.Reserves = reserves): Option[LD2SwapMath.Swap] = {
-      val publicSurge =
-        if (lithos || accumulator.isEmpty) None
-        else Some(LD2SwapMath.Surge(policy(6), policy(7), policy(8)))
-      val feeNum = policy(if (lithos) 1 else 0)
-
-      from.swap(amount, xIn, feeNum, policy(2), publicSurge)
+      val feeNum = if (settle) protectedFeeNum else publicFeeNum
+      from.swap(amount, xIn, feeNum, paidOutBps(settle))
     }
 
-    /** Public swaps can spend idle or same-height closed positions. */
-    def publicReadyAt(height: Int): Boolean =
-      session.head < height || (session.head == height && session(1) == 2L)
-
-    /** Prepare an Op 0 (`PublicSwap`) input and successor box targeting output index `successor`. */
-    def publicSwap(height: Int,
-                   amount: Long,
+    /**
+     * Prepare an Op 0 (`PublicSwap`) input and successor box targeting output index `successor`.
+     *
+     * Callers must include the emission box at `emissionDataIdx` and the settlement singleton at
+     * `singletonDataIdx` in the transaction's data inputs.
+     */
+    def publicSwap(amount: Long,
                    xIn: Boolean,
                    minOut: Long,
-                   successor: Int): Try[Plan] = Try {
-      require(publicReadyAt(height), "Position is unavailable for public swaps at this height")
-
-      val (nextPoolBox, outputAmount) = applySwapAndFees(
-        amount = amount,
-        xIn = xIn,
-        minOut = minOut,
-        lithos = false
+                   successor: Int,
+                   emissionDataIdx: Int = 0,
+                   singletonDataIdx: Int = 1): Try[Plan] = Try {
+      require(amount > 0L && minOut >= 0L, "Invalid public swap input or minimum output")
+      val swapQuote = quote(amount, xIn, settle = false).getOrElse(
+        throw new IllegalArgumentException("Amount has no executable public quote")
       )
-      Plan(bindOpLogic(0.toByte, successor, scripts.publicSwap), nextPoolBox, outputAmount)
-    }
+      require(swapQuote.amountOut >= minOut, "Pool quote falls below the minimum payout")
 
-    /** Prepare an Op 1 (`OpenCustomerBatch`) input and session-stamped successor box. */
-    def open(amount: Long,
-             xIn: Boolean,
-             minOut: Long,
-             successor: Int,
-             opening: Opening): Try[Plan] = Try {
-      require(session.head < opening.height && opening.winningBid >= 0L, "Invalid opening height or priority bid")
-
-      val protectedOps = scripts.protectedOps
-      val lpBidNanoErg = lpPriorityBid(opening.winningBid)
-      val cow = computeCowFees(opening.matched, Some(this))
-
-      val (updatedPoolBox, outputAmount) = applySwapAndFees(
-        amount = amount,
-        xIn = xIn,
-        minOut = minOut,
-        lithos = true,
-        priorityLpErg = lpBidNanoErg,
-        cowLp = cow.lp
+      val nextPoolBox = buildSuccessor(
+        nextReserves = swapQuote.reserves,
+        pendingXUp = swapQuote.feeX,
+        pendingYUp = swapQuote.feeY
       )
-
-      val targetPhase    = if (opening.close) 2L else 1L
-      val sessionTerms   = encodeLongColl(Vector(opening.height.toLong, targetPhase, opening.winningBid))
-      val producerDigest = encodeByteColl(opening.producer.hashedPropBytes)
-      val stampedSuccessor =
-        if (accumulator.isDefined) updatedPoolBox.withRegNum(8, ErgoValue.pairOf(sessionTerms, producerDigest))
-        else updatedPoolBox.withRegNum(7, sessionTerms).withRegNum(8, producerDigest)
-
-      val openInput = attachMatchedVars(bindOpeningVars(successor, input, opening), opening.matched)
-        .withCtxVar(27.toByte, ErgoValue.of(scripts.cowHoldingFeeTenthsBps))
-        .withCtxVar(64.toByte, encodeByteColl(protectedOps.open.valueBytes))
-
-      Plan(openInput, stampedSuccessor, outputAmount)
-    }
-
-    /** Prepare an Op 2 (`ContinueCustomer`) input and successor box against an Active session. */
-    def continue(amount: Long,
-                 xIn: Boolean,
-                 minOut: Long,
-                 successor: Int,
-                 continuation: Continuation): Try[Plan] = Try {
-      require(session.head == continuation.height && session(1) == 1L, "Position has no active session at this height")
-      requireBoundedProof(continuation.proof)
-
-      val protectedOps = scripts.protectedOps
-      val cowFees = computeCowFees(continuation.matched, continuation.anchor)
-
-      val (nextPoolBox, outputAmount) = applySwapAndFees(
-        amount = amount,
-        xIn = xIn,
-        minOut = minOut,
-        lithos = true,
-        cowLp = cowFees.lp
-      )
-
-      val continueInput = input
-        .withCtxVar(0.toByte, ErgoValue.of(2.toByte))
+      val boundInput = input
+        .withCtxVar(0.toByte, ErgoValue.of(LD2Scripts.OpPublicSwap))
         .withCtxVar(1.toByte, ErgoValue.of(successor))
-        .withCtxVar(10.toByte, encodeByteColl(continuation.proof))
-        .withCtxVar(18.toByte, ErgoValue.of(continuation.anchorIndex))
+        .withCtxVar(2.toByte, ErgoValue.of(emissionDataIdx))
+        .withCtxVar(3.toByte, ErgoValue.of(singletonDataIdx))
+        .withCtxVar(64.toByte, encodeByteColl(ops.publicSwap.valueBytes))
 
-      val boundInput = attachMatchedVars(continueInput, continuation.matched)
-        .withCtxVar(27.toByte, ErgoValue.of(scripts.cowHoldingFeeTenthsBps))
-        .withCtxVar(64.toByte, encodeByteColl(protectedOps.continue.valueBytes))
+      Plan(boundInput, nextPoolBox, swapQuote.amountOut)
+    }
+
+    /**
+     * Prepare an Op 1 (`SettlementLeg`) input and successor box beside the settlement singleton.
+     *
+     * Supports both trading (`amountIn > 0`) and deposit-only (`amountIn == 0`, `amountOut == 0`).
+     * `extraX` and `extraY` (in this box's native orientation) are the settlement's LP dues beyond
+     * the swap's own paid-out fee; up to `compoundBps` of the largest proportional pair compounds
+     * into reserves at the post-swap shifted ratio, and the remainder lands in pending balances.
+     */
+    def settleLeg(amountIn: Long,
+                  xIn: Boolean,
+                  singletonInputIdx: Int,
+                  successor: Int,
+                  extraX: Long = 0L,
+                  extraY: Long = 0L,
+                  compoundBps: Long = 0L): Try[Plan] = Try {
+      require(amountIn >= 0L && extraX >= 0L && extraY >= 0L, "Settlement leg amounts must be nonnegative")
+      require(compoundBps >= 0L && compoundBps <= 10000L, "Invalid compounding share")
+
+      val (outputAmount, postReserves, ownFeeX, ownFeeY) =
+        if (amountIn == 0L) {
+          (0L, reserves, 0L, 0L)
+        } else {
+          val swapQuote = quote(amountIn, xIn, settle = true).getOrElse(
+            throw new IllegalArgumentException("Amount has no executable settlement quote")
+          )
+          // Op 1 takes exactly the least input that empties a position; any more pays the same output.
+          val realOut = if (xIn) reserves.realY else reserves.realX
+          require(swapQuote.amountOut < realOut ||
+            reserves.swapFor(realOut, xIn, protectedFeeNum, paidOutBps(settle = true)).exists(_.amountIn == amountIn),
+            "A settlement leg that empties a position must take the least input that empties it")
+          (swapQuote.amountOut, swapQuote.reserves, swapQuote.feeX, swapQuote.feeY)
+        }
+
+      val (compX, compY) = proportionalCompound(extraX, extraY, compoundBps, postReserves)
+      val finalReserves = postReserves.copy(
+        realX = Math.addExact(postReserves.realX, compX),
+        realY = Math.addExact(postReserves.realY, compY)
+      )
+      val pendingXUp = Math.addExact(ownFeeX, Math.subtractExact(extraX, compX))
+      val pendingYUp = Math.addExact(ownFeeY, Math.subtractExact(extraY, compY))
+      val nextPoolBox = buildSuccessor(finalReserves, pendingXUp, pendingYUp)
+
+      val terms = encodeLongColl(Vector(if (xIn) 1L else 0L, amountIn, outputAmount, compX, compY))
+      val boundInput = input
+        .withCtxVar(0.toByte, ErgoValue.of(LD2Scripts.OpSettle))
+        .withCtxVar(1.toByte, ErgoValue.of(successor))
+        .withCtxVar(2.toByte, ErgoValue.of(singletonInputIdx))
+        .withCtxVar(4.toByte, terms)
+        .withCtxVar(64.toByte, encodeByteColl(ops.settle.valueBytes))
 
       Plan(boundInput, nextPoolBox, outputAmount)
     }
 
-    /**
-     * Prepare an Op 3 (`ArbAndClose` or `OpenArb`) input and Closed (phase 2) successor box.
-     *
-     * Credits `base` directly to tradable reserves and `rebate` into pending fees (and hub
-     * accumulators) in the proceeds asset, matching `LD2_ArbClose`.
-     */
-    def close(height: Int,
-              producer: Contract,
-              successor: Int,
-              members: Vector[(Int, Int)],
-              payout: Int,
-              lot: Long,
-              ergProceeds: Boolean,
-              base: Long,
-              rebate: Long,
-              genesis: Option[GenesisProof],
-              group: Option[GroupWitness] = None): Try[Plan] = Try {
-      val isOpenArb = session.head < height
-      require(
-        isOpenArb == genesis.isDefined && (isOpenArb || (session.head == height && session(1) == 1L)),
-        "A close requires the current active session or a fresh genesis and parent proof"
-      )
-      require(
-        lot >= 0L && base >= 0L && rebate >= 0L &&
-          (if (group.isDefined) lot > 0L else (lot == 0L) == members.isEmpty),
-        "Invalid close accounting"
-      )
+    /** Construct the pool successor box with updated reserves, pending balances and (if FR) accumulators. */
+    private[v2] def buildSuccessor(nextReserves: LD2SwapMath.Reserves,
+                                   pendingXUp: Long,
+                                   pendingYUp: Long): UTXO = {
+      val nextPendingX = Math.addExact(balances(0), pendingXUp)
+      val nextPendingY = Math.addExact(balances(1), pendingYUp)
+      val rentBuffer   = balances(2)
+      val totalX       = Math.addExact(nextReserves.realX, nextPendingX)
+      val totalY       = Math.addExact(nextReserves.realY, nextPendingY)
+      val nextValue    = if (xIsErg) Math.addExact(totalX, rentBuffer) else rentBuffer
 
-      val protectedOps = scripts.protectedOps
-      val grossProceeds = Math.addExact(base, rebate)
-      val initialBox    = input.toUTXO
-
-      val adjustedBox =
-        if (ergProceeds) {
-          initialBox.setValue(Math.addExact(initialBox.value, grossProceeds)).removeToken(tokenY, lot)
-        } else {
-          val existingLit = input.tokens.lift(1).map(_.amount).getOrElse(0L)
-          Math.addExact(existingLit, grossProceeds)
-          if (grossProceeds == 0L) initialBox
-          else initialBox.subValue(lot).addToken(Token(tokenY, grossProceeds))
-        }
-
-      val closedSessionTerms = encodeLongColl(Vector(height.toLong, 2L, if (isOpenArb) 0L else session(2)))
-      val producerDigest     = encodeByteColl(producer.hashedPropBytes)
-      val creditedBox = creditPendingFees(
-        output = adjustedBox,
-        feeErg = if (ergProceeds) rebate else 0L,
-        feeLit = if (ergProceeds) 0L else rebate
-      )
-      val stampedSuccessor =
-        if (accumulator.isDefined) creditedBox.withRegNum(8, ErgoValue.pairOf(closedSessionTerms, producerDigest))
-        else creditedBox.withRegNum(7, closedSessionTerms).withRegNum(8, producerDigest)
-
-      val baseSpend = input
-        .withCtxVar(0.toByte, ErgoValue.of(3.toByte))
-        .withCtxVar(1.toByte, ErgoValue.of(successor))
-
-      val genesisBoundSpend = genesis.fold(baseSpend) { proofData =>
-        requireBoundedProof(proofData.proof)
-        baseSpend
-          .withCtxVar(10.toByte, encodeByteColl(proofData.proof))
-          .withCtxVar(11.toByte, ErgoValue.of(proofData.beaconIndex))
-          .withCtxVar(12.toByte, ErgoValue.of(proofData.configIndex))
-          .withCtxVar(13.toByte, ErgoValue.of(proofData.holdingIndex))
+      val nextTokens = fullRange match {
+        case Some(meta) =>
+          val provHeld = input.tokens.last
+          val xTok = tokenX.map(tid => Token(tid, totalX)).toSeq
+          Seq(Token(id, 1L)) ++ xTok ++ Seq(Token(tokenY, totalY), provHeld)
+        case None =>
+          val xTok = tokenX.filter(_ => totalX > 0L).map(tid => Token(tid, totalX)).toSeq
+          val yTok = if (totalY > 0L) Seq(Token(tokenY, totalY)) else Seq.empty
+          Seq(Token(id, 2L)) ++ xTok ++ yTok
       }
-
-      val pairType = ErgoType.pairType(scalaIntType, scalaIntType)
-      val closeInput = genesisBoundSpend
-        .withCtxVar(20.toByte, ErgoValue.of(Colls.fromArray(members.toArray), pairType))
-        .withCtxVar(21.toByte, ErgoValue.of(payout))
-        .withCtxVar(64.toByte, encodeByteColl(protectedOps.close.valueBytes))
-
-      val boundInput = group.fold(closeInput) { witness =>
-        val participant = closeInput
-          .withCtxVar(27, ErgoValue.of(witness.coordinator))
-          .withCtxVar(28, ErgoValue.of(witness.memberIndex))
-          .withCtxVar(29, encodeByteColl(groupPins.toArray))
-          .withCtxVar(30, encodeLongColl(witness.terms))
-
-        witness.totals.fold(participant) { totals =>
-          participant.withCtxVar(31, encodeLongColl(totals))
-            .withCtxVar(32, ErgoValue.of(witness.producerInput))
-        }
-      }
-      Plan(boundInput, stampedSuccessor, lot)
-    }
-
-    private def bindOpLogic(opCode: Byte, successorIndex: Int, logic: Contract): InputUTXO =
-      input
-        .withCtxVar(0.toByte, ErgoValue.of(opCode))
-        .withCtxVar(1.toByte, ErgoValue.of(successorIndex))
-        .withCtxVar(64.toByte, encodeByteColl(logic.valueBytes))
-
-    /** Validate CoW matched totals against the proven parent midpoint and compute floored ERG/LIT fees. */
-    private[v2] def computeCowFees(matched: Matched, anchorOpt: Option[Pool]): CowFees = {
-      if (matched.x == 0L && matched.y == 0L) {
-        CowFees(Matched(), Matched())
-      } else {
-        val anchorPool = anchorOpt.getOrElse(
-          throw new IllegalArgumentException("Matched flow needs the proven parent quote")
-        )
-        require(
-          anchorPool.input.tokens.head == input.tokens.head && anchorPool.input.contract == input.contract,
-          "Anchor is for another position"
-        )
-        require(
-          matched.x > 0L && matched.y > 0L && matchAtParent(anchorPool, matched.x, matched.y) == matched,
-          "Matched amounts do not clear at the parent midpoint"
-        )
-
-        val lpRate = if (accumulator.isDefined) policy(3) else LD2Contracts.ClCowLpFeeTenthsBps
-        def fee(rate: Long): Matched = Matched(
-          (BigInt(matched.x) * rate / LD2Contracts.CowFeeDenominator).toLong,
-          (BigInt(matched.y) * rate / LD2Contracts.CowFeeDenominator).toLong)
-        CowFees(fee(lpRate), fee(scripts.cowHoldingFeeTenthsBps))
-      }
-    }
-
-    /** Apply the residual swap, then add the LP bid and proportional CoW liquidity at the resulting price. */
-    private def applySwapAndFees(amount: Long,
-                                 xIn: Boolean,
-                                 minOut: Long,
-                                 lithos: Boolean,
-                                 priorityLpErg: Long = 0L,
-                                 cowLp: Matched = Matched()): (UTXO, Long) = {
-      require(amount >= 0L && minOut >= 0L, "Invalid input amount or minimum payout")
 
       val baseBox = input.toUTXO
-      val (swappedBox, outputAmount, swapFeeErg, swapFeeLit, postSwap) =
-        if (lithos && amount == 0L) {
-          (baseBox, 0L, 0L, 0L, reserves)
-        } else {
-          val swapQuote = quote(amount, xIn, lithos).getOrElse(
-            throw new IllegalArgumentException("Amount has no executable quote")
-          )
-          val updatedBox =
-            if (xIn) {
-              baseBox.setValue(Math.addExact(baseBox.value, amount)).removeToken(tokenY, swapQuote.amountOut)
-            } else {
-              val existingLit = input.tokens.lift(1).map(_.amount).getOrElse(0L)
-              Math.addExact(existingLit, amount)
-              baseBox.subValue(swapQuote.amountOut).addToken(Token(tokenY, amount))
-            }
-          (updatedBox, swapQuote.amountOut, swapQuote.feeX, swapQuote.feeY, swapQuote.reserves)
-        }
+        .copy(value = nextValue, tokens = nextTokens)
+        .withRegNum(6, encodeLongColl(Vector(nextPendingX, nextPendingY, rentBuffer)))
 
-      require(outputAmount >= minOut, "Pool quote falls below the minimum payout")
-
-      val extraErg = Math.addExact(priorityLpErg, cowLp.x)
-      val extraLit = cowLp.y
-      val withExtraErg = swappedBox.setValue(Math.addExact(swappedBox.value, extraErg))
-      val withExtraAssets =
-        if (extraLit == 0L) {
-          withExtraErg
-        } else {
-          Math.addExact(withExtraErg.tokens.lift(1).map(_.amount).getOrElse(0L), extraLit)
-          withExtraErg.addToken(Token(tokenY, extraLit))
-        }
-
-      val compounded = proportionalCow(cowLp, postSwap)
-      val finalBox = creditPendingFees(
-        output = withExtraAssets,
-        feeErg = Math.addExact(swapFeeErg, extraErg - compounded.x),
-        feeLit = Math.addExact(swapFeeLit, extraLit - compounded.y)
-      )
-      (finalBox, outputAmount)
-    }
-
-    /** Update R6 pending balances and, for the hub, advance R7 fee-per-share accumulators at 1e27 scale. */
-    private def creditPendingFees(output: UTXO, feeErg: Long, feeLit: Long): UTXO = {
-      val updatedPending = output.withRegNum(
-        6,
-        encodeLongColl(Vector(Math.addExact(balances(0), feeErg), Math.addExact(balances(1), feeLit), balances(2)))
-      )
-
-      accumulator.fold(updatedPending) { case (accErg, accLit, liveSupply) =>
-        val nextAccErg = accErg + LDHelpers.SCALE * feeErg / liveSupply
-        val nextAccLit = accLit + LDHelpers.SCALE * feeLit / liveSupply
-        updatedPending.withRegNum(7, ErgoValue.pairOf(ErgoValue.of(nextAccErg.bigInteger), ErgoValue.of(nextAccLit.bigInteger)))
+      fullRange.fold(baseBox) { meta =>
+        val nextAccX = meta.accX + LDHelpers.SCALE * pendingXUp / meta.liveSupply
+        val nextAccY = meta.accY + LDHelpers.SCALE * pendingYUp / meta.liveSupply
+        baseBox.withRegNum(5, ErgoValue.pairOf(ErgoValue.of(nextAccX.bigInteger), ErgoValue.of(nextAccY.bigInteger)))
       }
     }
   }
 
-  /** Add the largest available pair at the shifted post-swap ratio, rounding the other side down. */
-  private def proportionalCow(fees: Matched, reserves: LD2SwapMath.Reserves): Matched = {
-    val shiftedErg = reserves.virtualX + reserves.realX
-    val shiftedLit = reserves.virtualY + reserves.realY
-    if (fees.x == 0L || fees.y == 0L || shiftedErg <= 0 || shiftedLit <= 0) Matched()
-    else {
-      val ergIsLimiting = shiftedLit * fees.x <= shiftedErg * fees.y
-      val erg = if (ergIsLimiting) fees.x else (shiftedErg * fees.y / shiftedLit).toLong
-      val lit = if (ergIsLimiting) (shiftedLit * fees.x / shiftedErg).toLong else fees.y
-      if (erg == 0L || lit == 0L) Matched() else Matched(erg, lit)
-    }
-  }
-
-  // ── Midpoint matching & authenticated state parsing ────────────────────────────────────────────
-
   /**
-   * Largest integer `(matchedX, matchedY)` pair up to `(offeredX, offeredY)` satisfying the on-chain
-   * CoW midpoint equality `matchedY == floor(matchedX * anchorShiftedY / anchorShiftedX)`.
+   * Compute the largest proportional `(compoundX, compoundY)` pair up to `compoundBps` of
+   * `(extraX, extraY)` that leaves the post-swap shifted price unchanged under `LD2_PoolSwap`.
    */
-  def matchAtParent(anchor: Pool, offeredX: Long, offeredY: Long): Matched = {
-    val startReserves   = anchor.reserves
-    val anchorShiftedX  = startReserves.virtualX + startReserves.realX
-    val anchorShiftedY  = startReserves.virtualY + startReserves.realY
-
-    if (offeredX <= 0L || offeredY <= 0L || anchorShiftedX <= 0 || anchorShiftedY <= 0) {
-      Matched()
+  def proportionalCompound(extraX: Long,
+                           extraY: Long,
+                           compoundBps: Long,
+                           postReserves: LD2SwapMath.Reserves): (Long, Long) = {
+    if (extraX <= 0L || extraY <= 0L || compoundBps <= 0L) {
+      (0L, 0L)
     } else {
-      val matchedX = BigInt(offeredX).min(((BigInt(offeredY) + 1) * anchorShiftedX - 1) / anchorShiftedY)
-      val matchedY = matchedX * anchorShiftedY / anchorShiftedX
-      if (matchedY == 0) Matched() else Matched(matchedX.toLong, matchedY.toLong)
+      val postX = postReserves.virtualX + postReserves.realX
+      val postY = postReserves.virtualY + postReserves.realY
+      val capX  = (BigInt(extraX) * compoundBps / 10000).toLong
+      val capY  = (BigInt(extraY) * compoundBps / 10000).toLong
+      if (capX <= 0L || capY <= 0L || postX <= 0 || postY <= 0) {
+        (0L, 0L)
+      } else {
+        val xIsLimiting = postY * capX <= postX * capY
+        val cx = if (xIsLimiting) capX else (BigInt(capY) * postX / postY).toLong
+        val cy = if (xIsLimiting) (BigInt(capX) * postY / postX).toLong else capY
+        if (cx > 0L && cy > 0L) (cx, cy) else (0L, 0L)
+      }
     }
   }
 
-  /** Parse and validate a live V2 hub input box against its compiled [[LD2Contracts.Hub]]. */
-  def hub(input: InputUTXO, contracts: LD2Contracts.Hub): Try[Pool] = Try {
+  // ── Authenticated state parsing ────────────────────────────────────────────────────────────────
+
+  /** Parse and validate a live V2 full-range pool box against `scripts.fullRange.guard`. */
+  def fullRange(input: InputUTXO, scripts: LD2Scripts.Compiled): Try[Pool] = Try {
+    require(input.contract == scripts.fullRange.guard && input.registers.size == 5,
+      "Unexpected full-range pool contract or register count")
+
+    val policy   = input.parseCollReg[Long](0).toVector
+    val rawAccs  = input.parseReg[(sigma.BigInt, sigma.BigInt)](1)
+    val balances = input.parseCollReg[Long](2).toVector
+    val identity = input.parseCollReg[Coll[Byte]](3).toVector.map(_.toArray)
+    val lockedLp = input.parseReg[Long](4)
+
+    require(identity.size == 5, "Full-range identity must have 5 entries")
+    require(identity(1).length == 32 && (identity(0).isEmpty || identity(0).length == 32), "Invalid full-range pair IDs")
+    require(!identity(0).sameElements(identity(1)), "Full-range pair tokens must be distinct")
+    require(identity.drop(2).forall(_.length == 32), "Invalid full-range deployment IDs")
+
+    val tokenX             = if (identity(0).isEmpty) None else Some(new ErgoId(identity(0)))
+    val tokenY             = new ErgoId(identity(1))
+    val vaultNft           = new ErgoId(identity(2))
+    val provisionToken     = new ErgoId(identity(3))
+    val provisionGuardHash = identity(4)
+    val xIsErg             = tokenX.isEmpty
+
     require(
-      input.tokens.size == 3 &&
-      input.tokens.head == Token(contracts.poolNft, 1L) &&
-      input.tokens(1).id == contracts.tokenY &&
-      input.tokens(2).id == contracts.provisionToken,
-      "Wrong hub identity"
+      policy.size == 4 &&
+      policy(0) > 0L && policy(0) <= 10000L &&
+      policy(1) >= policy(0) && policy(1) <= 10000L &&
+      policy(2) >= 0L && policy(2) <= 10000L - policy(0) &&
+      policy(3) >= 0L && policy(3) <= 10000L - policy(1),
+      "Invalid full-range fee policy"
     )
+    require(balances.size == 3 && balances(0) >= 0L && balances(1) >= 0L && balances(2) >= LDHelpers.MIN_RENT,
+      "Invalid full-range balances or rent buffer")
 
-    val rawAcc     = input.parseReg[(sigma.BigInt, sigma.BigInt)](3)
-    val liveSupply = Math.subtractExact(LDHelpers.LOCKED_LP, input.parseReg[Long](0))
-    require(liveSupply >= LDHelpers.MIN_SUPPLY, "Invalid hub share supply")
+    val expectedTokens = if (xIsErg) 3 else 4
+    require(input.tokens.size == expectedTokens && input.tokens.head.amount == 1L, "Invalid full-range token layout")
+    val poolNft = input.tokens.head.id
+    require(
+      Set(Some(poolNft), tokenX, Some(tokenY), Some(provisionToken)).flatten.size == expectedTokens,
+      "Full-range token slots must be distinct"
+    )
+    require(
+      (xIsErg || input.tokens(1).id == tokenX.get) &&
+      input.tokens(expectedTokens - 2).id == tokenY &&
+      input.tokens(expectedTokens - 1).id == provisionToken,
+      "Full-range token positions do not match identity"
+    )
+    require(xIsErg || input.value == balances(2), "Token/token pool ERG value must equal its rent buffer")
 
-    val sessionMeta = input.parseReg[(Coll[Long], Coll[Byte])](4)._1.toArray.toVector
-    val feePolicy   = input.parseCollReg[Long](1).toVector
-    val hubAcc      = (BigInt(rawAcc._1.toBytes.toArray), BigInt(rawAcc._2.toBytes.toArray), liveSupply)
+    val liveSupply = Math.subtractExact(LDHelpers.LOCKED_LP, lockedLp)
+    require(lockedLp >= 0L && liveSupply >= LDHelpers.MIN_SUPPLY, "Invalid full-range share supply")
+    val accX = BigInt(rawAccs._1.toBytes.toArray)
+    val accY = BigInt(rawAccs._2.toBytes.toArray)
+    require(accX >= 0 && accY >= 0, "Invalid full-range accumulators")
 
-    parsePoolBox(input, contracts.tokenY, contracts.pool, feePolicy, sessionMeta, BigInt(0), BigInt(0), Some(hubAcc),
-      hub(_, contracts))
+    val heldX = if (xIsErg) Math.subtractExact(input.value, balances(2)) else tokenSum(input, tokenX.get)
+    val heldY = tokenSum(input, tokenY)
+    val realX = Math.subtractExact(heldX, balances(0))
+    val realY = Math.subtractExact(heldY, balances(1))
+    require(realX > 0L && realY > 0L, "Full-range reserves must be positive")
+
+    val meta = FullRangeMeta(vaultNft, provisionToken, provisionGuardHash, accX, accY, liveSupply)
+    new Pool(input, tokenX, tokenY, LD2SwapMath.Reserves(realX, realY, BigInt(0), BigInt(0)),
+      policy, balances, scripts, Some(meta), fullRange(_, scripts))
   }
 
-  /** Parse and validate a live V2 CL position input box for a mint-proven `positionId`. */
-  def position(input: InputUTXO, contracts: LD2Contracts.CL, positionId: ErgoId): Try[Pool] = Try {
-    require(
-      input.tokens.size <= 2 &&
-      input.tokens.headOption.contains(Token(positionId, 2L)) &&
-      positionId != contracts.tokenY &&
-      input.tokens.lift(1).forall(_.id == contracts.tokenY),
-      "Wrong CL identity"
-    )
+  /** Parse and validate a live V2 CL position box for a mint-proven `positionId`. */
+  def position(input: InputUTXO, scripts: LD2Scripts.Compiled, positionId: ErgoId): Try[Pool] = Try {
+    require(input.contract == scripts.cl.guard && input.registers.size == 4,
+      "Unexpected CL position contract or register count")
 
+    val policy     = input.parseCollReg[Long](0).toVector
     val rawOffsets = input.parseReg[(sigma.BigInt, sigma.BigInt)](1)
-    val virtualX   = BigInt(rawOffsets._1.toBytes.toArray)
-    val virtualY   = BigInt(rawOffsets._2.toBytes.toArray)
+    val balances   = input.parseCollReg[Long](2).toVector
+    val identity   = input.parseCollReg[Coll[Byte]](3).toVector.map(_.toArray)
+
+    require(identity.size == 2 && identity(1).length == 32 && (identity(0).isEmpty || identity(0).length == 32),
+      "Invalid CL pair identity")
+    require(!identity(0).sameElements(identity(1)), "CL pair tokens must be distinct")
+
+    val tokenX = if (identity(0).isEmpty) None else Some(new ErgoId(identity(0)))
+    val tokenY = new ErgoId(identity(1))
+    val xIsErg = tokenX.isEmpty
+
+    require(
+      input.tokens.size <= 3 &&
+      input.tokens.headOption.contains(Token(positionId, 2L)) &&
+      !tokenX.contains(positionId) && positionId != tokenY &&
+      input.tokens.drop(1).forall(t => tokenX.contains(t.id) || t.id == tokenY),
+      "Wrong CL token layout"
+    )
+    require(
+      policy.size == 5 &&
+      policy(0) >= 9500L && policy(0) <= 9990L &&
+      policy(1) >= policy(0) && policy(1) <= 10000L &&
+      policy(2) >= 0L && policy(2) <= 10000L - policy(1) &&
+      policy(3) >= LDHelpers.MIN_RENT &&
+      policy(4) >= 0L && policy(4) <= 10000L,
+      "Invalid CL fee policy"
+    )
+    require(balances.size == 3 && balances(0) >= 0L && balances(1) >= 0L && balances(2) >= policy(3),
+      "Invalid CL balances or rent buffer")
+    require(xIsErg || input.value == balances(2), "Token/token CL ERG value must equal its rent buffer")
+
+    val virtualX = BigInt(rawOffsets._1.toBytes.toArray)
+    val virtualY = BigInt(rawOffsets._2.toBytes.toArray)
     require(
       virtualX > 0 && virtualY > 0 && virtualX <= MaxClVirtualOffset && virtualY <= MaxClVirtualOffset,
-      "Invalid CL virtual reserves"
+      "Invalid CL virtual offsets"
     )
 
-    parsePoolBox(
-      input = input,
-      tokenY = contracts.tokenY,
-      scripts = contracts.pool,
-      policy = input.parseCollReg[Long](0).toVector,
-      session = input.parseCollReg[Long](3).toVector,
-      virtualX = virtualX,
-      virtualY = virtualY,
-      accumulator = None,
-      parse = position(_, contracts, positionId)
-    )
+    val heldX = if (xIsErg) Math.subtractExact(input.value, balances(2)) else tokenSum(input, tokenX.get)
+    val heldY = tokenSum(input, tokenY)
+    val realX = Math.subtractExact(heldX, balances(0))
+    val realY = Math.subtractExact(heldY, balances(1))
+    require(realX >= 0L && realY >= 0L, "Invalid CL tradable reserves")
+
+    new Pool(input, tokenX, tokenY, LD2SwapMath.Reserves(realX, realY, virtualX, virtualY),
+      policy, balances, scripts, None, position(_, scripts, positionId))
   }
 
-  /** Build a single-pool direct public swap transaction (Op 0, successor at output 0, payout at output 1). */
+  /** Parse either a full-range pool or a CL position box, dispatching on its guard contract. */
+  def parse(input: InputUTXO, scripts: LD2Scripts.Compiled): Try[Pool] =
+    if (input.contract == scripts.fullRange.guard) fullRange(input, scripts)
+    else if (input.contract == scripts.cl.guard && input.tokens.nonEmpty) position(input, scripts, input.tokens.head.id)
+    else Try(throw new IllegalArgumentException("Input is neither a V2 full-range pool nor a CL position"))
+
+  /**
+   * Build a single-pool direct public swap transaction (Op 0, successor at output 0, payout at
+   * output 1, with `[emissionBox, singletonBox]` attached as data inputs 0 and 1).
+   */
   def direct(ctx: BlockchainContext,
              pool: Pool,
              amount: Long,
              xIn: Boolean,
              minOut: Long,
              funding: Seq[InputUTXO],
+             emissionBox: InputUTXO,
+             singletonBox: InputUTXO,
              recipient: Address,
              change: Address): Try[UnsignedTransaction] =
-    pool.publicSwap(ctx.getHeight, amount, xIn, minOut, successor = 0).map { plan =>
-      val payoutTokens = if (xIn) Seq(Token(pool.tokenY, plan.outputAmount)) else Seq.empty
-      val payoutErg    = if (xIn) Parameters.MinFee else math.max(Parameters.MinFee, plan.outputAmount)
+    pool.publicSwap(amount, xIn, minOut, successor = 0, emissionDataIdx = 0, singletonDataIdx = 1).map { plan =>
+      val outToken = if (xIn) Some(pool.tokenY) else pool.tokenX
+      val payoutTokens = outToken.map(id => Token(id, plan.outputAmount)).toSeq
+      val payoutErg    = if (outToken.isDefined) Parameters.MinFee else math.max(Parameters.MinFee, plan.outputAmount)
       val payoutBox    = UTXO(Contract.fromAddress(recipient), payoutErg, payoutTokens)
 
       TxBuilder(ctx)
         .setInputs((plan.input +: funding): _*)
+        .setDataInputs(emissionBox, singletonBox)
         .setOutputs(plan.successor, payoutBox)
         .buildTx(Parameters.MinFee, change)
     }
 
-  // ── Internal parsing & context-var binding helpers ─────────────────────────────────────────────
-
-  private def parsePoolBox(input: InputUTXO,
-                           tokenY: ErgoId,
-                           scripts: LD2Contracts.PoolScripts,
-                           policy: Vector[Long],
-                           session: Vector[Long],
-                           virtualX: BigInt,
-                           virtualY: BigInt,
-                           accumulator: Option[(BigInt, BigInt, Long)],
-                           parse: InputUTXO => Try[Pool]): Pool = {
-    require(input.contract == scripts.guard && input.registers.size == 5, "Unexpected pool contract or registers")
-
-    val pendingAndRent     = input.parseCollReg[Long](2).toVector
-    val expectedPolicySize = if (accumulator.isDefined) 9 else 6
-    require(
-      pendingAndRent.size == 3 && pendingAndRent.forall(_ >= 0L) &&
-      policy.size == expectedPolicySize && session.size == 3,
-      "Invalid pool state"
-    )
-
-    val minRentFloor = if (accumulator.isDefined) LDHelpers.MIN_RENT else policy(5)
-    require(pendingAndRent(2) >= minRentFloor, "Insufficient rent buffer")
-
-    val realX = Math.subtractExact(Math.subtractExact(input.value, pendingAndRent(0)), pendingAndRent(2))
-    val realY = Math.subtractExact(input.tokens.lift(1).map(_.amount).getOrElse(0L), pendingAndRent(1))
-    require(
-      if (accumulator.isDefined) realX > 0L && realY > 0L else realX >= 0L && realY >= 0L,
-      "Invalid tradable reserves"
-    )
-
-    val reserves = LD2SwapMath.Reserves(realX, realY, virtualX, virtualY)
-    new Pool(input, tokenY, reserves, policy, pendingAndRent, session, scripts, accumulator, parse)
-  }
-
-  private def bindOpeningVars(successorIndex: Int, input: InputUTXO, opening: Opening): InputUTXO = {
-    requireBoundedProof(opening.proof)
-    input
-      .withCtxVar(0.toByte, ErgoValue.of(1.toByte))
-      .withCtxVar(1.toByte, ErgoValue.of(successorIndex))
-      .withCtxVar(10.toByte, encodeByteColl(opening.proof))
-      .withCtxVar(11.toByte, ErgoValue.of(opening.beaconIndex))
-      .withCtxVar(12.toByte, ErgoValue.of(opening.configIndex))
-      .withCtxVar(13.toByte, ErgoValue.of(opening.holdingIndex))
-      .withCtxVar(14.toByte, ErgoValue.of(opening.openerIndex))
-      .withCtxVar(15.toByte, ErgoValue.of(opening.winningBid))
-      .withCtxVar(16.toByte, ErgoValue.of(opening.rollupFeeIndex))
-      .withCtxVar(17.toByte, ErgoValue.of(if (opening.close) 2L else 1L))
-  }
-
-  private def requireBoundedProof(proof: Array[Byte]): Unit =
-    require(proof.nonEmpty && proof.length <= MaxProofBytes, "Parent UTXO proof is outside the pool limit")
-
-  private def attachMatchedVars(input: InputUTXO, matched: Matched): InputUTXO =
-    if (matched.x == 0L && matched.y == 0L) input
-    else input
-      .withCtxVar(23.toByte, ErgoValue.of(matched.x))
-      .withCtxVar(24.toByte, ErgoValue.of(matched.y))
+  private def tokenSum(box: InputUTXO, tokenId: ErgoId): Long =
+    box.tokens.foldLeft(0L)((sum, t) => if (t.id == tokenId) Math.addExact(sum, t.amount) else sum)
 
   private def encodeByteColl(values: Array[Byte]) = ErgoValue.of(Colls.fromArray(values), scalaByteType)
   private def encodeLongColl(values: Seq[Long])   = ErgoValue.of(Colls.fromArray(values.toArray), scalaLongType)

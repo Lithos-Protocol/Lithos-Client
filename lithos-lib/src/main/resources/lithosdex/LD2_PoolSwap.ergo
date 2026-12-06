@@ -7,7 +7,9 @@
   //
   // Op 0 runs only outside Lithos blocks, at the public fee and public paid-out rate.
   // Op 1 runs only beside the settlement singleton's settlement op, at the protected fee and
-  // protected paid-out rate. It also takes deposits from the settlement: pending balances may grow
+  // protected paid-out rate. It pays exactly the floored curve output, and a swap that empties a CL
+  // position takes exactly the least input that empties it. It also takes deposits from the
+  // settlement: pending balances may grow
   // beyond the swap's own paid-out fee, and real reserves may grow by a deposit in proportion to
   // the post-swap shifted reserves, which leaves the price unchanged.
 
@@ -143,10 +145,17 @@
       nextPool.R8[Long].isDefined == false
     } else {
       val provisionIndex = fullRangeTokens - 1
+      val poolNftId      = SELF.tokens(0)._1
+      val provId         = identity(3)
       SELF.tokens.size == fullRangeTokens &&
       nextPool.tokens.size == fullRangeTokens &&
       SELF.tokens(0)._2 == 1L &&
-      SELF.tokens(provisionIndex)._1 == identity(3) &&
+      poolNftId != tokenX &&
+      poolNftId != tokenY &&
+      poolNftId != provId &&
+      provId != tokenX &&
+      provId != tokenY &&
+      SELF.tokens(provisionIndex)._1 == provId &&
       nextPool.tokens(provisionIndex) == SELF.tokens(provisionIndex) &&
       SELF.tokens(provisionIndex - 1)._1 == tokenY &&
       nextPool.tokens(provisionIndex - 1)._1 == tokenY &&
@@ -212,9 +221,23 @@
       amountIn > 0 && amountOut > 0
     }
 
+  // A settlement leg pays exactly the floored curve output, capped at the real output reserve.
+  // A leg that empties a CL position takes exactly the least input that empties it: any larger
+  // input pays the same reserve, so without this the surplus could be parked in the position.
+  // Full-range pools never reach the cap.
+  val curveDenom = (reserveIn + virtualIn) * 10000L + amountIn * feeNum
+  val curveNum   = (reserveOut + virtualOut) * amountIn * feeNum
   val curveHolds =
-    amountOut * ((reserveIn + virtualIn) * 10000L + amountIn * feeNum) <=
-      (reserveOut + virtualOut) * amountIn * feeNum
+    if (CONST_SETTLE) {
+      val curveOut = if (amountIn > 0 && curveDenom > 0) curveNum / curveDenom else bigZero
+      val lessIn   = amountIn - 1
+      val leastIn  =
+        curveOut < reserveOut ||
+        (reserveOut + virtualOut) * lessIn * feeNum < reserveOut * ((reserveIn + virtualIn) * 10000L + lessIn * feeNum)
+      amountOut == (if (curveOut < reserveOut) curveOut else reserveOut) && leastIn
+    } else {
+      amountOut * curveDenom <= curveNum
+    }
 
   val validReserves =
     if (CONST_CL) realX0 >= 0 && realY0 >= 0 && realX1 >= 0 && realY1 >= 0 && postRealOut >= 0

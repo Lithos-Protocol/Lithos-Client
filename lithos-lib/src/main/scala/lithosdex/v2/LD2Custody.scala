@@ -8,25 +8,27 @@ import sigma.Colls
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 /**
- * Unsigned wallet custody and maintenance transaction plans for authenticated LithosDex V2 boxes.
+ * Unsigned wallet custody and maintenance transaction plans for authenticated LithosDex V2 boxes
+ * under [[LD2Scripts]].
  *
- * Covers hub liquidity operations (`deposit`, `resize`, `redeem`, `flush`, `candidateFlush`, `claim`),
- * CL owner admin operations (`resizePosition`, `reconfigurePosition`, `sweepPosition`, `exitPosition`),
- * and permissionless pool rent renewal (`refresh`). All quantities use raw units (nanoERG / raw LIT).
+ * Covers full-range liquidity operations (`deposit`, `resize`, `redeem`, `flush`, `candidateFlush`,
+ * `claim`, `refreshVault`, `refreshProvision`), CL owner admin operations (`resizePosition`,
+ * `reconfigurePosition`, `sweepPosition`, `exitPosition`), and permissionless pool rent renewal
+ * (`refresh`). Supports both ERG/token and token/token pairs uniformly.
  */
 object LD2Custody {
 
-  /** Minimum age in blocks (~2 years) before hub or CL pool rent renewal opens. */
+  /** Minimum age in blocks (~2 years) before pool or vault rent renewal opens. */
   val RefreshAge: Int = 525600
 
-  /** A V2 hub provision can be renewed after this many blocks. */
+  /** Minimum age in blocks (~3 years) before a full-range provision can be renewed. */
   val ProvisionRefreshAge: Int = 788400
 
   /** Maximum nanoERG bounty (0.01 ERG) that a permissionless pool refresh may draw from the rent buffer. */
   val MaxBounty: Long = 10000000L
 
-  private val MinerFee: Long            = Parameters.MinFee
-  private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue).pow(2)
+  private val MinerFee: Long             = Parameters.MinFee
+  private val MaxClVirtualOffset: BigInt = BigInt(Long.MaxValue)
 
   /**
    * Funding requirement and deferred transaction assembler for one V2 wallet operation.
@@ -42,90 +44,91 @@ object LD2Custody {
                         owner: Option[ErgoId] = None)
 
   /**
-   * Parsed V2 hub provision box.
+   * Parsed V2 full-range provision box.
    *
    * @param box     on-chain provision box under `LD_Provision_Guard`
    * @param ownerId 32-byte bearer owner NFT ID (R6)
    * @param shares  LP share count (R7)
-   * @param x       last settled ERG accumulator checkpoint at 1e27 scale (R4)
-   * @param y       last settled LIT accumulator checkpoint at 1e27 scale (R5)
+   * @param x       last settled X accumulator checkpoint at 1e27 scale (R4)
+   * @param y       last settled Y accumulator checkpoint at 1e27 scale (R5)
    */
   final case class Provision(box: InputUTXO, ownerId: ErgoId, shares: Long, x: BigInt, y: BigInt) {
 
-    /** Floored `(ergFee, litFee)` accrued between this provision's checkpoint and `(accX, accY)`. */
+    /** Floored `(feeX, feeY)` accrued between this provision's checkpoint and `(accX, accY)`. */
     def feesThrough(accX: BigInt, accY: BigInt): (Long, Long) = {
       require(x <= accX && y <= accY, "The vault has yet to flush through this provision's checkpoint")
-      val owedErg = toNonNegativeLong(shares * (accX - x) / LDHelpers.SCALE)
-      val owedLit = toNonNegativeLong(shares * (accY - y) / LDHelpers.SCALE)
-      (owedErg, owedLit)
+      val owedX = toNonNegativeLong(shares * (accX - x) / LDHelpers.SCALE)
+      val owedY = toNonNegativeLong(shares * (accY - y) / LDHelpers.SCALE)
+      (owedX, owedY)
     }
   }
 
-  /** Parse and validate a live V2 hub provision box against its compiled [[LD2Contracts.Hub]]. */
-  def provision(box: InputUTXO, hub: LD2Contracts.Hub): Provision = {
+  /** Parse and validate a live V2 full-range provision box against its per-pool scripts. */
+  def provision(box: InputUTXO,
+                scripts: LD2Scripts.FullRangeScripts,
+                ids: LD2Scripts.FullRangeIds): Provision = {
     require(
-      box.contract == hub.provision &&
-      box.tokens == Seq(Token(hub.provisionToken, 1L)) &&
+      box.contract == scripts.provisionGuard &&
+      box.tokens == Seq(Token(ids.provisionToken, 1L)) &&
       box.registers.size == 4,
       "Invalid V2 provision"
     )
-    val lpShares    = box.parseReg[Long](3)
-    val entryAccErg = readBigIntReg(box, 0)
-    val entryAccLit = readBigIntReg(box, 1)
-    require(lpShares > 0L && entryAccErg >= 0 && entryAccLit >= 0, "Invalid V2 provision accounting")
+    val lpShares  = box.parseReg[Long](3)
+    val entryAccX = readBigIntReg(box, 0)
+    val entryAccY = readBigIntReg(box, 1)
+    require(lpShares > 0L && entryAccX >= 0 && entryAccY >= 0, "Invalid V2 provision accounting")
 
-    Provision(box, new ErgoId(box.parseCollReg[Byte](2)), lpShares, entryAccErg, entryAccLit)
+    Provision(box, new ErgoId(box.parseCollReg[Byte](2)), lpShares, entryAccX, entryAccY)
   }
 
-  // ── Hub liquidity & fee-vault operations ───────────────────────────────────────────────────────
+  // ── Full-range liquidity & fee-vault operations (Op 2: LD2_FRLiquidity) ────────────────────────
 
   /**
-   * Hub Op 4 sub-op 0 (Deposit): add proportional ERG & LIT, issue a new provision box, and mint
-   * its bearer owner NFT from `funding.head.id` (input 0).
+   * Full-range Op 2 sub-op 0 (Deposit): add proportional X and Y, issue a new provision box, and
+   * mint its bearer owner NFT from `funding.head.id` (input 0).
    *
-   * Outputs: `[0: hubSuccessor, 1: newProvision, 2: ownerNftBox]`.
+   * Outputs: `[0: poolSuccessor, 1: newProvision, 2: ownerNftBox]`.
    */
   def deposit(ctx: BlockchainContext,
-              hub: LD2Contracts.Hub,
               pool: LD2Swaps.Pool,
               shares: Long,
               change: Address): Plan = {
-    val (accErg, accLit, _)              = pool.hubAccounting
-    val (deltaErg, deltaLit, resizedBox) = adjustHubShares(hub, pool, shares)
-    require(shares > 0L && pool.input.tokens(2).amount > 1L, "No provision units are available")
+    val ids                              = requireFullRangeIds(pool)
+    val poolScripts                      = pool.scripts.fullRangePool(ids)
+    val (accX, accY, _)                  = pool.hubAccounting
+    val (deltaX, deltaY, resizedPoolBox) = adjustFullRangeShares(pool, shares, provDelta = -1L)
+    require(shares > 0L && pool.input.tokens.last.amount > 1L, "No provision units are available")
 
-    val nextPoolBox   = resizedBox.removeToken(hub.provisionToken, 1L)
-    val hubSpendInput = buildHubAdminInput(pool, hub, successorIdx = 0, subOp = 0, 6 -> 1, 8 -> 2)
-    val ownerScript   = Contract.fromAddress(change)
-    val requiredErg   = Math.addExact(deltaErg, LDHelpers.PROVISION_MIN + 2L * MinerFee)
+    val poolSpendInput = buildFullRangeAdminInput(pool, successorIdx = 0, subOp = 0, 6 -> 1, 8 -> 2)
+    val ownerScript    = Contract.fromAddress(change)
+    val ergNeeded      = Math.addExact(if (pool.xIsErg) deltaX else 0L, LDHelpers.PROVISION_MIN + 2L * MinerFee)
+    val tokensNeeded   = pairTokens(pool.tokenX, deltaX, pool.tokenY, deltaY)
 
-    Plan(requiredErg, litTokens(hub.tokenY, deltaLit), funding => {
-      // funding.head sits at INPUTS(0), establishing the unique minted owner NFT ID.
+    Plan(ergNeeded, tokensNeeded, funding => {
       val mintedOwnerId = funding.head.id
-      val newProvisionBox = LDGenesisBuilder.genesisProvision(hub.provision, hub.provisionToken, mintedOwnerId)
-        .withRegNum(4, encodeBigInt(accErg))
-        .withRegNum(5, encodeBigInt(accLit))
+      val newProvisionBox = LDGenesisBuilder.genesisProvision(poolScripts.provisionGuard, ids.provisionToken, mintedOwnerId)
+        .withRegNum(4, encodeBigInt(accX))
+        .withRegNum(5, encodeBigInt(accY))
         .withRegNum(7, ErgoValue.of(shares))
       val ownerNftBox = LDGenesisBuilder.nftBox(
         ownerScript,
         mintedOwnerId,
         "LithosDex V2 provision",
-        "Owner unit for a hub provision"
+        "Owner unit for a full-range provision"
       )
 
-      buildWalletTx(ctx, funding :+ hubSpendInput, Seq(nextPoolBox, newProvisionBox, ownerNftBox), change)
+      buildWalletTx(ctx, funding :+ poolSpendInput, Seq(resizedPoolBox, newProvisionBox, ownerNftBox), change)
     })
   }
 
   /**
-   * Hub Op 4 sub-op 3 (Resize): atomically flush hub pending fees into the vault, pay accrued fees
-   * on the old share count, resize the provision to `newShares`, and return the owner NFT.
+   * Full-range Op 2 sub-op 3 (Resize): atomically flush pending fees into the vault, pay accrued
+   * fees on the old share count, resize the provision to `newShares`, and return the owner NFT.
    *
-   * Inputs:  `[0: ownerBox, 1: hub, 2: provision, 3: vault, ...funding]`.
-   * Outputs: `[0: hubSuccessor, 1: ownerReturn, 2: updatedProvision, 3: vaultSuccessor, 4: attributedPayout]`.
+   * Inputs:  `[0: ownerBox, 1: pool, 2: provision, 3: vault, ...funding]`.
+   * Outputs: `[0: poolSuccessor, 1: ownerReturn, 2: updatedProvision, 3: vaultSuccessor, 4: attributedPayout]`.
    */
   def resize(ctx: BlockchainContext,
-             hub: LD2Contracts.Hub,
              pool: LD2Swaps.Pool,
              vault: InputUTXO,
              p: Provision,
@@ -133,32 +136,37 @@ object LD2Custody {
              change: Address): Plan = {
     require(newShares > 0L && newShares != p.shares, "A resize must change the positive provision size")
 
-    val (accErg, accLit, _)               = pool.hubAccounting
-    val (owedFeeErg, owedFeeLit)          = p.feesThrough(accErg, accLit)
-    val (deltaErg, deltaLit, resizedPool) = adjustHubShares(hub, pool, newShares - p.shares)
-    val (nextPoolBox, nextVaultBox)       = buildFlushOutputs(pool, resizedPool, vault, owedFeeErg, owedFeeLit)
+    val ids                               = requireFullRangeIds(pool)
+    val poolScripts                       = pool.scripts.fullRangePool(ids)
+    val (accX, accY, _)                   = pool.hubAccounting
+    val (owedFeeX, owedFeeY)              = p.feesThrough(accX, accY)
+    val (deltaX, deltaY, resizedPoolBox)  = adjustFullRangeShares(pool, newShares - p.shares, provDelta = 0L)
+    val (nextPoolBox, nextVaultBox)       = buildFlushOutputs(pool, resizedPoolBox, vault, owedFeeX, owedFeeY)
 
-    val hubSpendInput = buildHubAdminInput(
-      pool, hub, successorIdx = 0, subOp = 3,
+    val poolSpendInput = buildFullRangeAdminInput(
+      pool, successorIdx = 0, subOp = 3,
       3 -> 2, 4 -> 3, 5 -> 0, 6 -> 2, 7 -> 3, 8 -> 1, 9 -> 4
     )
-    val provisionSpendInput = buildProvisionInput(p, hub, opCode = 3, 1 -> 1)
+    val provisionSpendInput = buildProvisionInput(p, poolScripts, opCode = 3, 1 -> 1)
     val vaultSpendInput     = bindOpVars(vault, opCode = 1, 1 -> 1, 2 -> 3)
-    val updatedProvisionBox = advanceProvisionCheckpoint(p, accErg, accLit).withRegNum(7, ErgoValue.of(newShares))
+    val updatedProvisionBox = advanceProvisionCheckpoint(p, accX, accY).withRegNum(7, ErgoValue.of(newShares))
+
+    val ergContribution   = if (pool.xIsErg) math.max(deltaX, 0L) else 0L
+    val tokenContribution = pairTokens(pool.tokenX, math.max(deltaX, 0L), pool.tokenY, math.max(deltaY, 0L))
 
     planOwnedOperation(
       ownerNftId = p.ownerId,
-      ergContribution = math.max(deltaErg, 0L),
-      tokenContribution = litTokens(hub.tokenY, math.max(deltaLit, 0L)),
+      ergContribution = ergContribution,
+      tokenContribution = tokenContribution,
       extraPayoutTopUp = MinerFee
     ) { (ownerBox, extraFunding) =>
-      val payoutErg = Math.addExact(owedFeeErg, math.max(-deltaErg, 0L))
-      val payoutLit = Math.addExact(owedFeeLit, math.max(-deltaLit, 0L))
-      val payoutBox = buildAttributedPayout(ownerBox, p.box.id, payoutErg, hub.tokenY, payoutLit)
+      val payoutX = Math.addExact(owedFeeX, math.max(-deltaX, 0L))
+      val payoutY = Math.addExact(owedFeeY, math.max(-deltaY, 0L))
+      val payoutBox = buildAttributedPayout(ownerBox, p.box.id, pool.tokenX, payoutX, pool.tokenY, payoutY, baseErg = 0L)
 
       buildWalletTx(
         ctx = ctx,
-        inputs = Seq(ownerBox, hubSpendInput, provisionSpendInput, vaultSpendInput) ++ extraFunding,
+        inputs = Seq(ownerBox, poolSpendInput, provisionSpendInput, vaultSpendInput) ++ extraFunding,
         outputs = Seq(nextPoolBox, ownerBox.toUTXO, updatedProvisionBox, nextVaultBox, payoutBox),
         change = change
       )
@@ -166,33 +174,35 @@ object LD2Custody {
   }
 
   /**
-   * Hub Op 4 sub-op 1 (Redeem): withdraw a provision's entire share of reserves, return its
-   * provision token to the hub, and burn the bearer owner NFT. Requires a current fee checkpoint.
+   * Full-range Op 2 sub-op 1 (Redeem): withdraw a provision's entire share of reserves, return its
+   * provision token to the pool, and burn the bearer owner NFT. Requires a current fee checkpoint.
    *
-   * Inputs:  `[0: ownerBox, 1: hub, 2: provision, ...funding]`.
-   * Outputs: `[0: hubSuccessor, 1: attributedPayout, 2: ownerBoxWithoutNft]`.
+   * Inputs:  `[0: ownerBox, 1: pool, 2: provision, ...funding]`.
+   * Outputs: `[0: poolSuccessor, 1: attributedPayout, 2: ownerBoxWithoutNft]`.
    */
   def redeem(ctx: BlockchainContext,
-             hub: LD2Contracts.Hub,
              pool: LD2Swaps.Pool,
              p: Provision,
              change: Address): Plan = {
-    val (accErg, accLit, _)               = pool.hubAccounting
-    require(p.x == accErg && p.y == accLit, "Flush and claim the provision's accrued fees before redeeming")
+    val ids             = requireFullRangeIds(pool)
+    val poolScripts     = pool.scripts.fullRangePool(ids)
+    val (accX, accY, _) = pool.hubAccounting
+    require(p.x == accX && p.y == accY, "Flush and claim the provision's accrued fees before redeeming")
 
-    val (deltaErg, deltaLit, reducedPool) = adjustHubShares(hub, pool, -p.shares)
-    val hubSpendInput       = buildHubAdminInput(pool, hub, successorIdx = 0, subOp = 1, 3 -> 2, 5 -> 0, 9 -> 1)
-    val provisionSpendInput = buildProvisionInput(p, hub, opCode = 1, 1 -> 1)
+    val (deltaX, deltaY, nextPoolBox) = adjustFullRangeShares(pool, -p.shares, provDelta = 1L)
+    val poolSpendInput      = buildFullRangeAdminInput(pool, successorIdx = 0, subOp = 1, 3 -> 2, 5 -> 0, 9 -> 1)
+    val provisionSpendInput = buildProvisionInput(p, poolScripts, opCode = 1, 1 -> 1)
 
     planOwnedOperation(p.ownerId, ergContribution = 0L, tokenContribution = Seq.empty, extraPayoutTopUp = 0L) {
       (ownerBox, extraFunding) =>
-        val payoutBox   = buildAttributedPayout(ownerBox, p.box.id, Math.addExact(p.box.value, -deltaErg), hub.tokenY, -deltaLit)
-        val nextPoolBox = reducedPool.addToken(Token(hub.provisionToken, 1L))
+        val payoutBox = buildAttributedPayout(
+          ownerBox, p.box.id, pool.tokenX, -deltaX, pool.tokenY, -deltaY, baseErg = p.box.value
+        )
         val ownerReturn = ownerBox.toUTXO.removeToken(p.ownerId, 1L)
 
         buildWalletTx(
           ctx = ctx,
-          inputs = Seq(ownerBox, hubSpendInput, provisionSpendInput) ++ extraFunding,
+          inputs = Seq(ownerBox, poolSpendInput, provisionSpendInput) ++ extraFunding,
           outputs = Seq(nextPoolBox, payoutBox, ownerReturn),
           change = change,
           burn = Seq(Token(p.ownerId, 1L))
@@ -200,42 +210,40 @@ object LD2Custody {
     }
   }
 
-  /** Hub Op 4 sub-op 2 (Flush): wallet-funded transaction moving hub pending fees into the fee vault. */
+  /** Full-range Op 2 sub-op 2 (Flush): wallet-funded transaction moving pending fees into the vault. */
   def flush(ctx: BlockchainContext,
-            hub: LD2Contracts.Hub,
             pool: LD2Swaps.Pool,
             vault: InputUTXO,
             change: Address): Plan =
-    buildFlushPlan(ctx, hub, pool, vault, change, fee = MinerFee)
+    buildFlushPlan(ctx, pool, vault, change, fee = MinerFee)
 
   /**
-   * Fee-free candidate-only hub flush (Op 4 sub-op 2).
+   * Fee-free candidate-only full-range flush (Op 2 sub-op 2).
    *
-   * Spends only `[hub, vault]` and outputs `[nextHub, nextVault]` with zero miner fee and no wallet
-   * inputs, preserving exact combined ERG and LIT balances.
+   * Spends only `[pool, vault]` and outputs `[nextPool, nextVault]` with zero miner fee and no
+   * wallet inputs, preserving exact combined asset balances.
    */
   def candidateFlush(ctx: BlockchainContext,
-                     hub: LD2Contracts.Hub,
                      pool: LD2Swaps.Pool,
                      vault: InputUTXO,
                      change: Address): UnsignedTransaction =
-    buildFlushPlan(ctx, hub, pool, vault, change, fee = 0L).build(Seq.empty)
+    buildFlushPlan(ctx, pool, vault, change, fee = 0L).build(Seq.empty)
 
   private def buildFlushPlan(ctx: BlockchainContext,
-                             hub: LD2Contracts.Hub,
                              pool: LD2Swaps.Pool,
                              vault: InputUTXO,
                              change: Address,
                              fee: Long): Plan = {
-    require(pool.balances(0) > 0L || pool.balances(1) > 0L, "The V2 hub has no pending fees")
+    require(pool.isFullRange, "Only full-range pools have a fee vault to flush")
+    require(pool.balances(0) > 0L || pool.balances(1) > 0L, "The V2 pool has no pending fees")
 
-    val (nextPoolBox, nextVaultBox) = buildFlushOutputs(pool, pool.input.toUTXO, vault, feeErg = 0L, feeLit = 0L)
-    val hubSpendInput               = buildHubAdminInput(pool, hub, successorIdx = 0, subOp = 2, 4 -> 1, 7 -> 1)
+    val (nextPoolBox, nextVaultBox) = buildFlushOutputs(pool, pool.input.toUTXO, vault, feeX = 0L, feeY = 0L)
+    val poolSpendInput              = buildFullRangeAdminInput(pool, successorIdx = 0, subOp = 2, 4 -> 1, 7 -> 1)
     val vaultSpendInput             = bindOpVars(vault, opCode = 1, 1 -> 0, 2 -> 1)
 
     Plan(fee, Seq.empty, funding =>
       TxBuilder(ctx)
-        .setInputs((Seq(hubSpendInput, vaultSpendInput) ++ funding): _*)
+        .setInputs((Seq(poolSpendInput, vaultSpendInput) ++ funding): _*)
         .setOutputs(nextPoolBox, nextVaultBox)
         .buildTx(fee, change)
     )
@@ -248,29 +256,31 @@ object LD2Custody {
    * Outputs: `[0: ownerReturn, 1: vaultSuccessor, 2: updatedProvision, 3: attributedPayout]`.
    */
   def claim(ctx: BlockchainContext,
-            hub: LD2Contracts.Hub,
+            scripts: LD2Scripts.FullRangeScripts,
+            ids: LD2Scripts.FullRangeIds,
             vault: InputUTXO,
             p: Provision,
             change: Address): Plan = {
-    val vaultAccErg = readBigIntReg(vault, 0)
-    val vaultAccLit = readBigIntReg(vault, 1)
-    require(p.x < vaultAccErg || p.y < vaultAccLit, "The vault has no newer fee checkpoint for this provision")
+    val vaultAccX = readBigIntReg(vault, 0)
+    val vaultAccY = readBigIntReg(vault, 1)
+    require(p.x < vaultAccX || p.y < vaultAccY, "The vault has no newer fee checkpoint for this provision")
 
-    val (owedFeeErg, owedFeeLit) = p.feesThrough(vaultAccErg, vaultAccLit)
-    val nextVaultBox             = adjustBoxAssets(vault.toUTXO, hub.tokenY, -owedFeeErg, -owedFeeLit)
+    val (owedFeeX, owedFeeY) = p.feesThrough(vaultAccX, vaultAccY)
+    val nextVaultBox         = adjustVaultAssets(vault.toUTXO, ids.tokenX, ids.tokenY, -owedFeeX, -owedFeeY)
     require(nextVaultBox.value >= LDHelpers.VAULT_MIN, "The vault cannot pay this claim")
 
     val vaultSpendInput     = bindOpVars(vault, opCode = 0, 1 -> 2, 2 -> 1)
-    val provisionSpendInput = buildProvisionInput(p, hub, opCode = 0, 1 -> 1, 2 -> 0, 3 -> 3, 4 -> 0)
+    val provisionSpendInput = buildProvisionInput(p, scripts, opCode = 0, 1 -> 1, 2 -> 0, 3 -> 3, 4 -> 0)
+    val payoutTopUp         = if (ids.tokenX.isEmpty) math.max(MinerFee - owedFeeX, 0L) else MinerFee
 
     planOwnedOperation(
       ownerNftId = p.ownerId,
       ergContribution = 0L,
       tokenContribution = Seq.empty,
-      extraPayoutTopUp = math.max(MinerFee - owedFeeErg, 0L)
+      extraPayoutTopUp = payoutTopUp
     ) { (ownerBox, extraFunding) =>
-      val payoutBox = buildAttributedPayout(ownerBox, p.box.id, owedFeeErg, hub.tokenY, owedFeeLit)
-      val updatedProvision = advanceProvisionCheckpoint(p, vaultAccErg, vaultAccLit)
+      val payoutBox = buildAttributedPayout(ownerBox, p.box.id, ids.tokenX, owedFeeX, ids.tokenY, owedFeeY, baseErg = 0L)
+      val updatedProvision = advanceProvisionCheckpoint(p, vaultAccX, vaultAccY)
 
       buildWalletTx(
         ctx = ctx,
@@ -281,161 +291,184 @@ object LD2Custody {
     }
   }
 
-  // ── Concentrated-liquidity (CL) owner admin & pool refresh ─────────────────────────────────────
-
-  /** CL Op 4 sub-op 0 (Resize): proportionally scale real reserves and virtualY using `virtualX / oldVirtualX`. */
-  def resizePosition(ctx: BlockchainContext,
-                     contracts: LD2Contracts.CL,
-                     pool: LD2Swaps.Pool,
-                     virtualX: BigInt,
-                     change: Address): Plan = {
-    val reserves = pool.reserves
-    require(virtualX > 0 && virtualX <= MaxClVirtualOffset && virtualX != reserves.virtualX, "Invalid new X offset")
-
-    val nextVirtualY = reserves.virtualY * virtualX / reserves.virtualX
-    require(nextVirtualY > 0 && nextVirtualY <= MaxClVirtualOffset, "New Y offset is outside the allowed range")
-
-    val nextRealErg = toNonNegativeLong(reserves.realX * virtualX / reserves.virtualX)
-    val nextRealLit = toNonNegativeLong(reserves.realY * virtualX / reserves.virtualX)
-    require(nextRealErg > 0L || nextRealLit > 0L, "A resized position must retain a tradable reserve")
-
-    val deltaErg = nextRealErg - reserves.realX
-    val deltaLit = nextRealLit - reserves.realY
-    val nextPositionBox = adjustBoxAssets(pool.input.toUTXO, pool.tokenY, deltaErg, deltaLit)
-      .withRegNum(5, ErgoValue.pairOf(encodeBigInt(virtualX), encodeBigInt(nextVirtualY)))
-
-    buildClAdminPlan(ctx, contracts, pool, subOp = 0, Some(nextPositionBox), deltaErg, deltaLit, change)
-  }
-
-  /** CL Op 4 sub-op 2 (Reconfigure): update virtual offsets and R4(0..4) fees while keeping reserves and rent fixed. */
-  def reconfigurePosition(ctx: BlockchainContext,
-                          contracts: LD2Contracts.CL,
-                          pool: LD2Swaps.Pool,
-                          virtualX: BigInt,
-                          virtualY: BigInt,
-                          fees: Vector[Long],
-                          change: Address): Plan = {
-    require(
-      virtualX > 0 && virtualX <= MaxClVirtualOffset && virtualY > 0 && virtualY <= MaxClVirtualOffset,
-      "Invalid position offsets"
-    )
-    require(
-      fees.size == 5 &&
-      fees(0) >= 9500L && fees(0) <= 9990L &&
-      fees(1) >= fees(0) && fees(1) <= 10000L &&
-      fees(2) >= 0L && fees(2) <= 10000L - fees(1) &&
-      fees.drop(3).forall(bps => bps >= 0L && bps <= 10000L),
-      "Invalid position fee policy"
-    )
-
-    val nextPositionBox = pool.input.toUTXO
-      .withRegNum(4, encodeLongColl((fees :+ pool.policy(5)): _*))
-      .withRegNum(5, ErgoValue.pairOf(encodeBigInt(virtualX), encodeBigInt(virtualY)))
-
-    buildClAdminPlan(ctx, contracts, pool, subOp = 2, Some(nextPositionBox), deltaErg = 0L, deltaLit = 0L, change)
-  }
-
-  /** CL Op 4 sub-op 1 (Sweep): withdraw all pending ERG and LIT fees into an attributed owner payout. */
-  def sweepPosition(ctx: BlockchainContext,
-                    contracts: LD2Contracts.CL,
-                    pool: LD2Swaps.Pool,
-                    change: Address): Plan = {
-    val Vector(pendingErg, pendingLit, rentBuffer) = pool.balances
-    require(pendingErg > 0 || pendingLit > 0, "The position has no pending fees")
-
-    val nextPositionBox = adjustBoxAssets(pool.input.toUTXO, pool.tokenY, -pendingErg, -pendingLit)
-      .withRegNum(6, encodeLongColl(0L, 0L, rentBuffer))
-
-    buildClAdminPlan(ctx, contracts, pool, subOp = 1, Some(nextPositionBox), -pendingErg, -pendingLit, change)
-  }
-
-  /** CL Op 4 sub-op 3 (Extinguish): burn all 3 position units and return all ERG, LIT, pending fees, and rent. */
-  def exitPosition(ctx: BlockchainContext,
-                   contracts: LD2Contracts.CL,
-                   pool: LD2Swaps.Pool,
-                   change: Address): Plan =
-    buildClAdminPlan(
-      ctx = ctx,
-      contracts = contracts,
-      pool = pool,
-      subOp = 3,
-      nextPositionOpt = None,
-      deltaErg = -pool.input.value,
-      deltaLit = -tokenBalance(pool.input, pool.tokenY),
-      change = change
-    )
-
   /**
-   * Hub or CL Op 5 (Refresh): permissionlessly renew a pool box older than [[RefreshAge]] blocks,
-   * drawing up to [[MaxBounty]] from the R6(2) rent buffer above `minRent`.
+   * Vault Op 2 (Refresh): permissionlessly renew a vault box older than [[RefreshAge]] blocks.
+   * Pays no bounty; the caller funds the miner fee.
    */
-  def refresh(ctx: BlockchainContext,
-              scripts: LD2Contracts.PoolScripts,
-              pool: LD2Swaps.Pool,
-              minRent: Long,
-              change: Address): Plan = {
-    require(ctx.getHeight.toLong - pool.input.input.getCreationHeight > RefreshAge, "The position is too recent to refresh")
-
-    val Vector(pendingErg, pendingLit, rentBuffer) = pool.balances
-    val availableBounty = math.min(rentBuffer - minRent, MaxBounty)
-    require(availableBounty >= 0, "The position's rent buffer is below its floor")
-
-    // Keep sub-minimum change in the pool's rent buffer so a self-funded refresh can balance exactly.
-    val bountyNanoErg =
-      if (availableBounty > MinerFee && availableBounty < MinerFee + UTXO.MIN_CHANGE) MinerFee
-      else availableBounty
-
-    val refreshInput = attachOpLogic(bindOpVars(pool.input, opCode = 5, 1 -> 0), scripts.refresh)
-    val nextPoolBox  = pool.input.toUTXO
-      .subValue(bountyNanoErg)
-      .withRegNum(6, encodeLongColl(pendingErg, pendingLit, rentBuffer - bountyNanoErg))
-
-    Plan(math.max(MinerFee - bountyNanoErg, 0L), Seq.empty, funding =>
-      buildWalletTx(ctx, refreshInput +: funding, Seq(nextPoolBox), change)
-    )
+  def refreshVault(ctx: BlockchainContext,
+                   vault: InputUTXO,
+                   change: Address): Plan = {
+    require(ctx.getHeight.toLong - vault.input.getCreationHeight > RefreshAge, "The vault is too recent to refresh")
+    val refreshInput = bindOpVars(vault, opCode = 2, 2 -> 0)
+    val successor    = vault.toUTXO.setCreationHeight(ctx.getHeight)
+    Plan(MinerFee, Seq.empty, funding => buildWalletTx(ctx, refreshInput +: funding, Seq(successor), change))
   }
 
-  /** Renew the provision with a wallet-funded fee while preserving its value and all LP entitlements. */
+  /** Provision Op 2 (Refresh): renew a provision older than [[ProvisionRefreshAge]] blocks. */
   def refreshProvision(ctx: BlockchainContext,
-                       hub: LD2Contracts.Hub,
+                       scripts: LD2Scripts.FullRangeScripts,
                        provision: Provision,
                        change: Address): Plan = {
     require(
       ctx.getHeight.toLong - provision.box.input.getCreationHeight > ProvisionRefreshAge,
       "The provision is too recent to refresh"
     )
-    val refreshInput = buildProvisionInput(provision, hub, opCode = 2, 1 -> 0)
+    val refreshInput = buildProvisionInput(provision, scripts, opCode = 2, 1 -> 0)
     val successor    = provision.box.toUTXO.setCreationHeight(ctx.getHeight)
 
     Plan(MinerFee, Seq.empty, funding => buildWalletTx(ctx, refreshInput +: funding, Seq(successor), change))
   }
 
+  // ── Concentrated-liquidity (CL) owner admin (Op 2: LD2_CLAdmin) & pool refresh (Op 3) ──────────
+
+  /** CL Op 2 sub-op 0 (Resize): proportionally scale real reserves and virtualY using `virtualX / oldVirtualX`. */
+  def resizePosition(ctx: BlockchainContext,
+                     pool: LD2Swaps.Pool,
+                     virtualX: BigInt,
+                     change: Address): Plan = {
+    require(pool.isCL, "Only CL positions support resizePosition")
+    val reserves = pool.reserves
+    require(virtualX > 0 && virtualX <= MaxClVirtualOffset && virtualX != reserves.virtualX, "Invalid new X offset")
+
+    val nextVirtualY = reserves.virtualY * virtualX / reserves.virtualX
+    require(nextVirtualY > 0 && nextVirtualY <= MaxClVirtualOffset, "New Y offset is outside the allowed range")
+
+    val nextRealX = toNonNegativeLong(reserves.realX * virtualX / reserves.virtualX)
+    val nextRealY = toNonNegativeLong(reserves.realY * virtualX / reserves.virtualX)
+    require(nextRealX > 0L || nextRealY > 0L, "A resized position must retain a tradable reserve")
+
+    val deltaX = nextRealX - reserves.realX
+    val deltaY = nextRealY - reserves.realY
+    val nextPositionBox = pool.buildSuccessor(
+      LD2SwapMath.Reserves(nextRealX, nextRealY, virtualX, nextVirtualY),
+      pendingXUp = 0L,
+      pendingYUp = 0L
+    ).withRegNum(5, ErgoValue.pairOf(encodeBigInt(virtualX), encodeBigInt(nextVirtualY)))
+
+    buildClAdminPlan(ctx, pool, subOp = 0, Some(nextPositionBox), deltaX, deltaY, change)
+  }
+
+  /**
+   * CL Op 2 sub-op 2 (Reconfigure): update virtual offsets and R4(0..2) fees
+   * `[publicFeeNum, protectedFeeNum, paidOutBps]`, keeping `minRentReserve` and `compoundShareBps` fixed.
+   */
+  def reconfigurePosition(ctx: BlockchainContext,
+                          pool: LD2Swaps.Pool,
+                          virtualX: BigInt,
+                          virtualY: BigInt,
+                          fees: Vector[Long],
+                          change: Address): Plan = {
+    require(pool.isCL, "Only CL positions support reconfigurePosition")
+    require(
+      virtualX > 0 && virtualX <= MaxClVirtualOffset && virtualY > 0 && virtualY <= MaxClVirtualOffset,
+      "Invalid position offsets"
+    )
+    require(
+      fees.size == 3 &&
+      fees(0) >= 9500L && fees(0) <= 9990L &&
+      fees(1) >= fees(0) && fees(1) <= 10000L &&
+      fees(2) >= 0L && fees(2) <= 10000L - fees(1),
+      "Invalid position fee policy"
+    )
+
+    val nextPolicy = fees ++ pool.policy.drop(3)
+    val nextPositionBox = pool.input.toUTXO
+      .withRegNum(4, encodeLongColl(nextPolicy: _*))
+      .withRegNum(5, ErgoValue.pairOf(encodeBigInt(virtualX), encodeBigInt(virtualY)))
+
+    buildClAdminPlan(ctx, pool, subOp = 2, Some(nextPositionBox), deltaX = 0L, deltaY = 0L, change)
+  }
+
+  /** CL Op 2 sub-op 1 (Sweep): withdraw all pending X and Y fees into an attributed owner payout. */
+  def sweepPosition(ctx: BlockchainContext,
+                    pool: LD2Swaps.Pool,
+                    change: Address): Plan = {
+    require(pool.isCL, "Only CL positions support sweepPosition")
+    val Vector(pendingX, pendingY, _) = pool.balances
+    require(pendingX > 0L || pendingY > 0L, "The position has no pending fees")
+
+    val nextPositionBox = pool.buildSuccessor(pool.reserves, pendingXUp = -pendingX, pendingYUp = -pendingY)
+    buildClAdminPlan(ctx, pool, subOp = 1, Some(nextPositionBox), -pendingX, -pendingY, change)
+  }
+
+  /** CL Op 2 sub-op 3 (Extinguish): burn all 3 position units and return all ERG, tokens and rent. */
+  def exitPosition(ctx: BlockchainContext,
+                   pool: LD2Swaps.Pool,
+                   change: Address): Plan = {
+    require(pool.isCL, "Only CL positions support exitPosition")
+    val heldX = if (pool.xIsErg) pool.input.value else tokenBalance(pool.input, pool.tokenX.get)
+    val heldY = tokenBalance(pool.input, pool.tokenY)
+    buildClAdminPlan(
+      ctx = ctx,
+      pool = pool,
+      subOp = 3,
+      nextPositionOpt = None,
+      deltaX = -heldX,
+      deltaY = -heldY,
+      change = change
+    )
+  }
+
+  /**
+   * Full-range or CL Op 3 (Refresh): permissionlessly renew a pool box older than [[RefreshAge]]
+   * blocks, drawing up to [[MaxBounty]] from the R6(2) rent buffer above `pool.minRent`.
+   */
+  def refresh(ctx: BlockchainContext,
+              pool: LD2Swaps.Pool,
+              change: Address): Plan = {
+    require(ctx.getHeight.toLong - pool.input.input.getCreationHeight > RefreshAge, "The position is too recent to refresh")
+
+    val Vector(pendingX, pendingY, rentBuffer) = pool.balances
+    val availableBounty = math.min(rentBuffer - pool.minRent, MaxBounty)
+    require(availableBounty >= 0L, "The position's rent buffer is below its floor")
+
+    // Keep sub-minimum change in the pool's rent buffer so a self-funded refresh can balance exactly.
+    val bountyNanoErg =
+      if (availableBounty > MinerFee && availableBounty < MinerFee + UTXO.MIN_CHANGE) MinerFee
+      else availableBounty
+
+    val refreshInput = attachOpLogic(bindOpVars(pool.input, opCode = LD2Scripts.OpRefresh, 1 -> 0), pool.ops.refresh)
+    val nextPoolBox  = pool.input.toUTXO
+      .subValue(bountyNanoErg)
+      .withRegNum(6, encodeLongColl(pendingX, pendingY, rentBuffer - bountyNanoErg))
+      .setCreationHeight(ctx.getHeight)
+
+    Plan(math.max(MinerFee - bountyNanoErg, 0L), Seq.empty, funding =>
+      buildWalletTx(ctx, refreshInput +: funding, Seq(nextPoolBox), change)
+    )
+  }
+
   // ── Internal builders & arithmetic helpers ─────────────────────────────────────────────────────
 
-  /** Assemble a CL Op 4 admin plan with standard input/output slot bindings. */
+  /** Assemble a CL Op 2 admin plan with standard input/output slot bindings. */
   private def buildClAdminPlan(ctx: BlockchainContext,
-                               contracts: LD2Contracts.CL,
                                pool: LD2Swaps.Pool,
                                subOp: Byte,
                                nextPositionOpt: Option[UTXO],
-                               deltaErg: Long,
-                               deltaLit: Long,
+                               deltaX: Long,
+                               deltaY: Long,
                                change: Address): Plan = {
-    val positionId   = pool.input.tokens.head.id
-    val isWithdrawal = deltaErg < 0 || deltaLit < 0
-    val payoutTopUp  = if (isWithdrawal) math.max(MinerFee + math.min(deltaErg, 0L), 0L) else 0L
-    val payoutOutIdx = if (nextPositionOpt.isDefined) 2 else 1
+    val positionId   = pool.id
+    val isExit       = nextPositionOpt.isEmpty
+    val isWithdrawal = deltaX < 0L || deltaY < 0L || isExit
+    val payoutBaseErg = if (isExit && !pool.xIsErg) pool.input.value else 0L
+    val payoutErgOut  = if (pool.xIsErg) math.max(-deltaX, 0L) else payoutBaseErg
+    val payoutTopUp   = if (isWithdrawal) math.max(MinerFee - payoutErgOut, 0L) else 0L
+    val payoutOutIdx  = if (nextPositionOpt.isDefined) 2 else 1
 
     val adminInput = attachOpLogic(
-      bindOpVars(pool.input, opCode = 4, 1 -> 1, 3 -> 0, 4 -> 0, 5 -> payoutOutIdx)
+      bindOpVars(pool.input, opCode = LD2Scripts.OpAdmin, 1 -> 1, 3 -> 0, 4 -> 0, 5 -> payoutOutIdx)
         .withCtxVar(2, ErgoValue.of(subOp)),
-      contracts.pool.admin
+      pool.ops.admin
     )
+
+    val ergContribution   = if (pool.xIsErg) math.max(deltaX, 0L) else 0L
+    val tokenContribution = pairTokens(pool.tokenX, math.max(deltaX, 0L), pool.tokenY, math.max(deltaY, 0L))
 
     planOwnedOperation(
       ownerNftId = positionId,
-      ergContribution = math.max(deltaErg, 0L),
-      tokenContribution = litTokens(pool.tokenY, math.max(deltaLit, 0L)),
+      ergContribution = ergContribution,
+      tokenContribution = tokenContribution,
       extraPayoutTopUp = payoutTopUp
     ) { (ownerBox, extraFunding) =>
       val ownerReturnBox =
@@ -443,8 +476,12 @@ object LD2Custody {
         else ownerBox.toUTXO.removeToken(positionId, 1L)
 
       val payoutBoxes =
-        if (isWithdrawal) Seq(buildAttributedPayout(ownerBox, pool.input.id, math.max(-deltaErg, 0L), pool.tokenY, math.max(-deltaLit, 0L)))
-        else Seq.empty
+        if (isWithdrawal) {
+          Seq(buildAttributedPayout(
+            ownerBox, pool.input.id, pool.tokenX, math.max(-deltaX, 0L), pool.tokenY, math.max(-deltaY, 0L),
+            baseErg = payoutBaseErg
+          ))
+        } else Seq.empty
 
       val burnedTokens =
         if (nextPositionOpt.isDefined) Seq.empty
@@ -475,86 +512,117 @@ object LD2Custody {
       build = funding => {
         val ownerBox = funding.find(_.tokens.contains(Token(ownerNftId, 1L)))
           .getOrElse(throw new IllegalArgumentException("The wallet must supply the single owner unit"))
-        // The entire owner box goes back to its original tree. Select fee and contribution separately.
         assemble(ownerBox, funding.filterNot(_.id == ownerBox.id))
       },
       owner = Some(ownerNftId)
     )
 
   /**
-   * Compute proportional hub reserve changes for `deltaShares` (ceiled on deposits, floored on
-   * withdrawals) and return `(deltaErg, deltaLit, updatedHubBox)`.
+   * Compute proportional full-range reserve changes for `deltaShares` (ceiled on deposits, floored
+   * on withdrawals) and return `(deltaX, deltaY, updatedPoolBox)`.
    */
-  private def adjustHubShares(hub: LD2Contracts.Hub,
-                              pool: LD2Swaps.Pool,
-                              deltaShares: Long): (Long, Long, UTXO) = {
+  private def adjustFullRangeShares(pool: LD2Swaps.Pool,
+                                    deltaShares: Long,
+                                    provDelta: Long): (Long, Long, UTXO) = {
     val (_, _, currentSupply) = pool.hubAccounting
     val nextSupply            = Math.addExact(currentSupply, deltaShares)
-    require(nextSupply >= LDHelpers.MIN_SUPPLY, "Resulting supply is below the hub minimum")
+    require(nextSupply >= LDHelpers.MIN_SUPPLY, "Resulting supply is below the full-range minimum")
 
     def proportionalDelta(reserve: Long): Long = {
       val product = BigInt(reserve) * deltaShares
-      // Ceiling for positive deposits; Scala BigInt `/` truncates toward zero (flooring withdrawals).
       val rounded = (product + (if (product > 0) currentSupply - 1L else 0L)) / currentSupply
       require(rounded.isValidLong, "Liquidity change is too large")
       rounded.toLong
     }
 
-    val deltaErg = proportionalDelta(pool.reserves.realX)
-    val deltaLit = proportionalDelta(pool.reserves.realY)
-    val updatedHubBox = adjustBoxAssets(pool.input.toUTXO, hub.tokenY, deltaErg, deltaLit)
-      .withRegNum(4, ErgoValue.of(LDHelpers.LOCKED_LP - nextSupply))
+    val deltaX      = proportionalDelta(pool.reserves.realX)
+    val deltaY      = proportionalDelta(pool.reserves.realY)
+    val nextReserves = pool.reserves.copy(
+      realX = Math.addExact(pool.reserves.realX, deltaX),
+      realY = Math.addExact(pool.reserves.realY, deltaY)
+    )
+    require(nextReserves.realX > 0L && nextReserves.realY > 0L, "Full-range reserves must stay positive")
 
-    (deltaErg, deltaLit, updatedHubBox)
+    val baseBox   = pool.buildSuccessor(nextReserves, pendingXUp = 0L, pendingYUp = 0L)
+    val provToken = baseBox.tokens.last
+    val nextProv  = Math.addExact(provToken.amount, provDelta)
+    require(nextProv > 0L, "Pool provision supply must stay positive")
+    val updatedBox = baseBox
+      .copy(tokens = baseBox.tokens.dropRight(1) :+ Token(provToken.id, nextProv))
+      .withRegNum(8, ErgoValue.of(LDHelpers.LOCKED_LP - nextSupply))
+
+    (deltaX, deltaY, updatedBox)
   }
 
-  /** Move hub R6 pending balances into the fee vault, deduct any settled resize fees, and advance vault checkpoints. */
+  /** Move full-range R6 pending balances into the vault, deduct settled resize fees, and advance checkpoints. */
   private def buildFlushOutputs(pool: LD2Swaps.Pool,
-                                hubSuccessor: UTXO,
+                                poolSuccessor: UTXO,
                                 vault: InputUTXO,
-                                feeErg: Long,
-                                feeLit: Long): (UTXO, UTXO) = {
-    val (accErg, accLit, _)                        = pool.hubAccounting
-    val Vector(pendingErg, pendingLit, rentBuffer) = pool.balances
-
-    val nextPoolBox = adjustBoxAssets(hubSuccessor, pool.tokenY, -pendingErg, -pendingLit)
-      .withRegNum(6, encodeLongColl(0L, 0L, rentBuffer))
-    val nextVaultBox = adjustBoxAssets(vault.toUTXO, pool.tokenY, pendingErg - feeErg, pendingLit - feeLit)
-      .setRegs(encodeBigInt(accErg), encodeBigInt(accLit))
+                                feeX: Long,
+                                feeY: Long): (UTXO, UTXO) = {
+    val (accX, accY, _)                  = pool.hubAccounting
+    val Vector(pendingX, pendingY, rent) = pool.balances
+    val nextPoolBox = adjustPoolAssets(poolSuccessor, pool.tokenX, pool.tokenY, -pendingX, -pendingY)
+      .withRegNum(6, encodeLongColl(0L, 0L, rent))
+    val nextVaultBox = adjustVaultAssets(vault.toUTXO, pool.tokenX, pool.tokenY, pendingX - feeX, pendingY - feeY)
+      .setRegs(encodeBigInt(accX), encodeBigInt(accY))
 
     require(nextVaultBox.value >= LDHelpers.VAULT_MIN, "The vault cannot pay the accrued fees")
     (nextPoolBox, nextVaultBox)
   }
 
-  private def advanceProvisionCheckpoint(p: Provision, accErg: BigInt, accLit: BigInt): UTXO =
-    p.box.toUTXO.withRegNum(4, encodeBigInt(accErg)).withRegNum(5, encodeBigInt(accLit))
+  private def advanceProvisionCheckpoint(p: Provision, accX: BigInt, accY: BigInt): UTXO =
+    p.box.toUTXO.withRegNum(4, encodeBigInt(accX)).withRegNum(5, encodeBigInt(accY))
 
   /** Build an attributed payout box at `ownerBox.contract` tagged with `tagBoxId` in R4. */
   private def buildAttributedPayout(ownerBox: InputUTXO,
                                     tagBoxId: ErgoId,
-                                    ergAmount: Long,
+                                    tokenX: Option[ErgoId],
+                                    amountX: Long,
                                     tokenY: ErgoId,
-                                    litAmount: Long): UTXO =
-    UTXO(ownerBox.contract, math.max(ergAmount, MinerFee), litTokens(tokenY, litAmount), Seq(encodeBytes(tagBoxId.getBytes)))
-
-  private def adjustBoxAssets(box: UTXO, tokenY: ErgoId, deltaErg: Long, deltaLit: Long): UTXO = {
-    val nextErg = Math.addExact(box.value, deltaErg)
-    require(
-      Math.addExact(box.tokens.find(_.id == tokenY).fold(0L)(_.amount), deltaLit) >= 0L,
-      "Insufficient token balance"
-    )
-    val adjustedTokens =
-      if (deltaLit > 0L) box.addToken(Token(tokenY, deltaLit))
-      else box.removeToken(tokenY, -deltaLit)
-
-    adjustedTokens.setValue(nextErg)
+                                    amountY: Long,
+                                    baseErg: Long): UTXO = {
+    val ergTotal = if (tokenX.isEmpty) Math.addExact(baseErg, amountX) else baseErg
+    val tokens   = pairTokens(tokenX, amountX, tokenY, amountY)
+    UTXO(ownerBox.contract, math.max(ergTotal, MinerFee), tokens, Seq(encodeBytes(tagBoxId.getBytes)))
   }
 
-  private def tokenBalance(box: InputUTXO, tokenId: ErgoId): Long =
-    box.tokens.find(_.id == tokenId).fold(0L)(_.amount)
+  private def adjustPoolAssets(box: UTXO, tokenX: Option[ErgoId], tokenY: ErgoId, deltaX: Long, deltaY: Long): UTXO = {
+    val nextValue = if (tokenX.isEmpty) Math.addExact(box.value, deltaX) else box.value
+    val nextTokens = box.tokens.map { tok =>
+      if (tokenX.contains(tok.id)) Token(tok.id, Math.addExact(tok.amount, deltaX))
+      else if (tok.id == tokenY) Token(tok.id, Math.addExact(tok.amount, deltaY))
+      else tok
+    }
+    require(nextTokens.forall(_.amount > 0L), "Full-range pool token balances must stay positive")
+    box.copy(value = nextValue, tokens = nextTokens)
+  }
 
-  private def litTokens(tokenId: ErgoId, amount: Long): Seq[Token] =
-    if (amount == 0L) Seq.empty else Seq(Token(tokenId, amount))
+  private def adjustVaultAssets(box: UTXO, tokenX: Option[ErgoId], tokenY: ErgoId, deltaX: Long, deltaY: Long): UTXO = {
+    val nextValue = if (tokenX.isEmpty) Math.addExact(box.value, deltaX) else box.value
+    val withX = tokenX.fold(box)(tid => adjustOptionalToken(box, tid, deltaX))
+    val withY = adjustOptionalToken(withX, tokenY, deltaY)
+    withY.setValue(nextValue)
+  }
+
+  private def adjustOptionalToken(box: UTXO, tokenId: ErgoId, delta: Long): UTXO = {
+    val current = box.tokens.find(_.id == tokenId).fold(0L)(_.amount)
+    val next    = Math.addExact(current, delta)
+    require(next >= 0L, "Insufficient token balance")
+    if (delta > 0L) box.addToken(Token(tokenId, delta))
+    else if (delta < 0L) box.removeToken(tokenId, -delta)
+    else box
+  }
+
+  private def pairTokens(tokenX: Option[ErgoId], amountX: Long, tokenY: ErgoId, amountY: Long): Seq[Token] =
+    tokenX.filter(_ => amountX > 0L).map(Token(_, amountX)).toSeq ++
+      (if (amountY > 0L) Seq(Token(tokenY, amountY)) else Seq.empty)
+
+  private def requireFullRangeIds(pool: LD2Swaps.Pool): LD2Scripts.FullRangeIds =
+    pool.fullRangeIds.getOrElse(throw new IllegalArgumentException("Expected a V2 full-range pool"))
+
+  private def tokenBalance(box: InputUTXO, tokenId: ErgoId): Long =
+    box.tokens.foldLeft(0L)((sum, t) => if (t.id == tokenId) Math.addExact(sum, t.amount) else sum)
 
   private def toNonNegativeLong(value: BigInt): Long = {
     require(value.isValidLong && value >= 0, "Amount exceeds the supported range")
@@ -569,21 +637,21 @@ object LD2Custody {
   private def attachOpLogic(box: InputUTXO, logicContract: Contract): InputUTXO =
     box.withCtxVar(64, encodeBytes(logicContract.valueBytes))
 
-  private def buildHubAdminInput(pool: LD2Swaps.Pool,
-                                 hub: LD2Contracts.Hub,
-                                 successorIdx: Int,
-                                 subOp: Byte,
-                                 indexVars: (Int, Int)*): InputUTXO =
+  private def buildFullRangeAdminInput(pool: LD2Swaps.Pool,
+                                       successorIdx: Int,
+                                       subOp: Byte,
+                                       indexVars: (Int, Int)*): InputUTXO =
     attachOpLogic(
-      bindOpVars(pool.input, opCode = 4, ((1 -> successorIdx) +: indexVars): _*).withCtxVar(2, ErgoValue.of(subOp)),
-      hub.pool.admin
+      bindOpVars(pool.input, opCode = LD2Scripts.OpAdmin, ((1 -> successorIdx) +: indexVars): _*)
+        .withCtxVar(2, ErgoValue.of(subOp)),
+      pool.ops.admin
     )
 
   private def buildProvisionInput(p: Provision,
-                                  hub: LD2Contracts.Hub,
+                                  scripts: LD2Scripts.FullRangeScripts,
                                   opCode: Byte,
                                   indexVars: (Int, Int)*): InputUTXO =
-    attachOpLogic(bindOpVars(p.box, opCode, indexVars: _*), hub.provisionLogic)
+    attachOpLogic(bindOpVars(p.box, opCode, indexVars: _*), scripts.provisionLogic)
 
   private def readBigIntReg(box: InputUTXO, registerOffset: Int): BigInt =
     BigInt(box.parseReg[sigma.BigInt](registerOffset).toBytes.toArray)

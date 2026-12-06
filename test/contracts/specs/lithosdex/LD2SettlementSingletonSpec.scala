@@ -179,6 +179,9 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
       accepts(v.b.producer, v.tx(spent, Seq(excluding, v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(spent, Seq(excluding, v.keepVotes.copy(tokens = Seq(Token(voteToken, 2L)))), count = 2L))
       rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.keepVotes, excluding)))
+      // An exclusion-list vote cannot replace R5 with another type and brick future settlements.
+      val badR5 = excluding.copy(registers = excluding.registers.updated(1, longs(1L)))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(badR5, v.keepVotes)))
     }
   }
 
@@ -236,6 +239,21 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
       rejectsAtSigning(v.b.producer, v.tx(pending,
         Seq(v.successor(pending, parameters = params.updated(0, 3000L), r7 = v.nextLogic.hashedValueBytes), v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes.copy(tokens = Seq(Token(voteToken, 2L)))), count = 2L))
+    }
+  }
+
+  property("Every vote keeps R5 a list of hashes, an enacted change included (C)") {
+    withCtx { ctx =>
+      val v = Vote(Block(ctx))
+      val recordedAt = v.b.height - LD2Settlement.VoteDelay
+      val pending = v.voting(v.holding(LD2Settlement.pendingR7(v.b.logic.hashedValueBytes, v.change, recordedAt)))
+      val enacted = v.successor(pending, parameters = v.changed, r7 = v.nextLogic.hashedValueBytes)
+      accepts(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes)))
+      // Every pool's public swap reads R5 as a list of hashes, so either successor would stop them all.
+      val asLongs = enacted.copy(registers = enacted.registers.updated(1, longs(1L)))
+      rejectsAtSigning(v.b.producer, v.tx(pending, Seq(asLongs, v.keepVotes)))
+      val asBytes = enacted.copy(registers = enacted.registers.updated(1, bytes(Array.fill[Byte](32)(1))))
+      rejectsAtSigning(v.b.producer, v.tx(pending, Seq(asBytes, v.keepVotes)))
     }
   }
 

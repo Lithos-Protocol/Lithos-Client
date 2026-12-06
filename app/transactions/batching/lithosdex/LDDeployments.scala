@@ -1,9 +1,10 @@
 package transactions.batching.lithosdex
 
 import lithosdex.contracts.{LDContractKind, LDContracts, LDT2TContracts, LithosDexContracts}
-import lithosdex.v2.LD2Contracts
+import lithosdex.v2.LD2Scripts
 import node.NodeApi
-import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
+import lithosdex.LDHelpers
+import node.model.{IndexedBox, MempoolOptions, NodeBox, Paging, SortDirection}
 import org.ergoplatform.appkit.NetworkType
 import org.ergoplatform.sdk.ErgoId
 import sigma.ast.SCollection.SByteArray
@@ -86,59 +87,119 @@ object LDDeployments {
 
   // ── LithosDex V2 authentication ────────────────────────────────────────────
 
-  /** Authenticate a V2 hub box against its precompiled guard tree and three exact token slots. */
-  def verifyV2Hub(box: NodeBox, contracts: LD2Contracts.Hub): Boolean =
-    box.ergoTree.equalsIgnoreCase(contracts.pool.guard.ergoTreeHex) &&
-    box.assets.size == 3 &&
-    box.assets.head.tokenId.equalsIgnoreCase(contracts.poolNft.toString) &&
-    box.assets.head.amount == 1L &&
-    box.assets(1).tokenId.equalsIgnoreCase(contracts.tokenY.toString) &&
-    box.assets(1).amount > 0L &&
-    box.assets(2).tokenId.equalsIgnoreCase(contracts.provisionToken.toString) &&
-    box.assets(2).amount > 0L
+  /** Authenticate a V2 settlement singleton box against its guard tree and settlement NFT. */
+  def verifyV2Singleton(box: NodeBox, scripts: LD2Scripts.Compiled): Boolean =
+    box.ergoTree.equalsIgnoreCase(scripts.settlement.ergoTreeHex) &&
+    box.assets.size == 1 &&
+    box.assets.head.tokenId.equalsIgnoreCase(scripts.protocol.settlementNft.toString) &&
+    box.assets.head.amount == 1L
 
-  /** Authenticate a V2 fee vault box against its precompiled script, singleton vault NFT, and optional LIT slot. */
-  def verifyV2Vault(box: NodeBox, contracts: LD2Contracts.Hub): Boolean =
-    box.ergoTree.equalsIgnoreCase(contracts.feeVault.ergoTreeHex) &&
-    box.assets.headOption.exists(asset => asset.tokenId.equalsIgnoreCase(contracts.vaultNft.toString) && asset.amount == 1L) &&
-    box.assets.size <= 2 &&
-    box.assets.lift(1).forall(asset => asset.tokenId.equalsIgnoreCase(contracts.tokenY.toString) && asset.amount > 0L)
+  /** Authenticate a V2 full-range pool box against the shared full-range guard and exact token slots. */
+  def verifyV2FullRange(box: NodeBox,
+                        scripts: LD2Scripts.Compiled,
+                        ids: LD2Scripts.FullRangeIds): Boolean = {
+    val expectedSize = if (ids.tokenX.isEmpty) 3 else 4
+    val yIdx = expectedSize - 2
+    val pIdx = expectedSize - 1
+    box.ergoTree.equalsIgnoreCase(scripts.fullRange.guard.ergoTreeHex) &&
+    box.assets.size == expectedSize &&
+    box.assets.head.tokenId.equalsIgnoreCase(ids.poolNft.toString) &&
+    box.assets.head.amount == 1L &&
+    ids.tokenX.forall(x => box.assets(1).tokenId.equalsIgnoreCase(x.toString) && box.assets(1).amount > 0L) &&
+    box.assets(yIdx).tokenId.equalsIgnoreCase(ids.tokenY.toString) &&
+    box.assets(yIdx).amount > 0L &&
+    box.assets(pIdx).tokenId.equalsIgnoreCase(ids.provisionToken.toString) &&
+    box.assets(pIdx).amount > 0L
+  }
+
+  /** Authenticate a V2 vault box against its per-pool script, vault NFT, and optional pair tokens. */
+  def verifyV2Vault(box: NodeBox,
+                    poolScripts: LD2Scripts.FullRangeScripts,
+                    ids: LD2Scripts.FullRangeIds): Boolean =
+    box.ergoTree.equalsIgnoreCase(poolScripts.vault.ergoTreeHex) &&
+    box.assets.headOption.exists(asset => asset.tokenId.equalsIgnoreCase(ids.vaultNft.toString) && asset.amount == 1L) &&
+    box.assets.size <= 3 &&
+    box.assets.drop(1).forall { asset =>
+      asset.amount > 0L &&
+      (ids.tokenX.exists(x => asset.tokenId.equalsIgnoreCase(x.toString)) ||
+        asset.tokenId.equalsIgnoreCase(ids.tokenY.toString))
+    }
 
   /**
    * Authenticate a V2 CL position box by tracing its mint provenance on chain.
    *
-   * Because every CL position shares the same guard tree, the guard alone cannot distinguish a genuine
-   * position from an arbitrary box carrying 2 units of a spoofed token. We verify that the token ID
-   * equals a spent `LD2_CLMint` request box whose confirmed spending transaction issued exactly 1 unit
-   * to output 0 (owner bearer NFT), 2 units to output 1 under the CL guard, and 0 units elsewhere.
+   * Because every CL position shares the same guard tree, the guard alone cannot distinguish a
+   * genuine position from an arbitrary box carrying 2 units of a spoofed token. We verify that the
+   * token ID equals a spent `LD2_PositionMint` request box whose confirmed spending transaction
+   * issued exactly 1 unit to output 0 (owner bearer NFT), 2 units to output 1 under the CL guard,
+   * and 0 units elsewhere.
    */
-  def verifyV2Position(node: NodeApi, box: NodeBox, contracts: LD2Contracts.CL): Try[Boolean] =
-    v2PositionIdentity(box, contracts).fold(Try(false))(verifyV2PositionMint(node, _, contracts))
+  def verifyV2Position(node: NodeApi, box: NodeBox, scripts: LD2Scripts.Compiled): Try[Boolean] =
+    v2PositionIdentity(box, scripts).fold(Try(false))(verifyV2PositionMint(node, _, scripts))
 
   /** Cheap structural screening before parsing registers or making mint-provenance RPCs. */
-  def v2PositionIdentity(box: NodeBox, contracts: LD2Contracts.CL): Option[String] =
+  def v2PositionIdentity(box: NodeBox, scripts: LD2Scripts.Compiled): Option[String] =
     for {
       identity <- box.assets.headOption
-      if box.ergoTree.equalsIgnoreCase(contracts.pool.guard.ergoTreeHex)
+      if box.ergoTree.equalsIgnoreCase(scripts.cl.guard.ergoTreeHex)
       if identity.amount == 2L && identity.tokenId.matches("[0-9a-fA-F]{64}")
-      if box.assets.size <= 2 && !identity.tokenId.equalsIgnoreCase(contracts.tokenY.toString)
-      if box.assets.lift(1).forall(asset => asset.tokenId.equalsIgnoreCase(contracts.tokenY.toString) && asset.amount > 0L)
+      if box.assets.size <= 3
+      if box.assets.drop(1).forall(asset => !asset.tokenId.equalsIgnoreCase(identity.tokenId) && asset.amount > 0L)
     } yield identity.tokenId.toLowerCase(java.util.Locale.ROOT)
 
   /** Verify the confirmed issuance transaction for a position ID that passed the local checks. */
-  def verifyV2PositionMint(node: NodeApi, positionTokenId: String, contracts: LD2Contracts.CL): Try[Boolean] = Try {
+  def verifyV2PositionMint(node: NodeApi, positionTokenId: String, scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
     node.indexedBoxById(positionTokenId).get.exists { mintRequestBox =>
       mintRequestBox.boxId.equalsIgnoreCase(positionTokenId) &&
-      mintRequestBox.ergoTree.equalsIgnoreCase(contracts.mint.ergoTreeHex) &&
+      mintRequestBox.ergoTree.equalsIgnoreCase(scripts.positionMint.ergoTreeHex) &&
       mintRequestBox.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists { mintTx =>
         mintTx.numConfirmations > 0 &&
         mintTx.inputs.headOption.exists(_.boxId.equalsIgnoreCase(positionTokenId)) &&
         mintTx.outputs.headOption.exists(_.assets.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 1L)) &&
         mintTx.outputs.lift(1).exists { positionOutput =>
-          positionOutput.ergoTree.equalsIgnoreCase(contracts.pool.guard.ergoTreeHex) &&
+          positionOutput.ergoTree.equalsIgnoreCase(scripts.cl.guard.ergoTreeHex) &&
           positionOutput.assets.headOption.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 2L)
         } &&
         !mintTx.outputs.drop(2).exists(_.assets.exists(_.tokenId.equalsIgnoreCase(positionTokenId)))
+      }
+    }
+  }
+
+  /**
+   * Verify a V2 full-range pool's genesis on chain, for pools anyone can create, such as LIT/X.
+   *
+   * Every full-range pool shares one guard, so the guard alone cannot tell a genesis from a box
+   * whose pool NFT was issued twice or whose provision token was minted beyond its supply. The
+   * provision token's ID is the genesis transaction's first input, which held the pool NFT. That
+   * confirmed transaction must mint the whole provision supply, all but one unit into the pool at
+   * output 0, and put the vault NFT under the pool's vault script at output 1. The pool and vault
+   * NFTs must each have been issued once.
+   */
+  def verifyV2FullRangeGenesis(node: NodeApi,
+                               ids: LD2Scripts.FullRangeIds,
+                               scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
+    val poolNft   = ids.poolNft.toString
+    val provision = ids.provisionToken.toString
+    val vaultTree = scripts.fullRangePool(ids).vault.ergoTreeHex
+    def issuedOnce(id: ErgoId): Boolean = node.tokenById(id.toString).get.exists(_.emissionAmount == 1L)
+    def amountOf(box: IndexedBox, id: String): Long =
+      box.assets.iterator.filter(_.tokenId.equalsIgnoreCase(id)).map(_.amount).sum
+
+    issuedOnce(ids.poolNft) && issuedOnce(ids.vaultNft) &&
+    node.indexedBoxById(provision).get.exists { seed =>
+      amountOf(seed, poolNft) == 1L &&
+      seed.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists { genesis =>
+        genesis.numConfirmations > 0 &&
+        genesis.inputs.headOption.exists(_.boxId.equalsIgnoreCase(provision)) &&
+        genesis.outputs.headOption.exists { pool =>
+          pool.ergoTree.equalsIgnoreCase(scripts.fullRange.guard.ergoTreeHex) &&
+          amountOf(pool, poolNft) == 1L &&
+          amountOf(pool, provision) == LDHelpers.PROV_TOKEN_SUPPLY - 1L
+        } &&
+        genesis.outputs.lift(1).exists { vault =>
+          vault.ergoTree.equalsIgnoreCase(vaultTree) && amountOf(vault, ids.vaultNft.toString) == 1L
+        } &&
+        genesis.outputs.iterator.map(amountOf(_, provision)).sum == LDHelpers.PROV_TOKEN_SUPPLY
       }
     }
   }

@@ -1,71 +1,125 @@
 package lithosdex.v2
 
-import org.ergoplatform.appkit.{Address, BlockchainContext, ErgoType, ErgoValue, Parameters, UnsignedTransaction}
-import org.ergoplatform.appkit.scalaapi.{scalaByteType, scalaIntType}
+import org.ergoplatform.appkit.{Address, BlockchainContext, ErgoValue, Parameters, UnsignedTransaction}
+import org.ergoplatform.appkit.scalaapi.scalaByteType
 import org.ergoplatform.sdk.ErgoId
 import sigma.Colls
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
-/** Native and token revenue held for the Lithos rollup, with no producer withdrawal path. */
+/**
+ * Builders for `LD2_RollupFeeBox` (`LD2Scripts.Compiled.rollupFeeBox`):
+ *  - Op 0 (`Settle`): ERG-only fee boxes sweep into the genesis Holding at `INPUTS(0)` / `OUTPUTS(0)`.
+ *  - Op 1 (`Merge`): fee boxes holding ERG and at most one common token consolidate into one successor.
+ *  - Op 2 (`Release`): spent beside a settlement batch so `LD2_SettlementLogic` sells tokens or burns spam.
+ */
 object LD2RollupFees {
 
-  /** Tag a settlement receipt with the originating pool, venue or group input. */
-  def receipt(guard: Contract, origin: ErgoId, nanoErg: Long, tokenId: ErgoId, tokens: Long): Vector[UTXO] =
-    if (nanoErg == 0L && tokens == 0L) Vector.empty
-    else Vector(UTXO(guard, math.max(Parameters.MinFee, nanoErg),
-      if (tokens == 0L) Seq.empty else Seq(Token(tokenId, tokens)), Seq(bytes(origin.getBytes))))
+  final val OpSettle: Byte  = 0
+  final val OpMerge: Byte   = 1
+  final val OpRelease: Byte = 2
 
-  /** Holding occupies slot 0, so the first fee input in a top-up occupies slot 1. */
-  def sweepInput(input: InputUTXO): InputUTXO =
-    bind(input, 0.toByte, 1)
+  /** Create a rollup fee box output holding `nanoErg` and `tokens`, optionally tagged in R4. */
+  def output(guard: Contract,
+             nanoErg: Long,
+             tokens: Seq[Token] = Seq.empty,
+             tag: Option[ErgoId] = None): UTXO =
+    UTXO(
+      contract = guard,
+      value = math.max(Parameters.MinFee, nanoErg),
+      tokens = tokens.filter(_.amount > 0L),
+      registers = tag.map(id => bytes(id.getBytes)).toSeq
+    )
 
   /**
-   * Merge a denomination, or atomically sell it across prepared venue spends. Their ERG delta increases
-   * the fee successor. The separate Holding top-up can spend that successor in this or a later block.
+   * Fee box outputs holding `nanoErg` and `tokens`, one token ID per box so Merge can take each.
+   *
+   * Token boxes hold the minimum value, paid from `nanoErg` while it lasts. The rest goes to an
+   * ERG-only box that Settle can pay into the Holding, unless it is below the minimum, when it
+   * joins the first token box. When `nanoErg` cannot cover the token boxes, the transaction's
+   * funding pays the difference.
    */
-  def convert(ctx: BlockchainContext,
-              fees: Vector[InputUTXO],
-              venues: Vector[(InputUTXO, UTXO)],
-              genesis: Seq[InputUTXO],
-              change: Address): UnsignedTransaction = {
-    require(fees.nonEmpty && genesis.size == 3, "Fee conversion requires escrow inputs and Lithos genesis data")
-    val guard = fees.head.contract
-    val assets = fees.flatMap(_.tokens)
-    require(fees.forall(box => box.contract == guard && box.tokens.size <= 1) &&
-      assets.map(_.id).distinct.size <= 1, "Fee inputs must share one guard and denomination")
-    require(venues.isEmpty || assets.nonEmpty, "Selling fee assets requires a token balance")
-    val proceeds = venues.foldLeft(BigInt(0)) { case (sum, (input, output)) => sum + input.value - output.value }
-    require(venues.isEmpty || proceeds > 0, "Fee conversion must receive ERG")
-    val newValue = fees.foldLeft(proceeds)((sum, box) => sum + box.value)
-    require(newValue.isValidLong, "Fee conversion exceeds the ERG amount range")
-
-    val rest = if (venues.nonEmpty) Seq.empty else assets.headOption.toSeq.map { token =>
-      val total = assets.foldLeft(0L)((sum, asset) => Math.addExact(sum, asset.amount))
-      Token(token.id, total)
+  def outputs(guard: Contract, nanoErg: Long, tokens: Seq[Token]): Seq[UTXO] = {
+    val held = tokens.filter(_.amount > 0L)
+    if (held.isEmpty) {
+      if (nanoErg > 0L) Seq(output(guard, nanoErg)) else Seq.empty
+    } else {
+      val rest = nanoErg - Math.multiplyExact(held.size.toLong, Parameters.MinFee)
+      val tokenBoxes = held.zipWithIndex.map { case (token, index) =>
+        val joined = if (index == 0 && rest > 0L && rest < Parameters.MinFee) rest else 0L
+        output(guard, Parameters.MinFee + joined, Seq(token))
+      }
+      if (rest >= Parameters.MinFee) output(guard, rest) +: tokenBoxes else tokenBoxes
     }
-    val successor = UTXO(guard, newValue.toLong, rest).setCreationHeight(ctx.getHeight)
-    val slots = Colls.fromArray(venues.indices.map(index => index -> index).toArray)
-    val slotType = ErgoType.pairType(scalaIntType, scalaIntType)
-    val feeInputs = fees.zipWithIndex.map { case (fee, index) =>
-      val bound = bind(fee, 1.toByte, venues.size)
-      if (index != 0) bound else bound
-        .withCtxVar(2, ErgoValue.of(venues.size))
-        .withCtxVar(5, ErgoValue.of(2))
-        .withCtxVar(6, ErgoValue.of(slots, slotType))
-        .withCtxVar(7, bytes(assets.headOption.fold(Array.emptyByteArray)(_.id.getBytes)))
-    }
-    TxBuilder(ctx)
-      .setInputs((venues.map(_._1) ++ feeInputs): _*)
-      .setOutputs((venues.map(_._2.setCreationHeight(ctx.getHeight)) :+ successor): _*)
-      .setDataInputs(genesis: _*)
-      .buildTx(0L, change)
   }
 
-  private def bind(input: InputUTXO, op: Byte, coordinator: Int): InputUTXO =
-    input.withCtxVar(0, ErgoValue.of(op))
-      .withCtxVar(1, ErgoValue.of(coordinator))
-      .withCtxVar(3, ErgoValue.of(0))
-      .withCtxVar(4, ErgoValue.of(1))
+  /**
+   * Bind an ERG-only fee box for Op 0 (`Settle`) inside a Holding top-up transaction.
+   *
+   * Holding occupies slot 0, so the first fee input sits at `firstFeeIdx` (default 1), with
+   * `[beacon, config]` at data input indices `beaconDataIdx` (0) and `configDataIdx` (1).
+   */
+  def settleInput(input: InputUTXO,
+                  firstFeeIdx: Int = 1,
+                  beaconDataIdx: Int = 0,
+                  configDataIdx: Int = 1): InputUTXO =
+    input
+      .withCtxVar(0.toByte, ErgoValue.of(OpSettle))
+      .withCtxVar(1.toByte, ErgoValue.of(firstFeeIdx))
+      .withCtxVar(3.toByte, ErgoValue.of(beaconDataIdx))
+      .withCtxVar(4.toByte, ErgoValue.of(configDataIdx))
+
+  /** Bind a fee box for Op 2 (`Release`) beside the settlement singleton at `singletonInputIdx`. */
+  def releaseInput(input: InputUTXO, singletonInputIdx: Int = 0): InputUTXO =
+    input
+      .withCtxVar(0.toByte, ErgoValue.of(OpRelease))
+      .withCtxVar(1.toByte, ErgoValue.of(singletonInputIdx))
+
+  /**
+   * Candidate-only Op 1 (`Merge`): consolidate fee boxes holding ERG and at most one common token
+   * into a single fee box successor with zero miner fee.
+   *
+   * `LD2_RollupFeeBox` requires `feeInputs.size == INPUTS.size && OUTPUTS.size == 1 && nextFee.value == valueIn`.
+   */
+  def merge(ctx: BlockchainContext,
+            fees: Vector[InputUTXO],
+            beacon: InputUTXO,
+            config: InputUTXO,
+            holding: InputUTXO,
+            change: Address): UnsignedTransaction = {
+    require(fees.size >= 2, "Merging rollup fee boxes requires at least two fee inputs")
+    val guard = fees.head.contract
+    require(fees.forall(box => box.contract == guard && box.tokens.size <= 1),
+      "Fee inputs must share one guard and hold at most one token each")
+    val tokenIds = fees.flatMap(_.tokens.map(_.id)).distinct
+    require(tokenIds.size <= 1, "Merged fee inputs may carry at most one common token")
+
+    val totalErg = fees.foldLeft(0L)((sum, box) => Math.addExact(sum, box.value))
+    val mergedToken = tokenIds.headOption.map { tid =>
+      val total = fees.flatMap(_.tokens).foldLeft(0L)((sum, t) => Math.addExact(sum, t.amount))
+      Token(tid, total)
+    }
+    val commonIdBytes = tokenIds.headOption.fold(Array.emptyByteArray)(_.getBytes)
+    val successor = UTXO(guard, totalErg, mergedToken.toSeq).setCreationHeight(ctx.getHeight)
+
+    val feeInputs = fees.zipWithIndex.map { case (fee, index) =>
+      val base = fee
+        .withCtxVar(0.toByte, ErgoValue.of(OpMerge))
+        .withCtxVar(1.toByte, ErgoValue.of(0))
+      if (index != 0) base
+      else base
+        .withCtxVar(2.toByte, ErgoValue.of(0))
+        .withCtxVar(3.toByte, ErgoValue.of(0))
+        .withCtxVar(4.toByte, ErgoValue.of(1))
+        .withCtxVar(5.toByte, ErgoValue.of(2))
+        .withCtxVar(7.toByte, bytes(commonIdBytes))
+    }
+
+    TxBuilder(ctx)
+      .setInputs(feeInputs: _*)
+      .setDataInputs(beacon, config, holding)
+      .setOutputs(successor)
+      .buildTx(0L, change)
+  }
 
   private def bytes(value: Array[Byte]) = ErgoValue.of(Colls.fromArray(value), scalaByteType)
 }

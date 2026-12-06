@@ -180,14 +180,9 @@ class ArbStage(nodeContext: NodeContext,
         }.get
 
         val remainingSlots = request.limit - protectedBundles.map(_.members.size).sum
-        val reopening = for {
-          work   <- protectedRequest
-          source <- protectedSource if buildDeadline.hasTimeLeft()
-          close  <- source.reopening(work.parentId, blockHeight, work.genesis, protectedBundles)
-        } yield close
         val ordinaryOutcome = Try {
           buildFor(previousIndex, previousBuild, previousPending, blockHeight, remainingSlots,
-            request.basis ++ protectedBundles, buildDeadline, reopening)
+            request.basis ++ protectedBundles, buildDeadline, lithosBlock = protectedRequest.isDefined)
         }.recover { case ex =>
           logger.warn(s"Skipping ordinary arb for block $blockHeight: ${ex.getMessage}")
           Outcome(None, None, Seq.empty)
@@ -217,7 +212,7 @@ class ArbStage(nodeContext: NodeContext,
   /** Cycles for `blockHeight`, on the pools as of its parent and the stake found unspent after that parent. */
   private def buildFor(previous: Option[ArbIndex], previousBuild: Option[LastBuild], previousPending: Option[ArbPending],
                        blockHeight: Int, limit: Int, basisBundles: Seq[CandidateBundle], buildUntil: Deadline,
-                       reopening: Option[ArbCycles.Reopening]): Outcome = {
+                       lithosBlock: Boolean): Outcome = {
     val remaining = buildUntil.timeLeft
     if (limit <= 0 || remaining <= Duration.Zero) return Outcome(None, None, Seq.empty)
 
@@ -228,8 +223,10 @@ class ArbStage(nodeContext: NodeContext,
         logger.debug(s"Pool tracking has not read the parent of block $blockHeight; offering no cycles")
         Outcome(None, None, Seq.empty)
       case Some(tracked) =>
-        val v2Pools = protectedSource.fold(Vector.empty[ArbPoolEntry])(_.arbPools(tracked.headerId, blockHeight))
-        val rebated = protectedSource.fold(Set.empty[String])(_.rebatedPools(v2Pools))
+        // V2 public swaps (Op 0) refuse Lithos blocks; in Lithos blocks V2 pools settle via protectedSource.
+        val v2Pools = if (lithosBlock) Vector.empty[ArbPoolEntry]
+          else protectedSource.fold(Vector.empty[ArbPoolEntry])(_.arbPools(tracked.headerId, blockHeight))
+        val rebated = Set.empty[String]
         val pending = pendingFor(tracked, previousPending, selectUntil, v2Pools)
         val nodeApi = nodeContext.getNodeApi
         val found = nodeContext.getClient.execute(ctx => ArbDiscovery.index(ctx, tracked, previous, ergoDex,
@@ -263,13 +260,13 @@ class ArbStage(nodeContext: NodeContext,
         def built(stake: Option[NodeBox], maxIn: Long, reserve: String => Boolean): Seq[CandidateBundle] =
           nodeContext.getClient.execute(ctx => ArbCycles.build(ctx, wallet, found, basis, stake, orders, minFill,
             blockHeight, limit, maxIn, minProfit, CandidateCapital.collectionContract(wallet, useTrueProp),
-            selectUntil, buildUntil, reserve, machina.refuse, zcCtx, pending, reopening))
+            selectUntil, buildUntil, reserve, machina.refuse, zcCtx, pending, reopening = None))
         val outcome = stakes.at(blockHeight, tracked.headerId) match {
           case Some(stake) =>
             val maxIn = math.min(arb.stakeNanoErg, stake.value - ArbLeg.MinCarryValue)
             val key = BuildKey(blockHeight, tracked.headerId, stake.boxId, basis, limit, maxIn, minProfit,
               orders.map(o => o.boxId -> o.poolNft), zcBook.map(_.headerId).getOrElse(""),
-              zcResolver.map(_.generation).getOrElse(0L), pending.key, reopening.map(_.close.id))
+              zcResolver.map(_.generation).getOrElse(0L), pending.key, None)
             def reserve(boxId: String): Boolean = stakes.handOn(stake.boxId, boxId, blockHeight)
             previousBuild.filter(b => b.key == key && b.routes.eq(found.routes) && b.reserved.forall(reserve)) match {
               case Some(same) => Outcome(Some(found), Some(same), same.bundles)

@@ -82,9 +82,9 @@ object CandidateMaterialized {
    * outputs it spends. An extra that is unproven on its own is a transaction the node chose not to
    * take; these two unproven mean the package did not land.
    */
-  // An omitted public fallback can take its paired no-trade close out on the bounded same-height retry.
+  // An omitted settlement transaction takes its bundle out on the bounded same-height retry.
   private val RetryWhenOmitted: Set[String] = Set(CandidateTx.Genesis, CandidateTopUp.Kind,
-    transactions.batching.lithosdex.LD2CandidateArbitrage.Kind, transactions.batching.lithosdex.LD2ArbSource.PublicFallbackKind)
+    transactions.batching.lithosdex.LD2ArbSource.SettlementKind)
 
   /**
    * Every entry of `proof.txProofs`, in response order, with `leaf` and `levels` preserved as

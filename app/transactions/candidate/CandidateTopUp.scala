@@ -56,7 +56,7 @@ object CandidateTopUp {
         // Prioritize unguarded entries. Uncollected V2 receipts are safe until another Lithos block.
         val chosen = available.sortBy(entry => (entry.rollupConfig.nonEmpty, -entry.value)).take(MaxRevenueInputs)
         val (locked, ordinary) = chosen.partition(_.rollupConfig.nonEmpty)
-        val revenue = locked.map(entry => LD2RollupFees.sweepInput(entry.box)) ++ ordinary.map(_.box)
+        val revenue = locked.map(entry => LD2RollupFees.settleInput(entry.box)) ++ ordinary.map(_.box)
         if (revenue.size < available.size)
           logger.info(s"Topping up with ${revenue.size} of ${available.size} candidate outputs; " +
             "the rest stay spendable in a later block")

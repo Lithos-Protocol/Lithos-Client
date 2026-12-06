@@ -3,11 +3,11 @@ package lithosdex.v2
 import lithosdex.LDHelpers
 
 /**
- * Exact integer swap arithmetic for LithosDex V2 full-range hub and concentrated-liquidity pools.
+ * Exact integer swap arithmetic for LithosDex V2 full-range and concentrated-liquidity pools.
  *
- * All quantities are in raw asset units: X is nanoERG and Y is raw LIT for the ERG/LIT pair.
- * Rounding rules mirror `LD2_HubPublicSwap`, `LD2_CLPublicSwap`, `LD2_ProtectedSwap`, and
- * `LD2_ArbClose` exactly so every off-chain quote matches on-chain validation to the last raw unit.
+ * All quantities are in raw asset units. Rounding rules mirror `LD2_PoolSwap` and
+ * `LD2_SettlementLogic` exactly so every off-chain quote matches on-chain validation to the last
+ * raw unit.
  */
 object LD2SwapMath {
 
@@ -96,8 +96,8 @@ object LD2SwapMath {
     /**
      * Exact-output quote: minimum gross input (ceiled) required to receive `amountOut` raw units.
      *
-     * Used both to cap CL routing legs at a position's real reserve edge and to compute exact
-     * Lithos-tier base proceeds during protected arbitrage closes (`LD2_ArbClose`).
+     * Used to cap CL routing legs at a position's real output reserve edge during public and
+     * settlement routing.
      */
     def swapFor(amountOut: Long,
                 xIn: Boolean,
