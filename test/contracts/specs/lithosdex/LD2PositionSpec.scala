@@ -27,10 +27,11 @@ class LD2PositionSpec extends AnyPropSpec with LD2SettlementSpecBase {
   // ─── mint ──────────────────────────────────────────────────────────────────────────────
 
   private def request(o: Owner, policy: Array[Long] = ClPolicy, identity: Seq[Array[Byte]] = ErgLit.idBytes,
-                      tokens: Seq[Token] = Seq(Token(litId, seed.realY))): InputUTXO =
+                      tokens: Seq[Token] = Seq(Token(litId, seed.realY)),
+                      offsets: (BigInt, BigInt) = (seed.virtualX, seed.virtualY)): InputUTXO =
     inputAt(UTXO(v2(o.ctx).positionMint, seed.realX + rent, tokens, Seq(
       longs(policy: _*),
-      ErgoValue.pairOf(number(seed.virtualX), number(seed.virtualY)),
+      ErgoValue.pairOf(number(offsets._1), number(offsets._2)),
       ErgoValue.of(rent),
       ErgoValue.pairOf(bytes(contractOf(o.key).propBytes), ErgoValue.of(o.key.getAddress.getSigmaBoolean)),
       ErgoValue.pairOf(bytes("LD2 position".getBytes(UTF_8)), bytes("ERG/LIT".getBytes(UTF_8))),
@@ -62,6 +63,20 @@ class LD2PositionSpec extends AnyPropSpec with LD2SettlementSpecBase {
         .buildTx(Parameters.MinFee, o.key.getAddress)
       accepts(o.key, refund)
       rejectsAtSigning(o.key, mint(o, bad, Position(ErgLit, seed, rentBuffer = rent, policy = Array(9925L), id = bad.id)))
+    }
+  }
+
+  property("Offsets go up to Long.MaxValue, the width a settlement venue entry gives them") {
+    withCtx { ctx =>
+      val o = Owner(ctx)
+      val cap = BigInt(Long.MaxValue)
+      def minted(vx: BigInt, vy: BigInt) = {
+        val req = request(o, offsets = (vx, vy))
+        mint(o, req, Position(ErgLit, seed.copy(virtualX = vx, virtualY = vy), rentBuffer = rent, id = req.id))
+      }
+      accepts(o.key, minted(cap, cap))
+      rejectsAtSigning(o.key, minted(cap + 1, cap))
+      rejectsAtSigning(o.key, minted(cap, cap + 1))
     }
   }
 
@@ -104,6 +119,10 @@ class LD2PositionSpec extends AnyPropSpec with LD2SettlementSpecBase {
       accepts(o.key, admin(o, held, 2, Seq(moved.copy(policy = Array(9950L, 9980L, 5L, 50000000L, 0L)).box(ctx), ownerUnit(o))))
       rejectsAtSigning(o.key, admin(o, held, 2, Seq(moved.copy(policy = ClPolicy.updated(4, 2500L)).box(ctx), ownerUnit(o))))
       rejectsAtSigning(o.key, admin(o, held, 2, Seq(moved.copy(policy = ClPolicy.updated(3, 20000000L)).box(ctx), ownerUnit(o))))
+      val atCap = held.copy(reserves = held.reserves.copy(virtualX = BigInt(Long.MaxValue), virtualY = BigInt(Long.MaxValue)))
+      accepts(o.key, admin(o, held, 2, Seq(atCap.box(ctx), ownerUnit(o))))
+      val overCap = held.copy(reserves = held.reserves.copy(virtualY = BigInt(Long.MaxValue) + 1))
+      rejectsAtSigning(o.key, admin(o, held, 2, Seq(overCap.box(ctx), ownerUnit(o))))
     }
   }
 

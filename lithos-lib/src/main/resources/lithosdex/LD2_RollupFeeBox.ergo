@@ -19,7 +19,8 @@
   // CTX(0): Byte - operation:
   //   0 Settle  - ERG-only fee boxes pay into the genesis Holding at INPUTS(0) and OUTPUTS(0)
   //   1 Merge   - fee boxes holding ERG and at most one common token merge into one successor
-  //   2 Release - spent beside the singleton's settlement op; its logic decides where everything goes
+  //   2 Release - spent beside a batch: the singleton's settlement op at a height it already
+  //               initialized. Its logic decides where everything goes.
   // Ops 0 and 1: CTX(1): Int - first fee input index (the coordinator)
   //   CTX(3): Int beacon data input; CTX(4): Int emission config data input
   //   Op 0: the Holding is INPUTS(0). Op 1: CTX(5): Int Holding data input; CTX(2): Int successor
@@ -31,6 +32,8 @@
   //   sell them for nothing; the box sells every Lithos block, so it holds a few blocks' worth.
   // - Anyone can create a box under this script. Release lets the logic burn spam tokens and keep
   //   the ERG for the rollup.
+  // - The singleton's R8._1 is the height of its last settlement spend. The logic accounts for fee
+  //   boxes only in a batch; its initialization would release them unaccounted.
 
   // A value used on more than one path is evaluated on every path. Each op's boxes therefore fall
   // back to this box, register reads on them are guarded by the op, and indices default to -1.
@@ -43,9 +46,11 @@
   val slot      = if (inRange) firstIdx.toShort else 0.toShort
 
   if (releasing) {
-    // Release: the singleton spends under its settlement op, and no LIT is burned anywhere in the
-    // transaction. No transaction can mint LIT, so equal totals mean none was burned.
+    // Release: the singleton spends under its settlement op in a batch, never in the block's
+    // initialization: a singleton last spent at this height has already initialized it. No LIT is
+    // burned anywhere in the transaction. No transaction can mint LIT, so equal totals mean none was.
     val singletonIn = if (inRange) INPUTS(firstIdx) else SELF
+    val lastSpent   = singletonIn.R8[(Int, Coll[Byte])].getOrElse((-1, Coll[Byte]()))._1
     val litIn = INPUTS.fold(0L, { (inSum: Long, litInput: Box) =>
       val inputLit = litInput.tokens.fold(0L, { (inLit: Long, inEntry: (Coll[Byte], Long)) =>
         if (inEntry._1 == CONST_LIT_ID) inLit + inEntry._2 else inLit
@@ -63,6 +68,7 @@
       singletonIn.tokens.size > 0 &&
       singletonIn.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
       CONTEXT.getVarFromInput[Byte](slot, 0.toByte).getOrElse(-1.toByte) == 0.toByte &&
+      lastSpent == HEIGHT &&
       litOut == litIn
     )
   } else if ((settling || merging) && inRange) {

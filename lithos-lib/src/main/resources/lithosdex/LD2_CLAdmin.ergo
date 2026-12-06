@@ -7,7 +7,7 @@
 
   // REGISTERS
   // R4: Coll[Long] - [publicFeeNum, protectedFeeNum, paidOutBps, minRentReserve, compoundShareBps]
-  // R5: (BigInt, BigInt) - virtual offsets (Vx, Vy)
+  // R5: (BigInt, BigInt) - virtual offsets (Vx, Vy), each from 1 to Long.MaxValue
   // R6: Coll[Long] - [pendingX, pendingY, rentBuffer]
   // R7: Coll[Coll[Byte]] - [tokenX (empty for ERG), tokenY]
   // R8: absent
@@ -50,7 +50,8 @@
   val tokenX          = identity(0)
   val tokenY          = identity(1)
   val xIsErg          = tokenX.size == 0
-  val maxOffset       = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+  // Offsets fit in a Long, the width a settlement venue entry gives them.
+  val maxOffset       = 0x7fffffffffffffffL.toBigInt
 
   def xTokens(box: Box): BigInt = {
     val xTokenSum = box.tokens.fold(0L, { (xSum: Long, xEntry: (Coll[Byte], Long)) =>

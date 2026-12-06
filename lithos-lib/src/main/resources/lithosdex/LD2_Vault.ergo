@@ -27,13 +27,18 @@
   //             OUTPUTS(CONTEXT.selfBoxIndex) and provision i's successor at OUTPUTS(i).
   //   1 Flush or resize - receive flushed fees under the pool's liquidity op (Op 2, sub-op 2 or 3).
   //             CTX(1): Int pool input index; CTX(2): Int vault successor output index.
+  //   2 Refresh - permissionless storage-rent renewal once the vault is older than 525,600 blocks
+  //             (about two years). CTX(2): Int vault successor output index.
 
   // ASSUMPTIONS
   // - The pool's liquidity op checks the balances and checkpoints on flush and resize.
   // - Provision tokens exist only in boxes under the provision guard (see LD2_FRLiquidity).
+  // - Claims and flushes renew the box too. Refresh is for a vault no one has touched: a pool
+  //   with nothing to flush, for example one whose paid-out rates are zero. It pays no bounty,
+  //   because the ERG an ERG-X vault holds above its floor is owed to provisions.
 
   val opCode        = getVar[Byte](0).get
-  val targetIndex   = getVar[Int](1).get
+  val targetIndex   = getVar[Int](1).getOrElse(-1)
   val countOrOutIdx = getVar[Int](2).get
   val nextVault     = if (opCode == 0.toByte) OUTPUTS(CONTEXT.selfBoxIndex) else OUTPUTS(countOrOutIdx)
   val noToken       = SELF.id.slice(0, 0)
@@ -121,17 +126,32 @@
       yTokens(nextVault) == yTokens(SELF) - settlement._2._2
     )
   } else if (opCode == 1.toByte && vaultPreserved) {
-    val poolInBox = INPUTS(targetIndex)
-    val poolSubOp = CONTEXT.getVarFromInput[Byte](targetIndex.toShort, 2.toByte).get
+    // Reads here are total: Refresh sets no pool index, and these may be evaluated on its path.
+    val poolKnown = targetIndex >= 0 && targetIndex < INPUTS.size
+    val poolSlot  = if (poolKnown) targetIndex.toShort else 0.toShort
+    val poolInBox = INPUTS.getOrElse(targetIndex, SELF)
+    val poolSubOp = CONTEXT.getVarFromInput[Byte](poolSlot, 2.toByte).getOrElse(-1.toByte)
 
     // The pool's liquidity op checks balances and checkpoints, binding this vault's input index
     // (pool CTX 4) and successor index (pool CTX 7).
     sigmaProp(
+      poolKnown &&
       poolInBox.tokens(0) == (CONST_POOL_NFT, 1L) &&
-      CONTEXT.getVarFromInput[Byte](targetIndex.toShort, 0.toByte).get == 2.toByte &&
+      CONTEXT.getVarFromInput[Byte](poolSlot, 0.toByte).getOrElse(-1.toByte) == 2.toByte &&
       (poolSubOp == 2.toByte || poolSubOp == 3.toByte) &&
-      CONTEXT.getVarFromInput[Int](targetIndex.toShort, 4.toByte).get == CONTEXT.selfBoxIndex &&
-      CONTEXT.getVarFromInput[Int](targetIndex.toShort, 7.toByte).get == countOrOutIdx
+      CONTEXT.getVarFromInput[Int](poolSlot, 4.toByte).getOrElse(-1) == CONTEXT.selfBoxIndex &&
+      CONTEXT.getVarFromInput[Int](poolSlot, 7.toByte).getOrElse(-1) == countOrOutIdx
+    )
+  } else if (opCode == 2.toByte && vaultPreserved) {
+    // Refresh: a fresh creation height, the same tokens and checkpoints, and no less value.
+    sigmaProp(
+      SELF.creationInfo._1 < HEIGHT - 525600 &&
+      nextVault.creationInfo._1 > HEIGHT - 1000 &&
+      nextVault.creationInfo._1 <= HEIGHT &&
+      nextVault.tokens == SELF.tokens &&
+      nextVault.value >= SELF.value &&
+      nextVault.R4[BigInt].get == vaultAccX &&
+      nextVault.R5[BigInt].get == vaultAccY
     )
   } else {
     sigmaProp(false)

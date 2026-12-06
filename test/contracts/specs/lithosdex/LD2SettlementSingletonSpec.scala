@@ -1,5 +1,6 @@
 package contracts.specs.lithosdex
 
+import lithosdex.v2.LD2Settlement
 import org.ergoplatform.appkit._
 import org.scalatest.propspec.AnyPropSpec
 import work.lithos.mutations.{Contract, InputUTXO, Mutator, Token, TxBuilder, UTXO}
@@ -11,7 +12,7 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
   import LD2SettlementSpecBase._
 
   private val erg = Parameters.OneErg
-  private val params = Seq(5000L, 1500L, 2000L, 150L, 150L, 5000L, 100L, 100L)
+  private val params = LD2Settlement.Params().toSeq
   private val venueHash = Array.fill[Byte](32)(9)
 
   private def script(ctx: BlockchainContext, body: String): Contract =
@@ -133,18 +134,120 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
     }
   }
 
-  property("Three of the five vote tokens may move the NFT anywhere, as long as it leads OUTPUTS(0)") {
+  // ─── votes ─────────────────────────────────────────────────────────────────────────────
+
+  private case class Vote(b: Block) {
+    val ctx: BlockchainContext = b.ctx
+    val changed: Seq[Long] = params.updated(0, 4000L)
+    val nextLogic: Contract = script(ctx, "{ sigmaProp(HEIGHT > 4) }")
+
+    /** The hash a vote records for the change to parameter 0 and the next logic. */
+    val change: Array[Byte] =
+      LD2Settlement.voteChange(v2(ctx).settlement.propBytes, changed, v2(ctx).poolTypes, nextLogic.hashedValueBytes)
+
+    def votes(count: Long): InputUTXO =
+      inputAt(UTXO(contractOf(b.producer), 2L * erg, Seq(Token(voteToken, count))), ctx, 1, "78" * 32)
+
+    val keepVotes: UTXO = UTXO(contractOf(b.producer), erg, Seq(Token(voteToken, 3L)))
+
+    def voting(box: UTXO): InputUTXO = inputAt(box, ctx, 0, "71" * 32).withCtxVar(0.toByte, ErgoValue.of(1.toByte))
+
+    /** A singleton holding `r7`, otherwise the default box. */
+    def holding(r7: Array[Byte]): UTXO = {
+      val base = b.box()
+      base.copy(registers = base.registers.updated(3, bytes(r7)))
+    }
+
+    /** The vote successor of `spent`: state kept, linked back, with the fields given. */
+    def successor(spent: InputUTXO, excluded: Seq[Array[Byte]] = Seq.empty, parameters: Seq[Long] = params,
+                  r7: Array[Byte] = b.logic.hashedValueBytes, value: Long = erg): UTXO = {
+      val kept = spent.toUTXO
+      kept.copy(value = value, registers = kept.registers
+        .updated(0, longs(parameters: _*)).updated(1, byteColls(excluded)).updated(3, bytes(r7))
+        .updated(5, bytes(spent.id.getBytes)))
+    }
+
+    def tx(spent: InputUTXO, outputs: Seq[UTXO], count: Long = 3L, at: Int = b.height): UnsignedTransaction =
+      buildAt(ctx, at, Seq(spent, votes(count)), outputs, b.producer.getAddress)
+  }
+
+  property("Three of the five vote tokens change the exclusion list at once, the successor leading OUTPUTS(0)") {
+    withCtx { ctx =>
+      val v = Vote(Block(ctx))
+      val spent = v.voting(v.b.box())
+      val excluding = v.successor(spent, excluded = Seq(entryOf(v.b.outsider)))
+      accepts(v.b.producer, v.tx(spent, Seq(excluding, v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(excluding, v.keepVotes.copy(tokens = Seq(Token(voteToken, 2L)))), count = 2L))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.keepVotes, excluding)))
+    }
+  }
+
+  property("A vote keeps the settlement state, the value and the link back") {
+    withCtx { ctx =>
+      val v = Vote(Block(ctx))
+      val spent = v.voting(v.b.box())
+      val good = v.successor(spent)
+      rejectsAtSigning(v.b.producer, v.tx(spent,
+        Seq(good.copy(registers = good.registers.updated(4, ErgoValue.pairOf(ErgoValue.of(v.b.height), bytes(venueHash)))), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent,
+        Seq(good.copy(registers = good.registers.updated(5, bytes(Array.fill[Byte](32)(7)))), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(good.copy(value = erg - 1), v.keepVotes)))
+      accepts(v.b.producer, v.tx(spent, Seq(good, v.keepVotes)))
+    }
+  }
+
+  property("Any other change is refused at once: parameters, venue types, logic or script") {
+    withCtx { ctx =>
+      val v = Vote(Block(ctx))
+      val spent = v.voting(v.b.box())
+      val good = v.successor(spent)
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, parameters = v.changed), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent,
+        Seq(good.copy(registers = good.registers.updated(2, byteColls(Seq(v2(ctx).poolTypes.head)))), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, r7 = v.nextLogic.hashedValueBytes), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(good.copy(contract = contractOf(v.b.producer)), v.keepVotes)))
+    }
+  }
+
+  property("A vote records a change with the height it is recorded at, the fields themselves kept") {
+    withCtx { ctx =>
+      val v = Vote(Block(ctx))
+      val spent = v.voting(v.b.box())
+      val logicHash = v.b.logic.hashedValueBytes
+      accepts(v.b.producer, v.tx(spent, Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(logicHash, v.change, v.b.height)),
+        v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent,
+        Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(logicHash, v.change, v.b.height - 1)), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent,
+        Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(v.nextLogic.hashedValueBytes, v.change, v.b.height)), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, parameters = v.changed,
+        r7 = LD2Settlement.pendingR7(logicHash, v.change, v.b.height)), v.keepVotes)))
+    }
+  }
+
+  property("A recorded change is enacted 2,160 blocks later, exactly as recorded") {
+    withCtx { ctx =>
+      val v = Vote(Block(ctx))
+      val recordedAt = v.b.height - LD2Settlement.VoteDelay
+      val pending = v.voting(v.holding(LD2Settlement.pendingR7(v.b.logic.hashedValueBytes, v.change, recordedAt)))
+      val enacted = v.successor(pending, parameters = v.changed, r7 = v.nextLogic.hashedValueBytes)
+      accepts(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes), at = v.b.height - 1))
+      rejectsAtSigning(v.b.producer, v.tx(pending,
+        Seq(v.successor(pending, parameters = params.updated(0, 3000L), r7 = v.nextLogic.hashedValueBytes), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes.copy(tokens = Seq(Token(voteToken, 2L)))), count = 2L))
+    }
+  }
+
+  property("A settlement spend carries a pending change through unchanged") {
     withCtx { ctx =>
       val b = Block(ctx)
-      val voting = inputAt(b.box(), ctx, 0, "71" * 32).withCtxVar(0.toByte, ErgoValue.of(1.toByte))
-      def votes(count: Long) = inputAt(UTXO(contractOf(b.producer), 2L * erg, Seq(Token(voteToken, count))), ctx, 1, "78" * 32)
-      val rewritten = b.box(parameters = params.updated(0, 4000L))
-      val keepVotes = UTXO(contractOf(b.producer), erg, Seq(Token(voteToken, 3L)))
-      def vote(count: Long, outputs: Seq[UTXO]) =
-        TxBuilder(ctx).setInputs(voting, votes(count)).setOutputs(outputs: _*).buildTx(Parameters.MinFee, b.producer.getAddress)
-      accepts(b.producer, vote(3L, Seq(rewritten, keepVotes)))
-      rejectsAtSigning(b.producer, vote(2L, Seq(rewritten, keepVotes.copy(tokens = Seq(Token(voteToken, 2L))))))
-      rejectsAtSigning(b.producer, vote(3L, Seq(keepVotes, rewritten)))
+      val v = Vote(b)
+      val r7 = LD2Settlement.pendingR7(b.logic.hashedValueBytes, v.change, b.height - 10)
+      val spent = b.settling(v.holding(r7))
+      val next = b.next(spent)
+      accepts(b.producer, b.settle(spent, next.copy(registers = next.registers.updated(3, bytes(r7)))))
+      rejectsAtSigning(b.producer, b.settle(spent, next))
     }
   }
 }

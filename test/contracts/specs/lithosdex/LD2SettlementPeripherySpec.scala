@@ -81,18 +81,21 @@ class LD2SettlementPeripherySpec extends AnyPropSpec with LD2SettlementSpecBase 
     withCtx { ctx =>
       val b = Block(ctx)
       val fee = feeBox(ctx, erg, Seq(Token(litId, 500L), Token(tokenA, 100L)))
-      def release(singletonOp: Byte = 0, nft: ErgoId = settlementNft, litKept: Long = 500L, burnLit: Long = 0L) = {
-        val singleton = singletonInput(ctx, 0, singletonOp, nft)
+      def release(singletonOp: Byte = 0, nft: ErgoId = settlementNft, litKept: Long = 500L, burnLit: Long = 0L,
+                  lastSettled: Int = -1) = {
+        val singleton = singletonInput(ctx, 0, singletonOp, nft, lastSettled)
         val released = inputAt(fee, ctx, 1, "79" * 32)
           .withCtxVar(0.toByte, ErgoValue.of(2.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
         val burn = Seq(Token(tokenA, 100L)) ++ (if (burnLit > 0) Seq(Token(litId, burnLit)) else Seq.empty)
-        build(ctx, Seq(singleton, released), Seq(singleton.toUTXO, UTXO(contractOf(b.producer), erg / 2,
+        buildAt(ctx, b.height, Seq(singleton, released), Seq(singleton.toUTXO, UTXO(contractOf(b.producer), erg / 2,
           Seq(Token(litId, litKept)))), b.producer.getAddress, burn = burn)
       }
       accepts(b.producer, release())
       rejectsAtSigning(b.producer, release(litKept = 499L, burnLit = 1L))
       rejectsAtSigning(b.producer, release(singletonOp = 1))
       rejectsAtSigning(b.producer, release(nft = tokenA))
+      // The block's first settlement spend initializes, and its fee accounting cannot see a release.
+      rejectsAtSigning(b.producer, release(lastSettled = b.height - 1))
     }
   }
 
@@ -169,6 +172,22 @@ class LD2SettlementPeripherySpec extends AnyPropSpec with LD2SettlementSpecBase 
     withCtx { ctx =>
       val b = Block(ctx)
       val o = ergOrder(b).withCtxVar(0.toByte, ErgoValue.of(1.toByte))
+      def cancel(signer: ErgoProver) =
+        build(ctx, Seq(o, inputAt(UTXO(contractOf(signer), erg), ctx, 2, "7b" * 32)),
+          Seq(UTXO(contractOf(signer), erg)), signer.getAddress)
+      accepts(b.trader, cancel(b.trader))
+      rejectsAtSigning(b.outsider, cancel(b.outsider))
+    }
+  }
+
+  property("A malformed order can still be cancelled by its cancel key") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val key = ErgoValue.of(b.trader.getAddress.getSigmaBoolean)
+      // Every register but R8 has the wrong type, so no other mode could ever spend it.
+      val malformed = UTXO(v2(ctx).order, amountIn + feeErg + refund, Seq.empty, Seq(
+        key, longs(1L), bytes(Array.fill[Byte](4)(1)), bytes(litId.getBytes), key))
+      val o = inputAt(malformed, ctx, 1, "7a" * 32).withCtxVar(0.toByte, ErgoValue.of(1.toByte))
       def cancel(signer: ErgoProver) =
         build(ctx, Seq(o, inputAt(UTXO(contractOf(signer), erg), ctx, 2, "7b" * 32)),
           Seq(UTXO(contractOf(signer), erg)), signer.getAddress)

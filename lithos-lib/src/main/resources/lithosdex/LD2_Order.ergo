@@ -34,15 +34,19 @@
   //   expire, which returns everything.
 
   // A value used on more than one path is evaluated on every path. Each mode's boxes therefore fall
-  // back to this box, every register read has the same type on it, and index variables default to -1.
+  // back to this box, and index variables default to -1. A cancel reads only R8: every other
+  // register read goes to R9, absent on an order, when cancelling, and every read is total, so a
+  // malformed order can always be cancelled.
   val mode       = getVar[Byte](0).get
   val settleFill = mode == 0.toByte
   val publicFill = mode == 3.toByte
   val expiring   = mode == 2.toByte
+  val cancelling = mode == 1.toByte
 
-  val recipient = SELF.R4[Coll[Byte]].get
-  val terms     = SELF.R6[Coll[Long]].get
-  val pair      = SELF.R7[(Coll[Byte], Coll[Byte])].get
+  val recipient = SELF.getReg[Coll[Byte]](if (cancelling) 9 else 4).getOrElse(Coll[Byte]())
+  val terms     = SELF.getReg[Coll[Long]](if (cancelling) 9 else 6).getOrElse(Coll[Long]())
+  val pair      = SELF.getReg[(Coll[Byte], Coll[Byte])](if (cancelling) 9 else 7).getOrElse((Coll[Byte](), Coll[Byte]()))
+  val expiry    = terms.getOrElse(6, 0L)
 
   val payout       = if (settleFill || publicFill || expiring) OUTPUTS(getVar[Int](2).getOrElse(-1)) else SELF
   val singletonIdx = getVar[Int](1).getOrElse(-1)
@@ -52,27 +56,29 @@
 
   val attributed =
     payout.propositionBytes == recipient &&
-    payout.R4[Coll[Byte]].get == SELF.id
+    payout.getReg[Coll[Byte]](if (cancelling) 9 else 4).getOrElse(Coll[Byte]()) == SELF.id
 
-  if (mode == 1.toByte) {
+  if (cancelling) {
     SELF.R8[SigmaProp].get
   } else if (expiring) {
     sigmaProp(
       terms.size == 7 &&
-      HEIGHT >= terms(6) &&
+      HEIGHT >= expiry &&
       attributed &&
       payout.value >= SELF.value &&
       payout.tokens == SELF.tokens
     )
-  } else if ((settleFill || publicFill) && terms.size == 7 && HEIGHT < terms(6)) {
+  } else if ((settleFill || publicFill) && terms.size == 7 && HEIGHT < expiry) {
     val tokenIn    = pair._1
     val tokenOut   = pair._2
     val ergIn      = tokenIn.size == 0
     val ergOut     = tokenOut.size == 0
-    val amountIn   = terms(0)
-    val minOut     = terms(1)
-    val execFeeErg = terms(3)
-    val execFeeLit = terms(4)
+    val amountIn   = terms.getOrElse(0, 0L)
+    val minOut     = terms.getOrElse(1, 0L)
+    val maxDrop    = terms.getOrElse(2, -1L)
+    val execFeeErg = terms.getOrElse(3, -1L)
+    val execFeeLit = terms.getOrElse(4, -1L)
+    val fallbackAt = terms.getOrElse(5, 0L)
 
     val heldIn = SELF.tokens.fold(0L, { (inSum: Long, inEntry: (Coll[Byte], Long)) =>
       if (inEntry._1 == tokenIn) inSum + inEntry._2 else inSum
@@ -89,8 +95,8 @@
       tokenIn != tokenOut &&
       amountIn > 0L &&
       minOut > 0L &&
-      terms(2) >= 0L &&
-      terms(2) <= 10000L &&
+      maxDrop >= 0L &&
+      maxDrop <= 10000L &&
       execFeeErg >= 0L &&
       execFeeLit >= 0L &&
       SELF.tokens.forall { (heldEntry: (Coll[Byte], Long)) =>
@@ -115,24 +121,24 @@
     val settled =
       settleFill &&
       singletonIn.tokens.size > 0 &&
-      singletonIn.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+      singletonIn.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_SETTLEMENT_NFT &&
       CONTEXT.getVarFromInput[Byte](singletonIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte
 
     // Public fallback, outside Lithos blocks only: the miner key is not a live lender, or is on the
     // singleton's exclusion list.
     val minerEntry    = blake2b256(proveDlog(CONTEXT.preHeader.minerPk).propBytes)
-    val lenderSet     = emissionBox.R5[Coll[Coll[Byte]]].get
-    val exclusionList = singletonBox.R5[Coll[Coll[Byte]]].get
+    val lenderSet     = emissionBox.getReg[Coll[Coll[Byte]]](if (publicFill) 5 else 9).getOrElse(Coll[Coll[Byte]]())
+    val exclusionList = singletonBox.getReg[Coll[Coll[Byte]]](if (publicFill) 5 else 9).getOrElse(Coll[Coll[Byte]]())
     val minerIsLender = lenderSet.exists { (lenderHash: Coll[Byte]) => lenderHash == minerEntry }
     val minerExcluded = exclusionList.exists { (excludedHash: Coll[Byte]) => excludedHash == minerEntry }
     val fallback =
       publicFill &&
-      terms(5) > 0L &&
-      HEIGHT >= terms(5) &&
+      fallbackAt > 0L &&
+      HEIGHT >= fallbackAt &&
       emissionBox.tokens.size > 0 &&
       singletonBox.tokens.size > 0 &&
-      emissionBox.tokens(0)._1 == CONST_EMISSION_NFT &&
-      singletonBox.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+      emissionBox.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_EMISSION_NFT &&
+      singletonBox.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_SETTLEMENT_NFT &&
       (!minerIsLender || minerExcluded)
 
     sigmaProp(attributed && validTerms && floorMet && (settled || fallback))

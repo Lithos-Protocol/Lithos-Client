@@ -69,7 +69,8 @@
   val feeNum       = if (CONST_SETTLE) policy(1) else policy(0)
   val paidOutBps   = if (CONST_CL) policy(2) else (if (CONST_SETTLE) policy(3) else policy(2))
   val minRent      = if (CONST_CL) policy(3) else CONST_MIN_RENT
-  val maxOffset    = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+  // Offsets fit in a Long, the width a settlement venue entry gives them.
+  val maxOffset    = 0x7fffffffffffffffL.toBigInt
 
   // An ERG-side balance excludes the rent buffer; a token side sums every entry carrying its ID.
   def xBalance(box: Box): BigInt = {

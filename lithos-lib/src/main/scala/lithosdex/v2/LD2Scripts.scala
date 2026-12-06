@@ -172,6 +172,7 @@ object LD2Scripts {
         .item("CONST_ORDER_HASH", hash(order))
         .item("CONST_FEE_BOX_HASH", hash(rollupFeeBox))
         .item("CONST_LIT_ID", bytes(protocol.litId))
+        .item("CONST_MIN_RENT", LDHelpers.MIN_RENT)
         .build())
 
     /** Proposition hashes of the V2 pool kinds, for the singleton's venue type list. */

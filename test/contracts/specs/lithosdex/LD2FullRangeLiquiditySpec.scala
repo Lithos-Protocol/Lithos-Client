@@ -186,4 +186,44 @@ class LD2FullRangeLiquiditySpec extends AnyPropSpec with LD2SettlementSpecBase {
       rejectsAtSigning(lp.key, refresh(788401, shares - 1))
     }
   }
+
+  property("Anyone can renew a vault after 525,600 blocks, keeping its tokens, checkpoints and value") {
+    withCtx { ctx =>
+      val lp = Lp(ctx)
+      val height = 1000000
+      val accX = BigInt(10).pow(19)
+      val accY = BigInt(10).pow(19) * 2
+      val held = vault(ctx, base, 2L * erg, 50L * erg, accX, accY)
+      def refresh(age: Int, next: UTXO) = {
+        val vaultIn = inputAt(held.setCreationHeight(height - age), ctx, 0, "7f" * 32)
+          .withCtxVar(0.toByte, ErgoValue.of(2.toByte)).withCtxVar(2.toByte, ErgoValue.of(0))
+        buildAt(ctx, height, Seq(vaultIn, lp.funding(erg, index = 1)), Seq(next.setCreationHeight(height)), lp.key.getAddress)
+      }
+      accepts(lp.key, refresh(525601, held))
+      rejectsAtSigning(lp.key, refresh(525600, held))
+      rejectsAtSigning(lp.key, refresh(525601, vault(ctx, base, 2L * erg, 50L * erg, accX + 1, accY)))
+      rejectsAtSigning(lp.key, refresh(525601, vault(ctx, base, 2L * erg - 1, 50L * erg, accX, accY)))
+      rejectsAtSigning(lp.key, refresh(525601, vault(ctx, base, 2L * erg, 50L * erg - 1, accX, accY)))
+    }
+  }
+
+  // A settlement leg declares its terms in CTX(4) as Coll[Long]; the liquidity op reads CTX(4) as an
+  // Int index. The logic requires V2 legs to spend under Op 1, so this only records how a typed read
+  // of a variable of another type behaves: it fails the spend rather than reading as absent.
+  property("A liquidity op refuses a variable it reads that holds another type") {
+    withCtx { ctx =>
+      val lp = Lp(ctx)
+      val source = lp.funding(40L * erg, Seq(Token(litId, 40L * erg)))
+      def deposit(terms: Boolean) = {
+        val next = base.copy(reserves = Reserves(110L * erg, 220L * erg, 0, 0), supply = base.supply + shares,
+          provisionSupply = base.provisionSupply - 1)
+        val pool = liquidity(ctx, base, 0, 1, 6 -> 1, 8 -> 2)
+        val declared = if (terms) pool.withCtxVar(4.toByte, longs(1L, 0L, 0L, 0L, 0L)) else pool
+        build(ctx, Seq(source, declared), Seq(next.box(ctx), provision(ctx, base, source.id.getBytes, shares, base.accX, base.accY),
+          UTXO(contractOf(lp.key), erg / 100, Seq(Token(source.id, 1L)))), lp.key.getAddress)
+      }
+      accepts(lp.key, deposit(terms = false))
+      rejectsAtSigning(lp.key, deposit(terms = true))
+    }
+  }
 }

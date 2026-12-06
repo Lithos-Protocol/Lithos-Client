@@ -173,15 +173,21 @@ trait LD2SettlementSpecBase extends ContractSpecBase {
     UTXO(ScriptGenerator.mkSigTrue(ctx), Parameters.OneErg, Seq(Token(nft, 1L)),
       Seq(ErgoValue.of(7), byteColls(lenders)))
 
-  /** A stand-in singleton under `sigmaProp(true)`, carrying the NFT and the exclusion list in R5. */
+  /**
+   * A stand-in singleton under `sigmaProp(true)`, carrying the NFT, the exclusion list in R5 and, in
+   * R8, the height of its last settlement spend: the mocked height unless `lastSettled` says otherwise.
+   */
   protected def singletonStandIn(ctx: BlockchainContext, excluded: Seq[Array[Byte]] = Seq.empty,
-                                 nft: ErgoId = settlementNft): UTXO =
+                                 nft: ErgoId = settlementNft, lastSettled: Int = -1): UTXO =
     UTXO(ScriptGenerator.mkSigTrue(ctx), Parameters.OneErg, Seq(Token(nft, 1L)),
-      Seq(longs(5000L), byteColls(excluded)))
+      Seq(longs(5000L), byteColls(excluded), byteColls(Seq.empty), bytes(Array.fill[Byte](32)(0)),
+        ErgoValue.pairOf(ErgoValue.of(if (lastSettled > 0) lastSettled else ctx.getHeight), bytes(Array.fill[Byte](32)(0)))))
 
   /** A spendable stand-in singleton input, with its op variable set. */
-  protected def singletonInput(ctx: BlockchainContext, index: Int, op: Byte = 0, nft: ErgoId = settlementNft): InputUTXO =
-    inputAt(singletonStandIn(ctx, nft = nft), ctx, index, "71" * 32).withCtxVar(0.toByte, ErgoValue.of(op))
+  protected def singletonInput(ctx: BlockchainContext, index: Int, op: Byte = 0, nft: ErgoId = settlementNft,
+                               lastSettled: Int = -1): InputUTXO =
+    inputAt(singletonStandIn(ctx, nft = nft, lastSettled = lastSettled), ctx, index, "71" * 32)
+      .withCtxVar(0.toByte, ErgoValue.of(op))
 
   /** Build with HEIGHT fixed and the block mined by `minedBy`. */
   protected def buildMined(ctx: BlockchainContext, minedBy: ErgoProver, inputs: Seq[InputUTXO],
