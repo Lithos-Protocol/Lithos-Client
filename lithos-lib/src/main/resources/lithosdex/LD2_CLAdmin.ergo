@@ -1,0 +1,229 @@
+{
+  // LD2_CLAdmin (Op 2 on CL positions)
+  // Value: rentBuffer, plus realX + pendingX when X is ERG
+  // Owner operations for a V2 CL position of any pair. Every sub-operation needs the single
+  // circulating owner unit (one unit of the position token) in another input. Sub-operations 0 to 2
+  // return it to the same owner script; 3 (Extinguish) burns all three units and pays out the box.
+
+  // REGISTERS
+  // R4: Coll[Long] - [publicFeeNum, protectedFeeNum, paidOutBps, minRentReserve, compoundShareBps]
+  // R5: (BigInt, BigInt) - virtual offsets (Vx, Vy)
+  // R6: Coll[Long] - [pendingX, pendingY, rentBuffer]
+  // R7: Coll[Coll[Byte]] - [tokenX (empty for ERG), tokenY]
+  // R8: absent
+
+  // CONSTANTS
+  // CONST_MIN_RENT: least rent floor a position may hold
+
+  // CONTEXT VARS
+  // CTX(1): Int  - position successor output index (sub-ops 0 to 2)
+  // CTX(2): Byte - sub-operation:
+  //   0 Resize      - scale real reserves and both offsets by nextVx / Vx, flooring each
+  //   1 Sweep       - withdraw pending X and Y into a tagged payout, reserves untouched
+  //   2 Reconfigure - change offsets and the three fee fields; reserves, rent floor, compounding
+  //                   share and balances unchanged
+  //   3 Extinguish  - burn all three units and withdraw everything
+  // CTX(3): Int - owner unit input index
+  // CTX(4): Int - owner unit output index (sub-ops 0 to 2)
+  // CTX(5): Int - payout output index, tagged with SELF.id in R4
+
+  // ASSUMPTIONS
+  // - Exactly three units of a position token exist when it was minted by LD2_PositionMint. A box
+  //   made any other way only puts its own maker's funds at risk.
+  // - The compounding share is set at mint and never changes.
+
+  val subOp         = getVar[Byte](2).getOrElse(-1.toByte)
+  val ownerInIdx    = getVar[Int](3).getOrElse(-1)
+  val nextPosOutIdx = getVar[Int](1).getOrElse(-1)
+  val ownerOutIdx   = getVar[Int](4).getOrElse(-1)
+  val payoutOutIdx  = getVar[Int](5).getOrElse(-1)
+  val ownerInputBox = INPUTS.getOrElse(ownerInIdx, SELF)
+  val nextPosition  = if (subOp == 3.toByte) SELF else OUTPUTS.getOrElse(nextPosOutIdx, SELF)
+
+  val positionToken   = SELF.tokens(0)
+  val positionTokenId = positionToken._1
+  val ownerUnitToken  = (positionTokenId, 1L)
+  val policy          = SELF.R4[Coll[Long]].get
+  val offsets         = SELF.R5[(BigInt, BigInt)].get
+  val balances        = SELF.R6[Coll[Long]].get
+  val identity        = SELF.R7[Coll[Coll[Byte]]].get
+  val tokenX          = identity(0)
+  val tokenY          = identity(1)
+  val xIsErg          = tokenX.size == 0
+  val maxOffset       = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+
+  def xTokens(box: Box): BigInt = {
+    val xTokenSum = box.tokens.fold(0L, { (xSum: Long, xEntry: (Coll[Byte], Long)) =>
+      if (xEntry._1 == tokenX) xSum + xEntry._2 else xSum
+    })
+    xTokenSum.toBigInt
+  }
+
+  def yTokens(box: Box): BigInt = {
+    val yTokenSum = box.tokens.fold(0L, { (ySum: Long, yEntry: (Coll[Byte], Long)) =>
+      if (yEntry._1 == tokenY) ySum + yEntry._2 else ySum
+    })
+    yTokenSum.toBigInt
+  }
+
+  // X held by a payout: its whole ERG value when X is ERG.
+  def heldX(heldBox: Box): BigInt = if (xIsErg) heldBox.value.toBigInt else xTokens(heldBox)
+
+  val realX0 = (if (xIsErg) SELF.value.toBigInt - balances(2) else xTokens(SELF)) - balances(0)
+  val realY0 = yTokens(SELF) - balances(1)
+
+  // Shared by all four sub-operations: valid state and the owner unit in a distinct input.
+  val validBaseState =
+    identity.size == 2 &&
+    tokenY.size == 32 &&
+    (xIsErg || tokenX.size == 32) &&
+    tokenX != tokenY &&
+    positionToken._2 == 2L &&
+    positionTokenId != tokenX &&
+    positionTokenId != tokenY &&
+    SELF.tokens.size <= 3 &&
+    ownerInIdx >= 0 &&
+    ownerInIdx < INPUTS.size &&
+    ownerInputBox.id != SELF.id &&
+    ownerInputBox.tokens.exists { (ownerEntry: (Coll[Byte], Long)) => ownerEntry == ownerUnitToken } &&
+    policy.size == 5 &&
+    balances.size == 3 &&
+    balances(0) >= 0L &&
+    balances(1) >= 0L &&
+    balances(2) >= policy(3) &&
+    policy(3) >= CONST_MIN_RENT &&
+    realX0 >= 0 &&
+    realY0 >= 0 &&
+    offsets._1 > 0 &&
+    offsets._2 > 0 &&
+    offsets._1 <= maxOffset &&
+    offsets._2 <= maxOffset
+
+  // The owner receives an output tagged with SELF.id in R4 covering (X, Y).
+  def verifyOwnerPayout(owed: (BigInt, BigInt)): Boolean = {
+    val payoutBox = OUTPUTS.getOrElse(payoutOutIdx, SELF)
+    payoutOutIdx >= 0 &&
+    payoutOutIdx < OUTPUTS.size &&
+    payoutBox.propositionBytes == ownerInputBox.propositionBytes &&
+    payoutBox.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == SELF.id &&
+    heldX(payoutBox) >= owed._1 &&
+    yTokens(payoutBox) >= owed._2
+  }
+
+  if (subOp == 3.toByte) {
+    // Extinguish: burn all three units and pay every asset to the owner.
+    val allUnitsBurned = OUTPUTS.forall { (outBox: Box) =>
+      outBox.tokens.forall { (outEntry: (Coll[Byte], Long)) => outEntry._1 != positionTokenId }
+    }
+    val exitPayout = OUTPUTS.getOrElse(payoutOutIdx, SELF)
+
+    sigmaProp(
+      validBaseState &&
+      allUnitsBurned &&
+      verifyOwnerPayout((heldX(SELF), yTokens(SELF))) &&
+      exitPayout.value >= SELF.value
+    )
+  } else if (validBaseState && subOp >= 0.toByte && subOp <= 2.toByte) {
+    // Sub-ops 0 to 2 recreate the position and return the owner unit to the owner's script.
+    val nextOwnerBox    = OUTPUTS.getOrElse(ownerOutIdx, SELF)
+    val nextPolicy      = nextPosition.R4[Coll[Long]].get
+    val nextOffsets     = nextPosition.R5[(BigInt, BigInt)].get
+    val nextBalances    = nextPosition.R6[Coll[Long]].get
+    val nextIdentity    = nextPosition.R7[Coll[Coll[Byte]]].get
+    val realX1 = (if (xIsErg) nextPosition.value.toBigInt - nextBalances(2) else xTokens(nextPosition)) - nextBalances(0)
+    val realY1 = yTokens(nextPosition) - nextBalances(1)
+
+    val ownerUnitReturned =
+      ownerOutIdx >= 0 &&
+      ownerOutIdx < OUTPUTS.size &&
+      nextOwnerBox.propositionBytes == ownerInputBox.propositionBytes &&
+      nextOwnerBox.tokens.exists { (returnedEntry: (Coll[Byte], Long)) => returnedEntry == ownerUnitToken }
+
+    val successorPreserved =
+      nextPosOutIdx >= 0 &&
+      nextPosOutIdx < OUTPUTS.size &&
+      nextPosition.propositionBytes == SELF.propositionBytes &&
+      nextPosition.tokens(0) == positionToken &&
+      nextPosition.tokens.size <= 3 &&
+      nextPosition.tokens.slice(1, nextPosition.tokens.size).forall { (nextEntry: (Coll[Byte], Long)) =>
+        nextEntry._1 == tokenX || nextEntry._1 == tokenY
+      } &&
+      nextPosition.R8[Coll[Byte]].isDefined == false &&
+      nextIdentity == identity &&
+      nextBalances.size == 3 &&
+      nextBalances(2) == balances(2) &&
+      nextBalances(0) >= 0L &&
+      nextBalances(1) >= 0L &&
+      (xIsErg || nextPosition.value == nextBalances(2)) &&
+      realX1 >= 0 &&
+      realY1 >= 0 &&
+      (realX1 > 0 || realY1 > 0) &&
+      nextOffsets._1 > 0 &&
+      nextOffsets._2 > 0 &&
+      nextOffsets._1 <= maxOffset &&
+      nextOffsets._2 <= maxOffset
+
+    if (subOp == 0.toByte) {
+      // Resize: floor nextVy and both real reserves using nextVx / Vx as the shared scale.
+      val scaleTo = nextOffsets._1
+      val proportional =
+        nextOffsets._2 == offsets._2 * scaleTo / offsets._1 &&
+        realX1 == realX0 * scaleTo / offsets._1 &&
+        realY1 == realY0 * scaleTo / offsets._1
+      val isWithdrawal  = realX0 > realX1 || realY0 > realY1
+      val withdrawalX   = if (realX0 > realX1) realX0 - realX1 else 0L.toBigInt
+      val withdrawalY   = if (realY0 > realY1) realY0 - realY1 else 0L.toBigInt
+      val withdrawalPaid = if (isWithdrawal) verifyOwnerPayout((withdrawalX, withdrawalY)) else true
+
+      sigmaProp(
+        ownerUnitReturned &&
+        successorPreserved &&
+        proportional &&
+        nextPolicy == policy &&
+        nextBalances == balances &&
+        withdrawalPaid
+      )
+    } else if (subOp == 1.toByte) {
+      // Sweep: withdraw part or all of the pending balances, reserves untouched.
+      val sweptX = balances(0).toBigInt - nextBalances(0)
+      val sweptY = balances(1).toBigInt - nextBalances(1)
+
+      sigmaProp(
+        ownerUnitReturned &&
+        successorPreserved &&
+        nextPolicy == policy &&
+        nextOffsets == offsets &&
+        realX1 == realX0 &&
+        realY1 == realY0 &&
+        sweptX >= 0 &&
+        sweptY >= 0 &&
+        (sweptX > 0 || sweptY > 0) &&
+        verifyOwnerPayout((sweptX, sweptY))
+      )
+    } else {
+      // Reconfigure: new offsets and fee fields. The rent floor and compounding share stay as minted.
+      val validNewFees =
+        nextPolicy.size == 5 &&
+        nextPolicy(0) >= 9500L &&
+        nextPolicy(0) <= 9990L &&
+        nextPolicy(1) >= nextPolicy(0) &&
+        nextPolicy(1) <= 10000L &&
+        nextPolicy(2) >= 0L &&
+        nextPolicy(2) <= 10000L - nextPolicy(1) &&
+        nextPolicy(3) == policy(3) &&
+        nextPolicy(4) == policy(4)
+
+      sigmaProp(
+        ownerUnitReturned &&
+        successorPreserved &&
+        validNewFees &&
+        nextBalances == balances &&
+        nextPosition.value == SELF.value &&
+        realX1 == realX0 &&
+        realY1 == realY0
+      )
+    }
+  } else {
+    sigmaProp(false)
+  }
+}

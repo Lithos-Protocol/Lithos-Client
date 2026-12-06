@@ -1,0 +1,139 @@
+{
+  // LD2_Vault
+  // Value: at least 0.1 ERG, plus flushed X fees when X is ERG
+  // Permanent singleton holding the paid-out X and Y fees flushed from one V2 full-range pool.
+  // Provisions claim their share here without contending with swaps. Checkpoints (R4, R5) advance
+  // only when the pool's flush or resize delivers the matching fees, so the vault always covers
+  // every live provision's entitlement.
+
+  // TOKENS
+  // 0: vault NFT (CONST_VAULT_NFT, 1)
+  // then X (when X is a token) and Y, in any order, each omitted when zero
+
+  // REGISTERS
+  // R4: BigInt - X fee-per-share checkpoint as of the last flush (1e27 scale)
+  // R5: BigInt - Y fee-per-share checkpoint as of the last flush (1e27 scale)
+  // R6: absent
+
+  // CONSTANTS
+  // CONST_VAULT_NFT, CONST_POOL_NFT, CONST_PROV_TOKEN
+  // CONST_TOKEN_X: X token ID, empty when X is ERG
+  // CONST_TOKEN_Y: Y token ID
+
+  // CONTEXT VARS
+  // CTX(0): Byte - operation:
+  //   0 Claim - settle a contiguous batch of up to 32 provisions. CTX(1): Int first provision input
+  //             index; CTX(2): Int provision count. The vault successor sits at
+  //             OUTPUTS(CONTEXT.selfBoxIndex) and provision i's successor at OUTPUTS(i).
+  //   1 Flush or resize - receive flushed fees under the pool's liquidity op (Op 2, sub-op 2 or 3).
+  //             CTX(1): Int pool input index; CTX(2): Int vault successor output index.
+
+  // ASSUMPTIONS
+  // - The pool's liquidity op checks the balances and checkpoints on flush and resize.
+  // - Provision tokens exist only in boxes under the provision guard (see LD2_FRLiquidity).
+
+  val opCode        = getVar[Byte](0).get
+  val targetIndex   = getVar[Int](1).get
+  val countOrOutIdx = getVar[Int](2).get
+  val nextVault     = if (opCode == 0.toByte) OUTPUTS(CONTEXT.selfBoxIndex) else OUTPUTS(countOrOutIdx)
+  val noToken       = SELF.id.slice(0, 0)
+  val xIsErg        = CONST_TOKEN_X == noToken
+
+  val vaultAccX = SELF.R4[BigInt].get
+  val vaultAccY = SELF.R5[BigInt].get
+
+  def xTokens(box: Box): BigInt = {
+    val xTokenSum = box.tokens.fold(0L, { (xSum: Long, xEntry: (Coll[Byte], Long)) =>
+      if (xEntry._1 == CONST_TOKEN_X) xSum + xEntry._2 else xSum
+    })
+    xTokenSum.toBigInt
+  }
+
+  def yTokens(box: Box): BigInt = {
+    val yTokenSum = box.tokens.fold(0L, { (ySum: Long, yEntry: (Coll[Byte], Long)) =>
+      if (yEntry._1 == CONST_TOKEN_Y) ySum + yEntry._2 else ySum
+    })
+    yTokenSum.toBigInt
+  }
+
+  def heldX(heldBox: Box): BigInt = if (xIsErg) heldBox.value.toBigInt else xTokens(heldBox)
+
+  // Identity, script, X/Y-only tokens, the 0.1 ERG floor, unchanged ERG for a token X, no R6.
+  val vaultPreserved =
+    SELF.tokens(0) == (CONST_VAULT_NFT, 1L) &&
+    nextVault.tokens(0) == SELF.tokens(0) &&
+    nextVault.propositionBytes == SELF.propositionBytes &&
+    nextVault.tokens.size <= 3 &&
+    nextVault.tokens.slice(1, nextVault.tokens.size).forall { (vaultEntry: (Coll[Byte], Long)) =>
+      vaultEntry._1 == CONST_TOKEN_X || vaultEntry._1 == CONST_TOKEN_Y
+    } &&
+    nextVault.value >= 100000000L &&
+    (xIsErg || nextVault.value >= SELF.value) &&
+    nextVault.R6[Coll[Byte]].isDefined == false
+
+  if (opCode == 0.toByte && vaultPreserved && countOrOutIdx > 0 && countOrOutIdx <= 32 &&
+      targetIndex >= 0 && targetIndex < INPUTS.size &&
+      countOrOutIdx <= INPUTS.size - targetIndex && countOrOutIdx <= OUTPUTS.size - targetIndex) {
+    val accScale = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L
+    val provisionIndices =
+      if (opCode == 0.toByte) INPUTS.indices.slice(targetIndex, targetIndex + countOrOutIdx)
+      else Coll[Int]()
+
+    // Settle each provision in the slice and total what is owed. Both payouts floor, so dust stays.
+    val settlement = provisionIndices.fold((true, (0L.toBigInt, 0L.toBigInt)), {
+      (accResult: (Boolean, (BigInt, BigInt)), provIdx: Int) =>
+        val provInBox   = INPUTS(provIdx)
+        val provOutBox  = OUTPUTS(provIdx)
+        val provShares  = provInBox.R7[Long].get
+        val entryAccX   = provInBox.R4[BigInt].get
+        val entryAccY   = provInBox.R5[BigInt].get
+        val ownerInBox  = INPUTS(CONTEXT.getVarFromInput[Int](provIdx.toShort, 2.toByte).get)
+        val payoutBox   = OUTPUTS(CONTEXT.getVarFromInput[Int](provIdx.toShort, 3.toByte).get)
+        val owedX       = provShares.toBigInt * (vaultAccX - entryAccX) / accScale
+        val owedY       = provShares.toBigInt * (vaultAccY - entryAccY) / accScale
+
+        // Each payout is tagged with its provision's ID, so two provisions cannot share one.
+        val provValid =
+          provInBox.tokens == Coll((CONST_PROV_TOKEN, 1L)) &&
+          provShares > 0L &&
+          entryAccX >= 0 &&
+          entryAccY >= 0 &&
+          entryAccX <= vaultAccX &&
+          entryAccY <= vaultAccY &&
+          (entryAccX < vaultAccX || entryAccY < vaultAccY) &&
+          CONTEXT.getVarFromInput[Byte](provIdx.toShort, 0.toByte).get == 0.toByte &&
+          CONTEXT.getVarFromInput[Int](provIdx.toShort, 1.toByte).get == CONTEXT.selfBoxIndex &&
+          provOutBox.R4[BigInt].get == vaultAccX &&
+          provOutBox.R5[BigInt].get == vaultAccY &&
+          payoutBox.propositionBytes == ownerInBox.propositionBytes &&
+          payoutBox.R4[Coll[Byte]].get == provInBox.id &&
+          heldX(payoutBox) >= owedX &&
+          yTokens(payoutBox) >= owedY
+
+        (accResult._1 && provValid, (accResult._2._1 + owedX, accResult._2._2 + owedY))
+    })
+
+    sigmaProp(
+      settlement._1 &&
+      nextVault.R4[BigInt].get == vaultAccX &&
+      nextVault.R5[BigInt].get == vaultAccY &&
+      heldX(nextVault) == heldX(SELF) - settlement._2._1 &&
+      yTokens(nextVault) == yTokens(SELF) - settlement._2._2
+    )
+  } else if (opCode == 1.toByte && vaultPreserved) {
+    val poolInBox = INPUTS(targetIndex)
+    val poolSubOp = CONTEXT.getVarFromInput[Byte](targetIndex.toShort, 2.toByte).get
+
+    // The pool's liquidity op checks balances and checkpoints, binding this vault's input index
+    // (pool CTX 4) and successor index (pool CTX 7).
+    sigmaProp(
+      poolInBox.tokens(0) == (CONST_POOL_NFT, 1L) &&
+      CONTEXT.getVarFromInput[Byte](targetIndex.toShort, 0.toByte).get == 2.toByte &&
+      (poolSubOp == 2.toByte || poolSubOp == 3.toByte) &&
+      CONTEXT.getVarFromInput[Int](targetIndex.toShort, 4.toByte).get == CONTEXT.selfBoxIndex &&
+      CONTEXT.getVarFromInput[Int](targetIndex.toShort, 7.toByte).get == countOrOutIdx
+    )
+  } else {
+    sigmaProp(false)
+  }
+}

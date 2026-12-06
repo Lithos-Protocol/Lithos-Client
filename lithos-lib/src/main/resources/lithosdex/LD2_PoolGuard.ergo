@@ -1,0 +1,29 @@
+{
+  // LD2_PoolGuard
+  // Value: whatever the pool or position box holds
+  // Dispatcher carried by every V2 pool box. One compiled tree serves every full-range pool and
+  // another every CL position, because a pool's pair and identities live in its registers. A box
+  // under one of these exact trees therefore always runs the pinned ops below, which is how the
+  // settlement singleton recognises a genuine V2 venue by proposition hash alone.
+
+  // CONSTANTS
+  // CONST_GUARD_PINS: four 32-byte blake2b256 hashes of op logic value bytes, in op order:
+  //   0 PublicSwap, 1 SettlementLeg, 2 Liquidity (full-range) or OwnerAdmin (CL), 3 Refresh
+
+  // CONTEXT VARS
+  // CTX_OP(0): Byte - operation index
+  // CTX_LOGIC(64): Coll[Byte] - value bytes of the operation logic, executed after the hash check
+
+  // ASSUMPTIONS
+  // Every op checks its own successor, identity and accounting. Nothing here reads a register.
+
+  val CTX_OP    = getVar[Byte](0).get.toInt
+  val CTX_LOGIC = getVar[Coll[Byte]](64).get
+
+  if (CTX_OP >= 0 && CTX_OP < 4) {
+    sigmaProp(blake2b256(CTX_LOGIC) == CONST_GUARD_PINS.slice(CTX_OP * 32, (CTX_OP + 1) * 32)) &&
+    executeFromVar[SigmaProp](64)
+  } else {
+    sigmaProp(false)
+  }
+}

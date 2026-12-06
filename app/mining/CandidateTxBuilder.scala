@@ -37,9 +37,38 @@ final case class CollateralCandidate(input: InputUTXO, inclusionHeight: Int, fin
   def id: String = input.id.toString
 
   def age(blockHeight: Int): Int = blockHeight - inclusionHeight
+
+  /** Hex blake2b256 of the lender's proposition, as the emission box and the exclusion list hold it. */
+  lazy val lenderEntry: Option[String] =
+    Try(input.registers(1).getValue.asInstanceOf[SigmaProp]).toOption.map(prop => hex(ProtocolContracts.lenderEntry(prop)))
 }
 
 object CandidateTxBuilder {
+
+  /** How many of the highest bids, and of the oldest boxes, the excluded-lender fallback draws from. */
+  final val ExcludedFallbackDepth: Int = 10
+
+  /**
+   * The box this client draws. Under `highestFee`, a pick whose lender key is on the exclusion list
+   * gives way to a random pick from the 10 highest bids and the 10 oldest boxes. A high bid on an
+   * excluded key then cannot take every block, and the box still spends in time.
+   */
+  def draw(candidates: Seq[CollateralCandidate], blockHeight: Int, clearanceAge: Int, strategy: String,
+           excluded: CollateralCandidate => Boolean, random: scala.util.Random): CollateralCandidate = {
+    val eligible = selectionPool(candidates, blockHeight, clearanceAge, strategy)
+    val pick = eligible(random.nextInt(eligible.size))
+    if (strategy == CandidateConfig.HighestFee && excluded(pick)) {
+      val fallback = excludedFallback(candidates)
+      fallback(random.nextInt(fallback.size))
+    } else pick
+  }
+
+  /** The 10 highest bids and the 10 oldest boxes, each box once. */
+  def excludedFallback(candidates: Seq[CollateralCandidate]): Seq[CollateralCandidate] = {
+    val highest = candidates.sortBy(c => (-c.finderFee, c.inclusionHeight, c.id)).take(ExcludedFallbackDepth)
+    val oldest  = candidates.sortBy(c => (c.inclusionHeight, -c.finderFee, c.id)).take(ExcludedFallbackDepth)
+    highest ++ oldest.filterNot(old => highest.exists(_.id == old.id))
+  }
 
   /** The pool from which the builder draws one box after filtering spent and skipped boxes. */
   def selectionPool(candidates: Seq[CollateralCandidate], blockHeight: Int,

@@ -1,0 +1,316 @@
+{
+  // LD2_FRLiquidity (Op 2)
+  // Value: rentBuffer, plus realX + pendingX when X is ERG
+  // Liquidity and fee-vault operations for any V2 full-range pool: deposit, redeem, flush and
+  // resize. The pool's vault NFT, provision token and provision guard hash come from its identity
+  // register. Policy, accumulators, identity and rent buffer are preserved on every sub-operation.
+
+  // REGISTERS
+  // R4: Coll[Long] - [publicFeeNum, protectedFeeNum, publicPaidOutBps, protectedPaidOutBps]
+  // R5: (BigInt, BigInt) - fee-per-share accumulators at 1e27 scale
+  // R6: Coll[Long] - [pendingX, pendingY, rentBuffer]
+  // R7: Coll[Coll[Byte]] - [tokenX (empty for ERG), tokenY, vaultNft, provisionToken, provisionGuardHash]
+  // R8: Long - locked LP shares; live supply = Long.MaxValue - R8, never below 1,000,000
+  // R9: absent
+
+  // CONTEXT VARS
+  // CTX(1): Int  - pool successor output index
+  // CTX(2): Byte - sub-operation:
+  //   0 Deposit - add proportional X and Y, mint the owner NFT from INPUTS(0).id and hand one
+  //               provision token to a new provision box under the provision guard
+  //   1 Redeem  - burn the owner NFT, return the provision token, withdraw proportional reserves;
+  //               the provision's checkpoints must equal the current accumulators
+  //   2 Flush   - move both pending balances to the vault and advance its checkpoints
+  //   3 Resize  - flush, pay the old shares' accrued fees, record the new share count and move
+  //               reserves proportionally
+  // CTX(3): Int - provision input index (1, 3)
+  // CTX(4): Int - vault input index (2, 3)
+  // CTX(5): Int - owner NFT input index (1, 3)
+  // CTX(6): Int - new or updated provision output index (0, 3)
+  // CTX(7): Int - vault successor output index (2, 3)
+  // CTX(8): Int - owner NFT output index (0, 3)
+  // CTX(9): Int - payout output index, tagged with the provision box ID in R4 (1, 3)
+
+  // ASSUMPTIONS
+  // - The vault and provision logic are compiled for this pool's NFT, vault NFT and provision
+  //   token, and check their own layouts. A box claiming another pool's vault NFT cannot spend that
+  //   vault, because the vault only accepts its own pool.
+  // - Provision boxes are created only by Deposit, under the provision guard named in R7.
+
+  val subOp           = getVar[Byte](2).get
+  val nextPool        = OUTPUTS(getVar[Int](1).get)
+  val provisionInIdx  = getVar[Int](3).getOrElse(-1)
+  val vaultInIdx      = getVar[Int](4).getOrElse(-1)
+  val ownerInIdx      = getVar[Int](5).getOrElse(-1)
+  val provisionOutIdx = getVar[Int](6).getOrElse(-1)
+  val vaultOutIdx     = getVar[Int](7).getOrElse(-1)
+  val ownerOutIdx     = getVar[Int](8).getOrElse(-1)
+  val payoutOutIdx    = getVar[Int](9).getOrElse(-1)
+
+  val identity           = SELF.R7[Coll[Coll[Byte]]].get
+  val tokenX             = identity(0)
+  val tokenY             = identity(1)
+  val vaultNft           = identity(2)
+  val provisionToken     = identity(3)
+  val provisionGuardHash = identity(4)
+  val xIsErg             = tokenX.size == 0
+
+  val policy         = SELF.R4[Coll[Long]].get
+  val balances       = SELF.R6[Coll[Long]].get
+  val nextBalances   = nextPool.R6[Coll[Long]].get
+  val accumulators   = SELF.R5[(BigInt, BigInt)].get
+  val lockedLp       = SELF.R8[Long].get
+  val nextLockedLp   = nextPool.R8[Long].get
+  val accScale       = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L
+
+  // Live supply is Long.MaxValue - lockedLp; deltaShares is positive on deposit and growth.
+  val liveSupply  = 0x7fffffffffffffffL.toBigInt - lockedLp
+  val deltaShares = lockedLp.toBigInt - nextLockedLp
+
+  def xTokens(box: Box): BigInt = {
+    val xTokenSum = box.tokens.fold(0L, { (xSum: Long, xEntry: (Coll[Byte], Long)) =>
+      if (xEntry._1 == tokenX) xSum + xEntry._2 else xSum
+    })
+    xTokenSum.toBigInt
+  }
+
+  def yTokens(box: Box): BigInt = {
+    val yTokenSum = box.tokens.fold(0L, { (ySum: Long, yEntry: (Coll[Byte], Long)) =>
+      if (yEntry._1 == tokenY) ySum + yEntry._2 else ySum
+    })
+    yTokenSum.toBigInt
+  }
+
+  // What a vault or payout box holds of X: its whole ERG value when X is ERG.
+  def heldX(heldBox: Box): BigInt = if (xIsErg) heldBox.value.toBigInt else xTokens(heldBox)
+
+  val poolX0 = if (xIsErg) SELF.value.toBigInt - balances(2) else xTokens(SELF)
+  val poolX1 = if (xIsErg) nextPool.value.toBigInt - nextBalances(2) else xTokens(nextPool)
+  val realX0 = poolX0 - balances(0)
+  val realY0 = yTokens(SELF) - balances(1)
+  val realX1 = poolX1 - nextBalances(0)
+  val realY1 = yTokens(nextPool) - nextBalances(1)
+
+  val tokenCount     = if (xIsErg) 3 else 4
+  val provisionIndex = tokenCount - 1
+  val yIndex         = provisionIndex - 1
+
+  // Invariants shared by all four sub-operations.
+  val validPoolBase =
+    identity.size == 5 &&
+    tokenY.size == 32 &&
+    (xIsErg || tokenX.size == 32) &&
+    tokenX != tokenY &&
+    vaultNft.size == 32 &&
+    provisionToken.size == 32 &&
+    provisionGuardHash.size == 32 &&
+    SELF.tokens.size == tokenCount &&
+    nextPool.tokens.size == tokenCount &&
+    SELF.tokens(0)._2 == 1L &&
+    nextPool.tokens(0) == SELF.tokens(0) &&
+    (xIsErg || (SELF.tokens(1)._1 == tokenX && nextPool.tokens(1)._1 == tokenX)) &&
+    SELF.tokens(yIndex)._1 == tokenY &&
+    nextPool.tokens(yIndex)._1 == tokenY &&
+    SELF.tokens(provisionIndex)._1 == provisionToken &&
+    nextPool.tokens(provisionIndex)._1 == provisionToken &&
+    nextPool.propositionBytes == SELF.propositionBytes &&
+    nextPool.R9[Coll[Byte]].isDefined == false &&
+    nextPool.R4[Coll[Long]].get == policy &&
+    nextPool.R5[(BigInt, BigInt)].get == accumulators &&
+    nextPool.R7[Coll[Coll[Byte]]].get == identity &&
+    policy.size == 4 &&
+    lockedLp >= 0L &&
+    nextLockedLp >= 0L &&
+    liveSupply >= 1000000L &&
+    liveSupply + deltaShares >= 1000000L &&
+    balances.size == 3 &&
+    nextBalances.size == 3 &&
+    nextBalances(2) == balances(2) &&
+    balances(2) >= CONST_MIN_RENT &&
+    balances(0) >= 0L &&
+    balances(1) >= 0L &&
+    (xIsErg || (SELF.value == balances(2) && nextPool.value == nextBalances(2))) &&
+    accumulators._1 >= 0 &&
+    accumulators._2 >= 0 &&
+    realX0 > 0 &&
+    realY0 > 0 &&
+    realX1 > 0 &&
+    realY1 > 0
+
+  def isValidProvisionBox(box: Box): Boolean =
+    if (blake2b256(box.propositionBytes) == provisionGuardHash) {
+      box.value >= 600000000L &&
+      box.tokens == Coll((provisionToken, 1L)) &&
+      box.R8[Coll[Byte]].isDefined == false
+    } else false
+
+  def matchesPoolAccumulators(box: Box): Boolean =
+    box.R4[BigInt].get == accumulators._1 && box.R5[BigInt].get == accumulators._2
+
+  // Deposits round up and withdrawals round down against the pre-op reserves and supply.
+  val satisfiesProportionalReserves =
+    (realX1 - realX0) * liveSupply >= realX0 * deltaShares &&
+    (realY1 - realY0) * liveSupply >= realY0 * deltaShares
+
+  val pendingUnchanged = nextBalances == balances
+  val pendingCleared   = nextBalances(0) == 0L && nextBalances(1) == 0L
+
+  // The vault takes both pending balances, advances its checkpoints to the accumulators and
+  // releases only `owedFees` (zero on flush, the old shares' accrued fees on resize).
+  def verifyVaultFlush(owedFees: (BigInt, BigInt)): Boolean = {
+    val vaultInBox     = INPUTS.getOrElse(vaultInIdx, SELF)
+    val nextVaultBox   = OUTPUTS.getOrElse(vaultOutIdx, SELF)
+    val isVaultSubOp   = subOp == 2.toByte || subOp == 3.toByte
+    val oldVaultAccX   = if (isVaultSubOp) vaultInBox.R4[BigInt].get else accumulators._1
+    val oldVaultAccY   = if (isVaultSubOp) vaultInBox.R5[BigInt].get else accumulators._2
+    val newVaultAccX   = if (isVaultSubOp) nextVaultBox.R4[BigInt].get else accumulators._1
+    val newVaultAccY   = if (isVaultSubOp) nextVaultBox.R5[BigInt].get else accumulators._2
+
+    vaultInIdx >= 0 &&
+    vaultInIdx < INPUTS.size &&
+    vaultOutIdx >= 0 &&
+    vaultOutIdx < OUTPUTS.size &&
+    vaultInBox.tokens(0) == (vaultNft, 1L) &&
+    nextVaultBox.tokens(0) == (vaultNft, 1L) &&
+    vaultInBox.propositionBytes == nextVaultBox.propositionBytes &&
+    oldVaultAccX >= 0 &&
+    oldVaultAccY >= 0 &&
+    oldVaultAccX <= accumulators._1 &&
+    oldVaultAccY <= accumulators._2 &&
+    newVaultAccX == accumulators._1 &&
+    newVaultAccY == accumulators._2 &&
+    heldX(nextVaultBox) == heldX(vaultInBox) + balances(0) - owedFees._1 &&
+    yTokens(nextVaultBox) == yTokens(vaultInBox) + balances(1) - owedFees._2 &&
+    (xIsErg || nextVaultBox.value == vaultInBox.value)
+  }
+
+  val subOpValid = if (subOp == 0.toByte) {
+    // Deposit: INPUTS(0).id mints the single bearer owner NFT.
+    val newProvisionBox = OUTPUTS.getOrElse(provisionOutIdx, SELF)
+    val ownerOutBox     = OUTPUTS.getOrElse(ownerOutIdx, SELF)
+    val newOwnerNftId   = INPUTS(0).id
+    val soleOwnerUnit   = OUTPUTS.forall { (outBox: Box) =>
+      outBox.id == ownerOutBox.id ||
+      outBox.tokens.forall { (outToken: (Coll[Byte], Long)) => outToken._1 != newOwnerNftId }
+    }
+
+    provisionOutIdx >= 0 &&
+    provisionOutIdx < OUTPUTS.size &&
+    ownerOutIdx >= 0 &&
+    ownerOutIdx < OUTPUTS.size &&
+    pendingUnchanged &&
+    deltaShares > 0 &&
+    satisfiesProportionalReserves &&
+    SELF.tokens(provisionIndex)._2 == nextPool.tokens(provisionIndex)._2.toBigInt + 1L &&
+    isValidProvisionBox(newProvisionBox) &&
+    matchesPoolAccumulators(newProvisionBox) &&
+    newProvisionBox.R6[Coll[Byte]].get == newOwnerNftId &&
+    newProvisionBox.R7[Long].get.toBigInt == deltaShares &&
+    ownerOutBox.tokens == Coll((newOwnerNftId, 1L)) &&
+    soleOwnerUnit
+  } else if (subOp == 2.toByte) {
+    // Flush: move all pending X and Y to the vault without touching reserves or supply.
+    deltaShares == 0 &&
+    realX0 == realX1 &&
+    realY0 == realY1 &&
+    nextPool.tokens(provisionIndex) == SELF.tokens(provisionIndex) &&
+    pendingCleared &&
+    (balances(0) > 0L || balances(1) > 0L) &&
+    verifyVaultFlush((0L.toBigInt, 0L.toBigInt))
+  } else if (subOp == 1.toByte || subOp == 3.toByte) {
+    // Redeem and resize both spend an existing provision and need its owner NFT.
+    val provisionInBox = INPUTS.getOrElse(provisionInIdx, SELF)
+    val ownerInBox     = INPUTS.getOrElse(ownerInIdx, SELF)
+    val isSpendingProv = subOp == 1.toByte || subOp == 3.toByte
+    val ownerNftId     = if (isSpendingProv) provisionInBox.R6[Coll[Byte]].get else Coll[Byte]()
+    val ownerNftToken  = (ownerNftId, 1L)
+    val currentShares  = if (isSpendingProv) provisionInBox.R7[Long].get else 0L
+    val ownerAuthorized =
+      provisionInIdx >= 0 &&
+      provisionInIdx < INPUTS.size &&
+      ownerInIdx >= 0 &&
+      ownerInIdx < INPUTS.size &&
+      ownerInBox.tokens.exists { (ownerToken: (Coll[Byte], Long)) => ownerToken == ownerNftToken }
+
+    val payoutBox        = OUTPUTS.getOrElse(payoutOutIdx, SELF)
+    val payoutTag        = if (isSpendingProv) payoutBox.R4[Coll[Byte]].get else Coll[Byte]()
+    val payoutAttributed =
+      payoutOutIdx >= 0 &&
+      payoutOutIdx < OUTPUTS.size &&
+      payoutBox.propositionBytes == ownerInBox.propositionBytes &&
+      payoutTag == provisionInBox.id
+
+    val withdrawalX = if (realX0 > realX1) realX0 - realX1 else 0L.toBigInt
+    val withdrawalY = if (realY0 > realY1) realY0 - realY1 else 0L.toBigInt
+
+    if (subOp == 1.toByte) {
+      // Redeem: fees must be settled through the current accumulators before the NFT burns.
+      val ownerNftBurned = OUTPUTS.forall { (burnBox: Box) =>
+        burnBox.tokens.forall { (burnToken: (Coll[Byte], Long)) => burnToken._1 != ownerNftId }
+      }
+      val payoutErg = payoutBox.value.toBigInt
+
+      isValidProvisionBox(provisionInBox) &&
+      currentShares > 0L &&
+      ownerAuthorized &&
+      satisfiesProportionalReserves &&
+      matchesPoolAccumulators(provisionInBox) &&
+      pendingUnchanged &&
+      deltaShares == -currentShares.toBigInt &&
+      realX1 <= realX0 &&
+      realY1 <= realY0 &&
+      nextPool.tokens(provisionIndex)._2.toBigInt == SELF.tokens(provisionIndex)._2.toBigInt + 1L &&
+      ownerNftBurned &&
+      payoutAttributed &&
+      payoutErg >= provisionInBox.value.toBigInt + (if (xIsErg) withdrawalX else 0L.toBigInt) &&
+      (xIsErg || xTokens(payoutBox) >= withdrawalX) &&
+      yTokens(payoutBox) >= withdrawalY
+    } else {
+      // Resize: flush pending fees, pay the old shares' accrued fees, record the new share count
+      // on the successor provision and return the owner NFT.
+      val nextProvisionBox = OUTPUTS.getOrElse(provisionOutIdx, SELF)
+      val nextOwnerBox     = OUTPUTS.getOrElse(ownerOutIdx, SELF)
+      val isResizing       = subOp == 3.toByte
+      val newShares        = if (isResizing) nextProvisionBox.R7[Long].get else 0L
+      val entryAccX        = if (isResizing) provisionInBox.R4[BigInt].get else accumulators._1
+      val entryAccY        = if (isResizing) provisionInBox.R5[BigInt].get else accumulators._2
+      val nextOwnerNftId   = if (isResizing) nextProvisionBox.R6[Coll[Byte]].get else Coll[Byte]()
+      val checkpointMoved  = if (isResizing) matchesPoolAccumulators(nextProvisionBox) else false
+
+      val owedFeeX = currentShares.toBigInt * (accumulators._1 - entryAccX) / accScale
+      val owedFeeY = currentShares.toBigInt * (accumulators._2 - entryAccY) / accScale
+
+      provisionOutIdx >= 0 &&
+      provisionOutIdx < OUTPUTS.size &&
+      ownerOutIdx >= 0 &&
+      ownerOutIdx < OUTPUTS.size &&
+      isValidProvisionBox(provisionInBox) &&
+      isValidProvisionBox(nextProvisionBox) &&
+      currentShares > 0L &&
+      newShares > 0L &&
+      ownerAuthorized &&
+      satisfiesProportionalReserves &&
+      entryAccX >= 0 &&
+      entryAccY >= 0 &&
+      entryAccX <= accumulators._1 &&
+      entryAccY <= accumulators._2 &&
+      nextProvisionBox.value >= provisionInBox.value &&
+      nextOwnerNftId == ownerNftId &&
+      checkpointMoved &&
+      deltaShares != 0 &&
+      newShares.toBigInt - currentShares == deltaShares &&
+      nextPool.tokens(provisionIndex) == SELF.tokens(provisionIndex) &&
+      pendingCleared &&
+      nextOwnerBox.propositionBytes == ownerInBox.propositionBytes &&
+      nextOwnerBox.tokens.exists { (returnedToken: (Coll[Byte], Long)) => returnedToken == ownerNftToken } &&
+      payoutAttributed &&
+      heldX(payoutBox) >= owedFeeX + withdrawalX &&
+      yTokens(payoutBox) >= owedFeeY + withdrawalY &&
+      verifyVaultFlush((owedFeeX, owedFeeY))
+    }
+  } else {
+    false
+  }
+
+  sigmaProp(validPoolBase && subOpValid)
+}

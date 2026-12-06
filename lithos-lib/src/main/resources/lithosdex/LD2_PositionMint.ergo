@@ -1,0 +1,120 @@
+{
+  // LD2_PositionMint
+  // Value: rentBuffer, plus the starting real X when X is ERG
+  // One-transaction mint request for a V2 CL position of any pair. Minting issues three units of a
+  // token whose ID is this box's ID: one to the owner with EIP-4 metadata and two locked in the
+  // position box under the CL guard.
+
+  // TOKENS
+  // The starting X (when X is a token) and Y, in any order, each omitted when zero
+
+  // REGISTERS
+  // R4: Coll[Long] - [publicFeeNum, protectedFeeNum, paidOutBps, minRentReserve, compoundShareBps]
+  // R5: (BigInt, BigInt) - virtual offsets (Vx, Vy)
+  // R6: Long - starting rent buffer in nanoERG
+  // R7: (Coll[Byte], SigmaProp) - (owner script bytes, refund authorization)
+  // R8: (Coll[Byte], Coll[Byte]) - EIP-4 name and description for the owner unit
+  // R9: Coll[Coll[Byte]] - [tokenX (empty for ERG), tokenY]
+
+  // CONSTANTS
+  // CONST_GUARD_HASH: blake2b256 of the CL guard proposition
+  // CONST_MIN_RENT: least rent floor a position may set
+
+  // CONTEXT VARS
+  // CTX(0): Byte - 0 Mint (this box at INPUTS(0)), 1 Refund under R7's refund authorization
+
+  // ASSUMPTIONS
+  // - The position starts with no pending balances. Its compounding share is fixed here for good.
+  // - Funding inputs pay the transaction fee and the owner unit's box value.
+  // - Mint-path values are evaluated on the refund path too, so every read there is total: a
+  //   malformed request can always be refunded.
+
+  val opCode         = getVar[Byte](0).get
+  val ownerAndRefund = SELF.R7[(Coll[Byte], SigmaProp)].get
+
+  if (opCode == 1.toByte) {
+    ownerAndRefund._2
+  } else if (opCode == 0.toByte && INPUTS(0).id == SELF.id) {
+    val policy          = SELF.R4[Coll[Long]].get
+    val offsets         = SELF.R5[(BigInt, BigInt)].get
+    val rentBuffer      = SELF.R6[Long].get
+    val eip4Metadata    = SELF.R8[(Coll[Byte], Coll[Byte])].get
+    val identity        = SELF.R9[Coll[Coll[Byte]]].get
+    val tokenX          = identity.getOrElse(0, Coll[Byte]())
+    val tokenY          = identity.getOrElse(1, Coll[Byte]())
+    val xIsErg          = tokenX.size == 0
+    val ownerUnitBox    = OUTPUTS.getOrElse(0, SELF)
+    val positionBox     = OUTPUTS.getOrElse(1, SELF)
+    val positionTokenId = SELF.id
+    val maxOffset       = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+
+    val startX = SELF.tokens.fold(0L, { (xSum: Long, xEntry: (Coll[Byte], Long)) =>
+      if (xEntry._1 == tokenX) xSum + xEntry._2 else xSum
+    })
+    val startY = SELF.tokens.fold(0L, { (ySum: Long, yEntry: (Coll[Byte], Long)) =>
+      if (yEntry._1 == tokenY) ySum + yEntry._2 else ySum
+    })
+    val realX = if (xIsErg) SELF.value - rentBuffer else startX
+
+    // 1. Pair, funding, fee bounds, rent floor and offsets.
+    val validRequest =
+      identity.size == 2 &&
+      tokenY.size == 32 &&
+      (xIsErg || tokenX.size == 32) &&
+      tokenX != tokenY &&
+      positionTokenId != tokenX &&
+      positionTokenId != tokenY &&
+      SELF.tokens.size <= 2 &&
+      SELF.tokens.forall { (fundEntry: (Coll[Byte], Long)) => fundEntry._1 == tokenX || fundEntry._1 == tokenY } &&
+      (xIsErg || SELF.value == rentBuffer) &&
+      realX >= 0L &&
+      (realX > 0L || startY > 0L) &&
+      policy.size == 5 &&
+      policy.getOrElse(0, -1L) >= 9500L &&
+      policy.getOrElse(0, -1L) <= 9990L &&
+      policy.getOrElse(1, -1L) >= policy.getOrElse(0, -1L) &&
+      policy.getOrElse(1, -1L) <= 10000L &&
+      policy.getOrElse(2, -1L) >= 0L &&
+      policy.getOrElse(2, -1L) <= 10000L - policy.getOrElse(1, -1L) &&
+      policy.getOrElse(3, -1L) >= CONST_MIN_RENT &&
+      policy.getOrElse(4, -1L) >= 0L &&
+      policy.getOrElse(4, -1L) <= 10000L &&
+      rentBuffer >= policy.getOrElse(3, -1L) &&
+      offsets._1 > 0 &&
+      offsets._2 > 0 &&
+      offsets._1 <= maxOffset &&
+      offsets._2 <= maxOffset
+
+    // 2. OUTPUTS(0): the owner unit with EIP-4 metadata (decimals "0" is the ASCII byte 48).
+    val validOwnerUnit =
+      ownerUnitBox.propositionBytes == ownerAndRefund._1 &&
+      ownerUnitBox.tokens == Coll((positionTokenId, 1L)) &&
+      ownerUnitBox.R4[Coll[Byte]].get == eip4Metadata._1 &&
+      ownerUnitBox.R5[Coll[Byte]].get == eip4Metadata._2 &&
+      ownerUnitBox.R6[Coll[Byte]].get == Coll(48.toByte) &&
+      ownerUnitBox.R7[Coll[Byte]].isDefined == false &&
+      eip4Metadata._1.size > 0 &&
+      eip4Metadata._1.size <= 64 &&
+      eip4Metadata._2.size <= 256
+
+    // 3. OUTPUTS(1): the position under the CL guard with two units and the request's assets.
+    val validPosition =
+      blake2b256(positionBox.propositionBytes) == CONST_GUARD_HASH &&
+      positionBox.value == SELF.value &&
+      positionBox.tokens == Coll((positionTokenId, 2L)).append(SELF.tokens) &&
+      positionBox.R4[Coll[Long]].get == policy &&
+      positionBox.R5[(BigInt, BigInt)].get == offsets &&
+      positionBox.R6[Coll[Long]].get == Coll(0L, 0L, rentBuffer) &&
+      positionBox.R7[Coll[Coll[Byte]]].get == identity &&
+      positionBox.R8[Coll[Byte]].isDefined == false
+
+    // 4. No unit of the new token leaves through any other output.
+    val noExtraUnits = OUTPUTS.slice(2, OUTPUTS.size).forall { (trailingBox: Box) =>
+      trailingBox.tokens.forall { (trailingEntry: (Coll[Byte], Long)) => trailingEntry._1 != positionTokenId }
+    }
+
+    sigmaProp(validRequest && validOwnerUnit && validPosition && noExtraUnits)
+  } else {
+    sigmaProp(false)
+  }
+}

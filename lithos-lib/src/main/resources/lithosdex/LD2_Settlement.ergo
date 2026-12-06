@@ -1,0 +1,114 @@
+{
+  // LD2_Settlement
+  // Value: enough to survive storage rent; never decreases on a settlement spend
+  // Settlement singleton. Every V2 pool pins its NFT: in a Lithos block a pool trades only in a
+  // transaction that spends this box under its settlement op. Settlement spends form one chain
+  // through the block. This guard checks the block and the producer once per transaction, keeps
+  // the voted fields, links each successor to the box it spent, and runs the settlement logic whose
+  // hash R7 holds. A vote of 3 of the 5 emission-config vote tokens may rewrite anything.
+
+  // TOKENS
+  // 0: settlement NFT (1)
+
+  // REGISTERS
+  // R4: Coll[Long] - settlement parameters, read only by the logic
+  // R5: Coll[Coll[Byte]] - detection exclusion list: blake2b256 of each excluded coinbase
+  //     proposition (proveDlog of the mining pool's key). Pools read it as a data input.
+  // R6: Coll[Coll[Byte]] - venue types: proposition hashes a venue may carry, read by the logic
+  // R7: Coll[Byte] - blake2b256 of the settlement logic's value bytes
+  // R8: (Int, Coll[Byte]) - (height of the last settlement spend, hash of that block's venue list)
+  // R9: Coll[Byte] - ID of the singleton box this one spent; chained orders link through it
+
+  // CONSTANTS
+  // CONST_EMISSION_NFT: emission box NFT; its R5 lists blake2b256 of every live lender proposition
+  // CONST_CONFIG_NFT: emission config NFT; its R7 is the rollup Holding script hash
+  // CONST_COLLAT_TOKEN: token carried by the current height's genesis beacon
+  // CONST_GATE_HASH: proposition hash of the emission gate holding the beacon
+  // CONST_VOTE_TOKEN: emission config vote token, five in existence
+
+  // CONTEXT VARS
+  // CTX(0): Byte - 0 settlement, 1 vote
+  // Settlement: CTX(1): Int successor output index; CTX(2): Int emission data input index;
+  //             CTX(3): Int beacon data input index; CTX(4): Int config data input index;
+  //             CTX(5): Int Holding data input index; CTX(64): Coll[Byte] logic value bytes
+
+  // ASSUMPTIONS
+  // - A Lithos block's miner key is always a live lender: a collateral box spends only when the
+  //   block's miner key is its lender's, and the emission box keeps the entry through that block.
+  // - The logic owns R8's venue list hash and every output other than the successor.
+  // - Votes sit in verifier boxes that state one exact change. A vote may move the NFT to any
+  //   script; pools and orders find this box by its NFT alone.
+
+  // A value used on more than one path is evaluated on every path, so each settlement-only read
+  // falls back to this box when voting. Every register read below has the same type on this box.
+  val opCode   = getVar[Byte](0).get
+  val settling = opCode == 0.toByte
+
+  val nextSingleton = if (settling) OUTPUTS(getVar[Int](1).get) else SELF
+  val emissionBox   = if (settling) CONTEXT.dataInputs(getVar[Int](2).get) else SELF
+  val beaconBox     = if (settling) CONTEXT.dataInputs(getVar[Int](3).get) else SELF
+  val configBox     = if (settling) CONTEXT.dataInputs(getVar[Int](4).get) else SELF
+  val holdingBox    = if (settling) CONTEXT.dataInputs(getVar[Int](5).get) else SELF
+  val logic         = if (settling) getVar[Coll[Byte]](64).get else Coll[Byte]()
+  val producerHash  = if (settling) holdingBox.R8[Coll[Byte]].get else Coll[Byte]()
+  val holdingState  = if (settling) holdingBox.R7[Coll[Long]].get else Coll[Long]()
+
+  if (settling) {
+    // 1. A Lithos block: the miner key is a live lender and not an excluded mining pool key.
+    val minerEntry    = blake2b256(proveDlog(CONTEXT.preHeader.minerPk).propBytes)
+    val lenderSet     = emissionBox.R5[Coll[Coll[Byte]]].get
+    val exclusionList = SELF.R5[Coll[Coll[Byte]]].get
+    val minerIsLender = lenderSet.exists { (lenderHash: Coll[Byte]) => lenderHash == minerEntry }
+    val minerExcluded = exclusionList.exists { (excludedHash: Coll[Byte]) => excludedHash == minerEntry }
+    val lithosBlock   = emissionBox.tokens(0)._1 == CONST_EMISSION_NFT && minerIsLender && !minerExcluded
+
+    // 2. The producer: this height's genesis beacon and its sibling Holding box, authenticated
+    //    through the emission config, and an input at the producer script the Holding names.
+    val producerCoSpent = INPUTS.exists { (producerInput: Box) =>
+      producerInput.id != SELF.id && blake2b256(producerInput.propositionBytes) == producerHash
+    }
+    val authorized =
+      beaconBox.tokens(0) == (CONST_COLLAT_TOKEN, 1L) &&
+      blake2b256(beaconBox.propositionBytes) == CONST_GATE_HASH &&
+      beaconBox.creationInfo._1 == HEIGHT &&
+      beaconBox.creationInfo._2.slice(0, 32) == holdingBox.creationInfo._2.slice(0, 32) &&
+      configBox.tokens(0) == (CONST_CONFIG_NFT, 1L) &&
+      blake2b256(holdingBox.propositionBytes) == configBox.R7[Coll[Byte]].get &&
+      holdingState == Coll(HEIGHT.toLong, HEIGHT.toLong, 0L) &&
+      producerHash.size == 32 &&
+      producerCoSpent
+
+    // 3. The successor keeps the script, NFT and voted fields, records this height and links back
+    //    to this box. The logic sets the venue list hash.
+    val nextState = nextSingleton.R8[(Int, Coll[Byte])].get
+    val successorKept =
+      nextSingleton.propositionBytes == SELF.propositionBytes &&
+      nextSingleton.tokens == SELF.tokens &&
+      nextSingleton.value >= SELF.value &&
+      nextSingleton.R4[Coll[Long]].get == SELF.R4[Coll[Long]].get &&
+      nextSingleton.R5[Coll[Coll[Byte]]].get == exclusionList &&
+      nextSingleton.R6[Coll[Coll[Byte]]].get == SELF.R6[Coll[Coll[Byte]]].get &&
+      nextSingleton.R7[Coll[Byte]].get == SELF.R7[Coll[Byte]].get &&
+      nextState._1 == HEIGHT &&
+      nextState._2.size == 32 &&
+      nextSingleton.R9[Coll[Byte]].get == SELF.id
+
+    sigmaProp(
+      lithosBlock &&
+      authorized &&
+      successorKept &&
+      blake2b256(logic) == SELF.R7[Coll[Byte]].get
+    ) && executeFromVar[SigmaProp](64)
+  } else if (opCode == 1.toByte) {
+    // Vote: 3 of the 5 vote tokens spent in this transaction. The NFT stays first in OUTPUTS(0).
+    val votes = INPUTS.fold(0L, { (voteSum: Long, voteInput: Box) =>
+      val heldVotes = voteInput.tokens.fold(0L, { (heldSum: Long, voteEntry: (Coll[Byte], Long)) =>
+        if (voteEntry._1 == CONST_VOTE_TOKEN) heldSum + voteEntry._2 else heldSum
+      })
+      voteSum + heldVotes
+    })
+    sigmaProp(votes >= 3L && OUTPUTS(0).tokens(0) == SELF.tokens(0))
+  } else {
+    sigmaProp(false)
+  }
+}

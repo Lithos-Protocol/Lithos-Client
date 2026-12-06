@@ -1,0 +1,297 @@
+{
+  // LD2_PoolSwap (Op 0 PublicSwap when CONST_SETTLE = false, Op 1 SettlementLeg when true)
+  // Value: rentBuffer, plus realX + pendingX when X is ERG
+  // Constant-product swap for a V2 full-range pool (CONST_CL = false) or a CL position with
+  // persistent virtual offsets (CONST_CL = true), for any pair. X is ERG when the first identity
+  // entry is empty, otherwise a token. Y is always a token.
+  //
+  // Op 0 runs only outside Lithos blocks, at the public fee and public paid-out rate.
+  // Op 1 runs only beside the settlement singleton's settlement op, at the protected fee and
+  // protected paid-out rate. It also takes deposits from the settlement: pending balances may grow
+  // beyond the swap's own paid-out fee, and real reserves may grow by a deposit in proportion to
+  // the post-swap shifted reserves, which leaves the price unchanged.
+
+  // TOKENS
+  // Full-range: 0 pool NFT (1), [X when X is a token], Y, provision token (remaining supply)
+  // CL:         0 position token (2), then X and Y in any order, each omitted when zero
+
+  // REGISTERS
+  // Both layouts give each register the same type, because the compiler may evaluate a register
+  // read ahead of the branch that uses it; a read must never fail on the other layout's box.
+  //       Full-range                                   CL
+  // R4: Coll[Long] [publicFeeNum, protectedFeeNum,     [publicFeeNum, protectedFeeNum, paidOutBps,
+  //     publicPaidOutBps, protectedPaidOutBps]         minRentReserve, compoundShareBps]
+  // R5: (BigInt, BigInt) fee-per-share accumulators    virtual offsets (Vx, Vy)
+  // R6: Coll[Long] [pendingX, pendingY, rentBuffer]    same
+  // R7: Coll[Coll[Byte]] [tokenX, tokenY, vaultNft,    [tokenX, tokenY]
+  //     provisionToken, provisionGuardHash]
+  // R8: Long locked LP; live supply Long.MaxValue-R8   absent
+  // R9: absent                                         absent
+  // Fee numerators are over 10,000. A paid-out rate moves that share of the input into pending,
+  // half in the input asset and half in the output asset at the post-swap shifted ratio.
+
+  // CONSTANTS
+  // CONST_CL, CONST_SETTLE: layout and op selectors
+  // CONST_EMISSION_NFT: emission box NFT; its R5 lists the hashed propositions of live lenders
+  // CONST_SETTLEMENT_NFT: settlement singleton NFT; its R5 is the detection exclusion list
+  // CONST_MIN_RENT: rent buffer floor, and the least a CL position may set as its own floor
+
+  // CONTEXT VARS
+  // CTX(1): Int - successor output index
+  // Op 0: CTX(2): Int - emission box data input index; CTX(3): Int - singleton data input index
+  // Op 1: CTX(2): Int - singleton input index
+  //       CTX(4): Coll[Long] - [xIn (1 or 0), grossIn, grossOut, compoundX, compoundY].
+  //       grossIn and grossOut are both zero for a deposit with no swap.
+
+  // ASSUMPTIONS
+  // - Box creation runs no script, so every op validates identity, policy and layout itself.
+  // - The singleton's settlement op runs only in Lithos blocks. Its logic decides what each order
+  //   receives from this leg and what is deposited; this op protects LP principal whatever it claims.
+  //   Overstating the compounded deposit makes the curve check stricter, and understating it counts
+  //   the deposit as swap input, which still lands in reserves.
+
+  val nextPool     = OUTPUTS(getVar[Int](1).get)
+
+  val identity     = SELF.R7[Coll[Coll[Byte]]].get
+  val nextIdentity = nextPool.R7[Coll[Coll[Byte]]].get
+  val policy       = SELF.R4[Coll[Long]].get
+  val nextPolicy   = nextPool.R4[Coll[Long]].get
+  val balances     = SELF.R6[Coll[Long]].get
+  val nextBalances = nextPool.R6[Coll[Long]].get
+  val bigZero      = 0L.toBigInt
+  val offsets      = if (CONST_CL) SELF.R5[(BigInt, BigInt)].get else (bigZero, bigZero)
+  val nextOffsets  = if (CONST_CL) nextPool.R5[(BigInt, BigInt)].get else (bigZero, bigZero)
+
+  val tokenX       = identity(0)
+  val tokenY       = identity(1)
+  val xIsErg       = tokenX.size == 0
+
+  val feeNum       = if (CONST_SETTLE) policy(1) else policy(0)
+  val paidOutBps   = if (CONST_CL) policy(2) else (if (CONST_SETTLE) policy(3) else policy(2))
+  val minRent      = if (CONST_CL) policy(3) else CONST_MIN_RENT
+  val maxOffset    = 0x7fffffffffffffffL.toBigInt * 0x7fffffffffffffffL
+
+  // An ERG-side balance excludes the rent buffer; a token side sums every entry carrying its ID.
+  def xBalance(box: Box): BigInt = {
+    val xTokens = box.tokens.fold(0L, { (xSum: Long, xEntry: (Coll[Byte], Long)) =>
+      if (xEntry._1 == tokenX) xSum + xEntry._2 else xSum
+    })
+    if (xIsErg) box.value.toBigInt - box.R6[Coll[Long]].get(2) else xTokens.toBigInt
+  }
+
+  def yBalance(box: Box): BigInt = {
+    val yTokens = box.tokens.fold(0L, { (ySum: Long, yEntry: (Coll[Byte], Long)) =>
+      if (yEntry._1 == tokenY) ySum + yEntry._2 else ySum
+    })
+    yTokens.toBigInt
+  }
+
+  val balanceX0 = xBalance(SELF)
+  val balanceY0 = yBalance(SELF)
+  val balanceX1 = xBalance(nextPool)
+  val balanceY1 = yBalance(nextPool)
+  val realX0    = balanceX0 - balances(0)
+  val realY0    = balanceY0 - balances(1)
+  val realX1    = balanceX1 - nextBalances(0)
+  val realY1    = balanceY1 - nextBalances(1)
+
+  // 1. Identity: the pair and, on full-range pools, the vault, provision token and provision guard.
+  val validIdentity =
+    identity.size == (if (CONST_CL) 2 else 5) &&
+    nextIdentity == identity &&
+    tokenY.size == 32 &&
+    (xIsErg || tokenX.size == 32) &&
+    tokenX != tokenY &&
+    identity.slice(2, identity.size).forall { (idEntry: Coll[Byte]) => idEntry.size == 32 }
+
+  // 2. Policy bounds. Policy never changes on a swap; a protected fee is never above the public fee.
+  val validPolicy =
+    nextPolicy == policy &&
+    (if (CONST_CL) {
+      policy.size == 5 &&
+      policy(0) >= 9500L && policy(0) <= 9990L &&
+      policy(1) >= policy(0) && policy(1) <= 10000L &&
+      policy(2) >= 0L && policy(2) <= 10000L - policy(1) &&
+      policy(3) >= CONST_MIN_RENT &&
+      policy.getOrElse(4, -1L) >= 0L && policy.getOrElse(4, -1L) <= 10000L
+    } else {
+      policy.size == 4 &&
+      policy(0) > 0L && policy(0) <= 10000L &&
+      policy(1) >= policy(0) && policy(1) <= 10000L &&
+      policy(2) >= 0L && policy(2) <= 10000L - policy(0) &&
+      policy(3) >= 0L && policy(3) <= 10000L - policy(1)
+    })
+
+  // 3. Token layout. Full-range pools keep fixed positions; CL positions hold only X and Y after
+  //    the position token, so no foreign token can pad them.
+  val fullRangeTokens = if (xIsErg) 3 else 4
+  val validLayout =
+    if (CONST_CL) {
+      val positionId = SELF.tokens(0)._1
+      SELF.tokens.size <= 3 &&
+      nextPool.tokens.size <= 3 &&
+      SELF.tokens(0)._2 == 2L &&
+      positionId != tokenX &&
+      positionId != tokenY &&
+      SELF.tokens.slice(1, SELF.tokens.size).forall { (selfEntry: (Coll[Byte], Long)) =>
+        selfEntry._1 == tokenX || selfEntry._1 == tokenY
+      } &&
+      nextPool.tokens.slice(1, nextPool.tokens.size).forall { (nextEntry: (Coll[Byte], Long)) =>
+        nextEntry._1 == tokenX || nextEntry._1 == tokenY
+      } &&
+      nextPool.R8[Long].isDefined == false
+    } else {
+      val provisionIndex = fullRangeTokens - 1
+      SELF.tokens.size == fullRangeTokens &&
+      nextPool.tokens.size == fullRangeTokens &&
+      SELF.tokens(0)._2 == 1L &&
+      SELF.tokens(provisionIndex)._1 == identity(3) &&
+      nextPool.tokens(provisionIndex) == SELF.tokens(provisionIndex) &&
+      SELF.tokens(provisionIndex - 1)._1 == tokenY &&
+      nextPool.tokens(provisionIndex - 1)._1 == tokenY &&
+      (xIsErg || (SELF.tokens(1)._1 == tokenX && nextPool.tokens(1)._1 == tokenX)) &&
+      nextPool.R9[Coll[Byte]].isDefined == false
+    }
+
+  // 4. Script, identity token, rent buffer and offsets preserved. A token/token box holds exactly
+  //    its rent buffer in ERG, so no ERG can enter or leave it outside the buffer.
+  val validBox =
+    nextPool.propositionBytes == SELF.propositionBytes &&
+    nextPool.tokens(0) == SELF.tokens(0) &&
+    balances.size == 3 &&
+    nextBalances.size == 3 &&
+    balances(0) >= 0L &&
+    balances(1) >= 0L &&
+    balances(2) >= minRent &&
+    nextBalances(2) == balances(2) &&
+    (xIsErg || (SELF.value == balances(2) && nextPool.value == nextBalances(2))) &&
+    nextOffsets == offsets &&
+    (if (CONST_CL) {
+      offsets._1 > 0 && offsets._2 > 0 && offsets._1 <= maxOffset && offsets._2 <= maxOffset
+    } else {
+      nextPool.R8[Long].getOrElse(-1L) == SELF.R8[Long].getOrElse(-1L)
+    })
+
+  // 5. Swap terms: public swaps read the gross amounts from the balance deltas; a settlement leg
+  //    declares them, and the real reserve deltas below must match the declaration exactly.
+  val legTerms  = if (CONST_SETTLE) getVar[Coll[Long]](4).get else Coll(0L, 0L, 0L, 0L, 0L)
+  val deltaX    = balanceX1 - balanceX0
+  val deltaY    = balanceY1 - balanceY0
+  val isXIn     = if (CONST_SETTLE) legTerms(0) == 1L else deltaX > 0
+  val amountIn  = if (CONST_SETTLE) legTerms(1).toBigInt else (if (isXIn) deltaX else deltaY)
+  val amountOut = if (CONST_SETTLE) legTerms(2).toBigInt else (if (isXIn) -deltaY else -deltaX)
+  val compoundX = legTerms(3).toBigInt
+  val compoundY = legTerms(4).toBigInt
+
+  val reserveIn   = if (isXIn) realX0 else realY0
+  val reserveOut  = if (isXIn) realY0 else realX0
+  val virtualIn   = if (isXIn) offsets._1 else offsets._2
+  val virtualOut  = if (isXIn) offsets._2 else offsets._1
+  val postRealIn  = reserveIn + amountIn
+  val postRealOut = reserveOut - amountOut
+
+  // Floor the input-side paid-out fee, convert it at the post-swap shifted ratio and cap it at the
+  // remaining real output, so a CL position at its range edge never pays out more than it holds.
+  val feeIn        = amountIn * paidOutBps / 20000L
+  val quotedFeeOut = feeIn * (postRealOut + virtualOut) / (postRealIn + virtualIn)
+  val feeOut       = if (quotedFeeOut < postRealOut) quotedFeeOut else postRealOut
+  val feeX         = if (isXIn) feeIn else feeOut
+  val feeY         = if (isXIn) feeOut else feeIn
+  val netX         = if (isXIn) amountIn - feeIn else -(amountOut + feeOut)
+  val netY         = if (isXIn) -(amountOut + feeOut) else amountIn - feeIn
+
+  val validTrade =
+    if (CONST_SETTLE) {
+      legTerms.size == 5 &&
+      (legTerms(0) == 0L || legTerms(0) == 1L) &&
+      ((amountIn > 0 && amountOut > 0) || (amountIn == 0 && amountOut == 0)) &&
+      compoundX >= 0 &&
+      compoundY >= 0
+    } else {
+      amountIn > 0 && amountOut > 0
+    }
+
+  val curveHolds =
+    amountOut * ((reserveIn + virtualIn) * 10000L + amountIn * feeNum) <=
+      (reserveOut + virtualOut) * amountIn * feeNum
+
+  val validReserves =
+    if (CONST_CL) realX0 >= 0 && realY0 >= 0 && realX1 >= 0 && realY1 >= 0 && postRealOut >= 0
+    else realX0 > 0 && realY0 > 0 && realX1 > 0 && realY1 > 0 && postRealOut > 0
+
+  // 6. Pending fees. A public swap pays exactly its paid-out fee. A settlement leg pays at least
+  //    that, moves real reserves by exactly the declared swap plus the compounded deposit, and the
+  //    deposit must keep the post-swap shifted price (either side may be the floored one).
+  val pendingXUp = nextBalances(0).toBigInt - balances(0)
+  val pendingYUp = nextBalances(1).toBigInt - balances(1)
+  val validPending =
+    if (CONST_SETTLE) {
+      val postX = realX0 + netX + offsets._1
+      val postY = realY0 + netY + offsets._2
+      val proportional =
+        if (compoundX == 0 && compoundY == 0) true
+        else if (compoundX > 0 && compoundY > 0 && postX > 0 && postY > 0) {
+          compoundY == compoundX * postY / postX || compoundX == compoundY * postX / postY
+        } else false
+
+      realX1 == realX0 + netX + compoundX &&
+      realY1 == realY0 + netY + compoundY &&
+      pendingXUp >= feeX &&
+      pendingYUp >= feeY &&
+      proportional
+    } else {
+      pendingXUp == feeX && pendingYUp == feeY
+    }
+
+  // 7. Full-range accumulators advance by the whole pending increase per live LP share.
+  val validFeeShares =
+    if (CONST_CL) true
+    else {
+      val lockedLp   = SELF.R8[Long].getOrElse(-1L)
+      val liveSupply = 0x7fffffffffffffffL.toBigInt - lockedLp
+      val accScale   = 1000000000L.toBigInt * 1000000000L.toBigInt * 1000000000L
+      val accumulators     = SELF.R5[(BigInt, BigInt)].get
+      val nextAccumulators = nextPool.R5[(BigInt, BigInt)].get
+      lockedLp >= 0L &&
+      liveSupply >= 1000000L &&
+      accumulators._1 >= 0 &&
+      accumulators._2 >= 0 &&
+      nextAccumulators._1 == accumulators._1 + pendingXUp * accScale / liveSupply &&
+      nextAccumulators._2 == accumulators._2 + pendingYUp * accScale / liveSupply
+    }
+
+  // 8. Op gate. A public swap proves the block is not a Lithos block: the block's miner key is not
+  //    a live lender, or is on the singleton's exclusion list. A settlement leg needs the singleton
+  //    spent under its settlement op, which refuses every block that is not a Lithos block.
+  val opAllowed =
+    if (CONST_SETTLE) {
+      val singletonIndex = getVar[Int](2).get
+      val singletonIn    = INPUTS(singletonIndex)
+      singletonIn.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+      CONTEXT.getVarFromInput[Byte](singletonIndex.toShort, 0.toByte).get == 0.toByte
+    } else {
+      val emissionBox   = CONTEXT.dataInputs(getVar[Int](2).get)
+      val singletonBox  = CONTEXT.dataInputs(getVar[Int](3).get)
+      val minerEntry    = blake2b256(proveDlog(CONTEXT.preHeader.minerPk).propBytes)
+      val lenderSet     = emissionBox.R5[Coll[Coll[Byte]]].get
+      val exclusionList = singletonBox.R5[Coll[Coll[Byte]]].get
+      val minerIsLender = lenderSet.exists { (lenderHash: Coll[Byte]) => lenderHash == minerEntry }
+      val minerExcluded = exclusionList.exists { (excludedHash: Coll[Byte]) => excludedHash == minerEntry }
+      emissionBox.tokens(0)._1 == CONST_EMISSION_NFT &&
+      singletonBox.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+      (!minerIsLender || minerExcluded)
+    }
+
+  sigmaProp(allOf(Coll(
+    validIdentity,
+    validPolicy,
+    validLayout,
+    validBox,
+    validTrade,
+    curveHolds,
+    validReserves,
+    validPending,
+    validFeeShares,
+    opAllowed
+  )))
+}

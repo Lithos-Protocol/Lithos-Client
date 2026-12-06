@@ -470,14 +470,12 @@ class CandidateBuilder(client: ErgoClient,
             throw new CollateralNotFoundException(
               s"no usable collateral boxes: ${all.size} live, ${avoid.size} skipped this block")
 
-          // Keep the selected miner key at this height; draw from the configured selection pool.
+          // Keep the selected miner key at this height; otherwise draw under the configured strategy.
+          val excludedKeys = lfsm.MinerExclusions.forNetwork(ctx.getNetworkType)
           val chosen = sticky
             .flatMap(id => boxes.find(_.id == id))
-            .getOrElse {
-              val eligible = CandidateTxBuilder.selectionPool(boxes, height, config.clearanceAge,
-                config.collateralStrategy)
-              eligible(random.nextInt(eligible.size))
-            }
+            .getOrElse(CandidateTxBuilder.draw(boxes, height, config.clearanceAge, config.collateralStrategy,
+              box => box.lenderEntry.exists(excludedKeys.contains), random))
 
           val chosenId = chosen.id
           Try(txBuilder.buildGenesis(ctx, chosen.input, height)) match {

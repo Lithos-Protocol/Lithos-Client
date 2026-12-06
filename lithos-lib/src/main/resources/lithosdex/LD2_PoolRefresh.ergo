@@ -1,0 +1,59 @@
+{
+  // LD2_PoolRefresh (Op 3)
+  // Value: unchanged apart from the rent-buffer bounty or top-up
+  // Permissionless storage-rent renewal for a V2 full-range pool (CONST_CL = false) or CL position
+  // (CONST_CL = true). Once the box is older than 525,600 blocks (about two years), anyone may
+  // recreate it with a fresh creation height, taking up to 0.01 ERG from the rent buffer or adding
+  // to it. Reserves, pending fees, tokens and every other register are preserved.
+
+  // REGISTERS
+  // See LD2_PoolSwap. Only R6(2), the rent buffer, may change. Both layouts type R4 to R7 alike.
+
+  // CONSTANTS
+  // CONST_CL: layout selector
+  // CONST_MIN_RENT: full-range rent floor; CL positions use their own R4(3)
+
+  // CONTEXT VARS
+  // CTX(1): Int - successor output index
+
+  // ASSUMPTIONS
+  // The other ops validated identity and policy whenever the box last traded. Refresh copies them.
+
+  val nextPool     = OUTPUTS(getVar[Int](1).get)
+  val balances     = SELF.R6[Coll[Long]].get
+  val nextBalances = nextPool.R6[Coll[Long]].get
+  val minRent      = if (CONST_CL) SELF.R4[Coll[Long]].get(3) else CONST_MIN_RENT
+
+  // A negative change is the refresher's bounty; a positive one tops the buffer up.
+  val rentDelta = nextBalances(2).toBigInt - balances(2)
+
+  val renewalWindow =
+    SELF.creationInfo._1 < HEIGHT - 525600 &&
+    nextPool.creationInfo._1 > HEIGHT - 1000 &&
+    nextPool.creationInfo._1 <= HEIGHT
+
+  val registersPreserved =
+    nextPool.R4[Coll[Long]].get == SELF.R4[Coll[Long]].get &&
+    nextPool.R5[(BigInt, BigInt)].get == SELF.R5[(BigInt, BigInt)].get &&
+    nextPool.R7[Coll[Coll[Byte]]].get == SELF.R7[Coll[Coll[Byte]]].get &&
+    nextPool.R8[Long].isDefined == SELF.R8[Long].isDefined &&
+    nextPool.R8[Long].getOrElse(-1L) == SELF.R8[Long].getOrElse(-1L) &&
+    nextPool.R9[Coll[Byte]].isDefined == false
+
+  val balancesPreserved =
+    balances.size == 3 &&
+    nextBalances.size == 3 &&
+    nextBalances(0) == balances(0) &&
+    nextBalances(1) == balances(1) &&
+    nextBalances(2) >= minRent &&
+    rentDelta >= -10000000L &&
+    nextPool.value.toBigInt - SELF.value == rentDelta
+
+  sigmaProp(allOf(Coll(
+    renewalWindow,
+    nextPool.propositionBytes == SELF.propositionBytes,
+    nextPool.tokens == SELF.tokens,
+    registersPreserved,
+    balancesPreserved
+  )))
+}

@@ -1064,6 +1064,33 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
       .map(_.id) shouldBe boxes.map(_.id)
   }
 
+  it should "keep the highest-fee pick when its lender key is not excluded" in {
+    val boxes = boxesWith((1 to 30).map(i => (i * 1000000L, 100 + i, i * 100000L)))
+    val random = new scala.util.Random(7)
+    (1 to 20).foreach { _ =>
+      CandidateTxBuilder.draw(boxes, 140, cfg.clearanceAge, CandidateConfig.HighestFee, _ => false, random)
+        .id shouldBe boxes.last.id
+    }
+  }
+
+  it should "draw from the 10 highest bids and the 10 oldest boxes when the pick's lender key is excluded" in {
+    // Bids rise with inclusion height, so the highest bids are the newest boxes and the two sets are disjoint.
+    val boxes = boxesWith((1 to 30).map(i => (i * 1000000L, 100 + i, i * 100000L)))
+    val fallback = CandidateTxBuilder.excludedFallback(boxes).map(_.id).toSet
+    fallback shouldBe (boxes.takeRight(10) ++ boxes.take(10)).map(_.id).toSet
+    val random = new scala.util.Random(7)
+    val drawn = (1 to 400).map(_ =>
+      CandidateTxBuilder.draw(boxes, 140, cfg.clearanceAge, CandidateConfig.HighestFee,
+        _.id == boxes.last.id, random).id).toSet
+    drawn should contain allElementsOf fallback.filterNot(_ == boxes.last.id)
+    drawn.subsetOf(fallback) shouldBe true
+  }
+
+  it should "count a box once when it is both a highest bid and one of the oldest" in {
+    val boxes = boxesWith((1 to 12).map(i => (i * 1000000L, 100 + i, (13 - i) * 100000L)))
+    CandidateTxBuilder.excludedFallback(boxes).map(_.id) shouldBe boxes.take(10).map(_.id)
+  }
+
   it should "tie every box in the highest bid step, whatever its age" in {
     // 80, 50 and 10 blocks old at 200, so none is overdue and only the lower step is left out.
     val boxes = boxesWith(Seq((1000000L, 120, 5000000L), (2000000L, 150, 5000000L), (3000000L, 190, 5000000L),

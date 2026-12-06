@@ -1,0 +1,99 @@
+{
+  // LD2_ProvisionLogic
+  // Executed behind LD_Provision_Guard (CTX 64). Retains V1 register types while using explicit
+  // context indices to bind its V2 full-range pool and that pool's vault. Opens permissionless renewal at
+  // 788,401 blocks (~3 years, leaving ~1 year before Ergo consensus storage rent).
+  //
+  // TOKENS
+  // 0: single provision token (CONST_PROV_TOKEN, amount 1) proving creation by its V2 full-range pool
+  //
+  // REGISTERS
+  // R4: BigInt     - X fee checkpoint (1e27 scale)
+  // R5: BigInt     - Y fee checkpoint (1e27 scale)
+  // R6: Coll[Byte] - 32-byte owner bearer NFT token ID
+  // R7: Long       - LP share count owned by this provision
+  // R8: absent
+  //
+  // CONSTANTS
+  // CONST_PROV_TOKEN, CONST_VAULT_NFT, CONST_POOL_NFT
+  //
+  // CONTEXT VARS
+  // CTX(0): Byte - operation code:
+  //   0 - Claim   - settle accrued fees against the V2 vault.
+  //                 CTX(1): vaultInIdx, CTX(2): ownerInIdx, CTX(3): payoutOutIdx (read by vault),
+  //                 CTX(4): ownerOutIdx. Successor sits at OUTPUTS(CONTEXT.selfBoxIndex).
+  //   1 - Redeem  - remove all liquidity through the pool's Op 2, sub-op 1. CTX(1): poolInIdx.
+  //   2 - Refresh - permissionless age reset after 788,400 blocks (~3 years). CTX(1): nextProvOutIdx.
+  //   3 - Resize  - flush, settle fees and resize shares through the pool's Op 2, sub-op 3. CTX(1): poolInIdx.
+
+  val opCode       = getVar[Byte](0).get
+  val entryAccX  = SELF.R4[BigInt].get
+  val entryAccY  = SELF.R5[BigInt].get
+  val ownerNftId   = SELF.R6[Coll[Byte]].get
+  val lpShares     = SELF.R7[Long].get
+
+  val isValidSelf =
+    SELF.tokens == Coll((CONST_PROV_TOKEN, 1L)) &&
+    SELF.R8[Coll[Byte]].isDefined == false &&
+    ownerNftId.size == 32 &&
+    lpShares > 0L &&
+    entryAccX >= 0 &&
+    entryAccY >= 0
+
+  def isProvisionPreserved(nextBox: Box): Boolean =
+    nextBox.propositionBytes == SELF.propositionBytes &&
+    nextBox.tokens == SELF.tokens &&
+    nextBox.value >= SELF.value &&
+    nextBox.R6[Coll[Byte]].get == ownerNftId &&
+    nextBox.R8[Coll[Byte]].isDefined == false
+
+  if (opCode == 0.toByte && isValidSelf) {
+    // Path 0 (Claim): verify vault membership in the claimed slice and return owner unit to owner's script.
+    val vaultInIdx   = getVar[Int](1).get
+    val ownerInBox   = INPUTS(getVar[Int](2).get)
+    val ownerOutBox  = OUTPUTS(getVar[Int](4).get)
+    val ownerUnit    = (ownerNftId, 1L)
+    val nextProvBox  = if (opCode == 0.toByte) OUTPUTS(CONTEXT.selfBoxIndex) else SELF
+    val vaultInBox   = INPUTS(vaultInIdx)
+    val sliceStart   = CONTEXT.getVarFromInput[Int](vaultInIdx.toShort, 1.toByte).get
+    val sliceCount   = CONTEXT.getVarFromInput[Int](vaultInIdx.toShort, 2.toByte).get
+
+    sigmaProp(
+      vaultInBox.tokens(0) == (CONST_VAULT_NFT, 1L) &&
+      CONTEXT.getVarFromInput[Byte](vaultInIdx.toShort, 0.toByte).get == 0.toByte &&
+      CONTEXT.selfBoxIndex >= sliceStart &&
+      CONTEXT.selfBoxIndex.toLong < sliceStart.toLong + sliceCount &&
+      isProvisionPreserved(nextProvBox) &&
+      nextProvBox.R7[Long].get == lpShares &&
+      ownerInBox.tokens.exists { (tokenEntry: (Coll[Byte], Long)) => tokenEntry == ownerUnit } &&
+      ownerOutBox.propositionBytes == ownerInBox.propositionBytes &&
+      ownerOutBox.tokens.exists { (outToken: (Coll[Byte], Long)) => outToken == ownerUnit }
+    )
+  } else if ((opCode == 1.toByte || opCode == 3.toByte) && isValidSelf) {
+    // Paths 1 (Redeem) & 3 (Resize): delegate accounting and owner verification to LD2_FRLiquidity (Op 2).
+    val poolInIdx = getVar[Int](1).get
+    val poolInBox = INPUTS(poolInIdx)
+
+    sigmaProp(
+      poolInBox.tokens(0) == (CONST_POOL_NFT, 1L) &&
+      CONTEXT.getVarFromInput[Byte](poolInIdx.toShort, 0.toByte).get == 2.toByte &&
+      CONTEXT.getVarFromInput[Byte](poolInIdx.toShort, 2.toByte).get == opCode &&
+      CONTEXT.getVarFromInput[Int](poolInIdx.toShort, 3.toByte).get == CONTEXT.selfBoxIndex
+    )
+  } else if (opCode == 2.toByte && isValidSelf) {
+    // Path 2 (Refresh): three years at the target 2-minute block interval leaves ~1 year before storage rent.
+    val nextProvBox = if (opCode == 2.toByte) OUTPUTS(getVar[Int](1).get) else SELF
+
+    sigmaProp(
+      SELF.creationInfo._1 < HEIGHT - 788400 &&
+      nextProvBox.creationInfo._1 > HEIGHT - 1000 &&
+      nextProvBox.creationInfo._1 <= HEIGHT &&
+      isProvisionPreserved(nextProvBox) &&
+      nextProvBox.R7[Long].get == lpShares &&
+      nextProvBox.R4[BigInt].get == entryAccX &&
+      nextProvBox.R5[BigInt].get == entryAccY
+    )
+  } else {
+    sigmaProp(false)
+  }
+}

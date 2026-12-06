@@ -1,0 +1,142 @@
+{
+  // LD2_Order
+  // Value: the ERG sold (when selling ERG), the ERG execution fee and the payout's box value
+  // All-or-nothing swap order for any pair. In a Lithos block it fills only inside a settlement,
+  // whose logic chooses the batch price, checks the order's venues and holds it to its price limit
+  // (R6 maxDropBps). This contract enforces the floor: the recipient gets at least minOut of the
+  // bought asset and everything the fill does not spend. In a normal block, once the fallback
+  // height is reached, anyone may fill it at that same floor.
+
+  // REGISTERS
+  // R4: Coll[Byte] - recipient ErgoTree
+  // R5: Coll[Coll[Byte]] - venues the order may settle against: pool NFTs and position token IDs
+  // R6: Coll[Long] - [amountIn, minOut, maxDropBps, execFeeErg, execFeeLit, fallbackHeight, expiryHeight]
+  //     A fallback height of 0 disables public fills. Amounts are raw units.
+  // R7: (Coll[Byte], Coll[Byte]) - (tokenIn, tokenOut), an empty ID meaning ERG
+  // R8: SigmaProp - cancellation authorization
+
+  // CONSTANTS
+  // CONST_SETTLEMENT_NFT: settlement singleton NFT
+  // CONST_EMISSION_NFT: emission box NFT, for telling a Lithos block on the fallback path
+  // CONST_LIT_ID: LIT token ID, the token the LIT execution fee is paid in
+
+  // CONTEXT VARS
+  // CTX(0): Byte - 0 settlement fill, 1 cancel, 2 expiry refund, 3 public fallback fill
+  // CTX(1): Int - settlement fill: singleton input index
+  // CTX(2): Int - payout output index (fills and expiry)
+  // CTX(3): Int - fallback: emission data input index; CTX(4): Int - fallback: singleton data input index
+
+  // ASSUMPTIONS
+  // - The settlement logic pays the execution fees to the rollup and gives the order the batch
+  //   price. A bad logic version can cost the order everything above minOut, never more.
+  // - On a fallback fill the executor keeps the execution fees, as with any open-market order.
+  // - An order holding any token beyond what it sells and its LIT fee can only be cancelled or
+  //   expire, which returns everything.
+
+  // A value used on more than one path is evaluated on every path. Each mode's boxes therefore fall
+  // back to this box, every register read has the same type on it, and index variables default to -1.
+  val mode       = getVar[Byte](0).get
+  val settleFill = mode == 0.toByte
+  val publicFill = mode == 3.toByte
+  val expiring   = mode == 2.toByte
+
+  val recipient = SELF.R4[Coll[Byte]].get
+  val terms     = SELF.R6[Coll[Long]].get
+  val pair      = SELF.R7[(Coll[Byte], Coll[Byte])].get
+
+  val payout       = if (settleFill || publicFill || expiring) OUTPUTS(getVar[Int](2).getOrElse(-1)) else SELF
+  val singletonIdx = getVar[Int](1).getOrElse(-1)
+  val singletonIn  = if (settleFill) INPUTS(singletonIdx) else SELF
+  val emissionBox  = if (publicFill) CONTEXT.dataInputs(getVar[Int](3).getOrElse(-1)) else SELF
+  val singletonBox = if (publicFill) CONTEXT.dataInputs(getVar[Int](4).getOrElse(-1)) else SELF
+
+  val attributed =
+    payout.propositionBytes == recipient &&
+    payout.R4[Coll[Byte]].get == SELF.id
+
+  if (mode == 1.toByte) {
+    SELF.R8[SigmaProp].get
+  } else if (expiring) {
+    sigmaProp(
+      terms.size == 7 &&
+      HEIGHT >= terms(6) &&
+      attributed &&
+      payout.value >= SELF.value &&
+      payout.tokens == SELF.tokens
+    )
+  } else if ((settleFill || publicFill) && terms.size == 7 && HEIGHT < terms(6)) {
+    val tokenIn    = pair._1
+    val tokenOut   = pair._2
+    val ergIn      = tokenIn.size == 0
+    val ergOut     = tokenOut.size == 0
+    val amountIn   = terms(0)
+    val minOut     = terms(1)
+    val execFeeErg = terms(3)
+    val execFeeLit = terms(4)
+
+    val heldIn = SELF.tokens.fold(0L, { (inSum: Long, inEntry: (Coll[Byte], Long)) =>
+      if (inEntry._1 == tokenIn) inSum + inEntry._2 else inSum
+    })
+    val heldLit = SELF.tokens.fold(0L, { (litSum: Long, litEntry: (Coll[Byte], Long)) =>
+      if (litEntry._1 == CONST_LIT_ID) litSum + litEntry._2 else litSum
+    })
+    val tokenInIsLit = tokenIn == CONST_LIT_ID
+
+    // The box holds exactly what the fill spends: the sold token and the LIT fee, nothing else.
+    val validTerms =
+      (ergIn || tokenIn.size == 32) &&
+      (ergOut || tokenOut.size == 32) &&
+      tokenIn != tokenOut &&
+      amountIn > 0L &&
+      minOut > 0L &&
+      terms(2) >= 0L &&
+      terms(2) <= 10000L &&
+      execFeeErg >= 0L &&
+      execFeeLit >= 0L &&
+      SELF.tokens.forall { (heldEntry: (Coll[Byte], Long)) =>
+        heldEntry._1 == tokenIn || heldEntry._1 == CONST_LIT_ID
+      } &&
+      heldLit == execFeeLit + (if (tokenInIsLit) amountIn else 0L) &&
+      (ergIn || tokenInIsLit || heldIn == amountIn)
+
+    // The recipient gets every nanoERG the fill does not spend, plus at least minOut bought.
+    val refundErg = SELF.value - (if (ergIn) amountIn else 0L) - execFeeErg
+    val boughtTokens = payout.tokens.fold(0L, { (outSum: Long, outEntry: (Coll[Byte], Long)) =>
+      if (outEntry._1 == tokenOut) outSum + outEntry._2 else outSum
+    })
+    val bought = if (ergOut) payout.value - refundErg else boughtTokens
+
+    val floorMet =
+      refundErg >= 0L &&
+      payout.value >= refundErg &&
+      bought >= minOut
+
+    // Settlement fill: the singleton is spent under its settlement op.
+    val settled =
+      settleFill &&
+      singletonIn.tokens.size > 0 &&
+      singletonIn.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+      CONTEXT.getVarFromInput[Byte](singletonIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte
+
+    // Public fallback, outside Lithos blocks only: the miner key is not a live lender, or is on the
+    // singleton's exclusion list.
+    val minerEntry    = blake2b256(proveDlog(CONTEXT.preHeader.minerPk).propBytes)
+    val lenderSet     = emissionBox.R5[Coll[Coll[Byte]]].get
+    val exclusionList = singletonBox.R5[Coll[Coll[Byte]]].get
+    val minerIsLender = lenderSet.exists { (lenderHash: Coll[Byte]) => lenderHash == minerEntry }
+    val minerExcluded = exclusionList.exists { (excludedHash: Coll[Byte]) => excludedHash == minerEntry }
+    val fallback =
+      publicFill &&
+      terms(5) > 0L &&
+      HEIGHT >= terms(5) &&
+      emissionBox.tokens.size > 0 &&
+      singletonBox.tokens.size > 0 &&
+      emissionBox.tokens(0)._1 == CONST_EMISSION_NFT &&
+      singletonBox.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+      (!minerIsLender || minerExcluded)
+
+    sigmaProp(attributed && validTerms && floorMet && (settled || fallback))
+  } else {
+    sigmaProp(false)
+  }
+}

@@ -1,0 +1,133 @@
+{
+  // LD2_RollupFeeBox
+  // Value: rollup revenue in nanoERG, plus any tokens it was paid
+  // Holds what LithosDex V2 settlements pay the rollup: CoW and routed rollup shares, execution
+  // fees and the rollup's half of arb surplus. ERG settles only into the current Lithos rollup.
+  // Tokens leave only beside the settlement singleton, whose logic sells them inside a batch or
+  // burns those it cannot sell. LIT is never burned.
+
+  // REGISTERS
+  // R4 (optional): the ID of the input whose settlement created this box. It carries no authority.
+
+  // CONSTANTS
+  // CONST_CONFIG_NFT, CONST_COLLAT_TOKEN, CONST_GATE_HASH: authenticate the genesis beacon and
+  //   Holding box of the current Lithos block
+  // CONST_SETTLEMENT_NFT: settlement singleton NFT
+  // CONST_LIT_ID: LIT token ID
+
+  // CONTEXT VARS
+  // CTX(0): Byte - operation:
+  //   0 Settle  - ERG-only fee boxes pay into the genesis Holding at INPUTS(0) and OUTPUTS(0)
+  //   1 Merge   - fee boxes holding ERG and at most one common token merge into one successor
+  //   2 Release - spent beside the singleton's settlement op; its logic decides where everything goes
+  // Ops 0 and 1: CTX(1): Int - first fee input index (the coordinator)
+  //   CTX(3): Int beacon data input; CTX(4): Int emission config data input
+  //   Op 0: the Holding is INPUTS(0). Op 1: CTX(5): Int Holding data input; CTX(2): Int successor
+  //   output index; CTX(7): Coll[Byte] common token ID, empty for an ERG-only merge
+  // Op 2: CTX(1): Int - singleton input index
+
+  // ASSUMPTIONS
+  // - The settlement logic is trusted with every token in a released box. A bad logic version could
+  //   sell them for nothing; the box sells every Lithos block, so it holds a few blocks' worth.
+  // - Anyone can create a box under this script. Release lets the logic burn spam tokens and keep
+  //   the ERG for the rollup.
+
+  // A value used on more than one path is evaluated on every path. Each op's boxes therefore fall
+  // back to this box, register reads on them are guarded by the op, and indices default to -1.
+  val op        = getVar[Byte](0).get
+  val releasing = op == 2.toByte
+  val settling  = op == 0.toByte
+  val merging   = op == 1.toByte
+  val firstIdx  = getVar[Int](1).getOrElse(-1)
+  val inRange   = firstIdx >= 0 && firstIdx < INPUTS.size && firstIdx <= 32767
+  val slot      = if (inRange) firstIdx.toShort else 0.toShort
+
+  if (releasing) {
+    // Release: the singleton spends under its settlement op, and no LIT is burned anywhere in the
+    // transaction. No transaction can mint LIT, so equal totals mean none was burned.
+    val singletonIn = if (inRange) INPUTS(firstIdx) else SELF
+    val litIn = INPUTS.fold(0L, { (inSum: Long, litInput: Box) =>
+      val inputLit = litInput.tokens.fold(0L, { (inLit: Long, inEntry: (Coll[Byte], Long)) =>
+        if (inEntry._1 == CONST_LIT_ID) inLit + inEntry._2 else inLit
+      })
+      inSum + inputLit
+    })
+    val litOut = OUTPUTS.fold(0L, { (outSum: Long, litOutput: Box) =>
+      val outputLit = litOutput.tokens.fold(0L, { (outLit: Long, outEntry: (Coll[Byte], Long)) =>
+        if (outEntry._1 == CONST_LIT_ID) outLit + outEntry._2 else outLit
+      })
+      outSum + outputLit
+    })
+    sigmaProp(
+      inRange &&
+      singletonIn.tokens.size > 0 &&
+      singletonIn.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+      CONTEXT.getVarFromInput[Byte](slot, 0.toByte).getOrElse(-1.toByte) == 0.toByte &&
+      litOut == litIn
+    )
+  } else if ((settling || merging) && inRange) {
+    val feeTree     = SELF.propositionBytes
+    val coordinator = if (inRange) INPUTS(firstIdx) else SELF
+    val sameGroup   =
+      coordinator.propositionBytes == feeTree &&
+      CONTEXT.getVarFromInput[Byte](slot, 0.toByte).getOrElse(-1.toByte) == op &&
+      CONTEXT.getVarFromInput[Int](slot, 1.toByte).getOrElse(-1) == firstIdx
+
+    if (sameGroup && coordinator.id == SELF.id) {
+      val feeInputs = INPUTS.filter { (feeBox: Box) => feeBox.propositionBytes == feeTree }
+      val firstFee  = feeInputs(0).id == SELF.id
+      val valueIn   = feeInputs.fold(0L.toBigInt, { (total: BigInt, valueBox: Box) => total + valueBox.value })
+      val beacon    = if (settling || merging) CONTEXT.dataInputs(getVar[Int](3).getOrElse(-1)) else SELF
+      val config    = if (settling || merging) CONTEXT.dataInputs(getVar[Int](4).getOrElse(-1)) else SELF
+      val holding   =
+        if (settling) INPUTS(0)
+        else if (merging) CONTEXT.dataInputs(getVar[Int](5).getOrElse(-1))
+        else SELF
+
+      // The current height's genesis beacon and its sibling Holding, authenticated via the config.
+      val authentic =
+        beacon.tokens(0) == (CONST_COLLAT_TOKEN, 1L) &&
+        blake2b256(beacon.propositionBytes) == CONST_GATE_HASH &&
+        beacon.creationInfo._1 == HEIGHT &&
+        config.tokens(0) == (CONST_CONFIG_NFT, 1L) &&
+        blake2b256(holding.propositionBytes) == config.R7[Coll[Byte]].get &&
+        holding.creationInfo._2.slice(0, 32) == beacon.creationInfo._2.slice(0, 32) &&
+        holding.R7[Coll[Long]].get == Coll(HEIGHT.toLong, HEIGHT.toLong, 0L)
+
+      val settled = if (settling) {
+        // Settle: every fee input is ERG-only and the Holding successor takes all of it.
+        val nextHolding = OUTPUTS(0)
+        feeInputs.forall { (ergOnly: Box) => ergOnly.tokens.size == 0 } &&
+        nextHolding.propositionBytes == holding.propositionBytes &&
+        nextHolding.tokens == holding.tokens &&
+        nextHolding.value.toBigInt - holding.value >= valueIn
+      } else {
+        // Merge: only fee boxes are spent and one successor takes every unit of ERG and token.
+        val nextFee   = if (merging) OUTPUTS(getVar[Int](2).getOrElse(-1)) else SELF
+        val nextToken = nextFee.tokens.getOrElse(0, (Coll[Byte](), 0L))
+        val tokenId   = getVar[Coll[Byte]](7).getOrElse(Coll[Byte]())
+        val tokensIn  = feeInputs.fold(0L.toBigInt, { (count: BigInt, source: Box) =>
+          count + (if (source.tokens.size == 0) 0L else source.tokens(0)._2)
+        })
+        val tokensOut = nextToken._2
+        val validAssets = (tokenId.size == 0 || tokenId.size == 32) &&
+          feeInputs.forall { (assetBox: Box) =>
+            assetBox.tokens.size == 0 ||
+            (assetBox.tokens.size == 1 && tokenId.size == 32 && assetBox.tokens(0)._1 == tokenId)
+          } &&
+          (nextFee.tokens.size == 0 ||
+            (nextFee.tokens.size == 1 && tokenId.size == 32 && nextToken._1 == tokenId))
+
+        nextFee.propositionBytes == feeTree &&
+        validAssets &&
+        feeInputs.size == INPUTS.size &&
+        OUTPUTS.size == 1 &&
+        nextFee.value.toBigInt == valueIn &&
+        tokensOut.toBigInt == tokensIn
+      }
+      sigmaProp(firstFee && authentic && settled)
+    } else sigmaProp(sameGroup)
+  } else {
+    sigmaProp(false)
+  }
+}
