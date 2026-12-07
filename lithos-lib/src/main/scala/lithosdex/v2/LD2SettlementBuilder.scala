@@ -1,5 +1,6 @@
 package lithosdex.v2
 
+import lithosdex.LDLiquidityPool
 import org.ergoplatform.appkit._
 import org.ergoplatform.appkit.scalaapi._
 import org.ergoplatform.sdk.ErgoId
@@ -18,8 +19,8 @@ import scala.util.Try
  *  - block initialization (`initialize`) with a combined parent-UTXO AVL+ proof
  *  - equal-marginal-rate residual splitting (`splitResidual`) across V2 pools and up to one ErgoDEX pool
  *  - cross-venue arbitrage planning (`planArbitrage`) and `noGap` validation
- *  - chained one-pair batch construction (`buildBatch`) carrying the updated venue list and rollup
- *    `soldList` across batches in [[ChainState]]
+ *  - chained one-pair batch construction (`buildBatch`) carrying the updated venue list and the
+ *    block's direction list across batches in [[ChainState]]
  *  - 3-of-5 singleton governance transactions (`voteExclusions`, `recordVote`, `enactVote`) using
  *    [[LD2Settlement.voteChange]] and [[LD2Settlement.pendingR7]]
  */
@@ -57,7 +58,7 @@ object LD2SettlementBuilder {
         "Invalid settlement singleton box"
       )
       val rawParams = input.parseCollReg[Long](0)
-      require(rawParams.size == 11, "Settlement singleton R4 must hold 11 parameters")
+      require(rawParams.size == 16, "Settlement singleton R4 must hold 16 parameters")
       val params = LD2Settlement.Params(
         rebateBps = rawParams(0),
         routedLpBps = rawParams(1),
@@ -65,11 +66,16 @@ object LD2SettlementBuilder {
         cowLpTenthBps = rawParams(3),
         cowRollupTenthBps = rawParams(4),
         compoundBps = rawParams(5),
-        rollupSellDropBps = rawParams(6),
+        minLithosFeeErg = rawParams(6),
         cowEligibleFeeBps = rawParams(7),
         minLegacyDepthBps = rawParams(8),
         minCowShareBps = rawParams(9),
-        bestExecutionBps = rawParams(10)
+        bestExecutionBps = rawParams(10),
+        minLitTierErg = rawParams(11),
+        minLitFeeValueErg = rawParams(12),
+        buyLitErg = rawParams(13),
+        minLitDepthErg = rawParams(14),
+        buyLitLimitBps = rawParams(15)
       )
       val exclusions = input.parseCollReg[Coll[Byte]](1).toVector.map(_.toArray)
       val venueTypes = input.parseCollReg[Coll[Byte]](2).toVector.map(_.toArray)
@@ -95,6 +101,24 @@ object LD2SettlementBuilder {
                              config: InputUTXO,
                              holding: InputUTXO) {
     def toSeq: Seq[InputUTXO] = Seq(emission, beacon, config, holding)
+
+    /** The block producer's script: the funding input whose proposition hash the Holding's R8 names. */
+    def producer(funding: Seq[InputUTXO]): Contract = {
+      val producerHash = holding.parseCollReg[Byte](4)
+      funding.find(_.contract.hashedPropBytes.sameElements(producerHash)).map(_.contract)
+        .getOrElse(throw new IllegalArgumentException("No funding input carries the producer script the Holding names"))
+    }
+  }
+
+  /**
+   * An external order: a one-sided amount sold into the batch, `extX` or `extY`, funded by inputs
+   * the logic does not read. `place(firstInput, firstOutput)` returns those inputs and any outputs
+   * their own contracts require, built for the indices the batch puts them at. What the external
+   * order is owed, and anything its inputs hold beyond what they sell, goes to the producer's change.
+   */
+  final case class ExternalOrder(extX: Long, extY: Long, place: (Int, Int) => (Seq[InputUTXO], Seq[UTXO])) {
+    require(extX >= 0L && extY >= 0L && (extX == 0L || extY == 0L) && (extX > 0L || extY > 0L),
+      "An external order sells one side only")
   }
 
   /** One live venue box eligible for listing and trading inside a settlement block. */
@@ -144,6 +168,67 @@ object LD2SettlementBuilder {
 
   object V2Venue {
     def apply(pool: LD2Swaps.Pool): V2Venue = V2Venue(pool, pool.toEntry)
+  }
+
+  /**
+   * The V1 ERG/LIT hub (`kind = 4`), listed while liquidity migrates. Its entry's fee is the pool fee
+   * after the larger input fee. A leg pays its exact two-stage output, the input fee into pending and
+   * then the curve at the pool fee on the rest, as [[LDLiquidityPool]] computes it.
+   */
+  final case class V1HubVenue(input: InputUTXO, pool: LDLiquidityPool, entry: LD2Settlement.Entry) extends Venue {
+    override def isV2: Boolean = false
+    override def flipped: Boolean = false
+
+    override def maxInput(sellsX: Boolean): Long =
+      if ((if (sellsX) entry.curY else entry.curX) <= 1L) 0L else Long.MaxValue / 4L
+
+    override def previewSwap(amountIn: Long, sellsX: Boolean): Option[(Long, Long, Long)] =
+      if (amountIn <= 0L) None
+      else Try(pool.simSwap(amountIn, ergIn = sellsX)).toOption
+        .filter(q => q.amountOut > 0L && q.amountOut < (if (sellsX) pool.reservesY else pool.reservesX))
+        .map { q => val next = pool.afterSwap(q); (q.amountOut, next.reservesX, next.reservesY) }
+
+    /** The hub's successor after an exact-input swap of `amountIn`, selling ERG when `sellsX`. */
+    def swapSuccessor(amountIn: Long, sellsX: Boolean): Try[(UTXO, Long)] = Try {
+      val (out, _, _) = previewSwap(amountIn, sellsX).getOrElse(
+        throw new IllegalArgumentException("The V1 hub has no executable quote for this input"))
+      val next = pool.afterSwap(pool.simSwap(amountIn, ergIn = sellsX))
+      val base = input.toUTXO
+      val nextBox = base.copy(
+        value = Math.addExact(next.reservesX, next.pendingX),
+        tokens = Seq(input.tokens(0), Token(pool.tokenY, Math.addExact(next.reservesY, next.pendingY)), input.tokens(2)),
+        registers = Seq(input.registers(0), input.registers(1), longs(next.pendingX, next.pendingY),
+          ErgoValue.of(next.accX.bigInteger), ErgoValue.of(next.accY.bigInteger))
+      )
+      (nextBox, out)
+    }
+  }
+
+  object V1HubVenue {
+    /** Parse the V1 hub box, which holds pool NFT, LIT and provision token. An R9 is ignored, as the logic ignores it. */
+    def parse(input: InputUTXO, litId: ErgoId): Try[V1HubVenue] = Try {
+      require(input.tokens.size == 3 && input.tokens.head.amount == 1L && input.tokens(1).id == litId,
+        "Invalid V1 hub token layout")
+      require(Set(input.tokens(0).id, litId, input.tokens(2).id).size == 3, "V1 hub token slots must be distinct")
+      require(input.registers.size >= 5 && input.value > 10000000L, "Invalid V1 hub registers or value")
+      val pool  = LDLiquidityPool(input)
+      val inFee = math.max(pool.ergFeeNum, pool.tokenFeeNum)
+      val entry = LD2Settlement.Entry(
+        id = input.tokens(0).id.getBytes,
+        state = LD2Settlement.stateOf(input),
+        tokenX = LD2Settlement.ErgId,
+        tokenY = litId.getBytes,
+        kind = LD2Settlement.KindV1Hub,
+        feeNum = pool.dexFeeNum * (10000L - inFee) / 10000L,
+        prevX = pool.reservesX,
+        prevY = pool.reservesY,
+        virtualX = 0L,
+        virtualY = 0L,
+        curX = pool.reservesX,
+        curY = pool.reservesY
+      )
+      V1HubVenue(input, pool, entry)
+    }
   }
 
   /** A live ErgoDEX N2T (`kind = 2`) or T2T (`kind = 3`) venue. */
@@ -214,6 +299,8 @@ object LD2SettlementBuilder {
       val expectedTokens = if (kind == LD2Settlement.KindErgoDexN2T) 3 else 4
       require(input.tokens.size == expectedTokens && input.tokens.head.amount == 1L,
         "Invalid ErgoDEX pool token layout")
+      // The settlement reads R4 only; a box with other registers is not a pool ErgoDEX made.
+      require(input.registers.size == 1, "ErgoDEX pool must carry only its fee register")
       val feeInt = input.parseReg[Int](0)
       require(feeInt > 0 && feeInt <= 1000, "Invalid ErgoDEX pool fee numerator")
 
@@ -267,13 +354,13 @@ object LD2SettlementBuilder {
 
   /**
    * Running state of one block's settlement chain: current singleton box, current venue list
-   * entries, live venue boxes indexed by lowercase venue ID hex, and the tokens already sold by
-   * the rollup in earlier batches of this block (`soldList`).
+   * entries, live venue boxes indexed by lowercase venue ID hex, and the block's direction list:
+   * the pairs that routed a residual in earlier batches, and which way.
    */
   final case class ChainState(singleton: Singleton,
                               entries: Vector[LD2Settlement.Entry],
                               venuesById: Map[String, Venue],
-                              sold: Vector[Array[Byte]]) {
+                              directions: Vector[Array[Byte]]) {
 
     /** All listed venue entries on canonical pair `(tokenX, tokenY)`. */
     def entriesOnPair(tokenX: Array[Byte], tokenY: Array[Byte]): Vector[LD2Settlement.Entry] =
@@ -285,16 +372,16 @@ object LD2SettlementBuilder {
         venuesById.get(new ErgoId(entry.id).toString).filter(v => v.entry.state.sameElements(entry.state))
       }
 
-    /** True if `tokenId` has already been sold by the rollup in an earlier batch of this block. */
-    def wasSold(tokenId: Array[Byte]): Boolean = sold.exists(_.sameElements(tokenId))
-
     /** Advance the chain state from a signed initialization or batch transaction. */
     def advance(signedTx: SignedTransaction,
                 scripts: LD2Scripts.Compiled,
                 nextEntries: Vector[LD2Settlement.Entry],
-                nextSold: Vector[Array[Byte]]): Try[ChainState] = Try {
+                nextDirections: Vector[Array[Byte]]): Try[ChainState] = Try {
       val outputs = signedTx.getOutputsToSpend.asScala.map(InputUTXO(_)).toVector
-      val nextSingleton = Singleton.parse(outputs.head, scripts).get
+      // A legacy leg takes output 0 when the batch has one, so find the singleton by its NFT.
+      val singletonOut = outputs.find(_.tokens.headOption.exists(_.id == scripts.protocol.settlementNft))
+        .getOrElse(throw new IllegalArgumentException("No settlement singleton among the outputs"))
+      val nextSingleton = Singleton.parse(singletonOut, scripts).get
       val updatedMap = nextEntries.foldLeft(venuesById) { (acc, entry) =>
         val key = new ErgoId(entry.id).toString
         acc.get(key) match {
@@ -309,6 +396,8 @@ object LD2SettlementBuilder {
                   case leg: LegacyVenue =>
                     val parsed = LegacyVenue.parse(nextBox, leg.kind).get
                     parsed.copy(entry = entry)
+                  case hub: V1HubVenue =>
+                    V1HubVenue.parse(nextBox, hub.pool.tokenY).get.copy(entry = entry)
                 }
                 acc.updated(key, refreshed)
               case None => acc - key
@@ -316,7 +405,7 @@ object LD2SettlementBuilder {
           case _ => acc
         }
       }
-      ChainState(nextSingleton, nextEntries, updatedMap, nextSold)
+      ChainState(nextSingleton, nextEntries, updatedMap, nextDirections)
     }
   }
 
@@ -324,7 +413,7 @@ object LD2SettlementBuilder {
   final case class BuiltBatch(tx: UnsignedTransaction,
                               plan: LD2Settlement.Batch,
                               updatedEntries: Vector[LD2Settlement.Entry],
-                              soldAfter: Vector[Array[Byte]])
+                              directionsAfter: Vector[Array[Byte]])
 
   // ── Canonical pair ordering ────────────────────────────────────────────────────────────────────
 
@@ -367,7 +456,7 @@ object LD2SettlementBuilder {
     require(distinctVenues.size == venues.size, "Venue IDs in initialization must be distinct")
     distinctVenues.foreach { v =>
       val kind = v.entry.kind.toInt
-      require(kind >= 0 && kind < 4 && kind < singleton.venueTypes.size, s"Unsupported venue kind $kind")
+      require(kind >= 0 && kind < 5 && kind < singleton.venueTypes.size, s"Unsupported venue kind $kind")
       require(v.input.contract.hashedPropBytes.sameElements(singleton.venueTypes(kind)),
         s"Venue ${v.idHex} proposition does not match singleton R6($kind)")
       require(LD2Settlement.canonical(v.entry.tokenX, v.entry.tokenY),
@@ -439,7 +528,6 @@ object LD2SettlementBuilder {
           params, onPair,
           orderedX = if (sellsX) BigInt(residualIn) else BigInt(0),
           orderedY = if (sellsX) BigInt(0) else BigInt(residualIn),
-          soldX = BigInt(0), soldY = BigInt(0),
           legs = settlementLegs
         )
         checkBatch.bestExecution(after)
@@ -626,7 +714,7 @@ object LD2SettlementBuilder {
   def noGap(params: LD2Settlement.Params,
             onPair: Seq[LD2Settlement.Entry],
             legs: Seq[PlannedLeg]): Boolean =
-    LD2Settlement.batch(params, onPair, 0, 0, 0, 0, legs.map(_.toSettlementLeg))
+    LD2Settlement.batch(params, onPair, 0, 0, legs.map(_.toSettlementLeg))
       .noGap(applyToEntries(onPair, legs))
 
   // ── Batch construction ─────────────────────────────────────────────────────────────────────────
@@ -635,16 +723,22 @@ object LD2SettlementBuilder {
    * Plan and build one settlement batch transaction for canonical pair `pair`.
    *
    * Automatically:
-   *  - crosses orders (plus optional rollup sales `soldX`/`soldY`) at the pair's midpoint
+   *  - crosses orders at the pair's midpoint when both sides have orders
    *  - splits any residual at equal marginal rates via [[splitResidual]] (unless `explicitLegs`
-   *    is supplied, e.g. from [[planArbitrage]])
+   *    is supplied, e.g. from [[planArbitrage]]); a dust residual no venue can route goes to the
+   *    rollup and nothing swaps
    *  - appends deposit-only legs for every mandatory major eligible V2 venue (`plan.majors`)
-   *  - checks order limits (`minOut`, `maxDropBps`, listed `venues`), rollup sell limits
-   *    (`rollupSellDropBps`, `soldList`), `bestExecution`, and `noGap`
-   *  - routes all remaining non-ERG tokens (including integer rounding dust) into output
-   *    `LD2_RollupFeeBox`es, one token ID each, so producer funding only supplies ERG
-   *  - burns any unlisted spam tokens released from fee boxes when `burnUnlisted = true`
-   *    (never burning LIT)
+   *  - checks order limits (`minOut`, `maxDropBps`, listed `venues`, the Lithos fee tier), the
+   *    block's direction lock, `bestExecution` and `noGap`
+   *  - pays the rollup's ERG into an ERG-only fee box and each of its tokens, with any integer
+   *    rounding left in the batch, into one fee auction under the terms the logic pins
+   *  - sells `buyLits` (ERG/LIT batches only) with one LIT payout per producer, sells `external`,
+   *    and makes the producer's LD2_BuyLit box for its ERG-only orders and the external order
+   *
+   * A legacy leg (ErgoDEX or the V1 hub) needs input and output 0, so with one the singleton moves
+   * to index 1. Inputs: `[legacy?, singleton, V2 legs, orders, LD2_BuyLit boxes, external, funding]`.
+   * Outputs: `[legacy?, singleton, V2 legs, order payouts, rollup boxes, LD2_BuyLit box, LD2_BuyLit
+   * payouts, external]`.
    */
   def buildBatch(ctx: BlockchainContext,
                  scripts: LD2Scripts.Compiled,
@@ -652,48 +746,54 @@ object LD2SettlementBuilder {
                  guardData: GuardData,
                  pair: (Array[Byte], Array[Byte]),
                  orders: Seq[LD2Orders.Order],
-                 releasedFeeBoxes: Seq[InputUTXO],
-                 soldX: Long,
-                 soldY: Long,
                  producerFunding: Seq[InputUTXO],
                  producerChange: Address,
                  height: Int,
                  explicitLegs: Option[Vector[PlannedLeg]] = None,
                  preHeader: Option[PreHeader] = None,
                  fee: Long = 0L,
-                 burnUnlisted: Boolean = true): Try[BuiltBatch] = Try {
+                 buyLits: Seq[LD2BuyLits.BuyLitBox] = Seq.empty,
+                 external: Option[ExternalOrder] = None): Try[BuiltBatch] = Try {
     val (tokenX, tokenY) = pair
     val singleton = state.singleton
     val params = singleton.params
     require(!state.singleton.needsInit(height), "Initialize the settlement singleton before building batches")
     require(LD2Settlement.canonical(tokenX, tokenY), "Batch pair must be in canonical orientation")
     require(producerFunding.nonEmpty, "A settlement batch requires a producer input")
-    require(soldX >= 0L && soldY >= 0L && (soldX == 0L || soldY == 0L), "Rollup may sell at most one side per batch")
-    require(soldX == 0L || !tokenX.sameElements(LD2Settlement.ErgId), "Rollup never sells ERG")
-    require(soldX == 0L || !state.wasSold(tokenY), "Rollup cannot buy back a token sold earlier in this block")
-    require(soldY == 0L || !state.wasSold(tokenX), "Rollup cannot buy back a token sold earlier in this block")
 
     val onPair = state.entriesOnPair(tokenX, tokenY)
     require(onPair.nonEmpty, "No listed venues on this pair")
     val liveVenues = state.liveOnPair(tokenX, tokenY)
     val liveById   = liveVenues.map(v => v.idHex -> v).toMap
 
-    // Validate orders belong to this pair, are not expired, and name listed venues.
+    // Validate orders belong to this pair, are not expired, pay the Lithos fee and name listed venues.
     val listedIds = onPair.map(e => new ErgoId(e.id).toString).toSet
     orders.foreach { order =>
       val (opX, opY) = order.canonicalPair
       require(opX.sameElements(tokenX) && opY.sameElements(tokenY), "Order does not match batch pair")
       require(height < order.terms.expiryHeight, s"Order ${order.input.id} is expired at height $height")
+      require(order.settles(params, state.entries),
+        s"Order ${order.input.id} pays less than its Lithos execution fee tier")
       require(order.terms.venues.forall(v => listedIds(v.toString)),
         s"Order ${order.input.id} names a venue not listed on this pair")
     }
 
-    val orderedX = orders.filter(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum
-    val orderedY = orders.filterNot(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum
-    val crossProbe = LD2Settlement.batch(params, onPair, orderedX, orderedY, BigInt(soldX), BigInt(soldY), Seq.empty)
+    val litBytes = scripts.protocol.litId.getBytes
+    val ergLitPair = tokenX.sameElements(LD2Settlement.ErgId) && tokenY.sameElements(litBytes)
+    require(buyLits.isEmpty || ergLitPair, "LD2_BuyLit boxes settle only in ERG/LIT batches")
+    require(buyLits.isEmpty || LD2Settlement.litPrice(params, state.entries, litBytes).isDefined,
+      "LD2_BuyLit boxes need listed ERG/LIT venues over the LIT depth parameter")
+    val extX = external.fold(0L)(_.extX)
+    val extY = external.fold(0L)(_.extY)
+    val buyLitX = buyLits.map(b => BigInt(b.sells)).sum
+    val orderedX = orders.filter(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum + buyLitX + extX
+    val orderedY = orders.filterNot(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum + extY
+    val crossProbe = LD2Settlement.batch(params, onPair, orderedX, orderedY, Seq.empty)
+    require(LD2Settlement.validRef(params, onPair, orderedX, orderedY), "Crossing orders need a priced venue on the pair")
 
     val tradingLegs: Vector[PlannedLeg] = explicitLegs.getOrElse {
-      if (crossProbe.residualX > 0) {
+      if (crossProbe.dust) Vector.empty
+      else if (crossProbe.residualX > 0) {
         splitResidual(params, onPair, liveVenues, crossProbe.residualX.toLong, sellsX = true)
           .getOrElse(throw new IllegalArgumentException("Could not find a best-execution route for X residual"))
       } else if (crossProbe.residualY > 0) {
@@ -718,17 +818,18 @@ object LD2SettlementBuilder {
 
     val allLegs        = tradingLegs ++ majorExtras
     val settlementLegs = allLegs.map(_.toSettlementLeg)
-    val plan           = LD2Settlement.batch(params, onPair, orderedX, orderedY, BigInt(soldX), BigInt(soldY), settlementLegs)
+    val plan           = LD2Settlement.batch(params, onPair, orderedX, orderedY, settlementLegs)
     // A batch with a residual carries no arb, so an out-of-band pair takes its order-less arb batch first.
     require(plan.oneWay, "A batch with a residual cannot carry arb legs")
     require(plan.validFlow, "Planned legs do not carry exactly the residual")
+    require(plan.directionKept(tokenX, tokenY, state.directions),
+      "The pair already routed the other way in this block")
 
-    // Verify order price limits & minOut, and rollup sell limits.
+    // Verify order price limits and minOut against previous-block quotes from each order's venues.
     def bestQuote(named: Seq[ErgoId], amount: BigInt, sellsX: Boolean): BigInt = {
       val namedSet = named.map(_.toString).toSet
       onPair.foldLeft(BigInt(0)) { (best, entry) =>
-        if (namedSet.isEmpty || namedSet(new ErgoId(entry.id).toString)) best.max(entry.quote(amount, sellsX))
-        else best
+        if (namedSet(new ErgoId(entry.id).toString)) best.max(entry.quote(amount, sellsX)) else best
       }
     }
 
@@ -742,21 +843,18 @@ object LD2SettlementBuilder {
       (order, owed.toLong)
     }
 
-    if (soldX > 0L) {
-      val ref = bestQuote(Seq.empty, BigInt(soldX), sellsX = true)
-      require(plan.rollupOwedY * 10000L >= ref * (10000L - params.rollupSellDropBps),
-        "Rollup X sale breaches rollupSellDropBps")
-    }
-    if (soldY > 0L) {
-      val ref = bestQuote(Seq.empty, BigInt(soldY), sellsX = false)
-      require(plan.rollupOwedX * 10000L >= ref * (10000L - params.rollupSellDropBps),
-        "Rollup Y sale breaches rollupSellDropBps")
-    }
+    // A legacy leg takes input and output 0, putting the singleton at 1; V2 legs follow it.
+    val legacyLegs = allLegs.filterNot(_.venue.isV2)
+    require(legacyLegs.size <= 1, "At most one legacy venue fits in a transaction")
+    val singletonIdx = legacyLegs.size
+    val orderedLegs  = legacyLegs ++ allLegs.filter(_.venue.isV2)
+    val settlementOf = allLegs.zip(settlementLegs).toMap
 
-    // Build leg inputs and successors (output indices 1 .. L).
+    // Build leg inputs and successors.
     val entryIndexById = state.entries.zipWithIndex.map { case (e, idx) => new ErgoId(e.id).toString -> idx }.toMap
-    val legBuilt = allLegs.zip(settlementLegs).zipWithIndex.map { case ((planned, sLeg), legIdx) =>
-      val slot    = 1 + legIdx
+    val legBuilt = orderedLegs.zipWithIndex.map { case (planned, legIdx) =>
+      val sLeg    = settlementOf(planned)
+      val slot    = if (planned.venue.isV2) singletonIdx + 1 + (legIdx - legacyLegs.size) else 0
       val entryId = planned.venue.idHex
       val entryIx = entryIndexById(entryId)
       planned.venue match {
@@ -769,7 +867,7 @@ object LD2SettlementBuilder {
           val legPlan = v2.pool.settleLeg(
             amountIn = planned.amountIn,
             xIn = nativeXIn,
-            singletonInputIdx = 0,
+            singletonInputIdx = singletonIdx,
             successor = slot,
             extraX = dueNativeX,
             extraY = dueNativeY,
@@ -797,6 +895,14 @@ object LD2SettlementBuilder {
             curY = ny
           )
           (entryIx, slot, leg.input, nextBox, nextEntry)
+
+        case hub: V1HubVenue =>
+          require(planned.amountIn > 0L, "V1 hub legs must carry a positive swap")
+          val (nextBoxRaw, _) = hub.swapSuccessor(planned.amountIn, planned.sellsX).get
+          val nextBox = nextBoxRaw.setCreationHeight(height)
+          val (_, nx, ny) = hub.previewSwap(planned.amountIn, planned.sellsX).get
+          val nextEntry = hub.entry.copy(state = LD2Settlement.stateOf(toBoxView(nextBox, ctx)), curX = nx, curY = ny)
+          (entryIx, slot, hub.input, nextBox, nextEntry)
       }
     }
 
@@ -807,77 +913,86 @@ object LD2SettlementBuilder {
     require(plan.bestExecution(updatedOnPair), "Planned batch fails bestExecution")
     require(plan.noGap(updatedOnPair), "Planned batch fails noGap")
 
-    val soldAfter =
-      if (soldX > 0L && !state.wasSold(tokenX)) state.sold :+ tokenX
-      else if (soldY > 0L && !state.wasSold(tokenY)) state.sold :+ tokenY
-      else state.sold
+    val directionsAfter = plan.directionsAfter(tokenX, tokenY, state.directions).toVector
 
     val legCount     = legBuilt.size
-    val orderInputs  = orders.zipWithIndex.map { case (o, i) => o.settleInput(0, 1 + legCount + i) }
+    val firstPayout  = singletonIdx + 1 + legCount - legacyLegs.size
+    val orderInputs  = orders.zipWithIndex.map { case (o, i) => o.settleInput(singletonIdx, firstPayout + i) }
     val payoutBoxes  = orderPayouts.map { case (o, bought) => o.payoutBox(bought).setCreationHeight(height) }
-    val feeInputs    = releasedFeeBoxes.map(LD2RollupFees.releaseInput(_, singletonInputIdx = 0))
 
-    // Compute exact non-funding token balances left over for the output rollup fee box (plus burns).
-    val litIdBytes = scripts.protocol.litId.getBytes
+    // The rollup's ERG: the Lithos execution fees, the external order's ERG-only fee and X when X is
+    // ERG, less the buy-LIT share of each ERG-only order and of the external order.
     val (rollX, rollY) = plan.rollup
-    val execErg = orders.map(o => BigInt(o.terms.execFeeErg)).sum
-    val execLit = orders.map(o => BigInt(o.terms.execFeeLit)).sum
+    val buyLitCount = orders.count(!_.terms.paysLit).toLong + (if (external.isDefined) 1L else 0L)
+    val execErg = orders.map(o => BigInt(o.terms.lithosExecFeeErg)).sum +
+      (if (external.isDefined) BigInt(params.minLithosFeeErg) else BigInt(0)) - BigInt(buyLitCount) * params.buyLitErg
+    val xIsErg = tokenX.sameElements(LD2Settlement.ErgId)
+    val rollupErg = execErg + (if (xIsErg) rollX else BigInt(0))
 
-    def owedForCurrency(c: Array[Byte]): BigInt =
-      (if (c.sameElements(tokenX)) rollX else BigInt(0)) +
-      (if (c.sameElements(tokenY)) rollY else BigInt(0)) +
-      (if (c.sameElements(LD2Settlement.ErgId)) execErg else BigInt(0)) +
-      (if (c.sameElements(litIdBytes)) execLit else BigInt(0))
+    // What each LD2_BuyLit group is owed in LIT, at the ERG sellers' uniform rate.
+    val buyLitGroups = LD2BuyLits.groups(buyLits)
+    val ergLitListed = LD2Settlement.ergLitEntries(state.entries, litBytes)
+    val groupOwed = buyLitGroups.map { group =>
+      val groupErg = group.map(b => BigInt(b.sells)).sum
+      val owed = plan.owedFor(groupErg, sellsX = true)
+      require(owed >= 1, "An LD2_BuyLit group is owed no LIT")
+      require(LD2BuyLits.withinLimit(params, ergLitListed, groupErg, owed), "An LD2_BuyLit group's rate breaches the buy-LIT limit")
+      owed.toLong
+    }
 
-    val spentFeeErg = releasedFeeBoxes.map(b => BigInt(b.value)).sum
-    val neededFeeErg = spentFeeErg + owedForCurrency(LD2Settlement.ErgId)
-    require(neededFeeErg >= 0, "Negative rollup ERG balance")
+    // What the external order sells and is owed, per currency, as part of the batch's flows.
+    val extOwedX = if (extY > 0L) plan.owedFor(BigInt(extY), sellsX = false) else BigInt(0)
+    val extOwedY = if (extX > 0L) plan.owedFor(BigInt(extX), sellsX = true) else BigInt(0)
 
-    // Sum every non-funding input and output token so all protocol tokens + dust land in the fee box.
-    val nonFundingIns  = (singleton.input +: legBuilt.map(_._3)) ++ orderInputs ++ feeInputs
+    // Every pair token the batch's non-funding inputs hold beyond its non-funding outputs, rounding
+    // included, is the rollup's: it goes into that token's auction. The external order's sold amount
+    // counts as an input and what it is owed as an output; LIT fees are the producer's.
+    val litFees = orders.map(o => BigInt(o.terms.lithosExecFeeLit)).sum
+    val nonFundingIns  = (singleton.input +: legBuilt.map(_._3)) ++ orderInputs
     val nonFundingOuts = legBuilt.map(_._4) ++ payoutBoxes
-    val trackedTokenIds = (Seq(tokenX, tokenY, litIdBytes).filterNot(_.sameElements(LD2Settlement.ErgId)))
-      .map(new ErgoId(_)).distinct
-
-    val tokenInTotals = scala.collection.mutable.LinkedHashMap.empty[ErgoId, Long]
-    nonFundingIns.flatMap(_.tokens).foreach { t =>
-      tokenInTotals.update(t.id, Math.addExact(tokenInTotals.getOrElse(t.id, 0L), t.amount))
+    val pairTokens = Seq(tokenX, tokenY).filterNot(_.sameElements(LD2Settlement.ErgId)).map(new ErgoId(_))
+    def leftOver(tid: ErgoId): Long = {
+      val isX = tid.getBytes.sameElements(tokenX)
+      val in  = nonFundingIns.flatMap(_.tokens).filter(_.id == tid).map(t => BigInt(t.amount)).sum +
+        (if (isX) BigInt(extX) else BigInt(extY))
+      val out = nonFundingOuts.flatMap(_.tokens).filter(_.id == tid).map(t => BigInt(t.amount)).sum +
+        (if (isX) extOwedX else extOwedY) +
+        (if (tid == scripts.protocol.litId) litFees + BigInt(groupOwed.sum) else BigInt(0))
+      require(in >= out, s"Batch outputs exceed non-funding inputs for token $tid by ${out - in}")
+      (in - out).toLong
     }
-    // Subtract singleton NFT (returned in singleton successor) and all leg + order outputs.
-    tokenInTotals.update(scripts.protocol.settlementNft,
-      Math.subtractExact(tokenInTotals(scripts.protocol.settlementNft), 1L))
-    nonFundingOuts.flatMap(_.tokens).foreach { t =>
-      tokenInTotals.update(t.id, Math.subtractExact(tokenInTotals.getOrElse(t.id, 0L), t.amount))
+    val auctions = pairTokens.flatMap { tid =>
+      val owed = if (tid.getBytes.sameElements(tokenX)) rollX else rollY
+      val held = leftOver(tid)
+      require(BigInt(held) >= owed, s"Rollup token $tid: $held left in the batch, $owed owed")
+      if (owed <= 0) None
+      else Some(Token(tid, held) -> LD2Settlement.auctionTerms(onPair, state.entries, tokenX, tid.getBytes,
+        scripts.protocol.litId.getBytes, held, height))
     }
+    val rollupOuts = LD2RollupFees.settlementOutputs(scripts, rollupErg.toLong, auctions).map(_.setCreationHeight(height))
 
-    val trackedSet = trackedTokenIds.toSet
-    val feeTokensOut = scala.collection.mutable.ArrayBuffer.empty[Token]
-    val burnedTokens = scala.collection.mutable.ArrayBuffer.empty[Token]
-
-    tokenInTotals.foreach { case (tid, remAmt) =>
-      if (remAmt > 0L) {
-        if (trackedSet(tid) || !burnUnlisted) {
-          feeTokensOut += Token(tid, remAmt)
-        } else {
-          // Never burn LIT (already in trackedSet); burn unlisted spam tokens released from fee boxes.
-          burnedTokens += Token(tid, remAmt)
-        }
-      } else if (remAmt < 0L) {
-        throw new IllegalStateException(s"Batch outputs exceed non-funding inputs for token $tid by ${-remAmt}")
+    // The producer's LD2_BuyLit box, then one payout per LD2_BuyLit group, coordinated by its head.
+    val producer   = if (buyLitCount > 0L || buyLits.nonEmpty) Some(guardData.producer(producerFunding)) else None
+    val buyLitOuts = if (buyLitCount > 0L) Seq(LD2BuyLits.made(scripts, producer.get, buyLitCount, params).setCreationHeight(height)) else Seq.empty
+    val firstGroupPayout = firstPayout + payoutBoxes.size + rollupOuts.size + buyLitOuts.size
+    val firstBuyLitIn    = singletonIdx + 1 + legCount - legacyLegs.size + orderInputs.size
+    val buyLitPlaced = buyLitGroups.zipWithIndex.flatMap { case (group, g) =>
+      val coordIdx = firstBuyLitIn + buyLits.indexWhere(_.input.id == group.head.input.id)
+      val payout = UTXO(group.head.producer, Math.multiplyExact(LD2Settlement.BuyLitKeepErg, group.size.toLong),
+        Seq(Token(scripts.protocol.litId, groupOwed(g))), Seq(bytes(group.head.input.id.getBytes))).setCreationHeight(height)
+      group.zipWithIndex.map { case (member, m) =>
+        val spent = member.input
+          .withCtxVar(1.toByte, ErgoValue.of(singletonIdx))
+          .withCtxVar(2.toByte, ErgoValue.of(coordIdx))
+        (member.input.id, if (m == 0) spent.withCtxVar(3.toByte, ErgoValue.of(firstGroupPayout + g)) else spent, if (m == 0) Some(payout) else None)
       }
     }
+    val buyLitInputs  = buyLits.map(b => buyLitPlaced.find(_._1 == b.input.id).get._2)
+    val buyLitPayouts = buyLitPlaced.flatMap(_._3)
 
-    // Verify feeGain >= owedTo for every tracked non-ERG token.
-    trackedTokenIds.foreach { tid =>
-      val spent  = releasedFeeBoxes.flatMap(_.tokens).filter(_.id == tid).map(t => BigInt(t.amount)).sum
-      val gained = feeTokensOut.find(_.id == tid).map(t => BigInt(t.amount)).getOrElse(BigInt(0))
-      val owed   = owedForCurrency(tid.getBytes)
-      require(gained - spent >= owed, s"Fee box token $tid gain ${gained - spent} < owed $owed")
-    }
-
-    // One token ID per fee box, so Merge can consolidate each.
-    val rollupFeeOuts = LD2RollupFees.outputs(scripts.rollupFeeBox, neededFeeErg.toLong, feeTokensOut.toSeq)
-      .map(_.setCreationHeight(height))
+    val firstExtIn  = firstBuyLitIn + buyLitInputs.size
+    val firstExtOut = firstGroupPayout + buyLitPayouts.size
+    val (extInputs, extOutputs) = external.fold((Seq.empty[InputUTXO], Seq.empty[UTXO]))(_.place(firstExtIn, firstExtOut))
 
     val legTuples = legBuilt.map { case (entryIx, slot, _, _, _) => (entryIx, (slot, slot)) }.toArray
     val legsVar = ErgoValue.of(
@@ -886,7 +1001,7 @@ object LD2SettlementBuilder {
     )
     val baseSingletonIn = singleton.input
       .withCtxVar(0.toByte, ErgoValue.of(0.toByte))
-      .withCtxVar(1.toByte, ErgoValue.of(0))
+      .withCtxVar(1.toByte, ErgoValue.of(singletonIdx))
       .withCtxVar(2.toByte, ErgoValue.of(0))
       .withCtxVar(3.toByte, ErgoValue.of(1))
       .withCtxVar(4.toByte, ErgoValue.of(2))
@@ -894,25 +1009,32 @@ object LD2SettlementBuilder {
       .withCtxVar(6.toByte, byteColls(state.entries.map(_.bytes)))
       .withCtxVar(9.toByte, legsVar)
       .withCtxVar(10.toByte, ErgoValue.pairOf(bytes(tokenX), bytes(tokenY)))
-      .withCtxVar(11.toByte, longs(soldX, soldY))
       .withCtxVar(64.toByte, bytes(scripts.settlementLogic.valueBytes))
-    val spentSingleton =
-      if (state.sold.nonEmpty) baseSingletonIn.withCtxVar(12.toByte, byteColls(state.sold))
+    val withDirections =
+      if (state.directions.nonEmpty) baseSingletonIn.withCtxVar(12.toByte, byteColls(state.directions))
       else baseSingletonIn
+    val spentSingleton =
+      if (external.isDefined) withDirections.withCtxVar(11.toByte, ErgoValue.pairOf(ErgoValue.of(extX), ErgoValue.of(extY)))
+      else withDirections
 
-    val nextHash      = LD2Settlement.stateHash(updatedEntries, soldAfter)
+    val nextHash      = LD2Settlement.stateHash(updatedEntries, directionsAfter)
     val nextSingleton = singletonSuccessor(singleton.input, height, nextHash)
 
-    val allInputs  = (spentSingleton +: legBuilt.map(_._3)) ++ orderInputs ++ feeInputs ++ producerFunding
-    val allOutputs = (nextSingleton +: legBuilt.map(_._4)) ++ payoutBoxes ++ rollupFeeOuts
+    val legacyIns  = legBuilt.filter(_._2 == 0 && legacyLegs.nonEmpty).map(_._3)
+    val legacyOuts = legBuilt.filter(_._2 == 0 && legacyLegs.nonEmpty).map(_._4)
+    val v2Ins      = legBuilt.drop(legacyLegs.size).map(_._3)
+    val v2Outs     = legBuilt.drop(legacyLegs.size).map(_._4)
+    val allInputs  = (legacyIns :+ spentSingleton) ++ v2Ins ++ orderInputs ++ buyLitInputs ++ extInputs ++ producerFunding
+    val allOutputs = (legacyOuts :+ nextSingleton) ++ v2Outs ++ payoutBoxes ++ rollupOuts ++ buyLitOuts ++
+      buyLitPayouts ++ extOutputs
     val builder = TxBuilder(ctx)
       .setInputs(allInputs: _*)
       .setDataInputs(guardData.toSeq: _*)
       .setOutputs(allOutputs: _*)
     val withPreHeader = preHeader.fold(builder)(builder.setPreHeader)
-    val tx = withPreHeader.buildTx(fee, producerChange, burnedTokens.toSeq)
+    val tx = withPreHeader.buildTx(fee, producerChange)
 
-    BuiltBatch(tx, plan, updatedEntries, soldAfter)
+    BuiltBatch(tx, plan, updatedEntries, directionsAfter)
   }
 
   // ── Singleton governance votes (Op 1) ──────────────────────────────────────────────────────────

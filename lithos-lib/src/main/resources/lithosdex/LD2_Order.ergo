@@ -1,36 +1,49 @@
 {
   // LD2_Order
-  // Value: the ERG sold (when selling ERG), the ERG execution fee and the payout's box value
+  // Value: the ERG sold (when selling ERG), the larger ERG execution fee and the payout's box value
   // All-or-nothing swap order for any pair. In a Lithos block it fills only inside a settlement,
   // whose logic chooses the batch price, checks the order's venues and holds it to its price limit
   // (R6 maxDropBps). This contract enforces the floor: the recipient gets at least minOut of the
   // bought asset and everything the fill does not spend. In a normal block, once the fallback
   // height is reached, anyone may fill it at that same floor.
+  // The Lithos execution fee is ERG only, or ERG plus a LIT fee. A settlement fill leaves the LIT
+  // fee to whoever builds the transaction; a public fill returns it to the recipient.
+
+  // TOKENS
+  // tokenIn's amount (none when selling ERG), and LIT only as the LIT fee. Selling LIT, one LIT
+  // balance holds both.
 
   // REGISTERS
   // R4: Coll[Byte] - recipient ErgoTree
   // R5: Coll[Coll[Byte]] - venues the order may settle against: pool NFTs and position token IDs
-  // R6: Coll[Long] - [amountIn, minOut, maxDropBps, execFeeErg, execFeeLit, fallbackHeight, expiryHeight]
-  //     A fallback height of 0 disables public fills. Amounts are raw units.
+  // R6: Coll[Long] - [amountIn, minOut, maxDropBps, lithosExecFeeErg, lithosExecFeeLit,
+  //     publicExecFeeErg, fallbackHeight, expiryHeight]. A settlement fill spends the Lithos fees:
+  //     the ERG to the rollup and the producer, the LIT to the producer. A public fill spends only
+  //     the public fee, which the executor takes. A fallback height of 0 disables public fills.
+  //     Amounts are raw units.
   // R7: (Coll[Byte], Coll[Byte]) - (tokenIn, tokenOut), an empty ID meaning ERG
   // R8: SigmaProp - cancellation authorization
 
   // CONSTANTS
   // CONST_SETTLEMENT_NFT: settlement singleton NFT
   // CONST_EMISSION_NFT: emission box NFT, for telling a Lithos block on the fallback path
-  // CONST_LIT_ID: LIT token ID, the token the LIT execution fee is paid in
+  // CONST_LIT_ID: LIT token ID, the only token an order holds besides tokenIn
 
   // CONTEXT VARS
   // CTX(0): Byte - 0 settlement fill, 1 cancel, 2 expiry refund, 3 public fallback fill
   // CTX(1): Int - settlement fill: singleton input index
   // CTX(2): Int - payout output index (fills and expiry)
   // CTX(3): Int - fallback: emission data input index; CTX(4): Int - fallback: singleton data input index
+  // CTX(5): Coll[Int] - fallback: data input indices of the queue boxes at positions head to
+  //         head + k - 1, k = min(5, tail - head), in queue order
 
   // ASSUMPTIONS
-  // - The settlement logic pays the execution fees to the rollup and gives the order the batch
-  //   price. A bad logic version can cost the order everything above minOut, never more.
-  // - On a fallback fill the executor keeps the execution fees, as with any open-market order.
-  // - An order holding any token beyond what it sells and its LIT fee can only be cancelled or
+  // - The settlement logic pays the Lithos execution fees, holds them to the singleton's minimums
+  //   and gives the order the batch price. A bad logic version can cost the order everything above
+  //   minOut and the Lithos fees, never more.
+  // - On a fallback fill the executor keeps the public execution fee and nothing else; the LIT fee
+  //   returns to the recipient.
+  // - An order holding any token other than what it sells and its LIT fee can only be cancelled or
   //   expire, which returns everything.
 
   // A value used on more than one path is evaluated on every path. Each mode's boxes therefore fall
@@ -46,13 +59,14 @@
   val recipient = SELF.getReg[Coll[Byte]](if (cancelling) 9 else 4).getOrElse(Coll[Byte]())
   val terms     = SELF.getReg[Coll[Long]](if (cancelling) 9 else 6).getOrElse(Coll[Long]())
   val pair      = SELF.getReg[(Coll[Byte], Coll[Byte])](if (cancelling) 9 else 7).getOrElse((Coll[Byte](), Coll[Byte]()))
-  val expiry    = terms.getOrElse(6, 0L)
+  val expiry    = terms.getOrElse(7, 0L)
 
   val payout       = if (settleFill || publicFill || expiring) OUTPUTS(getVar[Int](2).getOrElse(-1)) else SELF
   val singletonIdx = getVar[Int](1).getOrElse(-1)
   val singletonIn  = if (settleFill) INPUTS(singletonIdx) else SELF
   val emissionBox  = if (publicFill) CONTEXT.dataInputs(getVar[Int](3).getOrElse(-1)) else SELF
   val singletonBox = if (publicFill) CONTEXT.dataInputs(getVar[Int](4).getOrElse(-1)) else SELF
+  val queueIdx     = if (publicFill) getVar[Coll[Int]](5).getOrElse(Coll[Int]()) else Coll[Int]()
 
   val attributed =
     payout.propositionBytes == recipient &&
@@ -62,23 +76,26 @@
     SELF.R8[SigmaProp].get
   } else if (expiring) {
     sigmaProp(
-      terms.size == 7 &&
+      terms.size == 8 &&
       HEIGHT >= expiry &&
       attributed &&
       payout.value >= SELF.value &&
       payout.tokens == SELF.tokens
     )
-  } else if ((settleFill || publicFill) && terms.size == 7 && HEIGHT < expiry) {
-    val tokenIn    = pair._1
-    val tokenOut   = pair._2
-    val ergIn      = tokenIn.size == 0
-    val ergOut     = tokenOut.size == 0
-    val amountIn   = terms.getOrElse(0, 0L)
-    val minOut     = terms.getOrElse(1, 0L)
-    val maxDrop    = terms.getOrElse(2, -1L)
-    val execFeeErg = terms.getOrElse(3, -1L)
-    val execFeeLit = terms.getOrElse(4, -1L)
-    val fallbackAt = terms.getOrElse(5, 0L)
+  } else if ((settleFill || publicFill) && terms.size == 8 && HEIGHT < expiry) {
+    val tokenIn      = pair._1
+    val tokenOut     = pair._2
+    val ergIn        = tokenIn.size == 0
+    val ergOut       = tokenOut.size == 0
+    val amountIn     = terms.getOrElse(0, 0L)
+    val minOut       = terms.getOrElse(1, 0L)
+    val maxDrop      = terms.getOrElse(2, -1L)
+    val lithosFeeErg = terms.getOrElse(3, -1L)
+    val lithosFeeLit = terms.getOrElse(4, -1L)
+    val publicFeeErg = terms.getOrElse(5, -1L)
+    val fallbackAt   = terms.getOrElse(6, 0L)
+    val sellsLit     = tokenIn == CONST_LIT_ID
+    val buysLit      = tokenOut == CONST_LIT_ID
 
     val heldIn = SELF.tokens.fold(0L, { (inSum: Long, inEntry: (Coll[Byte], Long)) =>
       if (inEntry._1 == tokenIn) inSum + inEntry._2 else inSum
@@ -86,9 +103,12 @@
     val heldLit = SELF.tokens.fold(0L, { (litSum: Long, litEntry: (Coll[Byte], Long)) =>
       if (litEntry._1 == CONST_LIT_ID) litSum + litEntry._2 else litSum
     })
-    val tokenInIsLit = tokenIn == CONST_LIT_ID
 
-    // The box holds exactly what the fill spends: the sold token and the LIT fee, nothing else.
+    // The box holds exactly what the fill spends: the sold token, or no token when selling ERG, and
+    // the LIT fee. Selling LIT, its one balance is the amount plus the fee, summed without overflow.
+    val heldExact =
+      if (sellsLit) heldIn.toBigInt == amountIn.toBigInt + lithosFeeLit
+      else (ergIn || heldIn == amountIn) && heldLit == lithosFeeLit
     val validTerms =
       (ergIn || tokenIn.size == 32) &&
       (ergOut || tokenOut.size == 32) &&
@@ -97,25 +117,36 @@
       minOut > 0L &&
       maxDrop >= 0L &&
       maxDrop <= 10000L &&
-      execFeeErg >= 0L &&
-      execFeeLit >= 0L &&
+      lithosFeeErg >= 0L &&
+      lithosFeeLit >= 0L &&
+      publicFeeErg >= 0L &&
       SELF.tokens.forall { (heldEntry: (Coll[Byte], Long)) =>
-        heldEntry._1 == tokenIn || heldEntry._1 == CONST_LIT_ID
+        heldEntry._1 == tokenIn || (heldEntry._1 == CONST_LIT_ID && lithosFeeLit > 0L)
       } &&
-      heldLit == execFeeLit + (if (tokenInIsLit) amountIn else 0L) &&
-      (ergIn || tokenInIsLit || heldIn == amountIn)
+      heldExact
 
-    // The recipient gets every nanoERG the fill does not spend, plus at least minOut bought.
-    val refundErg = SELF.value - (if (ergIn) amountIn else 0L) - execFeeErg
+    // The recipient gets every nanoERG the fill does not spend, plus at least minOut bought. A
+    // settlement fill spends the Lithos fees, a public fill the public fee, returning the LIT fee:
+    // buying LIT, the bought amount is what the payout holds beyond it.
+    val usedFeeErg = if (settleFill) lithosFeeErg else publicFeeErg
+    val litReturn  = if (publicFill) lithosFeeLit else 0L
+    val refundErg  = SELF.value - (if (ergIn) amountIn else 0L) - usedFeeErg
     val boughtTokens = payout.tokens.fold(0L, { (outSum: Long, outEntry: (Coll[Byte], Long)) =>
       if (outEntry._1 == tokenOut) outSum + outEntry._2 else outSum
     })
-    val bought = if (ergOut) payout.value - refundErg else boughtTokens
+    val paidLit = payout.tokens.fold(0L, { (paidSum: Long, paidEntry: (Coll[Byte], Long)) =>
+      if (paidEntry._1 == CONST_LIT_ID) paidSum + paidEntry._2 else paidSum
+    })
+    val bought =
+      if (ergOut) payout.value - refundErg
+      else if (buysLit) boughtTokens - litReturn
+      else boughtTokens
 
     val floorMet =
       refundErg >= 0L &&
       payout.value >= refundErg &&
-      bought >= minOut
+      bought >= minOut &&
+      (buysLit || paidLit >= litReturn)
 
     // Settlement fill: the singleton is spent under its settlement op.
     val settled =
@@ -124,22 +155,40 @@
       singletonIn.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_SETTLEMENT_NFT &&
       CONTEXT.getVarFromInput[Byte](singletonIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte
 
-    // Public fallback, outside Lithos blocks only: the miner key is not a live lender, or is on the
-    // singleton's exclusion list.
+    // Public fallback, outside Lithos blocks only: the miner key is neither a live lender nor one of
+    // the next k queued lenders, or is on the singleton's exclusion list. Activation takes the queue
+    // in order, so a block that activates its producer's lender is not public either.
     val minerEntry    = blake2b256(proveDlog(CONTEXT.preHeader.minerPk).propBytes)
     val lenderSet     = emissionBox.getReg[Coll[Coll[Byte]]](if (publicFill) 5 else 9).getOrElse(Coll[Coll[Byte]]())
+    val queueHead     = emissionBox.getReg[Long](if (publicFill) 6 else 9).getOrElse(0L)
+    val queueTail     = emissionBox.getReg[Long](if (publicFill) 7 else 9).getOrElse(0L)
+    val backlog       = queueTail - queueHead
+    val windowSize    = if (backlog <= 0L) 0 else if (backlog >= 5L) 5 else backlog.toInt
+    val queueTokenId  = emissionBox.tokens.getOrElse(1, (Coll[Byte](), 0L))._1
     val exclusionList = singletonBox.getReg[Coll[Coll[Byte]]](if (publicFill) 5 else 9).getOrElse(Coll[Coll[Byte]]())
     val minerIsLender = lenderSet.exists { (lenderHash: Coll[Byte]) => lenderHash == minerEntry }
     val minerExcluded = exclusionList.exists { (excludedHash: Coll[Byte]) => excludedHash == minerEntry }
+    val queueValid = queueIdx.indices.forall { (qi: Int) =>
+      val queued = CONTEXT.dataInputs(queueIdx(qi))
+      queued.tokens.size > 0 &&
+      queued.tokens(0) == (queueTokenId, 1L) &&
+      queued.R7[Long].getOrElse(-1L) == queueHead + qi
+    }
+    val minerQueued = queueIdx.exists { (queuedIdx: Int) =>
+      val queuedLender = CONTEXT.dataInputs(queuedIdx).R5[SigmaProp].getOrElse(sigmaProp(false))
+      blake2b256(queuedLender.propBytes) == minerEntry
+    }
     val fallback =
       publicFill &&
       fallbackAt > 0L &&
       HEIGHT >= fallbackAt &&
-      emissionBox.tokens.size > 0 &&
+      emissionBox.tokens.size > 1 &&
       singletonBox.tokens.size > 0 &&
       emissionBox.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_EMISSION_NFT &&
       singletonBox.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_SETTLEMENT_NFT &&
-      (!minerIsLender || minerExcluded)
+      queueIdx.size == windowSize &&
+      queueValid &&
+      (!(minerIsLender || minerQueued) || minerExcluded)
 
     sigmaProp(attributed && validTerms && floorMet && (settled || fallback))
   } else {

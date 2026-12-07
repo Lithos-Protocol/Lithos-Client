@@ -109,14 +109,14 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         bytes(scripts.settlementLogic.hashedValueBytes),
         ErgoValue.pairOf(ErgoValue.of(ctx.getHeight - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "a2" * 32)
-      val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg, Seq(Token(scripts.protocol.emissionNft, 1L)),
-        Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lenderKey).hashedPropBytes)))), ctx, 0, "a3" * 32)
+      val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg, Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
+        Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lenderKey).hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))), ctx, 0, "a3" * 32)
       val cfgIn = configInput(ctx, configBox(ctx, enforcerScript(ctx), protocol.holding.hashedPropBytes))
-      val feeTok = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg, Seq(Token(tokenY, 4L * erg))), ctx, 2, "a4" * 32)
+      val feeTok = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg), ctx, 2, "a4" * 32)
       val feeE1  = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg), ctx, 3, "a5" * 32)
       val feeE2  = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg), ctx, 4, "a6" * 32)
       val ordBox = inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
-        LD2Orders.Terms(None, Some(tokenY), 10L * erg, 1L, 1000L, Parameters.MinFee, 0L, 0, ctx.getHeight + 50,
+        LD2Orders.Terms(None, Some(tokenY), 10L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, ctx.getHeight + 50,
           Vector(hubIds.poolNft, clId))), ctx, 5, "a7" * 32)
       val prodIn = inputAt(UTXO(producer.contract, 8L * erg), ctx, 6, "a8" * 32)
       val tFund  = inputAt(UTXO(contractOf(lenderKey), 5L * erg, Seq(Token(tokenY, 20L * erg))), ctx, 7, "a9" * 32)
@@ -157,10 +157,10 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       stubConfirmedSingleton(hubIds.poolNft, hubBox)
       stubConfirmedSingleton(hubIds.vaultNft, vaultIn)
 
-      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, 64), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(clBox))))
       // The full-range scan finds only the configured hub, which keeps its own path.
-      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, 64), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubBox))))
       when(api.indexedBoxById(clId.toString)).thenReturn(Success(Some(clReqBox)))
       when(api.indexedTransactionById(mintTxId)).thenReturn(Success(Some(mintTx)))
@@ -174,6 +174,18 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(feeList))
       when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(feeList))
+      // A fee auction of a token no one bought, at its floor: the candidate sweeps it and burns the token.
+      val floorAuction = inputAt(LD2FeeAuctions.output(scripts, Token(ErgoId.create("d1" * 32), 5L),
+        Seq(erg, height - 100L, 15L, 4L), Parameters.MinFee), ctx, 0, "ab" * 32)
+      Seq(SortDirection.Asc, SortDirection.Desc).foreach { direction =>
+        when(api.unspentBoxesByErgoTree(scripts.feeAuction.ergoTreeHex, Paging(0, 32), direction,
+          MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(floorAuction))))
+      }
+
+      // Another producer's LD2_BuyLit box from an earlier block: the ERG/LIT batch settles it too.
+      val otherBuyLit = inputAt(LD2BuyLits.made(scripts, contractOf(lender(ctx)), 1L, LD2Settlement.Params()), ctx, 0, "ac" * 32)
+      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, 64), SortDirection.Asc,
+        MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(otherBuyLit))))
 
       val orderedVenues = Vector(hubBox, clBox).sortBy(_.tokens.head.id.toString)
       val proofBytes = tree.lookUp(orderedVenues.map(_.id.getBytes): _*).proof.ergoValue.getValue.asInstanceOf[sigma.Coll[Byte]].toArray
@@ -190,7 +202,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       val placeUnconfirmed = TxBuilder(ctx)
         .setInputs(traderFundBox)
         .setOutputs(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
-          LD2Orders.Terms(Some(tokenY), None, 6L * erg, 1L, 1000L, Parameters.MinFee, 0L, 0, height + 50,
+          LD2Orders.Terms(Some(tokenY), None, 6L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, height + 50,
             Vector(hubIds.poolNft))))
         .buildTx(Parameters.MinFee, lenderKey.getAddress)
       val signedPlace = lenderKey.sign(placeUnconfirmed)
@@ -227,14 +239,16 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       // Expect: [init, mempoolOrderAncestor, settlementBatch]
       settlementBundle.members.map(_.kind) shouldBe
         Vector(LD2ArbSource.SettlementKind, CandidateTx.MempoolAncestor, LD2ArbSource.SettlementKind)
-      // Output rollup fee box is ERG-only (all LIT sold for ERG) and enters CandidateCapital!
+      // The rollup's ERG fee box enters CandidateCapital; its LIT leaves in a fee auction.
       settlementBundle.capital should not be empty
+      settlementBundle.members(2).inputIds should contain(otherBuyLit.id.toString)
 
       // Merge the two remaining confirmed ERG-only fee boxes via buildFees
       val mergeOpt = source.buildFees(parent, height, genesis, Seq.empty, bundles, slots = 2, 10.seconds.fromNow)
       mergeOpt shouldBe defined
       val mergeBundle = mergeOpt.get
-      mergeBundle.members.head.kind shouldBe LD2FeeCollection.Kind
+      mergeBundle.members.map(_.kind) shouldBe Vector(LD2FeeCollection.Kind, LD2FeeCollection.SweepKind)
+      mergeBundle.members(1).inputIds should contain(floorAuction.id.toString)
 
       // Sweep both the settlement's ERG fee output and the merged ERG fee box into Holding via CandidateTopUp!
       val capital = CandidateCapital(height, (bundles ++ Seq(mergeBundle)).flatMap(_.capital))
@@ -248,6 +262,8 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), SortDirection.Desc,
+        MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
+      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, 64), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       val idleSource = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(idleSource.prepare(parent), 10.seconds)
@@ -304,11 +320,11 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
           bytes(scripts.settlementLogic.hashedValueBytes),
           ErgoValue.pairOf(ErgoValue.of(ctx.getHeight - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
           bytes(Array.fill[Byte](32)(0)))), ctx, 0, "b2" * 32)
-        val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg, Seq(Token(scripts.protocol.emissionNft, 1L)),
-          Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lenderKey).hashedPropBytes)))), ctx, 0, "b3" * 32)
+        val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg, Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
+          Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lenderKey).hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))), ctx, 0, "b3" * 32)
         val cfgIn = configInput(ctx, configBox(ctx, enforcerScript(ctx), protocol.holding.hashedPropBytes))
         val ordBox = inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
-          LD2Orders.Terms(None, Some(tokenY), 10L * erg, 1L, 1000L, Parameters.MinFee, 0L, 0, ctx.getHeight + 50,
+          LD2Orders.Terms(None, Some(tokenY), 10L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, ctx.getHeight + 50,
             Vector(hubIds.poolNft, clId))), ctx, 5, "b4" * 32)
         val prodIn = inputAt(UTXO(producer.contract, 8L * erg), ctx, 6, "b5" * 32)
         val t = treeWith(Seq(hubIn, clIn).map(in => in.id.getBytes -> in.bytes))
@@ -344,10 +360,10 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       stubConfirmedSingleton(scripts.protocol.configNft, cfgBox)
       stubConfirmedSingleton(hubIds.poolNft, hubBox)
       stubConfirmedSingleton(hubIds.vaultNft, vaultIn)
-      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, 64), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(clBox))))
       // The full-range scan finds only the configured hub, which keeps its own path.
-      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, 64), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubBox))))
       when(api.indexedBoxById(clId.toString)).thenReturn(Success(Some(clReqBox)))
       when(api.indexedTransactionById(mintTxId)).thenReturn(Success(Some(mintTx)))

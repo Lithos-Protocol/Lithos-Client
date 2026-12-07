@@ -2,18 +2,23 @@ package lithosdex.v2
 
 import lfsm.{LFSMHelpers, ScriptGenerator}
 import lfsm.contracts.CollateralContract
-import lithosdex.LDHelpers
+import lithosdex.{LDGenesisBuilder, LDHelpers}
 import org.ergoplatform.appkit.{Constants, ConstantsBuilder, NetworkType}
 import org.ergoplatform.sdk.ErgoId
-import sigma.Colls
+import scorex.crypto.hash.Blake2b256
+import sigma.ast.{ByteArrayConstant, Constant, ErgoTree, SByte, SCollection, SType}
+import sigma.serialization.ErgoTreeSerializer
+import sigma.{Colls, VersionContext}
 import work.lithos.mutations.{Contract, Mutator}
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Compiled LithosDex V2 contracts for the settlement design: one exact guard for every full-range
  * pool and one for every CL position, the per-pool vault and provision scripts, the position mint,
- * the settlement singleton, the rollup fee box and the order.
+ * the settlement singleton, the rollup fee box, the fee auction, the order and the producer's
+ * LD2_BuyLit box.
  *
  * A pool's pair and identities live in its registers, so the pool ops and guards are the same for
  * every pair and the singleton's venue type list can name them by proposition hash. Compiling is
@@ -90,6 +95,80 @@ object LD2Scripts {
     )
   }
 
+  /** Identity slots of a full-range pool's per-pool scripts, as the creation logic numbers them. */
+  final val SlotVaultNft  = 0
+  final val SlotPoolNft   = 1
+  final val SlotProvToken = 2
+  final val SlotTokenX    = 3
+  final val SlotTokenY    = 4
+
+  /** Identities no real token takes, compiled into the per-pool templates and replaced per pool. */
+  object Sentinels {
+    val vaultNft: ErgoId       = ErgoId.create("e1" * 32)
+    val poolNft: ErgoId        = ErgoId.create("e2" * 32)
+    val provisionToken: ErgoId = ErgoId.create("e3" * 32)
+    val tokenX: ErgoId         = ErgoId.create("e4" * 32)
+    val tokenY: ErgoId         = ErgoId.create("e5" * 32)
+    val logicHash: ErgoId      = ErgoId.create("e6" * 32)
+
+    def bySlot: Seq[(Int, Array[Byte])] = Seq(SlotVaultNft -> vaultNft.getBytes, SlotPoolNft -> poolNft.getBytes,
+      SlotProvToken -> provisionToken.getBytes, SlotTokenX -> tokenX.getBytes, SlotTokenY -> tokenY.getBytes)
+  }
+
+  /** A tree compiled with sentinels: the constant positions holding one, and its slot at each. */
+  final case class Template(template: Contract, positions: Seq[Int], slots: Seq[Int])
+
+  object Template {
+    def of(compiled: Contract, sentinels: Seq[(Int, Array[Byte])]): Template = {
+      val found = compiled.ergoTree.constants.zipWithIndex.flatMap { case (constant, position) =>
+        if (constant.tpe != SCollection(SByte)) None
+        else {
+          val held = constant.value.asInstanceOf[sigma.Coll[Byte]].toArray
+          sentinels.find(s => java.util.Arrays.equals(s._2, held)).map(s => position -> s._1)
+        }
+      }
+      require(found.map(_._2).distinct.size == sentinels.size,
+        s"Template lacks a sentinel: found slots ${found.map(_._2).distinct.sorted}")
+      Template(compiled, found.map(_._1), found.map(_._2))
+    }
+  }
+
+  /** Value bytes cut at each sentinel: `pieces(i)` is followed by slot `slots(i)`, the last piece by nothing. */
+  final case class Splice(pieces: Seq[Array[Byte]], slots: Seq[Int]) {
+    def splice(values: Int => Array[Byte]): Array[Byte] =
+      pieces.zipWithIndex.flatMap { case (piece, i) => piece ++ slots.lift(i).map(values).getOrElse(Array.emptyByteArray) }.toArray
+  }
+
+  object Splice {
+    def of(bytes: Array[Byte], sentinels: Seq[(Int, Array[Byte])]): Splice = {
+      val pieces = Seq.newBuilder[Array[Byte]]
+      val slots = Seq.newBuilder[Int]
+      var from = 0
+      var at = 0
+      while (at <= bytes.length - 32) {
+        sentinels.find(s => java.util.Arrays.equals(java.util.Arrays.copyOfRange(bytes, at, at + 32), s._2)) match {
+          case Some((slot, _)) =>
+            pieces += java.util.Arrays.copyOfRange(bytes, from, at)
+            slots += slot
+            at += 32
+            from = at
+          case None => at += 1
+        }
+      }
+      pieces += java.util.Arrays.copyOfRange(bytes, from, bytes.length)
+      val made = Splice(pieces.result(), slots.result())
+      require(made.slots.nonEmpty, "No sentinel found in the value bytes")
+      made
+    }
+  }
+
+  /** Substitute byte-array constants into a segregated tree, as the contract's substConstants does. */
+  def substitute(treeBytes: Array[Byte], positions: Seq[Int], values: Seq[Array[Byte]]): Array[Byte] =
+    VersionContext.withVersions(VersionContext.V6SoftForkVersion, VersionContext.V6SoftForkVersion) {
+      ErgoTreeSerializer.DefaultSerializer.substituteConstants(treeBytes, positions.toArray,
+        values.map(v => ByteArrayConstant(v).asInstanceOf[Constant[SType]]).toArray)._1
+    }
+
   /** Every script of one protocol deployment, compiled lazily and kept for the process lifetime. */
   final class Compiled private[LD2Scripts](val network: NetworkType, val protocol: Protocol) {
 
@@ -147,14 +226,18 @@ object LD2Scripts {
         .item("CONST_VOTE_TOKEN", bytes(protocol.voteToken))
         .build())
 
-    /** Rollup fee box: ERG settles into the Holding; tokens leave only beside the singleton. */
+    /** Rollup fee box: ERG-only, settling into the current Lithos block's Holding. */
     lazy val rollupFeeBox: Contract =
       compile("LD2_RollupFeeBox", ConstantsBuilder.create()
         .item("CONST_CONFIG_NFT", bytes(protocol.configNft))
         .item("CONST_COLLAT_TOKEN", bytes(protocol.collateralToken))
         .item("CONST_GATE_HASH", hash(protocol.gate))
-        .item("CONST_SETTLEMENT_NFT", bytes(protocol.settlementNft))
-        .item("CONST_LIT_ID", bytes(protocol.litId))
+        .build())
+
+    /** Dutch auction for one token the rollup was paid, buying into an ERG-only fee box. */
+    lazy val feeAuction: Contract =
+      compile("LD2_FeeAuction", ConstantsBuilder.create()
+        .item("CONST_FEE_BOX_HASH", hash(rollupFeeBox))
         .build())
 
     /** The swap order for every pair. */
@@ -165,12 +248,21 @@ object LD2Scripts {
         .item("CONST_LIT_ID", bytes(protocol.litId))
         .build())
 
+    /** A producer's ERG share of execution fees, spent buying LIT in an ERG/LIT settlement batch. */
+    lazy val buyLit: Contract =
+      compile("LD2_BuyLit", ConstantsBuilder.create()
+        .item("CONST_SETTLEMENT_NFT", bytes(protocol.settlementNft))
+        .item("CONST_LIT_ID", bytes(protocol.litId))
+        .build())
+
     /** The first settlement logic: initialization and one-pair batches. Its value-bytes hash is the singleton's R7. */
     lazy val settlementLogic: Contract =
       compile("LD2_SettlementLogic", ConstantsBuilder.create()
         .item("CONST_ERG_ID", Colls.fromArray(Array.fill[Byte](32)(0)))
         .item("CONST_ORDER_HASH", hash(order))
         .item("CONST_FEE_BOX_HASH", hash(rollupFeeBox))
+        .item("CONST_AUCTION_HASH", hash(feeAuction))
+        .item("CONST_BUYLIT_HASH", hash(buyLit))
         .item("CONST_LIT_ID", bytes(protocol.litId))
         .item("CONST_MIN_RENT", LDHelpers.MIN_RENT)
         .build())
@@ -180,27 +272,97 @@ object LD2Scripts {
 
     private val fullRangeCache = new ConcurrentHashMap[FullRangeIds, FullRangeScripts]()
 
-    /** Vault, provision logic and provision guard for one full-range pool. */
+    /**
+     * Vault, provision logic and provision guard for one full-range pool, built the way the creation
+     * logic checks them: the vault and guard by substitution into their sentinel templates, the
+     * guard pinning the hash of the provision logic's value bytes spliced with these identities.
+     */
     def fullRangePool(ids: FullRangeIds): FullRangeScripts =
       fullRangeCache.computeIfAbsent(ids, key => {
-        val tokenX = key.tokenX.fold(Array.emptyByteArray)(_.getBytes)
-        val vault = compile("LD2_Vault", ConstantsBuilder.create()
-          .item("CONST_VAULT_NFT", bytes(key.vaultNft))
-          .item("CONST_POOL_NFT", bytes(key.poolNft))
-          .item("CONST_PROV_TOKEN", bytes(key.provisionToken))
-          .item("CONST_TOKEN_X", Colls.fromArray(tokenX))
-          .item("CONST_TOKEN_Y", bytes(key.tokenY))
-          .build())
+        val slots = slotValues(key)
+        val vault = Contract(ErgoTree.fromBytes(substitute(vaultTemplate.template.propBytes,
+          vaultTemplate.positions, vaultTemplate.slots.map(slots))))
+        val logicBytes = provisionLogicSplice.splice(slots)
         val provisionLogic = compile("LD2_ProvisionLogic", ConstantsBuilder.create()
           .item("CONST_PROV_TOKEN", bytes(key.provisionToken))
           .item("CONST_VAULT_NFT", bytes(key.vaultNft))
           .item("CONST_POOL_NFT", bytes(key.poolNft))
           .build())
-        val provisionGuard = compile("LD_Provision_Guard", ConstantsBuilder.create()
-          .item("CONST_PROVISION_LOGIC_HASH", Colls.fromArray(provisionLogic.hashedValueBytes))
-          .build())
+        require(java.util.Arrays.equals(provisionLogic.valueBytes, logicBytes),
+          "LD2_ProvisionLogic compiled for this pool differs from its spliced template")
+        val provisionGuard = Contract(ErgoTree.fromBytes(substitute(guardTemplate.template.propBytes,
+          guardTemplate.positions, Seq(Blake2b256.hash(logicBytes)))))
         FullRangeScripts(vault, provisionLogic, provisionGuard)
       })
+
+    /** The identities a full-range pool's scripts take, by creation-logic slot. */
+    private def slotValues(ids: FullRangeIds): Int => Array[Byte] = {
+      case SlotVaultNft  => ids.vaultNft.getBytes
+      case SlotPoolNft   => ids.poolNft.getBytes
+      case SlotProvToken => ids.provisionToken.getBytes
+      case SlotTokenX    => ids.tokenX.fold(Array.emptyByteArray)(_.getBytes)
+      case SlotTokenY    => ids.tokenY.getBytes
+      case other         => throw new IllegalArgumentException(s"Unknown identity slot $other")
+    }
+
+    /** LD2_Vault with sentinel identities, its identity constants and the slot each takes. */
+    lazy val vaultTemplate: Template = {
+      val compiled = compile("LD2_Vault", ConstantsBuilder.create()
+        .item("CONST_VAULT_NFT", bytes(Sentinels.vaultNft))
+        .item("CONST_POOL_NFT", bytes(Sentinels.poolNft))
+        .item("CONST_PROV_TOKEN", bytes(Sentinels.provisionToken))
+        .item("CONST_TOKEN_X", bytes(Sentinels.tokenX))
+        .item("CONST_TOKEN_Y", bytes(Sentinels.tokenY))
+        .build())
+      Template.of(compiled, Sentinels.bySlot)
+    }
+
+    /** LD_Provision_Guard pinning a sentinel logic hash, and that constant's position. */
+    lazy val guardTemplate: Template = {
+      val compiled = compile("LD_Provision_Guard", ConstantsBuilder.create()
+        .item("CONST_PROVISION_LOGIC_HASH", bytes(Sentinels.logicHash))
+        .build())
+      Template.of(compiled, Seq(0 -> Sentinels.logicHash.getBytes))
+    }
+
+    /** LD2_ProvisionLogic's value bytes cut at each sentinel identity. */
+    lazy val provisionLogicSplice: Splice = {
+      val compiled = compile("LD2_ProvisionLogic", ConstantsBuilder.create()
+        .item("CONST_PROV_TOKEN", bytes(Sentinels.provisionToken))
+        .item("CONST_VAULT_NFT", bytes(Sentinels.vaultNft))
+        .item("CONST_POOL_NFT", bytes(Sentinels.poolNft))
+        .build())
+      Splice.of(compiled.valueBytes, Sentinels.bySlot)
+    }
+
+    /** The staged logic that creates every full-range pool, with the per-pool templates inline. */
+    lazy val fullRangeCreateLogic: Contract =
+      compile("LD2_FullRangeCreateLogic", ConstantsBuilder.create()
+        .item("CONST_FR_GUARD_HASH", hash(fullRange.guard))
+        .item("CONST_VAULT_TEMPLATE", Colls.fromArray(vaultTemplate.template.propBytes))
+        .item("CONST_VAULT_POSITIONS", Colls.fromArray(vaultTemplate.positions.toArray))
+        .item("CONST_VAULT_SLOTS", Colls.fromArray(vaultTemplate.slots.toArray))
+        .item("CONST_LOGIC_PIECES", Colls.fromArray(provisionLogicSplice.pieces.map(p => Colls.fromArray(p)).toArray))
+        .item("CONST_LOGIC_SLOTS", Colls.fromArray(provisionLogicSplice.slots.toArray))
+        .item("CONST_GUARD_TEMPLATE", Colls.fromArray(guardTemplate.template.propBytes))
+        .item("CONST_GUARD_POSITION", guardTemplate.positions.head)
+        .item("CONST_TOKEN_NAMES", Colls.fromArray(LD2Genesis.CreationNames.map(n => Colls.fromArray(n.getBytes(UTF_8))).toArray))
+        .item("CONST_MIN_RENT", LDHelpers.MIN_RENT)
+        .item("CONST_VAULT_MIN", LDHelpers.VAULT_MIN)
+        .item("CONST_PROVISION_MIN", LDHelpers.PROVISION_MIN)
+        .item("CONST_NFT_BOX_VALUE", LDGenesisBuilder.NFT_BOX_VALUE)
+        .item("CONST_LOCKED_LP", LDHelpers.LOCKED_LP)
+        .item("CONST_GENESIS_SUPPLY", LDHelpers.GENESIS_SUPPLY)
+        .item("CONST_MIN_SUPPLY", LDHelpers.MIN_SUPPLY)
+        .item("CONST_PROV_SUPPLY", LDHelpers.PROV_TOKEN_SUPPLY)
+        .item("CONST_STAGE_FEE", LD2Genesis.CreationStageFee)
+        .build())
+
+    /** The script on a full-range creation request and its stage boxes. */
+    lazy val fullRangeCreate: Contract =
+      compile("LD2_FullRangeCreate", ConstantsBuilder.create()
+        .item("CONST_CREATE_LOGIC_HASH", Colls.fromArray(fullRangeCreateLogic.hashedValueBytes))
+        .build())
 
     private def compile(scriptName: String, constants: Constants): Contract =
       Contract.fromErgoScript(network, constants, ScriptGenerator.mkLithosDexScript(scriptName), Seq.empty[Mutator])

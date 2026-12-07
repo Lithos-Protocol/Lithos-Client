@@ -2,7 +2,7 @@ package transactions.batching.arb
 
 import ergodexcl.ErgoDexClContracts
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
-import lithosdex.v2.{LD2CandidateContext, LD2SwapMath, LD2Swaps}
+import lithosdex.v2.{LD2CandidateContext, LD2PublicGate, LD2SwapMath, LD2Swaps}
 import lithosdex.{LDHelpers, LDLiquidityPool, LDT2TLiquidityPool}
 import transactions.batching.ergodex.ErgoDexPool
 import transactions.batching.lithosdex.{DexContracts, LDT2TExecution, LithosDexTransactions}
@@ -311,8 +311,8 @@ object LithosDexT2TArbPool {
 
 /**
  * A LithosDex V2 full-range pool or CL position at its public tier (`OpPublicSwap`), for a
- * non-Lithos block at `height`. `emissionBox` and `singletonBox` are attached as data inputs 0
- * and 1 for Lithos-block detection.
+ * non-Lithos block at `height`. `gate` supplies the data inputs Op 0 reads: emission box,
+ * settlement singleton, and the lender queue's head window.
  */
 final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
                                     reserves: LD2SwapMath.Reserves,
@@ -320,8 +320,7 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
                                     boxId: String,
                                     x: ArbAsset,
                                     y: ArbAsset,
-                                    emissionBox: InputUTXO,
-                                    singletonBox: InputUTXO,
+                                    gate: LD2PublicGate,
                                     height: Int) extends ArbPool {
 
   override def kind: ArbPoolKind = ArbPoolKind.LithosDexV2
@@ -347,12 +346,12 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
 
   /** This pool or position as `box` holds it. */
   def at(box: InputUTXO): Option[LithosDexV2ArbPool] =
-    state.follow(box).toOption.map(LithosDexV2ArbPool(_, emissionBox, singletonBox, height))
+    state.follow(box).toOption.map(LithosDexV2ArbPool(_, gate, height))
 
   override def input(poolBox: InputUTXO): InputUTXO = unplanned
   override def successor(poolBox: InputUTXO, after: ArbPool): UTXO = unplanned
 
-  override def dataInputs(ctx: BlockchainContext): Seq[InputUTXO] = Seq(emissionBox, singletonBox)
+  override def dataInputs(ctx: BlockchainContext): Seq[InputUTXO] = gate.dataInputs
   override def legInput(poolBox: InputUTXO, swap: ArbSwap, feesAt: Seq[Int]): InputUTXO = plan(poolBox, swap).input
   override def legSuccessor(poolBox: InputUTXO, swap: ArbSwap): UTXO = plan(poolBox, swap).successor
   override def legContext(ctx: BlockchainContext, wallet: NodeWallet): BlockchainContext =
@@ -367,8 +366,7 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
       xIn = swap.xIn,
       minOut = swap.amountOut,
       successor = 0,
-      emissionDataIdx = 0,
-      singletonDataIdx = 1
+      gate = gate
     )).get
 
   private def unplanned: Nothing =
@@ -377,7 +375,7 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
 
 object LithosDexV2ArbPool {
   /** The pool or position `state` as it stands, for a non-Lithos block at `height`. */
-  def apply(state: LD2Swaps.Pool, emissionBox: InputUTXO, singletonBox: InputUTXO, height: Int): LithosDexV2ArbPool =
+  def apply(state: LD2Swaps.Pool, gate: LD2PublicGate, height: Int): LithosDexV2ArbPool =
     LithosDexV2ArbPool(
       state = state,
       reserves = state.reserves,
@@ -385,8 +383,7 @@ object LithosDexV2ArbPool {
       boxId = state.input.id.toString,
       x = state.tokenX.fold[ArbAsset](ArbAsset.Erg)(id => ArbAsset.token(id.toString)),
       y = ArbAsset.token(state.tokenY.toString),
-      emissionBox = emissionBox,
-      singletonBox = singletonBox,
+      gate = gate,
       height = height
     )
 }

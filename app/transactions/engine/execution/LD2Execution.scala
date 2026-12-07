@@ -38,12 +38,18 @@ class LD2Execution @Inject()(node: NodeContext,
                              @Named("transaction-engine") engine: ActorRef) {
 
   private val minerFee: Long = Parameters.MinFee
+  // Order defaults: a public executor's fee, the drop bound, and the margin a quoted LIT fee keeps
+  // over the tier's least value, so it still clears if LIT falls before the order settles.
+  private val DefaultPublicExecFeeErg: Long = 3000000L
+  private val DefaultMaxDropBps: Long       = 200L
+  private val LitFeeCushionBps: Long        = 400L
   private val MaxProvisionRenewalReads: Int = 32
 
   private lazy val wallet    = node.getNodeWallet
   private lazy val funding   = EngineFunding(engine, EngineFunding.askTimeout(config), system.dispatcher)
   private lazy val scriptsOpt: Option[LD2Scripts.Compiled] = LD2ArbSource.configuredScripts(config, node.getNetwork)
   private lazy val hubIdsOpt: Option[LD2Scripts.FullRangeIds] = LD2ArbSource.configuredHubIds(config, node.getNetwork)
+  private lazy val listV1Hub: Boolean = config.getOptional[Boolean]("lithosdex-v2.settlement.listV1Hub").contains(true)
 
   private def nodeApi = node.getNodeApi
 
@@ -180,7 +186,7 @@ class LD2Execution @Inject()(node: NodeContext,
           throw LithosUnprocessable("The V2 quote is below minOutput")
         }
 
-        val (emissionBox, singletonBox) = loadDetectionBoxes(ctx, scripts)
+        val gate = loadPublicGate(ctx, scripts)
         val requiredErg = tokenInOpt match {
           case None => Math.addExact(amountIn, 2L * minerFee)
           case Some(_) =>
@@ -192,7 +198,7 @@ class LD2Execution @Inject()(node: NodeContext,
           erg = requiredErg,
           tokens = requiredTokens,
           build = fundingInputs => LD2Routes.build(
-            ctx, selectedLegs, xIn, fundingInputs, emissionBox, singletonBox, wallet.p2pk
+            ctx, selectedLegs, xIn, fundingInputs, gate, wallet.p2pk
           )
         )
 
@@ -216,11 +222,35 @@ class LD2Execution @Inject()(node: NodeContext,
       .orElse(optionalField[String](body, "poolId").map(Vector(_)))
       .map(_.map(parseHexId))
       .getOrElse(defaultVenues(ctx, scripts, tokenInOpt, tokenOutOpt))
-    val execFeeErg = optionalField[String](body, "execFeeErg")
-      .orElse(optionalField[String](body, "executionFee"))
-      .fold(minerFee)(parseRawLong(_, "execFeeErg"))
-    val execFeeLit = optionalField[String](body, "execFeeLit").fold(0L)(parseRawLong(_, "execFeeLit"))
-    val maxDropBps = optionalField[Long](body, "maxDropBps").getOrElse(1000L)
+    // A protected order fills only in a Lithos block's settlement unless it names a fallback height;
+    // a normal one is public from the current height and never settles.
+    val isProtected    = optionalField[Boolean](body, "protected").getOrElse(false)
+    val fallbackHeight = optionalField[Int](body, "publicFallbackHeight")
+      .getOrElse(if (isProtected) 0 else ctx.getHeight)
+    // A protected order pays one of two Lithos fee tiers: ERG only, or less ERG plus LIT worth at
+    // least the tier's value at the listed ERG/LIT midpoint.
+    val paysLit = optionalField[String](body, "feeTier").getOrElse("erg") match {
+      case "erg" => false
+      case "lit" => true
+      case other => throw LithosBadRequest(s"Unknown fee tier $other: use erg or lit")
+    }
+    if (paysLit && !isProtected) throw LithosBadRequest("Only a protected order pays a Lithos fee in LIT")
+    if (!paysLit && optionalField[String](body, "lithosExecFeeLit").isDefined) {
+      throw LithosBadRequest("lithosExecFeeLit needs feeTier lit")
+    }
+    lazy val params = index.v2Singleton(ctx, scripts).get.map(_.params).getOrElse(
+      throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable"))
+    lazy val ergLit = ergLitEntries(ctx, scripts)
+    val lithosExecFeeErg = optionalField[String](body, "lithosExecFeeErg").map(parseRawLong(_, "lithosExecFeeErg"))
+      .getOrElse(if (!isProtected) 0L else if (paysLit) params.minLitTierErg else params.minLithosFeeErg)
+    val lithosExecFeeLit =
+      if (!paysLit) 0L
+      else optionalField[String](body, "lithosExecFeeLit").map(parseRawLong(_, "lithosExecFeeLit")).getOrElse(
+        LD2Settlement.litFeeQuote(params, ergLit, defaultLit.getBytes, LitFeeCushionBps).getOrElse(
+          throw LithosUnavailable("The listed ERG/LIT venues are too shallow to price a LIT fee")))
+    val publicExecFeeErg = optionalField[String](body, "publicExecFeeErg")
+      .fold(if (fallbackHeight > 0) DefaultPublicExecFeeErg else 0L)(parseRawLong(_, "publicExecFeeErg"))
+    val maxDropBps = optionalField[Long](body, "maxDropBps").getOrElse(DefaultMaxDropBps)
 
     val terms = LD2Orders.Terms(
       tokenIn = tokenInOpt,
@@ -228,12 +258,18 @@ class LD2Execution @Inject()(node: NodeContext,
       amountIn = requirePositiveLong(body, "amountIn"),
       minOut = requirePositiveLong(body, "minOutput"),
       maxDropBps = maxDropBps,
-      execFeeErg = execFeeErg,
-      execFeeLit = execFeeLit,
-      fallbackHeight = optionalField[Int](body, "publicFallbackHeight").getOrElse(0),
+      lithosExecFeeErg = lithosExecFeeErg,
+      publicExecFeeErg = publicExecFeeErg,
+      lithosExecFeeLit = lithosExecFeeLit,
+      fallbackHeight = fallbackHeight,
       expiryHeight = requireField[Int](body, "expiryHeight"),
       venues = venues
     )
+    if (isProtected && !terms.feeTierMet(params, ergLit, defaultLit)) {
+      throw LithosBadRequest(
+        if (paysLit) s"The LIT tier needs at least ${params.minLitTierErg} nanoERG and LIT worth ${params.minLitFeeValueErg} nanoERG"
+        else s"A protected order needs a Lithos execution fee of at least ${params.minLithosFeeErg} nanoERG")
+    }
     require(terms.expiryHeight > ctx.getHeight, "Order expiry must be after the execution height")
 
     val cancelProp = wallet.contract.sigmaBoolean.getOrElse(
@@ -244,7 +280,11 @@ class LD2Execution @Inject()(node: NodeContext,
       TxBuilder(ctx).setInputs(inputs: _*).setOutputs(orderBox).buildTx(minerFee, wallet.p2pk)
     )
 
-    reserveSignAndBroadcast(plan, "place-order", Vector("orderBoxId"))
+    reserveSignAndBroadcast(plan, "place-order", Vector("orderBoxId")) ++ Json.obj(
+      "lithosExecFeeErg" -> lithosExecFeeErg.toString,
+      "lithosExecFeeLit" -> lithosExecFeeLit.toString,
+      "venues"           -> venues.map(_.toString)
+    )
   }
 
   /** Cancel, return a fully expired order, or execute its opted-in public fallback. */
@@ -280,9 +320,9 @@ class LD2Execution @Inject()(node: NodeContext,
           (p.tokenX == order.terms.tokenIn && Some(p.tokenY) == order.terms.tokenOut) ||
           (Some(p.tokenY) == order.terms.tokenIn && p.tokenX == order.terms.tokenOut)
         ).getOrElse(throw LithosNotFound("No authenticated V2 pool found among the order's venues"))
-        val (emissionBox, singletonBox) = loadDetectionBoxes(ctx, scripts)
-        val plan = LD2Custody.Plan(math.max(0L, minerFee - order.terms.execFeeErg), Seq.empty, inputs =>
-          LD2Orders.publicFallback(ctx, order, pool, emissionBox, singletonBox, inputs, wallet.p2pk).get
+        val gate = loadPublicGate(ctx, scripts)
+        val plan = LD2Custody.Plan(math.max(0L, minerFee - order.terms.publicExecFeeErg), Seq.empty, inputs =>
+          LD2Orders.publicFallback(ctx, order, pool, gate, inputs, wallet.p2pk).get
         )
         reserveSignAndBroadcast(plan, "order-fallback", Vector("poolBoxId", "payoutBoxId"))
 
@@ -539,14 +579,17 @@ class LD2Execution @Inject()(node: NodeContext,
 
   // ── Internal lookups, wallet submission & JSON validation helpers ──────────────────────────────
 
-  private def loadDetectionBoxes(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): (InputUTXO, InputUTXO) = {
+  /** The data inputs a public swap or fallback proves its block with: emission, singleton and queue window. */
+  private def loadPublicGate(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): LD2PublicGate = {
     val emission = index.v2Emission(ctx, scripts).get.getOrElse(
       throw LithosUnavailable("The live Lithos emission box is unavailable")
     )
     val singleton = index.v2Singleton(ctx, scripts).get.getOrElse(
       throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable")
     )
-    (emission, singleton.input)
+    LD2PublicGate.load(nodeApi, ctx, emission, singleton.input, scripts.protocol.gate.ergoTreeHex).recover { case ex =>
+      throw LithosUnavailable(s"The collateral queue window is unavailable: ${ex.getMessage}")
+    }.get
   }
 
   private def fetchAuthenticatedPool(ctx: BlockchainContext,
@@ -564,8 +607,9 @@ class LD2Execution @Inject()(node: NodeContext,
 
   /**
    * The venues an order names when its caller names none: every authenticated full-range pool on
-   * its pair, which stay for good. CL positions are named only on request, since their owners can
-   * withdraw them, and an order naming a venue the block did not list cannot fill.
+   * its pair, which stay for good, and on ERG/LIT the V1 hub while the settlement lists it. CL
+   * positions are named only on request, since their owners can withdraw them, and an order naming
+   * a venue the block did not list cannot fill.
    */
   private def defaultVenues(ctx: BlockchainContext,
                             scripts: LD2Scripts.Compiled,
@@ -577,9 +621,31 @@ class LD2Execution @Inject()(node: NodeContext,
       (pool.tokenX == tokenIn && Some(pool.tokenY) == tokenOut) ||
       (Some(pool.tokenY) == tokenIn && pool.tokenX == tokenOut)
     }
-    if (onPair.isEmpty) throw LithosBadRequest("No full-range V2 pool on this pair. Name the order's venues")
-    onPair.map(_.id)
+    val lit = scripts.protocol.litId
+    val ergLitPair = (tokenIn.isEmpty && tokenOut.contains(lit)) || (tokenIn.contains(lit) && tokenOut.isEmpty)
+    val named = onPair.map(_.id) ++ (if (ergLitPair) v1Hub(ctx, scripts).map(_.input.tokens.head.id).toVector else Vector.empty)
+    if (named.isEmpty) throw LithosBadRequest("No full-range pool on this pair. Name the order's venues")
+    named
   }
+
+  /** The ERG/LIT venues a settlement lists whose midpoint prices a LIT fee: full-range V2 pools and the V1 hub. */
+  private def ergLitEntries(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Seq[LD2Settlement.Entry] = {
+    val lit            = scripts.protocol.litId
+    val canonicalHub   = hubIdsOpt.flatMap(index.v2Hub(ctx, scripts, _).get).toVector
+    val (fullRange, _) = index.v2FullRanges(ctx, scripts).get
+    val v2 = deduplicateByPoolId(canonicalHub ++ fullRange).filter(p => p.tokenX.isEmpty && p.tokenY == lit).map(_.toEntry)
+    v2 ++ v1Hub(ctx, scripts).map(_.entry).toSeq
+  }
+
+  /** The V1 ERG/LIT hub, when configured to be listed and the live singleton's venue types name its script. */
+  private def v1Hub(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Option[LD2SettlementBuilder.V1HubVenue] =
+    if (!listV1Hub) None
+    else Try {
+      val box   = LDBoxes.poolBox(ctx, nodeApi)
+      val types = index.v2Singleton(ctx, scripts).get.map(_.venueTypes).getOrElse(Seq.empty)
+      require(types.lift(LD2Settlement.KindV1Hub).exists(_.sameElements(box.contract.hashedPropBytes)))
+      LD2SettlementBuilder.V1HubVenue.parse(box, scripts.protocol.litId).get
+    }.toOption
 
   private def fetchAuthenticatedPosition(ctx: BlockchainContext,
                                          scripts: LD2Scripts.Compiled,

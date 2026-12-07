@@ -34,13 +34,16 @@
 
   // CONSTANTS
   // CONST_CL, CONST_SETTLE: layout and op selectors
-  // CONST_EMISSION_NFT: emission box NFT; its R5 lists the hashed propositions of live lenders
+  // CONST_EMISSION_NFT: emission box NFT; its R5 lists the hashed propositions of live lenders, R6
+  //   and R7 the queue's head and tail positions, and tokens(1) is the queue token
   // CONST_SETTLEMENT_NFT: settlement singleton NFT; its R5 is the detection exclusion list
   // CONST_MIN_RENT: rent buffer floor, and the least a CL position may set as its own floor
 
   // CONTEXT VARS
   // CTX(1): Int - successor output index
   // Op 0: CTX(2): Int - emission box data input index; CTX(3): Int - singleton data input index
+  //       CTX(5): Coll[Int] - data input indices of the queue boxes at positions head to
+  //       head + k - 1, k = min(5, tail - head), in queue order
   // Op 1: CTX(2): Int - singleton input index
   //       CTX(4): Coll[Long] - [xIn (1 or 0), grossIn, grossOut, compoundX, compoundY].
   //       grossIn and grossOut are both zero for a deposit with no swap.
@@ -285,8 +288,11 @@
     }
 
   // 8. Op gate. A public swap proves the block is not a Lithos block: the block's miner key is not
-  //    a live lender, or is on the singleton's exclusion list. A settlement leg needs the singleton
-  //    spent under its settlement op, which refuses every block that is not a Lithos block.
+  //    a live lender and not one of the next k queued lenders, or is on the singleton's exclusion
+  //    list. A Lithos block's lender is live already or activated in that block, and activation
+  //    takes the queue in order, so a producer cannot swap publicly in a block it settles or in
+  //    one that activates its own lender. A settlement leg needs the singleton spent under its
+  //    settlement op, which refuses every block that is not a Lithos block.
   val opAllowed =
     if (CONST_SETTLE) {
       val singletonIndex = getVar[Int](2).get
@@ -296,14 +302,32 @@
     } else {
       val emissionBox   = CONTEXT.dataInputs(getVar[Int](2).get)
       val singletonBox  = CONTEXT.dataInputs(getVar[Int](3).get)
+      val queueIdx      = getVar[Coll[Int]](5).get
       val minerEntry    = blake2b256(proveDlog(CONTEXT.preHeader.minerPk).propBytes)
       val lenderSet     = emissionBox.R5[Coll[Coll[Byte]]].get
+      val queueHead     = emissionBox.R6[Long].get
+      val backlog       = emissionBox.R7[Long].get - queueHead
+      val windowSize    = if (backlog <= 0L) 0 else if (backlog >= 5L) 5 else backlog.toInt
+      val queueTokenId  = emissionBox.tokens(1)._1
       val exclusionList = singletonBox.R5[Coll[Coll[Byte]]].get
       val minerIsLender = lenderSet.exists { (lenderHash: Coll[Byte]) => lenderHash == minerEntry }
       val minerExcluded = exclusionList.exists { (excludedHash: Coll[Byte]) => excludedHash == minerEntry }
+      // Each queue box is authenticated by the one queue token the emission box gives it, and bound
+      // to its position by R7.
+      val queueValid = queueIdx.indices.forall { (qi: Int) =>
+        val queued = CONTEXT.dataInputs(queueIdx(qi))
+        queued.tokens.size > 0 &&
+        queued.tokens(0) == (queueTokenId, 1L) &&
+        queued.R7[Long].get == queueHead + qi
+      }
+      val minerQueued = queueIdx.exists { (queuedIdx: Int) =>
+        blake2b256(CONTEXT.dataInputs(queuedIdx).R5[SigmaProp].get.propBytes) == minerEntry
+      }
       emissionBox.tokens(0)._1 == CONST_EMISSION_NFT &&
       singletonBox.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
-      (!minerIsLender || minerExcluded)
+      queueIdx.size == windowSize &&
+      queueValid &&
+      (!(minerIsLender || minerQueued) || minerExcluded)
     }
 
   sigmaProp(allOf(Coll(

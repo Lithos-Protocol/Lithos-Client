@@ -3,7 +3,7 @@ package transactions.batching.arb
 import configs.BatchingConfig
 import lfsm.ScriptGenerator
 import lithosdex.LDHelpers
-import lithosdex.v2.{LD2Genesis, LD2Scripts, LD2Settlement, LD2Swaps}
+import lithosdex.v2.{LD2Genesis, LD2PublicGate, LD2Scripts, LD2Settlement, LD2Swaps}
 import node.MutationConversions._
 import node.model.NodeBox
 import org.ergoplatform.appkit.scalaapi.{scalaByteType, scalaLongType}
@@ -42,8 +42,8 @@ class LithosDexV2ArbPoolSpec extends AnyFlatSpec with Matchers with MockitoSugar
 
   private def emissionBox(ctx: BlockchainContext, lenders: Seq[Array[Byte]] = Seq.empty): InputUTXO =
     LDNodeFixtures.nodeBox(ctx, UTXO(ScriptGenerator.mkSigTrue(ctx), Erg,
-      Seq(Token(scripts.protocol.emissionNft, 1L)),
-      Seq(ErgoValue.of(7), byteColls(lenders))), 0, "c1" * 32).toInputUTXO(ctx)
+      Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
+      Seq(ErgoValue.of(7), byteColls(lenders), ErgoValue.of(0L), ErgoValue.of(0L))), 0, "c1" * 32).toInputUTXO(ctx)
 
   private def singletonBox(ctx: BlockchainContext, exclusions: Seq[Array[Byte]] = Seq.empty): InputUTXO =
     LDNodeFixtures.nodeBox(ctx, UTXO(scripts.settlement, Erg,
@@ -73,7 +73,7 @@ class LithosDexV2ArbPoolSpec extends AnyFlatSpec with Matchers with MockitoSugar
     val input = box.toInputUTXO(ctx)
     val state = if (box.assets.head.tokenId == hubIds.poolNft.toString) LD2Swaps.fullRange(input, scripts)
       else LD2Swaps.position(input, scripts, clId)
-    LithosDexV2ArbPool(state.get, emissionBox(ctx, lenders), singletonBox(ctx), height)
+    LithosDexV2ArbPool(state.get, LD2PublicGate(emissionBox(ctx, lenders), singletonBox(ctx), Vector.empty), height)
   }
 
   "A V2 leg" should "sign public Op 0 swaps outside Lithos blocks and read back matching reserves" in {

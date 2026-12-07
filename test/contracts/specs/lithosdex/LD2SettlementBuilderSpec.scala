@@ -101,8 +101,9 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
       // Public swap outside Lithos block via LD2Swaps.direct & LD2Routes
       val emBox = inputAt(emissionBox(ctx, Seq(entryOf(miner(ctx)))), ctx, 0, "16" * 32)
+      val gate = LD2PublicGate(emBox, liveSingBox, Vector.empty)
       val swapFund = inputAt(UTXO(contractOf(user), 20L * erg), ctx, 1, "17" * 32)
-      val directTx = LD2Swaps.direct(ctx, liveHub, 5L * erg, xIn = true, 1L, Seq(swapFund), emBox, liveSingBox,
+      val directTx = LD2Swaps.direct(ctx, liveHub, 5L * erg, xIn = true, 1L, Seq(swapFund), gate,
         user.getAddress, user.getAddress).get
       val directSigned = accepts(user, directTx)
       val swappedHub = liveHub.follow(InputUTXO(directSigned.getOutputsToSpend.get(0))).get
@@ -157,7 +158,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val routeLegs = LD2Routes.select(Vector(hubAfterFlush, liveCl), 6L * erg, xIn = true).get
       assert(routeLegs.size == 2)
       val routeFund = inputAt(UTXO(contractOf(user), 10L * erg), ctx, 2, "1e" * 32)
-      accepts(user, LD2Routes.build(ctx, routeLegs, xIn = true, Seq(routeFund), emBox, liveSingBox, user.getAddress))
+      accepts(user, LD2Routes.build(ctx, routeLegs, xIn = true, Seq(routeFund), gate, user.getAddress))
 
       // CL reconfigure (3 fee fields) & exit
       val reconfPlan = LD2Custody.reconfigurePosition(ctx, liveCl, BigInt(55L * erg), BigInt(110L * erg),
@@ -180,7 +181,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(parsedOrder.terms == oTerms)
 
       val fbFund = inputAt(UTXO(contractOf(user), erg), ctx, 2, "22" * 32)
-      accepts(user, LD2Orders.publicFallback(ctx, parsedOrder, hubAfterFlush, emBox, liveSingBox, Seq(fbFund), user.getAddress).get)
+      accepts(user, LD2Orders.publicFallback(ctx, parsedOrder, hubAfterFlush, gate, Seq(fbFund), user.getAddress).get)
 
       // Cancel works even on a malformed order box holding only R8
       val malformedOrder = inputAt(UTXO(scripts.order, erg, Seq.empty,
@@ -266,50 +267,56 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
         .advance(signedInit, scripts, initEntries, Vector.empty).get
       val prodAfterInit = InputUTXO(signedInit.getOutputsToSpend.get(1))
 
-      // 2. Batch 1 on ERG/tokenA: rollup sells 5 tokenA for ERG (populates soldList = [tokenA])
-      val feeBoxA = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg, Seq(Token(tokenA, 5L * erg))), ctx, 5, "b2" * 32)
-      val pairA = LD2SettlementBuilder.canonicalPair(None, Some(tokenA))
-      val batch1 = LD2SettlementBuilder.buildBatch(
-        ctx, scripts, state0, guard, pairA, Seq.empty, Seq(feeBoxA),
-        soldX = 0L, soldY = 5L * erg, Seq(prodAfterInit), producer.getAddress, height, preHeader = Some(child.preHeader)
-      ).get
-      assert(batch1.soldAfter.size == 1 && batch1.soldAfter.head.sameElements(tokenA.getBytes))
-      val signedB1 = accepts(producer, batch1.tx)
-      val state1 = state0.advance(signedB1, scripts, batch1.updatedEntries, batch1.soldAfter).get
-      val prodAfterB1 = signedB1.getOutputsToSpend.asScala.map(InputUTXO(_))
-        .find(b => b.contract == contractOf(producer) && b.registers.isEmpty && b.tokens.isEmpty).get
-
-      // Attempting to buy back tokenA in a subsequent batch is rejected by builder
-      assert(LD2SettlementBuilder.buildBatch(
-        ctx, scripts, state1, guard, LD2SettlementBuilder.canonicalPair(Some(tokenA), Some(litId)),
-        Seq.empty, Seq.empty, soldX = 0L, soldY = erg, Seq(prodAfterB1), producer.getAddress, height,
-        preHeader = Some(child.preHeader)
-      ).isFailure)
-
-      // 3. Batch 2 on ERG/LIT carrying soldList=[tokenA]: CoW + equal-margin residual split across hub + CLs + ErgoDEX + rollup LIT sale
+      // 2. Batch on ERG/LIT: CoW + equal-margin residual split across hub + CLs + ErgoDEX; the rollup's
+      //    LIT leaves in a fee auction and the block's direction list records ERG.
+      val minFee = LD2Settlement.Params().minLithosFeeErg
+      def ergLitTerms(sellsErg: Boolean, amount: Long, venues: Vector[ErgoId]) =
+        LD2Orders.Terms(if (sellsErg) None else Some(litId), if (sellsErg) Some(litId) else None, amount, 1L, 1000L,
+          minFee, 0L, 0, height + 50, venues)
+      def fundedOrder(terms: LD2Orders.Terms, index: Int, tx: String) =
+        LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms),
+          ctx, index, tx * 32), scripts).get
       val pairLit = LD2SettlementBuilder.canonicalPair(None, Some(litId))
-      val o1 = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
-        LD2Orders.Terms(None, Some(litId), 20L * erg, 1L, 1000L, Parameters.MinFee, 0L, 0, height + 50,
-          Vector(poolNft, positionId))), ctx, 6, "b3" * 32), scripts).get
-      val o2 = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
-        LD2Orders.Terms(Some(litId), None, 10L * erg, 1L, 1000L, Parameters.MinFee, 0L, 0, height + 50,
-          Vector(poolNft))), ctx, 7, "b4" * 32), scripts).get
-      val feeBoxLit = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg, Seq(Token(litId, 4L * erg))), ctx, 8, "b5" * 32)
+      val o1 = fundedOrder(ergLitTerms(sellsErg = true, 20L * erg, Vector(poolNft, positionId)), 6, "b3")
+      val o2 = fundedOrder(ergLitTerms(sellsErg = false, 10L * erg, Vector(poolNft)), 7, "b4")
+      val lowFee = fundedOrder(ergLitTerms(sellsErg = true, 2L * erg, Vector(poolNft)).copy(lithosExecFeeErg = minFee - 1), 8, "b5")
+      assert(!lowFee.settles(LD2Settlement.Params(), state0.entries))
+      assert(LD2SettlementBuilder.buildBatch(ctx, scripts, state0, guard, pairLit, Seq(lowFee), Seq(prodAfterInit),
+        producer.getAddress, height, preHeader = Some(child.preHeader)).isFailure)
 
-      val batch2 = LD2SettlementBuilder.buildBatch(
-        ctx, scripts, state1, guard, pairLit, Seq(o1, o2), Seq(feeBoxLit),
-        soldX = 0L, soldY = 4L * erg, Seq(prodAfterB1), producer.getAddress, height, preHeader = Some(child.preHeader)
+      val batch1 = LD2SettlementBuilder.buildBatch(
+        ctx, scripts, state0, guard, pairLit, Seq(o1, o2), Seq(prodAfterInit), producer.getAddress, height,
+        preHeader = Some(child.preHeader)
       ).get
-      assert(batch2.plan.crossX > 0 && batch2.plan.residualX > 0)
-      assert(batch2.soldAfter.size == 2)
-      val signedB2 = accepts(producer, batch2.tx)
+      assert(batch1.plan.crossX > 0 && batch1.plan.residualX > 0)
+      val ergWay = LD2Settlement.direction(LD2Settlement.ErgId, litId.getBytes, residualInX = true)
+      assert(batch1.directionsAfter.map(_.toSeq) == Seq(ergWay.toSeq))
+      val signedB1 = accepts(producer, batch1.tx)
 
-      // Fee box outputs hold one token ID each, so Merge can take them, and the ERG sits apart so
-      // Settle can pay it into the Holding. Here the rollup keeps its CoW and routed LIT.
-      val feeOuts = signedB2.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == scripts.rollupFeeBox)
-      assert(feeOuts.forall(_.tokens.size <= 1))
-      assert(feeOuts.count(_.tokens.isEmpty) == 1 && feeOuts.exists(_.tokens.exists(_.id == litId)))
-      assert(feeOuts.filter(_.tokens.nonEmpty).forall(_.value == Parameters.MinFee))
+      // The fee boxes hold ERG alone; each of the rollup's tokens sits in one auction holding the
+      // minimum box value, at the terms the logic pins.
+      val outs = signedB1.getOutputsToSpend.asScala.map(InputUTXO(_))
+      assert(outs.filter(_.contract == scripts.rollupFeeBox).forall(_.tokens.isEmpty))
+      val auctions = outs.filter(_.contract == scripts.feeAuction).map(LD2FeeAuctions.parse(_, scripts).get)
+      assert(auctions.map(_.token.id) == Seq(litId))
+      assert(auctions.forall(a => a.input.value >= Parameters.MinFee && a.input.value < 2L * Parameters.MinFee))
+      assert(auctions.head.startHeight == height.toLong && auctions.head.priceAt(height).isEmpty)
+
+      val state1 = state0.advance(signedB1, scripts, batch1.updatedEntries, batch1.directionsAfter).get
+      def producerChange(signed: SignedTransaction) = signed.getOutputsToSpend.asScala.map(InputUTXO(_))
+        .find(b => b.contract == contractOf(producer) && b.registers.isEmpty && b.tokens.isEmpty).get
+      val prodAfterB1 = producerChange(signedB1)
+
+      // 3. A LIT seller alone would route the other way and close the sandwich: the builder refuses it.
+      val reverse = fundedOrder(ergLitTerms(sellsErg = false, 5L * erg, Vector(poolNft)), 9, "b6")
+      assert(LD2SettlementBuilder.buildBatch(ctx, scripts, state1, guard, pairLit, Seq(reverse), Seq(prodAfterB1),
+        producer.getAddress, height, preHeader = Some(child.preHeader)).isFailure)
+      // Another ERG seller follows the block's direction and settles.
+      val follow = fundedOrder(ergLitTerms(sellsErg = true, 2L * erg, Vector(poolNft)), 10, "b7")
+      val batch2 = LD2SettlementBuilder.buildBatch(ctx, scripts, state1, guard, pairLit, Seq(follow), Seq(prodAfterB1),
+        producer.getAddress, height, preHeader = Some(child.preHeader)).get
+      assert(batch2.directionsAfter.map(_.toSeq) == Seq(ergWay.toSeq))
+      accepts(producer, batch2.tx)
 
       // 4. Pure arbitrage planning when a CL position sits off-market
       val cheapCl = Position(ErgLit, Reserves(10L * erg, 26L * erg, BigInt(30L * erg), BigInt(78L * erg)), id = positionId)
@@ -317,7 +324,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val vCheap = LD2SettlementBuilder.V2Venue(LD2Swaps.position(inputAt(cheapCl.box(ctx), ctx, 9, "b6" * 32), scripts, positionId).get)
       val arbLegs = LD2SettlementBuilder.planArbitrage(LD2Settlement.Params(), Seq(vHub.entry, vCheap.entry), Seq(vHub, vCheap)).get
       assert(arbLegs.size == 2)
-      val arbPlan = LD2Settlement.batch(LD2Settlement.Params(), Seq(vHub.entry, vCheap.entry), 0, 0, 0, 0, arbLegs.map(_.toSettlementLeg))
+      val arbPlan = LD2Settlement.batch(LD2Settlement.Params(), Seq(vHub.entry, vCheap.entry), 0, 0, arbLegs.map(_.toSettlementLeg))
       assert(arbPlan.surplusX > 0 && arbPlan.lpArbX > 0)
     }
   }

@@ -1,0 +1,90 @@
+{
+  // LD2_FeeAuction
+  // Value: rollup ERG, at least the minimum box value and under twice it when a settlement makes it
+  // Dutch auction for one token the rollup was paid in a LithosDex V2 settlement. Anyone buys it by
+  // paying its price plus the box's own ERG into one ERG-only rollup fee box. The price halves every
+  // halvingBlocks blocks, falling in a straight line inside each interval, and is 0 from the
+  // maxHalvings-th halving on, when whoever returns the box's ERG takes the token or burns it.
+  // One transaction can buy any number of auctions with one payout.
+
+  // TOKENS
+  // 0: the token on sale. The settlement makes each auction with exactly one.
+
+  // REGISTERS
+  // R4: Coll[Long] - [opening price in nanoERG, start height, halvingBlocks, maxHalvings], pinned by
+  //     the settlement logic that created the box
+
+  // CONSTANTS
+  // CONST_FEE_BOX_HASH: blake2b256 of the LD2_RollupFeeBox proposition
+
+  // CONTEXT VARS
+  // CTX(0): Int - index of the coordinating auction input: the first auction input
+  // CTX(1): Int - on the coordinator: payout output index
+
+  // ASSUMPTIONS
+  // - Anyone can create a box under this script with any terms. Real auctions come only from a
+  //   settlement, whose logic pins the terms. A settlement batch may buy auctions beside its own
+  //   work, and then leaves this group's payout out of what it pays the rollup. A buyer chooses which
+  //   auctions to buy; the coordinator checks every one's terms and counts each price as at least
+  //   0, so a fake auction bought beside real ones can never lower what they pay.
+  // - The payout is tagged with the coordinator's ID and the coordinator is the first auction input,
+  //   so one payout answers for exactly one group, and no two groups share a transaction.
+  // - A buy waits a block after the auction is made, so a producer cannot buy its own block's
+  //   auction at its opening in that block.
+  // - No cancel and no refund: the box's ERG always returns to the rollup.
+
+  val firstIdx    = getVar[Int](0).getOrElse(-1)
+  val inRange     = firstIdx >= 0 && firstIdx < INPUTS.size && firstIdx <= 32767
+  val slot        = if (inRange) firstIdx.toShort else 0.toShort
+  val coordinator = if (inRange) INPUTS(firstIdx) else SELF
+  val sameGroup   =
+    inRange &&
+    coordinator.propositionBytes == SELF.propositionBytes &&
+    CONTEXT.getVarFromInput[Int](slot, 0.toByte).getOrElse(-1) == firstIdx
+
+  if (sameGroup && coordinator.id == SELF.id) {
+    val auctions     = INPUTS.filter { (auctionIn: Box) => auctionIn.propositionBytes == SELF.propositionBytes }
+    val coordinating = auctions(0).id == SELF.id
+    val big0         = 0L.toBigInt
+    val pow2 = Coll(1L, 2L, 4L, 8L, 16L, 32L, 64L, 128L, 256L, 512L, 1024L, 2048L, 4096L, 8192L, 16384L,
+      32768L, 65536L, 131072L, 262144L, 524288L, 1048576L, 2097152L, 4194304L, 8388608L, 16777216L, 33554432L)
+
+    // Every auction's terms are well formed and its start is behind this block.
+    val termsValid = auctions.forall { (termsBox: Box) =>
+      val boxTerms = termsBox.R4[Coll[Long]].getOrElse(Coll[Long]())
+      boxTerms.size == 4 &&
+      boxTerms(0) >= 0L &&
+      boxTerms(1) < HEIGHT.toLong &&
+      boxTerms(2) >= 1L &&
+      boxTerms(3) >= 0L &&
+      boxTerms(3) <= 25L
+    }
+
+    // What the group must pay: every auction's ERG plus its price, each price counted as at least 0.
+    val required = auctions.fold(big0, { (owedSoFar: BigInt, priced: Box) =>
+      val pricedTerms = priced.R4[Coll[Long]].getOrElse(Coll(0L, 0L, 1L, 0L))
+      val opening   = pricedTerms.getOrElse(0, 0L)
+      val halving   = if (pricedTerms.getOrElse(2, 1L) >= 1L) pricedTerms.getOrElse(2, 1L) else 1L
+      val elapsed   = HEIGHT.toLong - pricedTerms.getOrElse(1, 0L)
+      val halvings  = if (elapsed > 0L) elapsed / halving else 0L
+      val intoStep  = if (elapsed > 0L) elapsed % halving else 0L
+      val stepIndex = if (halvings >= 0L && halvings < 26L) halvings.toInt else 25
+      val stepTop   = opening / pow2(stepIndex)
+      val price     =
+        if (halvings >= pricedTerms.getOrElse(3, 0L)) big0
+        else stepTop.toBigInt * (2L * halving - intoStep) / (2L * halving)
+      owedSoFar + priced.value + (if (price > 0) price else big0)
+    })
+
+    val payout = OUTPUTS(getVar[Int](1).getOrElse(-1))
+    val paid =
+      blake2b256(payout.propositionBytes) == CONST_FEE_BOX_HASH &&
+      payout.tokens.size == 0 &&
+      payout.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == SELF.id &&
+      payout.value.toBigInt >= required
+
+    sigmaProp(coordinating && termsValid && paid)
+  } else {
+    sigmaProp(sameGroup)
+  }
+}

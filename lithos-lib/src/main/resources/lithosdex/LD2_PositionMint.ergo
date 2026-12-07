@@ -21,25 +21,34 @@
   // CONST_MIN_RENT: least rent floor a position may set
 
   // CONTEXT VARS
-  // CTX(0): Byte - 0 Mint (this box at INPUTS(0)), 1 Refund under R7's refund authorization
+  // CTX(0): Byte - 0 Mint (this box at INPUTS(0)), 1 Refund under R7's refund authorization,
+  //         with no output holding a token of this box's ID
 
   // ASSUMPTIONS
   // - The position starts with no pending balances. Its compounding share is fixed here for good.
   // - Funding inputs pay the transaction fee and the owner unit's box value.
-  // - Mint-path values are evaluated on the refund path too, so every read there is total: a
+  // - Mint-path values are evaluated on the refund path too. On a refund every mint register is
+  //   read at index 10, past R9, which always reads as absent, so a refund reads only R7: a
   //   malformed request can always be refunded.
+  // - A refund mints nothing: no output may hold a token with this box's ID, so a refund spending
+  //   this box first cannot issue a position.
 
   val opCode         = getVar[Byte](0).get
+  val minting        = opCode == 0.toByte
   val ownerAndRefund = SELF.R7[(Coll[Byte], SigmaProp)].get
 
   if (opCode == 1.toByte) {
-    ownerAndRefund._2
-  } else if (opCode == 0.toByte && INPUTS(0).id == SELF.id) {
-    val policy          = SELF.R4[Coll[Long]].get
-    val offsets         = SELF.R5[(BigInt, BigInt)].get
-    val rentBuffer      = SELF.R6[Long].get
-    val eip4Metadata    = SELF.R8[(Coll[Byte], Coll[Byte])].get
-    val identity        = SELF.R9[Coll[Coll[Byte]]].get
+    val noMint = OUTPUTS.forall { (refundOut: Box) =>
+      refundOut.tokens.forall { (refundEntry: (Coll[Byte], Long)) => refundEntry._1 != SELF.id }
+    }
+    sigmaProp(noMint) && ownerAndRefund._2
+  } else if (minting && INPUTS(0).id == SELF.id) {
+    val bigZero         = 0L.toBigInt
+    val policy          = SELF.getReg[Coll[Long]](if (minting) 4 else 10).getOrElse(Coll[Long]())
+    val offsets         = SELF.getReg[(BigInt, BigInt)](if (minting) 5 else 10).getOrElse((bigZero, bigZero))
+    val rentBuffer      = SELF.getReg[Long](if (minting) 6 else 10).getOrElse(-1L)
+    val eip4Metadata    = SELF.getReg[(Coll[Byte], Coll[Byte])](if (minting) 8 else 10).getOrElse((Coll[Byte](), Coll[Byte]()))
+    val identity        = SELF.getReg[Coll[Coll[Byte]]](if (minting) 9 else 10).getOrElse(Coll[Coll[Byte]]())
     val tokenX          = identity.getOrElse(0, Coll[Byte]())
     val tokenY          = identity.getOrElse(1, Coll[Byte]())
     val xIsErg          = tokenX.size == 0
@@ -60,6 +69,7 @@
     // 1. Pair, funding, fee bounds, rent floor and offsets.
     val validRequest =
       identity.size == 2 &&
+      rentBuffer >= 0L &&
       tokenY.size == 32 &&
       (xIsErg || tokenX.size == 32) &&
       tokenX != tokenY &&

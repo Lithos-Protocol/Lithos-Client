@@ -23,11 +23,30 @@ object LD2Settlement {
   final val KindCL: Byte        = 1
   final val KindErgoDexN2T: Byte = 2
   final val KindErgoDexT2T: Byte = 3
+  final val KindV1Hub: Byte      = 4
+
+  /** ERG an LD2_BuyLit box keeps out of what it sells, to fund its payout. */
+  final val BuyLitKeepErg: Long = 1000000L
 
   final val EntrySize: Int = 185
 
   /** Blocks a recorded singleton change waits before it can be enacted: 72 hours at two minutes. */
   final val VoteDelay: Int = 2160
+
+  /** Least ERG a fee auction holds: the minimum box value. A settlement's auction holds under twice it. */
+  final val AuctionMinErg: Long = 1000000L
+
+  /** Fee auction terms for a token on an ERG pair, or LIT quoted through ERG/LIT: 110% of the best quote. */
+  final val FastHalvingBlocks: Long = 15L
+  final val FastMaxHalvings: Long   = 4L
+  /** Fee auction terms for any other token, or a zero quote: 1,000 ERG halving every 10 blocks, 25 times. */
+  final val SlowOpening: Long       = 1000000000000L
+  final val SlowHalvingBlocks: Long = 10L
+  final val SlowMaxHalvings: Long   = 25L
+
+  /** Direction list bytes: a residual in X or in Y. */
+  final val DirX: Byte = 1
+  final val DirY: Byte = 2
 
   /**
    * Settlement parameters as the singleton's R4 holds them. The last three are set from measured
@@ -38,14 +57,23 @@ object LD2Settlement {
    *    deposit legs at 10 (~39.5 KB / 226k cost, leaving ample room for venue entries and orders).
    *  - `bestExecutionBps = 10` (0.10%) covers discrete integer-floor rounding down to ~1,000 raw
    *    units on low-decimal pairs while keeping best-execution margins tight.
+   * Execution fees come in two tiers. ERG only: at least `minLithosFeeErg` (0.022 ERG), of which
+   * `buyLitErg` (0.010 ERG) goes into the producer's LD2_BuyLit box; an external order pays this tier
+   * once. With LIT: at least `minLitTierErg` (0.010 ERG) in ERG beside LIT worth `minLitFeeValueErg`
+   * (0.010 ERG) at the listed ERG/LIT midpoint, priced only while that midpoint's ERG weight is at
+   * least `minLitDepthErg` (100 ERG). An LD2_BuyLit group's rate may sit at most `buyLitLimitBps`
+   * below the best previous-block ERG/LIT quote.
    */
   final case class Params(rebateBps: Long = 5000L, routedLpBps: Long = 1500L, routedRollupBps: Long = 2000L,
                           cowLpTenthBps: Long = 150L, cowRollupTenthBps: Long = 150L, compoundBps: Long = 5000L,
-                          rollupSellDropBps: Long = 100L, cowEligibleFeeBps: Long = 100L,
+                          minLithosFeeErg: Long = 22000000L, cowEligibleFeeBps: Long = 100L,
                           minLegacyDepthBps: Long = 1000L, minCowShareBps: Long = 1000L,
-                          bestExecutionBps: Long = 10L) {
+                          bestExecutionBps: Long = 10L, minLitTierErg: Long = 10000000L,
+                          minLitFeeValueErg: Long = 10000000L, buyLitErg: Long = 10000000L,
+                          minLitDepthErg: Long = 100000000000L, buyLitLimitBps: Long = 500L) {
     def toSeq: Seq[Long] = Seq(rebateBps, routedLpBps, routedRollupBps, cowLpTenthBps, cowRollupTenthBps,
-      compoundBps, rollupSellDropBps, cowEligibleFeeBps, minLegacyDepthBps, minCowShareBps, bestExecutionBps)
+      compoundBps, minLithosFeeErg, cowEligibleFeeBps, minLegacyDepthBps, minCowShareBps, bestExecutionBps,
+      minLitTierErg, minLitFeeValueErg, buyLitErg, minLitDepthErg, buyLitLimitBps)
 
     /** Does a venue's fee numerator fall within the CoW cap, so it sets the price and earns the fee? */
     def withinCowCap(feeNum: Long): Boolean = feeNum >= 10000L - cowEligibleFeeBps
@@ -74,10 +102,15 @@ object LD2Settlement {
     def sameVenue(other: Entry): Boolean = id.sameElements(other.id)
 
     /** Exact-input quote at previous-block reserves, capped at the real output reserve. */
-    def quote(amountIn: BigInt, sellsX: Boolean): BigInt = {
+    def quote(amountIn: BigInt, sellsX: Boolean): BigInt = quoteAt(amountIn, sellsX, prevX, prevY)
+
+    /** Exact-input quote at current reserves, as the contract's `direct` takes it. */
+    def quoteNow(amountIn: BigInt, sellsX: Boolean): BigInt = quoteAt(amountIn, sellsX, curX, curY)
+
+    private def quoteAt(amountIn: BigInt, sellsX: Boolean, realX: Long, realY: Long): BigInt = {
       val (shiftedIn, shiftedOut, realOut) =
-        if (sellsX) (BigInt(prevX) + virtualX, BigInt(prevY) + virtualY, BigInt(prevY))
-        else (BigInt(prevY) + virtualY, BigInt(prevX) + virtualX, BigInt(prevX))
+        if (sellsX) (BigInt(realX) + virtualX, BigInt(realY) + virtualY, BigInt(realY))
+        else (BigInt(realY) + virtualY, BigInt(realX) + virtualX, BigInt(realX))
       val denominator = shiftedIn * 10000 + amountIn * feeNum
       val curveOut = if (denominator > 0 && amountIn > 0) shiftedOut * amountIn * feeNum / denominator else BigInt(0)
       curveOut.min(realOut)
@@ -117,9 +150,49 @@ object LD2Settlement {
   /** The chained hash of a venue list. */
   def listHash(entries: Seq[Entry]): Array[Byte] = chainHash(entries.map(_.bytes))
 
-  /** The singleton's R8 state hash: the venue list and the tokens the rollup has sold this block. */
-  def stateHash(entries: Seq[Entry], sold: Seq[Array[Byte]] = Seq.empty): Array[Byte] =
-    Blake2b256.hash(listHash(entries) ++ chainHash(sold))
+  /** The singleton's R8 state hash: the venue list and the direction list of this block. */
+  def stateHash(entries: Seq[Entry], directions: Seq[Array[Byte]] = Seq.empty): Array[Byte] =
+    Blake2b256.hash(listHash(entries) ++ chainHash(directions))
+
+  /** A direction list entry: the pair and 1 for a residual in X, 2 in Y. */
+  def direction(tokenX: Array[Byte], tokenY: Array[Byte], residualInX: Boolean): Array[Byte] =
+    tokenX ++ tokenY :+ (if (residualInX) DirX else DirY)
+
+  /**
+   * The terms a settlement pins on a fee auction of `amount` of `token`, made at `height` by a
+   * batch on the pair whose X is `tokenX`: `[opening, height, halvingBlocks, maxHalvings]`.
+   * `onPair` are the pair's listed entries and `listed` every listed entry, for LIT's ERG/LIT quote.
+   */
+  def auctionTerms(onPair: Seq[Entry], listed: Seq[Entry], tokenX: Array[Byte], token: Array[Byte],
+                   litId: Array[Byte], amount: Long, height: Int): Seq[Long] = {
+    def best(over: Seq[Entry]): BigInt = over.map(_.quote(BigInt(amount), sellsX = false)).foldLeft(BigInt(0))(_ max _)
+    val quoted =
+      if (tokenX.sameElements(ErgId)) best(onPair)
+      else if (token.sameElements(litId)) best(listed.filter(e => e.tokenX.sameElements(ErgId) && e.tokenY.sameElements(litId)))
+      else BigInt(0)
+    if (quoted > 0) Seq((quoted * 110 / 100).toLong, height.toLong, FastHalvingBlocks, FastMaxHalvings)
+    else Seq(SlowOpening, height.toLong, SlowHalvingBlocks, SlowMaxHalvings)
+  }
+
+  /**
+   * An auction's price at `height`, as LD2_FeeAuction computes it: 0 before its start block ends,
+   * halving every `halvingBlocks`, straight-line inside each interval, 0 from `maxHalvings` on.
+   * Returns None while the auction cannot be bought yet.
+   */
+  def auctionPrice(terms: Seq[Long], height: Int): Option[BigInt] = {
+    require(terms.size == 4, "Auction terms are four longs")
+    val Seq(opening, start, halving, maxHalvings) = terms
+    if (height.toLong <= start) None
+    else {
+      val elapsed = height.toLong - start
+      val halvings = elapsed / halving
+      if (halvings >= maxHalvings) Some(BigInt(0))
+      else {
+        val top = opening / (1L << halvings)
+        Some(BigInt(top) * (2L * halving - elapsed % halving) / (2L * halving))
+      }
+    }
+  }
 
   /** blake2b256 of a box's bytes without its transaction reference: an entry's state field. */
   def stateOf(box: InputUTXO): Array[Byte] =
@@ -134,7 +207,7 @@ object LD2Settlement {
 
   /** A one-pair batch's amounts, as the contract derives them. */
   final case class Batch(params: Params, onPair: Seq[Entry], legs: Seq[Leg],
-                         totalX: BigInt, totalY: BigInt, soldX: BigInt, soldY: BigInt,
+                         totalX: BigInt, totalY: BigInt,
                          crossX: BigInt, crossY: BigInt,
                          cowLpX: BigInt, cowLpY: BigInt, cowRollX: BigInt, cowRollY: BigInt,
                          residualX: BigInt, residualY: BigInt, direct: BigInt, routeOut: BigInt,
@@ -142,23 +215,45 @@ object LD2Settlement {
                          surplusX: BigInt, surplusY: BigInt, lpArbX: BigInt, lpArbY: BigInt,
                          owedToXSellers: BigInt, owedToYSellers: BigInt) {
 
-    def routed: Boolean = residualX > 0 || residualY > 0
+    /** Do both sides have orders, so they cross at the midpoint? */
+    def crossing: Boolean = totalX > 0 && totalY > 0
+
+    /** A crossing residual no listed venue can turn into one unit: nothing swaps and the rollup takes it. */
+    def dust: Boolean = crossing && (residualX > 0 || residualY > 0) && direct == 0
+
+    def routed: Boolean = (residualX > 0 || residualY > 0) && !dust
     def sellsX: Boolean = residualX > 0
 
     /** With a residual, every leg takes the residual's input and none pays it out: no arb rides along. */
     def oneWay: Boolean = !routed || legs.forall(leg => (if (sellsX) leg.flowX else leg.flowY) >= 0)
 
     /**
-     * The legs' net flow matches the residual, or with no residual every leg's surplus is paid out:
-     * the contract's `validFlow`.
+     * The legs' net flow matches the residual, or with no residual every leg's surplus is paid out,
+     * or a dust batch swaps nothing: the contract's `validFlow`.
      */
     def validFlow: Boolean = {
       val netX = legs.map(_.flowX).sum
       val netY = legs.map(_.flowY).sum
-      if (residualX > 0) netX == residualX && netY <= 0
+      if (dust) legs.forall(leg => leg.flowX == 0 && leg.flowY == 0)
+      else if (residualX > 0) netX == residualX && netY <= 0
       else if (residualY > 0) netY == residualY && netX <= 0
       else netX <= 0 && netY <= 0
     }
+
+    /** The direction list entry this batch records, if it routes a residual. */
+    def direction(tokenX: Array[Byte], tokenY: Array[Byte]): Option[Array[Byte]] =
+      if (routed) Some(LD2Settlement.direction(tokenX, tokenY, residualX > 0)) else None
+
+    /** Does this batch keep the block's direction lock, given the list the previous spend left? */
+    def directionKept(tokenX: Array[Byte], tokenY: Array[Byte], before: Seq[Array[Byte]]): Boolean =
+      !routed || !before.exists(_.sameElements(LD2Settlement.direction(tokenX, tokenY, residualX <= 0)))
+
+    /** The direction list after this batch. */
+    def directionsAfter(tokenX: Array[Byte], tokenY: Array[Byte], before: Seq[Array[Byte]]): Seq[Array[Byte]] =
+      direction(tokenX, tokenY) match {
+        case Some(own) if !before.exists(_.sameElements(own)) => before :+ own
+        case _ => before
+      }
 
     def owedFor(amountIn: BigInt, sellsX: Boolean): BigInt =
       if (sellsX) (if (totalX > 0) amountIn * owedToXSellers / totalX else 0)
@@ -170,7 +265,7 @@ object LD2Settlement {
     def eligible: Seq[Entry] =
       onPair.filter(e => e.isV2 && e.prevX > 0L && e.prevY > 0L && params.withinCowCap(e.feeNum))
 
-    /** Eligible venues that are legs, which take the CoW LP fee by previous-block reserves. */
+    /** Eligible venues that are legs, which take their share of the CoW LP fee. */
     def paidEligible: Seq[Entry] = eligible.filter(isLeg)
 
     /** Eligible venues holding the minimum share of both currencies, which must be legs. */
@@ -181,17 +276,17 @@ object LD2Settlement {
         BigInt(e.prevY) * 10000 >= eligibleY * params.minCowShareBps)
     }
 
+    /** A leg's share of the CoW LP fee: by its previous-block reserves over every eligible venue's. */
     def cowShare(entry: Entry, xSide: Boolean): BigInt = {
-      val paid = paidEligible
-      val total = paid.map(e => BigInt(if (xSide) e.prevX else e.prevY)).sum
-      if (paid.exists(_.sameVenue(entry)) && total > 0)
+      val total = eligible.map(e => BigInt(if (xSide) e.prevX else e.prevY)).sum
+      if (paidEligible.exists(_.sameVenue(entry)) && total > 0)
         (if (xSide) cowLpX else cowLpY) * (if (xSide) entry.prevX else entry.prevY) / total
       else 0
     }
 
-    /** The CoW LP fee no eligible leg is owed, which the rollup takes. */
-    def cowUnownedX: BigInt = if (paidEligible.exists(_.prevX > 0L)) 0 else cowLpX
-    def cowUnownedY: BigInt = if (paidEligible.exists(_.prevY > 0L)) 0 else cowLpY
+    /** The CoW LP fee no leg is paid: eligible venues that are not legs, or all of it with none eligible. */
+    def cowUnownedX: BigInt = cowLpX - paidEligible.map(cowShare(_, xSide = true)).sum
+    def cowUnownedY: BigInt = cowLpY - paidEligible.map(cowShare(_, xSide = false)).sum
 
     private def v2Moved: BigInt = legs.filter(_.entry.isV2).map(_.movedX).sum
 
@@ -205,13 +300,10 @@ object LD2Settlement {
         cowShare(leg.entry, xSide = false) + arbY + (if (residualX > 0) routedShare else 0))
     }
 
-    def rollupOwedY: BigInt = if (totalX > 0) soldX * owedToXSellers / totalX else 0
-    def rollupOwedX: BigInt = if (totalY > 0) soldY * owedToYSellers / totalY else 0
-
-    /** The rollup's income per currency, net of what it sold, before execution fees: (X, Y). */
+    /** The rollup's income per currency before execution fees: (X, Y). */
     def rollup: (BigInt, BigInt) =
-      (cowRollX + cowUnownedX + (if (residualY > 0) rollRouted else 0) + (surplusX - lpArbX) + rollupOwedX - soldX,
-        cowRollY + cowUnownedY + (if (residualX > 0) rollRouted else 0) + (surplusY - lpArbY) + rollupOwedY - soldY)
+      (cowRollX + cowUnownedX + (if (residualY > 0) rollRouted else 0) + (surplusX - lpArbX) + (if (dust) residualX else 0),
+        cowRollY + cowUnownedY + (if (residualX > 0) rollRouted else 0) + (surplusY - lpArbY) + (if (dust) residualY else 0))
 
     /**
      * Best execution, given every on-pair entry after the batch: each leg that took the residual's
@@ -236,7 +328,8 @@ object LD2Settlement {
      * The no-gap check, given every on-pair entry after the batch: each V2 leg in range sits inside
      * the no-arb band of every deep enough in-range venue, or between two disagreeing legacy
      * venues. A leg that swapped and emptied its output side is checked only on the side it was
-     * pushed toward; a leg with no swap that sits out of range is skipped.
+     * pushed toward; a leg with no swap that sits out of range is skipped. A legacy venue that is a
+     * leg always counts as deep enough.
      */
     def noGap(after: Seq[Entry]): Boolean = legs.forall { leg =>
       val traded = after.find(_.sameVenue(leg.entry)).get
@@ -256,7 +349,7 @@ object LD2Settlement {
 
     /** Does a legacy venue hold enough real X, against the traded V2 venue, to count in the no-gap check? */
     private def deepEnough(other: Entry, traded: Entry): Boolean =
-      other.isV2 || BigInt(other.curX) * 10000L >= BigInt(traded.curX) * params.minLegacyDepthBps
+      other.isV2 || isLeg(other) || BigInt(other.curX) * 10000L >= BigInt(traded.curX) * params.minLegacyDepthBps
   }
 
   /** Is a's price (Y per X) at current reserves above b's at all? As the contract's `higher`. */
@@ -286,31 +379,66 @@ object LD2Settlement {
     }
   }
 
+  /** The listed ERG/LIT venues, whose midpoint prices LIT execution fees and LD2_BuyLit fills. */
+  def ergLitEntries(listed: Seq[Entry], litId: Array[Byte]): Seq[Entry] =
+    listed.filter(e => e.tokenX.sameElements(ErgId) && e.tokenY.sameElements(litId))
+
   /**
-   * Plan a batch of `orderedX` and `orderedY` from orders and `soldX` and `soldY` from the rollup,
-   * whose venue `legs` carry the residual. `onPair` is every listed venue on the pair, before the batch.
+   * LIT's price as (LIT weight, ERG weight) over the listed ERG/LIT venues, or None while their ERG
+   * weight is under `minLitDepthErg`, when no LIT fee or LD2_BuyLit fill can settle.
+   */
+  def litPrice(params: Params, listed: Seq[Entry], litId: Array[Byte]): Option[(BigInt, BigInt)] = {
+    val (refY, refX) = midpoint(params, ergLitEntries(listed, litId))
+    if (refX >= params.minLitDepthErg && refY > 0) Some((refY, refX)) else None
+  }
+
+  /** Is a LIT execution fee of `litFee` raw LIT worth at least `minLitFeeValueErg`? As the contract checks. */
+  def litFeeValid(params: Params, listed: Seq[Entry], litId: Array[Byte], litFee: Long): Boolean =
+    litPrice(params, listed, litId).exists { case (refY, refX) => BigInt(litFee) * refX >= BigInt(params.minLitFeeValueErg) * refY }
+
+  /**
+   * The least raw LIT worth `minLitFeeValueErg` at the ERG/LIT midpoint, raised by `cushionBps` so a
+   * fee quoted now still clears if the price moves before the order settles.
+   */
+  def litFeeQuote(params: Params, listed: Seq[Entry], litId: Array[Byte], cushionBps: Long): Option[Long] =
+    litPrice(params, listed, litId).map { case (refY, refX) =>
+      val least = (BigInt(params.minLitFeeValueErg) * refY + refX - 1) / refX
+      (least * (10000 + cushionBps) / 10000 + 1).toLong
+    }
+
+  /** Does a pair with these order totals have the midpoint it needs? Only crossing batches need one. */
+  def validRef(params: Params, onPair: Seq[Entry], totalX: BigInt, totalY: BigInt): Boolean = {
+    val (refY, refX) = midpoint(params, onPair)
+    !(totalX > 0 && totalY > 0) || (refX > 0 && refY > 0)
+  }
+
+  /**
+   * Plan a batch of `orderedX` and `orderedY` sold, whose venue `legs` carry the residual: orders,
+   * LD2_BuyLit boxes (their value less [[BuyLitKeepErg]]) and the external order together.
+   * `onPair` is every listed venue on the pair, with `curX`/`curY` as earlier batches left them.
    * With a residual, every leg must take the residual's input ([[Batch.oneWay]]); its output is all
    * routed and there is no arb surplus. With none, every leg's surplus is arb surplus.
    */
-  def batch(params: Params, onPair: Seq[Entry], orderedX: BigInt, orderedY: BigInt,
-            soldX: BigInt, soldY: BigInt, legs: Seq[Leg]): Batch = {
+  def batch(params: Params, onPair: Seq[Entry], orderedX: BigInt, orderedY: BigInt, legs: Seq[Leg]): Batch = {
     val netX = legs.map(_.flowX).sum
     val netY = legs.map(_.flowY).sum
     val v2Moved = legs.filter(_.entry.isV2).map(_.movedX).sum
     val v2OnRoute = v2Moved > 0
-    val totalX = orderedX + soldX
-    val totalY = orderedY + soldY
+    val totalX = orderedX
+    val totalY = orderedY
+    val crossing = totalX > 0 && totalY > 0
     val (refY, refX) = midpoint(params, onPair)
     val xHeavy = totalX * refY >= totalY * refX
-    val crossY = if (xHeavy) totalY else if (refX > 0) totalX * refY / refX else BigInt(0)
-    val crossX = if (xHeavy) (if (refY > 0) totalY * refX / refY else BigInt(0)) else totalX
+    val crossY = if (!crossing) BigInt(0) else if (xHeavy) totalY else if (refX > 0) totalX * refY / refX else BigInt(0)
+    val crossX = if (!crossing) BigInt(0) else if (xHeavy) (if (refY > 0) totalY * refX / refY else BigInt(0)) else totalX
     val residualX = totalX - crossX
     val residualY = totalY - crossY
     val sellsX = residualX > 0
-    val routed = residualX > 0 || residualY > 0
-    val routeOut = if (sellsX) -netY else -netX
-    val direct = onPair.map(e => if (sellsX) e.quote(residualX, sellsX = true) else e.quote(residualY, sellsX = false))
+    val direct = onPair.map(e => if (sellsX) e.quoteNow(residualX, sellsX = true) else e.quoteNow(residualY, sellsX = false))
       .foldLeft(BigInt(0))(_ max _)
+    val dust = crossing && (residualX > 0 || residualY > 0) && direct == 0
+    val routed = (residualX > 0 || residualY > 0) && !dust
+    val routeOut = if (sellsX) -netY else -netX
     val saving = if (routed && routeOut > direct) routeOut - direct else BigInt(0)
     val lpRouted = if (v2OnRoute) saving * params.routedLpBps / 10000 else BigInt(0)
     val rollRouted = saving * params.routedRollupBps / 10000 + (if (v2OnRoute) BigInt(0) else saving * params.routedLpBps / 10000)
@@ -323,7 +451,7 @@ object LD2Settlement {
     val cowLpY = crossY * params.cowLpTenthBps / 100000
     val cowRollX = crossX * params.cowRollupTenthBps / 100000
     val cowRollY = crossY * params.cowRollupTenthBps / 100000
-    Batch(params, onPair, legs, totalX, totalY, soldX, soldY, crossX, crossY, cowLpX, cowLpY, cowRollX, cowRollY,
+    Batch(params, onPair, legs, totalX, totalY, crossX, crossY, cowLpX, cowLpY, cowRollX, cowRollY,
       residualX, residualY, direct, routeOut, lpRouted, rollRouted, traderRouted,
       surplusX, surplusY, lpArbX, lpArbY,
       owedToXSellers = crossY - cowLpY - cowRollY + (if (residualX > 0) traderRouted else BigInt(0)),

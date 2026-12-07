@@ -1,0 +1,200 @@
+{
+  // LD2_FullRangeCreateLogic
+  // Executed behind LD2_FullRangeCreate (CTX 64). Creates one V2 full-range pool in four spends of a
+  // request box. Each spend mints one token with the spent box's ID: the pool NFT, the vault NFT,
+  // the provision supply, then the first provision's owner NFT in the spend that creates the pool,
+  // its vault and that provision. Anyone may advance a stage, since every output is fixed by the box,
+  // and each stage pays its fee from the box. Nothing refunds: the first spend checks every term the
+  // later stages need.
+
+  // TOKENS
+  // Request (stage 0): X when X is a token, then Y, exactly the starting reserves.
+  // Stage n (1 to 3): the n tokens minted so far, in mint order, then the request's tokens.
+
+  // REGISTERS
+  // R4: Coll[Byte]       - name of the token minted into this box (stages 1 to 3, unread)
+  // R5: Coll[Byte]       - its description (unread)
+  // R6: Coll[Byte]       - its decimals, "0" (unread)
+  // R7: Coll[Long]       - [stage, realX, realY, publicFeeNum, protectedFeeNum, publicPaidOutBps,
+  //                         protectedPaidOutBps]
+  // R8: Coll[Coll[Byte]] - [tokenX, empty for ERG; tokenY; the creator's proposition bytes]
+
+  // CONSTANTS
+  // CONST_FR_GUARD_HASH: blake2b256 of the full-range pool guard
+  // CONST_VAULT_TEMPLATE: LD2_Vault compiled with sentinel identities
+  // CONST_VAULT_POSITIONS, CONST_VAULT_SLOTS: the template's identity constants, and the identity
+  //   each takes: 0 vault NFT, 1 pool NFT, 2 provision token, 3 tokenX, 4 tokenY
+  // CONST_LOGIC_PIECES, CONST_LOGIC_SLOTS: LD2_ProvisionLogic's value bytes cut at each identity it
+  //   holds, and the identity after each piece but the last
+  // CONST_GUARD_TEMPLATE, CONST_GUARD_POSITION: LD_Provision_Guard compiled with a sentinel logic
+  //   hash, and that hash's constant position
+  // CONST_TOKEN_NAMES: Coll[Coll[Byte]] - name and description of the pool NFT, vault NFT,
+  //   provision token and owner NFT, in mint order, then the decimals "0"
+  // CONST_MIN_RENT, CONST_VAULT_MIN, CONST_PROVISION_MIN, CONST_NFT_BOX_VALUE, CONST_LOCKED_LP,
+  // CONST_GENESIS_SUPPLY, CONST_MIN_SUPPLY, CONST_PROV_SUPPLY, CONST_STAGE_FEE: Long
+
+  // ASSUMPTIONS
+  // - A transaction mints at most one new token, with its first input's ID.
+  // - A pool is known by its NFT, whose ID is the request's box ID. Clients check that box was a
+  //   stage-0 request under LD2_FullRangeCreate, so a box created at a later stage, with tokens of
+  //   its own, makes a pool no client accepts.
+  // - The pool guard, the vault, the provision guard and the provision logic check every later
+  //   spend of what the last stage creates.
+
+  val terms   = SELF.R7[Coll[Long]].get
+  val ids     = SELF.R8[Coll[Coll[Byte]]].get
+  val stage   = terms.getOrElse(0, -1L)
+  val realX   = terms.getOrElse(1, 0L)
+  val realY   = terms.getOrElse(2, 0L)
+  val fee0    = terms.getOrElse(3, -1L)
+  val fee1    = terms.getOrElse(4, -1L)
+  val fee2    = terms.getOrElse(5, -1L)
+  val fee3    = terms.getOrElse(6, -1L)
+  val tokenX  = ids.getOrElse(0, Coll[Byte]())
+  val tokenY  = ids.getOrElse(1, Coll[Byte]())
+  val creator = ids.getOrElse(2, Coll[Byte]())
+  val ergX    = tokenX.size == 0
+  val held    = SELF.tokens
+  val newId   = SELF.id
+  val decimals = CONST_TOKEN_NAMES.getOrElse(8, Coll[Byte]())
+
+  // Units of this box's ID in every output: all this spend mints, since only this box's ID can be
+  // minted while it is the first input.
+  val mintedOut = OUTPUTS.fold(0L, { (mintSum: Long, mintBox: Box) =>
+    val boxUnits = mintBox.tokens.fold(0L, { (unitSum: Long, unit: (Coll[Byte], Long)) =>
+      if (unit._1 == newId) unitSum + unit._2 else unitSum
+    })
+    mintSum + boxUnits
+  })
+  val firstInput = INPUTS(0).id == newId
+
+  if (stage >= 0L && stage < 3L) {
+    // ─── stages 0 to 2: mint one token into the next stage box ────────────────────────────
+    // Stage 0 also checks every term: the pair in canonical order, CL fee bounds, the reserves held
+    // exactly, and ERG for every later box and stage fee.
+    val reserves  = if (ergX) Coll((tokenY, realY)) else Coll((tokenX, realX), (tokenY, realY))
+    val lowSide   = byteArrayToBigInt(if (ergX) tokenY else tokenX)
+    val highSide  = byteArrayToBigInt(tokenY)
+    val canonical = tokenY.size == 32 && (ergX || (tokenX.size == 32 && tokenX != tokenY && lowSide < highSide))
+    val feesValid =
+      fee0 >= 9500L && fee0 <= 9990L &&
+      fee1 >= fee0 && fee1 <= 10000L &&
+      fee2 >= 0L && fee2 <= 10000L - fee0 &&
+      fee3 >= 0L && fee3 <= 10000L - fee1
+    val laterErg  = CONST_MIN_RENT + CONST_VAULT_MIN + CONST_PROVISION_MIN + CONST_NFT_BOX_VALUE + 4L * CONST_STAGE_FEE
+    val funded    = SELF.value >= (if (ergX) realX else 0L) + laterErg
+    val termsValid =
+      stage != 0L || (
+        terms.size == 7 &&
+        ids.size == 3 &&
+        realX > 0L &&
+        realY > 0L &&
+        canonical &&
+        feesValid &&
+        creator.size > 0 &&
+        held == reserves &&
+        funded
+      )
+
+    // The token minted here sits at the stage's own slot, ahead of the reserves.
+    val mintAmount = if (stage == 2L) CONST_PROV_SUPPLY else 1L
+    val nameAt     = (stage * 2L).toInt
+    val next       = OUTPUTS(0)
+    val nextHeld   = held.slice(0, stage.toInt) ++ Coll((newId, mintAmount)) ++ held.slice(stage.toInt, held.size)
+    val nextTerms  = Coll(stage + 1L) ++ terms.slice(1, terms.size)
+    sigmaProp(
+      termsValid &&
+      firstInput &&
+      mintedOut == mintAmount &&
+      next.propositionBytes == SELF.propositionBytes &&
+      next.value == SELF.value - CONST_STAGE_FEE &&
+      next.tokens == nextHeld &&
+      next.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == CONST_TOKEN_NAMES.getOrElse(nameAt, Coll[Byte]()) &&
+      next.R5[Coll[Byte]].getOrElse(Coll[Byte]()) == CONST_TOKEN_NAMES.getOrElse(nameAt + 1, Coll[Byte]()) &&
+      next.R6[Coll[Byte]].getOrElse(Coll[Byte]()) == decimals &&
+      next.R7[Coll[Long]].getOrElse(Coll[Long]()) == nextTerms &&
+      next.R8[Coll[Coll[Byte]]].getOrElse(Coll[Coll[Byte]]()) == ids
+    )
+  } else if (stage == 3L) {
+    // ─── stage 3: the pool, its vault, the first provision and its owner NFT ──────────────
+    val poolNft   = held.getOrElse(0, (Coll[Byte](), 0L))._1
+    val vaultNft  = held.getOrElse(1, (Coll[Byte](), 0L))._1
+    val provToken = held.getOrElse(2, (Coll[Byte](), 0L))._1
+    val slotIds   = Coll(vaultNft, poolNft, provToken, tokenX, tokenY)
+
+    // Per-pool scripts: the vault and the provision guard from their pinned templates, the guard
+    // pinning the hash of the provision logic rebuilt with this pool's identities.
+    val vaultIds    = CONST_VAULT_SLOTS.map { (vaultSlot: Int) => slotIds(vaultSlot) }
+    val vaultScript = substConstants(CONST_VAULT_TEMPLATE, CONST_VAULT_POSITIONS, vaultIds)
+    val logicBytes  = CONST_LOGIC_PIECES.indices.fold(Coll[Byte](), { (logicSoFar: Coll[Byte], pieceAt: Int) =>
+      val slotAfter = CONST_LOGIC_SLOTS.getOrElse(pieceAt, -1)
+      val idAfter   = if (slotAfter >= 0) slotIds(slotAfter) else Coll[Byte]()
+      logicSoFar ++ CONST_LOGIC_PIECES(pieceAt) ++ idAfter
+    })
+    val guardScript = substConstants(CONST_GUARD_TEMPLATE, Coll(CONST_GUARD_POSITION), Coll(blake2b256(logicBytes)))
+
+    val poolOut  = OUTPUTS.getOrElse(0, SELF)
+    val vaultOut = OUTPUTS.getOrElse(1, SELF)
+    val provOut  = OUTPUTS.getOrElse(2, SELF)
+    val ownerOut = OUTPUTS.getOrElse(3, SELF)
+    val poolValue = SELF.value - CONST_VAULT_MIN - CONST_PROVISION_MIN - CONST_NFT_BOX_VALUE - CONST_STAGE_FEE
+    val rent      = poolValue - (if (ergX) realX else 0L)
+    val big0      = 0.toBigInt
+    val bigUnset  = (-1L).toBigInt
+    val poolTokens =
+      Coll((poolNft, 1L)) ++ (if (ergX) Coll[(Coll[Byte], Long)]() else Coll((tokenX, realX))) ++
+      Coll((tokenY, realY), (provToken, CONST_PROV_SUPPLY - 1L))
+
+    // The pool at genesis: fees, zero accumulators, nothing pending, identities, locked share.
+    val poolMade =
+      blake2b256(poolOut.propositionBytes) == CONST_FR_GUARD_HASH &&
+      poolOut.value == poolValue &&
+      rent >= CONST_MIN_RENT &&
+      poolOut.tokens == poolTokens &&
+      poolOut.R4[Coll[Long]].getOrElse(Coll[Long]()) == terms.slice(3, 7) &&
+      poolOut.R5[(BigInt, BigInt)].getOrElse((bigUnset, big0)) == (big0, big0) &&
+      poolOut.R6[Coll[Long]].getOrElse(Coll[Long]()) == Coll(0L, 0L, rent) &&
+      poolOut.R7[Coll[Coll[Byte]]].getOrElse(Coll[Coll[Byte]]()) ==
+        Coll(tokenX, tokenY, vaultNft, provToken, blake2b256(guardScript)) &&
+      poolOut.R8[Long].getOrElse(-1L) == CONST_LOCKED_LP - CONST_GENESIS_SUPPLY
+
+    // The vault holds only its NFT, at zero checkpoints.
+    val vaultMade =
+      vaultOut.propositionBytes == vaultScript &&
+      vaultOut.value == CONST_VAULT_MIN &&
+      vaultOut.tokens == Coll((vaultNft, 1L)) &&
+      vaultOut.R4[BigInt].getOrElse(bigUnset) == big0 &&
+      vaultOut.R5[BigInt].getOrElse(bigUnset) == big0
+
+    // The first provision: one provision token, zero checkpoints, owned by the NFT minted here, for
+    // every genesis share but the minimum supply, which stays in the pool for good.
+    val provisionMade =
+      provOut.propositionBytes == guardScript &&
+      provOut.value == CONST_PROVISION_MIN &&
+      provOut.tokens == Coll((provToken, 1L)) &&
+      provOut.R4[BigInt].getOrElse(bigUnset) == big0 &&
+      provOut.R5[BigInt].getOrElse(bigUnset) == big0 &&
+      provOut.R6[Coll[Byte]].getOrElse(Coll[Byte]()) == newId &&
+      provOut.R7[Long].getOrElse(-1L) == CONST_GENESIS_SUPPLY - CONST_MIN_SUPPLY
+
+    val ownerMade =
+      ownerOut.propositionBytes == creator &&
+      ownerOut.value == CONST_NFT_BOX_VALUE &&
+      ownerOut.tokens == Coll((newId, 1L)) &&
+      ownerOut.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == CONST_TOKEN_NAMES.getOrElse(6, Coll[Byte]()) &&
+      ownerOut.R5[Coll[Byte]].getOrElse(Coll[Byte]()) == CONST_TOKEN_NAMES.getOrElse(7, Coll[Byte]()) &&
+      ownerOut.R6[Coll[Byte]].getOrElse(Coll[Byte]()) == decimals
+
+    sigmaProp(
+      firstInput &&
+      held.size == (if (ergX) 4 else 5) &&
+      mintedOut == 1L &&
+      poolMade &&
+      vaultMade &&
+      provisionMade &&
+      ownerMade
+    )
+  } else {
+    sigmaProp(false)
+  }
+}

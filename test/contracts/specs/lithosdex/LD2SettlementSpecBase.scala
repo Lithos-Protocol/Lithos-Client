@@ -29,6 +29,7 @@ object LD2SettlementSpecBase {
   val pairVaultNft: ErgoId  = ErgoId.create("65" * 32)
   val pairProvToken: ErgoId = ErgoId.create("66" * 32)
   val positionId: ErgoId    = ErgoId.create("67" * 32)
+  val queueToken: ErgoId    = ErgoId.create("58" * 32)
 
   private var cache: Option[LD2Scripts.Compiled] = None
 
@@ -168,10 +169,23 @@ trait LD2SettlementSpecBase extends ContractSpecBase {
 
   protected def entryOf(prover: ErgoProver): Array[Byte] = contractOf(prover).hashedPropBytes
 
-  /** The emission box: only its NFT and the R5 lender set matter to detection. */
-  protected def emissionBox(ctx: BlockchainContext, lenders: Seq[Array[Byte]], nft: ErgoId = emissionNft): UTXO =
-    UTXO(ScriptGenerator.mkSigTrue(ctx), Parameters.OneErg, Seq(Token(nft, 1L)),
-      Seq(ErgoValue.of(7), byteColls(lenders)))
+  /**
+   * The emission box: its NFT, the queue token second, the R5 lender set, and the queue's head (R6)
+   * and tail (R7). An empty queue by default, so a public spend proves no queue box.
+   */
+  protected def emissionBox(ctx: BlockchainContext, lenders: Seq[Array[Byte]], nft: ErgoId = emissionNft,
+                            head: Long = 0L, tail: Long = 0L): UTXO =
+    UTXO(ScriptGenerator.mkSigTrue(ctx), Parameters.OneErg, Seq(Token(nft, 1L), Token(queueToken, 1000000L)),
+      Seq(ErgoValue.of(7), byteColls(lenders), ErgoValue.of(head), ErgoValue.of(tail)))
+
+  /** A collateral queue box: one queue token, the fee bid, the lender's key, the flag and its position. */
+  protected def queueBox(ctx: BlockchainContext, lender: ErgoProver, position: Long, token: ErgoId = queueToken): UTXO =
+    UTXO(ScriptGenerator.mkSigTrue(ctx), Parameters.OneErg, Seq(Token(token, 1L)),
+      Seq(ErgoValue.of(1000000L), ErgoValue.of(contractOf(lender).sigmaBoolean.get), ErgoValue.of(0.toByte),
+        ErgoValue.of(position)))
+
+  /** The queue indices a public spend passes in CTX(5). */
+  protected def queueVar(indices: Int*): ErgoValue[_] = ErgoValue.of(Colls.fromArray(indices.toArray), scalaIntType)
 
   /**
    * A stand-in singleton under `sigmaProp(true)`, carrying the NFT, the exclusion list in R5 and, in

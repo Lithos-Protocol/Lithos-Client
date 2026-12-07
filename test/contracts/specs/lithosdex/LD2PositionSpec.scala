@@ -66,6 +66,29 @@ class LD2PositionSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
+  property("A refund mints nothing and reads no mint register, whatever their types (H10-11)") {
+    withCtx { ctx =>
+      val o = Owner(ctx)
+      val req = request(o)
+      def refund(in: InputUTXO, minted: Seq[Token] = Seq.empty) =
+        TxBuilder(ctx).setInputs(in.withCtxVar(0.toByte, ErgoValue.of(1.toByte)), o.funding())
+          .setOutputs(UTXO(contractOf(o.key), seed.realX + rent, Seq(Token(litId, seed.realY)) ++ minted))
+          .buildTx(Parameters.MinFee, o.key.getAddress)
+      accepts(o.key, refund(req))
+      // Spent first, the request's ID is the one token the transaction may issue: a refund issuing
+      // the position's units would skip every mint check.
+      rejectsAtSigning(o.key, refund(req, Seq(Token(req.id, 3L))))
+      rejectsAtSigning(o.key, refund(req, Seq(Token(req.id, 1L))))
+      // Every mint register of the wrong type: the refund reads none of them.
+      val mistyped = inputAt(UTXO(v2(ctx).positionMint, seed.realX + rent, Seq(Token(litId, seed.realY)), Seq(
+        ErgoValue.of(7L), ErgoValue.of(3), longs(1L),
+        ErgoValue.pairOf(bytes(contractOf(o.key).propBytes), ErgoValue.of(o.key.getAddress.getSigmaBoolean)),
+        ErgoValue.of(5L), ErgoValue.of(9))), ctx, 0, "7d" * 32)
+      accepts(o.key, refund(mistyped))
+      rejectsAtSigning(o.key, mint(o, mistyped, Position(ErgLit, seed, rentBuffer = rent, id = mistyped.id)))
+    }
+  }
+
   property("Offsets go up to Long.MaxValue, the width a settlement venue entry gives them") {
     withCtx { ctx =>
       val o = Owner(ctx)

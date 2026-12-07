@@ -6,7 +6,7 @@ import lithosdex.LDHelpers
 import lithosdex.v2.LD2Scripts.{OpPublicSwap, OpSettle}
 import lithosdex.v2.LD2Settlement.{Entry, ErgId, Leg, Params}
 import lithosdex.v2.LD2SwapMath.Reserves
-import lithosdex.v2.{LD2CandidateContext, LD2Scripts, LD2Settlement}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2RollupFees, LD2Scripts, LD2Settlement}
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit._
 import org.ergoplatform.appkit.scalaapi._
@@ -34,7 +34,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
   private val erg = Parameters.OneErg
   private val params = Params()
   private val lit: Array[Byte] = litId.getBytes
-  private val feeErg = erg / 100
+  private val feeErg = LD2Settlement.Params().minLithosFeeErg
   private val refund = 2000000L
 
   private def script(ctx: BlockchainContext, body: String): Contract =
@@ -68,6 +68,17 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
   }
 
   private def hexTxId(n: Int): String = f"$n%064x"
+
+  /** A batch's rollup outputs on ERG/LIT: its ERG and an auction of the LIT owed, at the pinned terms. */
+  private def rollupOuts(b: Block, onPair: Seq[LD2Settlement.Entry], ergValue: BigInt, litOwed: BigInt): Seq[UTXO] = {
+    val auctions = if (litOwed <= 0) Seq.empty else Seq(Token(litId, litOwed.toLong) ->
+      LD2Settlement.auctionTerms(onPair, onPair, ErgId, lit, lit, litOwed.toLong, b.height))
+    LD2RollupFees.settlementOutputs(v2(b.ctx), ergValue.toLong, auctions)
+  }
+
+  /** The producer's LD2_BuyLit box for `count` ERG-only orders. */
+  private def buyLitOut(b: Block, count: Int): UTXO =
+    LD2BuyLits.made(v2(b.ctx), contractOf(b.producer), count.toLong, params).setCreationHeight(b.height)
 
   private case class Block(ctx: BlockchainContext, above: Boolean = false) {
     val height: Int = if (above) ctx.getHeight + 1 else ctx.getHeight
@@ -138,6 +149,8 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         "settlement" -> s.settlement,
         "rollupFeeBox" -> s.rollupFeeBox,
         "order" -> s.order,
+        "buyLit" -> s.buyLit,
+        "feeAuction" -> s.feeAuction,
         "settlementLogic" -> s.settlementLogic,
         "vault (ERG/LIT)" -> frScripts.vault,
         "provisionLogic" -> frScripts.provisionLogic,
@@ -202,16 +215,21 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val singletonData = inputAt(singletonStandIn(ctx), ctx, 0, "71" * 32)
       val pool = FullRange(ErgLit, Reserves(100L * erg, 200L * erg, 0, 0))
 
-      def runOp0(ops: LD2Scripts.PoolOps, guard: Contract): SignedTransaction = {
+      // `queued` lenders wait at the head of the collateral queue; the swap proves each of their boxes.
+      def runOp0(ops: LD2Scripts.PoolOps, guard: Contract, queued: Int = 0): SignedTransaction = {
+        val queuedEmission = inputAt(emissionBox(ctx, Seq(entryOf(lender)), tail = queued.toLong), ctx, 0, "72" * 32)
+        val queue = (0 until queued).map(i =>
+          inputAt(queueBox(ctx, proverWith(ctx, java.math.BigInteger.valueOf(7000L + i)), i.toLong), ctx, i, "7" + i + "a" + "0" * 61))
         val (next, out) = pool.swapped(erg, xIn = true, HubPolicy(0), HubPolicy(2))
         val inBox = pool.box(ctx).copy(contract = guard)
         val outBox = next.box(ctx).copy(contract = guard)
         val poolIn = poolInput(ctx, inBox, ops, OpPublicSwap, 0, 0)
           .withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(3.toByte, ErgoValue.of(1))
+          .withCtxVar(5.toByte, queueVar(queue.indices.map(_ + 2): _*))
         val tx = buildMined(ctx, outsider,
           Seq(poolIn, inputAt(UTXO(contractOf(trader), 2L * erg), ctx, 0, "73" * 32)),
           Seq(outBox, UTXO(contractOf(trader), 1000000L, Seq(Token(litId, out)))),
-          trader.getAddress, Seq(emission, singletonData))
+          trader.getAddress, Seq(queuedEmission, singletonData) ++ queue)
         accepts(trader, tx)
       }
 
@@ -231,6 +249,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
       val (sh0Bytes, sh0Cost, _) = measure("D8 Hub Op 0 (shared)")(runOp0(s.fullRange, s.fullRange.guard))
       val (sp0Bytes, sp0Cost, _) = measure("D8 Hub Op 0 (ERG-only)")(runOp0(specOps, specGuard))
+      measure("Hub Op 0 (shared), five lenders queued")(runOp0(s.fullRange, s.fullRange.guard, queued = 5))
       val (sh1Bytes, sh1Cost, _) = measure("D8 Hub Op 1 (shared)")(runOp1(s.fullRange, s.fullRange.guard))
       val (sp1Bytes, sp1Cost, _) = measure("D8 Hub Op 1 (ERG-only)")(runOp1(specOps, specGuard))
       println(f"[MEASURE] D8 Op 0 delta: bytes=${100.0 * (sh0Bytes - sp0Bytes) / sp0Bytes}%+.2f%%, cost=${100.0 * (sh0Cost - sp0Cost) / sp0Cost}%+.2f%%")
@@ -340,17 +359,17 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         val ordersX = (0 until orderCount).map { i =>
           inputAt(UTXO(v2(ctx).order, perOrderErg + feeErg + refund, Seq.empty, Seq(
             bytes(contractOf(b.trader).propBytes), byteColls(Seq(pool.nft.getBytes, pos1.id.getBytes)),
-            longs(perOrderErg, 1L, 1000L, feeErg, 0L, 0L, 1000000L),
+            longs(perOrderErg, 1L, 1000L, feeErg, 0L, 0L, 0L, 1000000L),
             ErgoValue.pairOf(bytes(Array.emptyByteArray), bytes(lit)),
             ErgoValue.of(b.trader.getAddress.getSigmaBoolean))), ctx, 1 + legCount + i, hexTxId(300 + i))
         }
         val orderY = inputAt(UTXO(v2(ctx).order, feeErg + refund, Seq(Token(litId, sellLit)), Seq(
           bytes(contractOf(b.trader).propBytes), byteColls(Seq(pool.nft.getBytes)),
-          longs(sellLit, 1L, 1000L, feeErg, 0L, 0L, 1000000L),
+          longs(sellLit, 1L, 1000L, feeErg, 0L, 0L, 0L, 1000000L),
           ErgoValue.pairOf(bytes(lit), bytes(Array.emptyByteArray)),
           ErgoValue.of(b.trader.getAddress.getSigmaBoolean))), ctx, 1 + legCount + orderCount, hexTxId(399))
 
-        val crossPlan = LD2Settlement.batch(params, onPair, BigInt(totalErg), BigInt(sellLit), 0, 0, Seq.empty)
+        val crossPlan = LD2Settlement.batch(params, onPair, BigInt(totalErg), BigInt(sellLit), Seq.empty)
         val residual = crossPlan.residualX.toLong
         // Equal-margin split between hub and (1 + extraClLegs) identical CL positions.
         val nCl = 1 + extraClLegs
@@ -373,7 +392,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         val cQs = allCls.zip(clShares).map { case (p, sh) => p.reserves.swap(sh, xIn = true, ClPolicy(1), ClPolicy(2)).get }
         val hubLeg = Leg(hubE, hubShare, -hQ.amountOut)
         val clLegs = allClEs.zip(clShares.zip(cQs)).map { case (e, (sh, q)) => Leg(e, sh, -q.amountOut) }
-        val plan = LD2Settlement.batch(params, onPair, BigInt(totalErg), BigInt(sellLit), 0, 0, hubLeg +: clLegs)
+        val plan = LD2Settlement.batch(params, onPair, BigInt(totalErg), BigInt(sellLit), hubLeg +: clLegs)
         val (hDx, hDy) = plan.lpDue(hubLeg)
         val (nextHubP, _) = pool.swapped(hubShare, xIn = true, pool.policy(1), pool.policy(3), extra = (hDx.toLong, hDy.toLong))
         val nextHubBox = nextHubP.box(ctx).setCreationHeight(b.height)
@@ -392,7 +411,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
           ErgoType.pairType(scalaIntType, ErgoType.pairType(scalaIntType, scalaIntType)))
         val spent = b.spend(b.singleton(b.height, LD2Settlement.stateHash(allEntries)), 0,
           6.toByte -> byteColls(allEntries.map(_.bytes)), 9.toByte -> legsVar,
-          10.toByte -> ErgoValue.pairOf(bytes(ErgId), bytes(lit)), 11.toByte -> longs(0L, 0L))
+          10.toByte -> ErgoValue.pairOf(bytes(ErgId), bytes(lit)))
         val allOrders = ordersX :+ orderY
         val fills = allOrders.zipWithIndex.map { case (o, i) =>
           o.withCtxVar(0.toByte, ErgoValue.of(0.toByte)).withCtxVar(1.toByte, ErgoValue.of(0)).withCtxVar(2.toByte, ErgoValue.of(1 + legCount + i))
@@ -401,15 +420,16 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
           Seq(Token(litId, plan.owedFor(BigInt(perOrderErg), sellsX = true).toLong)), Seq(bytes(o.id.getBytes)))) :+
           UTXO(contractOf(b.trader), refund + plan.owedFor(BigInt(sellLit), sellsX = false).toLong, Seq.empty, Seq(bytes(orderY.id.getBytes)))
         val (rollX, rollY) = plan.rollup
-        val rollup = UTXO(v2(ctx).rollupFeeBox, (allOrders.size * feeErg + rollX).toLong,
-          if (rollY > 0) Seq(Token(litId, rollY.toLong)) else Seq.empty)
+        val rollup = rollupOuts(b, onPair, allOrders.size * (feeErg - params.buyLitErg) + rollX, rollY) :+
+          buyLitOut(b, allOrders.size)
         val clLegInputs = allClIns.zip(clShares.zip(cQs)).map { case (in, (sh, q)) =>
           in.withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(4.toByte, longs(1L, sh, q.amountOut, 0L, 0L))
         }
         val tx = b.mined(
           (Seq(spent, hubIn.withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(4.toByte, longs(1L, hubShare, hQ.amountOut, 0L, 0L))) ++
             clLegInputs ++ fills) :+ b.producerInput(5L * erg),
-          (Seq(b.successor(spent, LD2Settlement.stateHash(after)), nextHubBox) ++ nextClBoxes ++ payouts) :+ rollup)
+          Seq(b.successor(spent, LD2Settlement.stateHash(after, plan.directionsAfter(ErgId, lit, Seq.empty))), nextHubBox) ++
+            nextClBoxes ++ payouts ++ rollup)
         measure(s"Batch totalN=${allEntries.size} onPair=${onPair.size} legs=$legCount orders=${allOrders.size}")(accepts(b.producer, tx))
       }
 
@@ -467,7 +487,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         val ergIn = 15L * erg
         val litIn = 30L * erg
         val legs = entries.map(Leg(_, 0, 0))
-        val plan = LD2Settlement.batch(params, entries, BigInt(ergIn), BigInt(litIn), 0, 0, legs)
+        val plan = LD2Settlement.batch(params, entries, BigInt(ergIn), BigInt(litIn), legs)
         val (hDx, hDy) = plan.lpDue(legs.head)
         val nextHubBox = pool.advance(hDx.toLong, hDy.toLong).box(ctx).setCreationHeight(b.height)
         val nextClBoxes = cls.zip(legs.tail).map { case (p, leg) =>
@@ -481,28 +501,29 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
           ErgoType.pairType(scalaIntType, ErgoType.pairType(scalaIntType, scalaIntType)))
         val spent = b.spend(b.singleton(b.height, LD2Settlement.stateHash(entries)), 0,
           6.toByte -> byteColls(entries.map(_.bytes)), 9.toByte -> legsVar,
-          10.toByte -> ErgoValue.pairOf(bytes(ErgId), bytes(lit)), 11.toByte -> longs(0L, 0L))
+          10.toByte -> ErgoValue.pairOf(bytes(ErgId), bytes(lit)))
         val oX = inputAt(UTXO(v2(ctx).order, ergIn + feeErg + refund, Seq.empty, Seq(
           bytes(contractOf(b.trader).propBytes), byteColls(Seq(pool.nft.getBytes)),
-          longs(ergIn, 1L, 1000L, feeErg, 0L, 0L, 1000000L),
+          longs(ergIn, 1L, 1000L, feeErg, 0L, 0L, 0L, 1000000L),
           ErgoValue.pairOf(bytes(Array.emptyByteArray), bytes(lit)),
           ErgoValue.of(b.trader.getAddress.getSigmaBoolean))), ctx, 1 + legCount, hexTxId(401))
         val oY = inputAt(UTXO(v2(ctx).order, feeErg + refund, Seq(Token(litId, litIn)), Seq(
           bytes(contractOf(b.trader).propBytes), byteColls(Seq(pool.nft.getBytes)),
-          longs(litIn, 1L, 1000L, feeErg, 0L, 0L, 1000000L),
+          longs(litIn, 1L, 1000L, feeErg, 0L, 0L, 0L, 1000000L),
           ErgoValue.pairOf(bytes(lit), bytes(Array.emptyByteArray)),
           ErgoValue.of(b.trader.getAddress.getSigmaBoolean))), ctx, 2 + legCount, hexTxId(402))
         val pX = UTXO(contractOf(b.trader), refund, Seq(Token(litId, plan.owedFor(BigInt(ergIn), sellsX = true).toLong)), Seq(bytes(oX.id.getBytes)))
         val pY = UTXO(contractOf(b.trader), refund + plan.owedFor(BigInt(litIn), sellsX = false).toLong, Seq.empty, Seq(bytes(oY.id.getBytes)))
         val (rollX, rollY) = plan.rollup
-        val rollup = UTXO(v2(ctx).rollupFeeBox, (2L * feeErg + rollX).toLong, Seq(Token(litId, rollY.toLong)))
+        val rollup = rollupOuts(b, entries, 2L * (feeErg - params.buyLitErg) + rollX, rollY) :+ buyLitOut(b, 2)
         val tx = b.mined(
           Seq(spent, hubIn.withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(4.toByte, longs(1L, 0L, 0L, 0L, 0L))) ++
             clIns.map(_.withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(4.toByte, longs(1L, 0L, 0L, 0L, 0L))) ++
             Seq(oX.withCtxVar(0.toByte, ErgoValue.of(0.toByte)).withCtxVar(1.toByte, ErgoValue.of(0)).withCtxVar(2.toByte, ErgoValue.of(1 + legCount)),
                 oY.withCtxVar(0.toByte, ErgoValue.of(0.toByte)).withCtxVar(1.toByte, ErgoValue.of(0)).withCtxVar(2.toByte, ErgoValue.of(2 + legCount)),
                 b.producerInput(5L * erg)),
-          Seq(b.successor(spent, LD2Settlement.stateHash(after)), nextHubBox) ++ nextClBoxes ++ Seq(pX, pY, rollup))
+          Seq(b.successor(spent, LD2Settlement.stateHash(after, plan.directionsAfter(ErgId, lit, Seq.empty))), nextHubBox) ++
+            nextClBoxes ++ Seq(pX, pY) ++ rollup)
         measure(s"CoW legs=$legCount (all deposit-only, 2 orders)")(accepts(b.producer, tx))
       }
     }

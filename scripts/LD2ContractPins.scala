@@ -78,7 +78,17 @@ object LD2ContractPins {
             pins = Hex.toHexString(scripts.settlementLogic.hashedValueBytes)),
           row(sharedPrefix, "SettlementLogic", scripts.settlementLogic),
           row(sharedPrefix, "RollupFeeBox", scripts.rollupFeeBox),
-          row(sharedPrefix, "Order", scripts.order)
+          row(sharedPrefix, "FeeAuction", scripts.feeAuction),
+          row(sharedPrefix, "Order", scripts.order),
+          row(sharedPrefix, "BuyLit", scripts.buyLit),
+          row(sharedPrefix, "FullRangeCreate", scripts.fullRangeCreate,
+            pins = Hex.toHexString(scripts.fullRangeCreateLogic.hashedValueBytes)),
+          row(sharedPrefix, "FullRangeCreateLogic", scripts.fullRangeCreateLogic),
+          // The templates a created pool's vault and provision guard are substituted into.
+          row(sharedPrefix, "FullRange.VaultTemplate", scripts.vaultTemplate.template,
+            pins = scripts.vaultTemplate.positions.mkString(",")),
+          row(sharedPrefix, "FullRange.GuardTemplate", scripts.guardTemplate.template,
+            pins = scripts.guardTemplate.positions.mkString(","))
         )
 
       val hubRows = poolDeployment.toSeq.flatMap { case (poolNft, vaultNft, provToken, optX, optY) =>

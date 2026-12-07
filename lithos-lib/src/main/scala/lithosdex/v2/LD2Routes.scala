@@ -95,20 +95,19 @@ object LD2Routes {
    * Build one atomic unsigned public-swap transaction executing every leg in `legs`.
    *
    * Pool successors occupy outputs `0 .. legs.size - 1`, followed by one combined trader payout
-   * output at index `legs.size`. `[emissionBox, singletonBox]` are attached as data inputs 0 and 1.
+   * output at index `legs.size`. The gate's boxes are the data inputs.
    */
   def build(ctx: BlockchainContext,
             legs: Vector[Leg],
             xIn: Boolean,
             funding: Seq[InputUTXO],
-            emissionBox: InputUTXO,
-            singletonBox: InputUTXO,
+            gate: LD2PublicGate,
             change: Address): UnsignedTransaction = {
     require(legs.nonEmpty, "Public route must contain at least one leg")
     if (legs.size == 1) {
       val singleLeg = legs.head
       return LD2Swaps.direct(
-        ctx, singleLeg.pool, singleLeg.in, xIn, singleLeg.out, funding, emissionBox, singletonBox, change, change
+        ctx, singleLeg.pool, singleLeg.in, xIn, singleLeg.out, funding, gate, change, change
       ).get
     }
 
@@ -124,14 +123,13 @@ object LD2Routes {
         xIn = xIn,
         minOut = leg.out,
         successor = outputIdx,
-        emissionDataIdx = 0,
-        singletonDataIdx = 1
+        gate = gate
       ).get
     }
 
     TxBuilder(ctx)
       .setInputs((swapPlans.map(_.input) ++ funding): _*)
-      .setDataInputs(emissionBox, singletonBox)
+      .setDataInputs(gate.dataInputs: _*)
       .setOutputs((swapPlans.map(_.successor) :+ payoutBox): _*)
       .buildTx(Parameters.MinFee, change)
   }

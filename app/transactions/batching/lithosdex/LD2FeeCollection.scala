@@ -1,6 +1,6 @@
 package transactions.batching.lithosdex
 
-import lithosdex.v2.{LD2CandidateContext, LD2RollupFees}
+import lithosdex.v2.{LD2CandidateContext, LD2FeeAuctions, LD2RollupFees, LD2Scripts}
 import mutations.NodeWallet
 import node.MutationConversions._
 import node.NodeApi
@@ -10,20 +10,20 @@ import stratum.CollateralData
 import transactions.batching.Batcher
 import transactions.candidate.BlockTxMessages.CandidateTx
 import transactions.candidate.{CandidateBudget, CandidateBundle, CapitalOrigin}
-import work.lithos.mutations.{Contract, InputUTXO}
+import work.lithos.mutations.{Contract, InputUTXO, TxBuilder}
 
 import scala.concurrent.duration.Deadline
 import scala.util.Try
 
 /**
- * Reads bounded confirmed `LD2_RollupFeeBox` inputs and consolidates ERG-only fee boxes inside a
- * Lithos candidate via Op 1 (`Merge`) so `CandidateTopUp` can sweep them cleanly into Holding.
- *
- * Token-bearing fee boxes are released and sold inside settlement batches (Op 2 `Release`) by
- * [[LD2ArbSource]] rather than converted separately.
+ * Reads bounded confirmed `LD2_RollupFeeBox` inputs and consolidates them inside a Lithos candidate
+ * via Op 1 (`Merge`) so `CandidateTopUp` can sweep them cleanly into Holding. Fee boxes hold ERG
+ * only: the rollup's tokens leave each settlement batch in fee auctions.
  */
 private[lithosdex] object LD2FeeCollection {
   final val Kind = "lithosdex-v2-fees"
+  final val SweepKind = "lithosdex-v2-auction-sweep"
+  private val MaxSweptAuctions = 16
   private val ScanPerDirection = 32
   private val MaxInputs = 16
 
@@ -74,5 +74,42 @@ private[lithosdex] object LD2FeeCollection {
         deadline.hasTimeLeft() && member.sizeBytes <= budget.maxBytes && member.cost <= budget.maxCost
       }
     } yield bundle
+  }
+
+  /**
+   * Buy fee auctions at their floor inside a Lithos candidate, at no fee, burning what they hold:
+   * every nanoERG the auctions hold returns to the rollup in one fee box `CandidateTopUp` settles.
+   * At the floor no one bought the token through every halving. LIT auctions are left to buyers.
+   */
+  def buildFloorSweep(parent: BlockchainContext,
+                      wallet: NodeWallet,
+                      genesis: CollateralData,
+                      config: InputUTXO,
+                      scripts: LD2Scripts.Compiled,
+                      confirmedAuctions: Vector[InputUTXO],
+                      basis: Seq[CandidateBundle],
+                      budget: CandidateBudget,
+                      deadline: Deadline): Option[CandidateBundle] = {
+    val height = parent.getHeight + 1
+    val spent  = basis.iterator.flatMap(_.members.iterator).flatMap(_.inputIds).toSet + genesis.collateralId
+    val atFloor = confirmedAuctions.iterator
+      .filterNot(box => spent(box.id.toString))
+      .flatMap(box => LD2FeeAuctions.parse(box, scripts).toOption)
+      .filter(auction => auction.atFloor(height) && auction.token.id != scripts.protocol.litId)
+      .take(MaxSweptAuctions).toVector
+    if (atFloor.isEmpty || !deadline.hasTimeLeft()) None
+    else Try {
+      val upcoming = LD2CandidateContext.upcoming(parent, Address.create(genesis.lenderAddress).getPublicKeyGE)
+      val unsigned = TxBuilder(upcoming)
+        .setInputs(LD2FeeAuctions.buyInputs(atFloor, payoutIdx = 0): _*)
+        .setOutputs(LD2FeeAuctions.payout(scripts, atFloor, height).setCreationHeight(height))
+        .buildTx(0L, wallet.p2pk, atFloor.map(_.token))
+      val signed = Batcher.withNodeMinimums(upcoming, wallet.sign(unsigned))
+      val member = CandidateTx.signed(signed, SweepKind)
+      CandidateBundle(Vector(member), Seq.empty, CapitalOrigin.rollupFees(signed, scripts.rollupFeeBox, config))
+    }.toOption.filter { bundle =>
+      val member = bundle.members.head
+      deadline.hasTimeLeft() && member.sizeBytes <= budget.maxBytes && member.cost <= budget.maxCost
+    }
   }
 }

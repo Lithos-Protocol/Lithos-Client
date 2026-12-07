@@ -200,8 +200,8 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
     }
   }
 
-  "V2 full-range discovery" should "find a LIT/X pool whose genesis is proven, and refuse one with a forged provision supply" in {
-    val (node, api, wallet) = FakeNodeContext(numAddresses = 1)
+  "V2 full-range discovery" should "find a LIT/X pool the creation contract made, and refuse one whose NFT no request minted" in {
+    val (node, api, _) = FakeNodeContext(numAddresses = 1)
     val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("71" * 32)))
     val index = new LDPoolIndex(node, system.dispatcher, (_, _) => (), () => None)
     node.getClient.execute { ctx =>
@@ -213,9 +213,12 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
       val tokenX = ErgoId.create("94" * 32)
       val rent = Parameters.OneErg
 
-      // A LIT/X pool as LD2Genesis builds it: the provision token is the genesis's first input.
-      def genesis(poolNft: ErgoId, vaultNft: ErgoId, seedId: String, txId: String, provisionMinted: Long) = {
-        val ids = LD2Scripts.FullRangeIds(poolNft, vaultNft, ErgoId.create(seedId), Some(litId), tokenX)
+      def bytes(value: Array[Byte]) = ErgoValue.of(Colls.fromArray(value), scalaByteType)
+
+      // A LIT/X pool, and the box its NFT's ID names: under the creation script at `stage`, spent in
+      // a confirmed transaction. Only a stage-0 request mints a pool NFT.
+      def created(poolNft: ErgoId, vaultNft: ErgoId, provId: String, txId: String, stage: Long) = {
+        val ids = LD2Scripts.FullRangeIds(poolNft, vaultNft, ErgoId.create(provId), Some(litId), tokenX)
         val poolScripts = scripts.fullRangePool(ids)
         val pool = LDNodeFixtures.nodeBox(ctx, UTXO(scripts.fullRange.guard, rent,
           Seq(Token(poolNft, 1L), Token(litId, 500L * Parameters.OneErg), Token(tokenX, 2000L),
@@ -223,20 +226,18 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
           Seq(longs(LD2Genesis.fullRangePolicy(): _*), ErgoValue.pairOf(zero, zero), longs(0L, 0L, rent),
             byteColls(Seq(litId.getBytes, tokenX.getBytes, vaultNft.getBytes, ids.provisionToken.getBytes,
               poolScripts.provisionGuard.hashedPropBytes)),
-            ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY))).setCreationHeight(1000), index = 0, txId = txId)
+            ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY))).setCreationHeight(1000), index = 0, txId = "c8" * 32)
         val vault = LDNodeFixtures.nodeBox(ctx, UTXO(poolScripts.vault, LDHelpers.VAULT_MIN, Seq(Token(vaultNft, 1L)),
-          Seq(zero, zero)).setCreationHeight(1000), index = 1, txId = txId)
-        val provision = LDNodeFixtures.nodeBox(ctx, UTXO(poolScripts.provisionGuard, LDHelpers.PROVISION_MIN,
-          Seq(Token(ids.provisionToken, provisionMinted - (LDHelpers.PROV_TOKEN_SUPPLY - 1L))))
-          .setCreationHeight(1000), index = 2, txId = txId)
-        val seed = indexed(pool.copy(boxId = seedId, assets = Seq(NodeAsset(poolNft.toString, 1L))))
-          .copy(spentTransactionId = Some(txId))
-        val tx = IndexedTransaction(txId, Seq(seed), Seq.empty, Seq(indexed(pool), indexed(vault), indexed(provision)),
-          1000, 100, "ff" * 32, 0L, 0, 0L, 100)
-        Seq(poolNft, vaultNft).foreach { nft =>
-          when(api.tokenById(nft.toString)).thenReturn(Success(Some(TokenInfo(nft.toString, seedId, 1L, "", "", 0))))
-        }
-        when(api.indexedBoxById(seedId)).thenReturn(Success(Some(seed)))
+          Seq(zero, zero)).setCreationHeight(1000), index = 1, txId = "c8" * 32)
+        val requestBox = LDNodeFixtures.nodeBox(ctx, UTXO(scripts.fullRangeCreate, 20L * Parameters.OneErg,
+          Seq(Token(litId, 500L * Parameters.OneErg), Token(tokenX, 2000L)),
+          Seq(bytes(Array.emptyByteArray), bytes(Array.emptyByteArray), bytes(Array.emptyByteArray),
+            longs(Seq(stage, 500L * Parameters.OneErg, 2000L) ++ LD2Genesis.fullRangePolicy(): _*),
+            byteColls(Seq(litId.getBytes, tokenX.getBytes, scripts.fullRange.guard.propBytes)))).setCreationHeight(990),
+          index = 0, txId = "c7" * 32)
+        val request = indexed(requestBox.copy(boxId = poolNft.toString)).copy(spentTransactionId = Some(txId))
+        val tx = IndexedTransaction(txId, Seq(request), Seq.empty, Seq(indexed(pool)), 1000, 100, "ff" * 32, 0L, 0, 0L, 100)
+        when(api.indexedBoxById(poolNft.toString)).thenReturn(Success(Some(request)))
         when(api.indexedTransactionById(txId)).thenReturn(Success(Some(tx)))
         when(api.unspentBoxesByTokenId(vaultNft.toString, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly))
           .thenReturn(Success(Seq(indexed(vault))))
@@ -245,8 +246,8 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
         pool
       }
 
-      val sound  = genesis(ErgoId.create("91" * 32), ErgoId.create("92" * 32), "93" * 32, "95" * 32, LDHelpers.PROV_TOKEN_SUPPLY)
-      val forged = genesis(ErgoId.create("a1" * 32), ErgoId.create("a2" * 32), "a3" * 32, "a5" * 32, 2L * LDHelpers.PROV_TOKEN_SUPPLY)
+      val sound  = created(ErgoId.create("91" * 32), ErgoId.create("92" * 32), "93" * 32, "95" * 32, stage = 0L)
+      val forged = created(ErgoId.create("a1" * 32), ErgoId.create("a2" * 32), "a3" * 32, "a5" * 32, stage = 2L)
       when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions.WithMempool)).thenReturn(Success(Seq(indexed(sound), indexed(forged))))
 

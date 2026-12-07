@@ -3047,6 +3047,136 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
+  /dex/v2/orders:
+    post:
+      summary: Place a V2 order
+      description: >
+        Lock `amountIn` in a LithosDex V2 order naming the venues it may fill on. A protected order
+        fills only inside a Lithos block's settlement batch, at one price with the other orders on
+        its pair, and pays a Lithos execution fee in one of two tiers: ERG only (`feeTier: erg`,
+        0.022 ERG by default), or 0.010 ERG plus LIT (`feeTier: lit`) worth at least 0.010 ERG at
+        the listed ERG/LIT venues' midpoint. A LIT fee left unset is quoted at that midpoint with a
+        4% margin, so it still clears if LIT falls before the order settles. A normal order is
+        public from the current height and pays only `publicExecFeeErg`, 0.003 ERG by default.
+        With no `venues`, the order names every full-range pool on its pair, and on ERG/LIT the V1
+        pool while settlements list it. Requires `lithosdex-v2.client.enabled`.
+      operationId: placeLD2Order
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - lithosdex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LD2OrderRequest'
+      responses:
+        '200':
+          description: The placement transaction, the order box and the fees it pays
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LD2OrderPlacementResult'
+        '400':
+          description: >
+            Malformed body, an unknown `feeTier`, a LIT fee on a normal order, a Lithos fee under its
+            tier's minimum, or an expiry not after the next block.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: V2 routes disabled, or no V2 settlement deployment configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: >
+            Node or wallet unavailable, no live settlement singleton, or ERG/LIT venues holding under
+            100 ERG, too shallow to price a LIT fee. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /dex/v2/orders/{orderId}/{operation}:
+    post:
+      summary: Cancel, expire or publicly fill a V2 order
+      description: >
+        `cancel` returns a live order's ERG and tokens to this wallet. `expire` returns an order past
+        its expiry height to its recipient. `fallback` fills an order past its public fallback
+        height against one of its named V2 pools outside a Lithos block, paying `publicExecFeeErg`
+        to the executor and refunding any LIT fee. No body.
+      operationId: finishLD2Order
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - lithosdex
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          description: Order box id
+          schema:
+            type: string
+        - in: path
+          name: operation
+          required: true
+          schema:
+            type: string
+            enum: [cancel, expire, fallback]
+      responses:
+        '200':
+          description: The transaction finishing the order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LD2TxResult'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: No live order with this id, an unknown operation, or no authenticated pool among its venues.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: The order already has an unconfirmed spend.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Node or wallet unavailable. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
   /dex/swap/check:
     post:
       summary: Quote a swap
@@ -13422,6 +13552,118 @@ components:
           description: nanoERG paid to place the order. Decimal string.
           example: '2000000'
 
+    LD2OrderRequest:
+      description: A V2 order. Raw amounts are decimal strings.
+      type: object
+      x-tags: lithosdex
+      required:
+        - tokenIn
+        - amountIn
+        - minOutput
+        - expiryHeight
+      properties:
+        tokenIn:
+          type: string
+          description: Token sold, or `ERG`.
+          example: 'ERG'
+        tokenOut:
+          type: string
+          description: Token bought, or `ERG`. LIT when selling ERG and left out.
+        amountIn:
+          type: string
+          description: Raw amount sold.
+          example: '1000000000'
+        minOutput:
+          type: string
+          description: Least raw amount the recipient accepts.
+          example: '1900000000'
+        maxDropBps:
+          type: integer
+          format: int64
+          description: Largest drop from the previous block's price the order accepts, in basis points. Default 200.
+        expiryHeight:
+          type: integer
+          description: First height at which the order no longer fills and can be returned.
+        protected:
+          type: boolean
+          description: Fill only inside Lithos blocks' settlement batches. Default false.
+        publicFallbackHeight:
+          type: integer
+          description: >
+            Height from which anyone may fill the order outside a Lithos block. Defaults to the
+            current height for a normal order and to never for a protected one.
+        feeTier:
+          type: string
+          enum: [erg, lit]
+          description: A protected order's Lithos fee tier. Default `erg`.
+        lithosExecFeeErg:
+          type: string
+          description: Lithos execution fee in nanoERG. Defaults to the tier's minimum.
+        lithosExecFeeLit:
+          type: string
+          description: Raw LIT fee, `lit` tier only. Defaults to a quote at the ERG/LIT midpoint plus 4%.
+        publicExecFeeErg:
+          type: string
+          description: A public executor's fee in nanoERG. 3000000 by default when the order has a fallback height.
+        venues:
+          type: array
+          items:
+            type: string
+          description: Pool NFTs the order may fill on. Every one must be listed in a block for it to fill there.
+        poolId:
+          type: string
+          description: One venue, instead of `venues`.
+    LD2OrderPlacementResult:
+      description: Result of placing a V2 order
+      type: object
+      x-tags: lithosdex
+      required:
+        - outcome
+        - txId
+        - orderBoxId
+        - lithosExecFeeErg
+        - lithosExecFeeLit
+        - venues
+      properties:
+        outcome:
+          type: string
+          enum: [accepted, rejected, uncertain]
+          description: Node submission outcome; uncertain retains the known transaction ID and input ownership.
+        txId:
+          type: string
+        reason:
+          type: string
+          description: Why the node refused or could not confirm the submission.
+        orderBoxId:
+          type: string
+        lithosExecFeeErg:
+          type: string
+          description: Lithos execution fee in nanoERG the order pays.
+        lithosExecFeeLit:
+          type: string
+          description: Raw LIT fee the order pays, 0 for the ERG tier.
+        venues:
+          type: array
+          items:
+            type: string
+          description: Pool NFTs the order names.
+    LD2TxResult:
+      description: A submitted V2 transaction
+      type: object
+      x-tags: lithosdex
+      required:
+        - outcome
+        - txId
+      properties:
+        outcome:
+          type: string
+          enum: [accepted, rejected, uncertain]
+          description: Node submission outcome; uncertain retains the known transaction ID and input ownership.
+        txId:
+          type: string
+        reason:
+          type: string
+          description: Why the node refused or could not confirm the submission.
     LDOrder:
       description: >
         An outstanding LithosDex order owned by this wallet. Which term fields are present depends on

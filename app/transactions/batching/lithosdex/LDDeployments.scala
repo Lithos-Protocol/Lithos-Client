@@ -5,7 +5,7 @@ import lithosdex.v2.LD2Scripts
 import node.NodeApi
 import lithosdex.LDHelpers
 import node.model.{IndexedBox, MempoolOptions, NodeBox, Paging, SortDirection}
-import org.ergoplatform.appkit.NetworkType
+import org.ergoplatform.appkit.{ErgoValue, NetworkType}
 import org.ergoplatform.sdk.ErgoId
 import sigma.ast.SCollection.SByteArray
 import sigma.ast.{Constant, ErgoTree, SType}
@@ -166,41 +166,23 @@ object LDDeployments {
   }
 
   /**
-   * Verify a V2 full-range pool's genesis on chain, for pools anyone can create, such as LIT/X.
-   *
-   * Every full-range pool shares one guard, so the guard alone cannot tell a genesis from a box
-   * whose pool NFT was issued twice or whose provision token was minted beyond its supply. The
-   * provision token's ID is the genesis transaction's first input, which held the pool NFT. That
-   * confirmed transaction must mint the whole provision supply, all but one unit into the pool at
-   * output 0, and put the vault NFT under the pool's vault script at output 1. The pool and vault
-   * NFTs must each have been issued once.
+   * Verify a V2 full-range pool was made by LD2_FullRangeCreate, for pools anyone can create, such
+   * as LIT/X. Its NFT's ID must be a box that sat under the creation script at stage 0, whose spend
+   * is confirmed. Only that spend can mint the NFT, into the next stage box, and only the last stage
+   * releases it, into a pool it checks whole: vault, provision supply and per-pool scripts included.
    */
-  def verifyV2FullRangeGenesis(node: NodeApi,
-                               ids: LD2Scripts.FullRangeIds,
-                               scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
-    val poolNft   = ids.poolNft.toString
-    val provision = ids.provisionToken.toString
-    val vaultTree = scripts.fullRangePool(ids).vault.ergoTreeHex
-    def issuedOnce(id: ErgoId): Boolean = node.tokenById(id.toString).get.exists(_.emissionAmount == 1L)
-    def amountOf(box: IndexedBox, id: String): Long =
-      box.assets.iterator.filter(_.tokenId.equalsIgnoreCase(id)).map(_.amount).sum
+  def verifyV2FullRangeCreation(node: NodeApi,
+                                ids: LD2Scripts.FullRangeIds,
+                                scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
+    def stageOf(request: IndexedBox): Option[Long] =
+      request.box.additionalRegisters.get(7).flatMap(hex => Try(ErgoValue.fromHex(hex).getValue).toOption).collect {
+        case terms: sigma.Coll[_] if terms.length > 0 => terms(0)
+      }.collect { case stage: java.lang.Long => stage.longValue; case stage: Long => stage }
 
-    issuedOnce(ids.poolNft) && issuedOnce(ids.vaultNft) &&
-    node.indexedBoxById(provision).get.exists { seed =>
-      amountOf(seed, poolNft) == 1L &&
-      seed.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists { genesis =>
-        genesis.numConfirmations > 0 &&
-        genesis.inputs.headOption.exists(_.boxId.equalsIgnoreCase(provision)) &&
-        genesis.outputs.headOption.exists { pool =>
-          pool.ergoTree.equalsIgnoreCase(scripts.fullRange.guard.ergoTreeHex) &&
-          amountOf(pool, poolNft) == 1L &&
-          amountOf(pool, provision) == LDHelpers.PROV_TOKEN_SUPPLY - 1L
-        } &&
-        genesis.outputs.lift(1).exists { vault =>
-          vault.ergoTree.equalsIgnoreCase(vaultTree) && amountOf(vault, ids.vaultNft.toString) == 1L
-        } &&
-        genesis.outputs.iterator.map(amountOf(_, provision)).sum == LDHelpers.PROV_TOKEN_SUPPLY
-      }
+    node.indexedBoxById(ids.poolNft.toString).get.exists { request =>
+      request.ergoTree.equalsIgnoreCase(scripts.fullRangeCreate.ergoTreeHex) &&
+      stageOf(request).contains(0L) &&
+      request.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists(_.numConfirmations > 0)
     }
   }
 

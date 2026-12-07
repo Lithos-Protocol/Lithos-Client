@@ -27,29 +27,47 @@ object LD2Orders {
 
   /**
    * Full-fill order terms. Heights are block heights and amounts are raw units.
-   * `tokenIn` / `tokenOut` use `None` for ERG and `Some(id)` for a token.
+   * `tokenIn` / `tokenOut` use `None` for ERG and `Some(id)` for a token. A settlement fill spends
+   * the Lithos fees: `lithosExecFeeErg`, held to the ERG-only minimum when `lithosExecFeeLit` is 0
+   * and to the LIT tier's ERG minimum otherwise, and the raw LIT `lithosExecFeeLit`, which goes to
+   * the producer. A public fallback spends only `publicExecFeeErg`, which the executor takes, and
+   * returns the LIT fee. Unspent ERG returns in the payout.
    */
   final case class Terms(tokenIn: Option[ErgoId],
                          tokenOut: Option[ErgoId],
                          amountIn: Long,
                          minOut: Long,
                          maxDropBps: Long,
-                         execFeeErg: Long,
-                         execFeeLit: Long,
+                         lithosExecFeeErg: Long,
+                         publicExecFeeErg: Long,
                          fallbackHeight: Int,
                          expiryHeight: Int,
-                         venues: Vector[ErgoId]) {
+                         venues: Vector[ErgoId],
+                         lithosExecFeeLit: Long = 0L) {
     require(tokenIn != tokenOut, "Order input and output assets must be distinct")
     require(amountIn > 0L && minOut > 0L, "Order input and minimum output must be positive")
     require(maxDropBps >= 0L && maxDropBps <= 10000L, "maxDropBps must be between 0 and 10000")
-    require(execFeeErg >= 0L && execFeeLit >= 0L, "Execution fees must be nonnegative")
+    require(lithosExecFeeErg >= 0L && publicExecFeeErg >= 0L && lithosExecFeeLit >= 0L, "Execution fees must be nonnegative")
     require(fallbackHeight >= 0 && expiryHeight > fallbackHeight, "Invalid order heights")
     require(venues.nonEmpty, "An order must name at least one venue")
 
     def fields: Array[Long] =
-      Array(amountIn, minOut, maxDropBps, execFeeErg, execFeeLit, fallbackHeight.toLong, expiryHeight.toLong)
+      Array(amountIn, minOut, maxDropBps, lithosExecFeeErg, lithosExecFeeLit, publicExecFeeErg,
+        fallbackHeight.toLong, expiryHeight.toLong)
+
+    /** Does this order pay its Lithos fee partly in LIT? */
+    def paysLit: Boolean = lithosExecFeeLit > 0L
+
+    /** Does this order's Lithos fee meet its tier's minimums under `params`, given the listed venues? */
+    def feeTierMet(params: LD2Settlement.Params, listed: Seq[LD2Settlement.Entry], litId: ErgoId): Boolean =
+      if (paysLit) lithosExecFeeErg >= params.minLitTierErg &&
+        LD2Settlement.litFeeValid(params, listed, litId.getBytes, lithosExecFeeLit)
+      else lithosExecFeeErg >= params.minLithosFeeErg
 
     def principalErg: Long = if (tokenIn.isEmpty) amountIn else 0L
+
+    /** The larger fee, the most a fill can spend. */
+    def maxExecFeeErg: Long = math.max(lithosExecFeeErg, publicExecFeeErg)
 
     /** Canonical `(tokenX, tokenY)` pair bytes and whether this order sells canonical `tokenX`. */
     def canonicalSide: ((Array[Byte], Array[Byte]), Boolean) = {
@@ -59,29 +77,36 @@ object LD2Orders {
       else ((outBytes, inBytes), false)
     }
 
-    /** Tokens held by a properly funded order box, merging `tokenIn` and `execFeeLit` when selling LIT. */
+    /**
+     * Tokens held by a properly funded order box: the sold token, none when selling ERG, and the LIT
+     * fee. Selling LIT, one entry holds the amount and the fee.
+     */
     def fundedTokens(litId: ErgoId): Seq[Token] = {
-      val sellsLit = tokenIn.contains(litId)
-      if (sellsLit) {
-        Seq(Token(litId, Math.addExact(amountIn, execFeeLit)))
-      } else {
-        tokenIn.map(Token(_, amountIn)).toSeq ++
-          (if (execFeeLit > 0L) Seq(Token(litId, execFeeLit)) else Seq.empty)
-      }
+      val sold = tokenIn.map(id => Token(id, if (id == litId) Math.addExact(amountIn, lithosExecFeeLit) else amountIn)).toSeq
+      if (paysLit && !tokenIn.contains(litId)) sold :+ Token(litId, lithosExecFeeLit) else sold
     }
   }
 
-  /** Parsed live `LD2_Order` box. */
-  final case class Order(input: InputUTXO, recipient: Contract, terms: Terms) {
+  /** Parsed live `LD2_Order` box. `litId` is the network's LIT, which a LIT fee is paid in. */
+  final case class Order(input: InputUTXO, recipient: Contract, terms: Terms, litId: ErgoId) {
 
-    /** ERG returned to the recipient alongside bought assets on settlement or public fallback. */
-    def refundErg: Long = Math.subtractExact(Math.subtractExact(input.value, terms.principalErg), terms.execFeeErg)
+    /** ERG returned to the recipient alongside bought assets on a settlement fill. */
+    def refundErg: Long = refundErgFor(publicFill = false)
+
+    /** ERG returned to the recipient on a settlement fill (`publicFill = false`) or a public fallback. */
+    def refundErgFor(publicFill: Boolean): Long =
+      Math.subtractExact(Math.subtractExact(input.value, terms.principalErg),
+        if (publicFill) terms.publicExecFeeErg else terms.lithosExecFeeErg)
 
     /** Canonical `(tokenX, tokenY)` pair bytes. */
     def canonicalPair: (Array[Byte], Array[Byte]) = terms.canonicalSide._1
 
     /** True when this order sells canonical `tokenX` for canonical `tokenY`. */
     def sellsCanonicalX: Boolean = terms.canonicalSide._2
+
+    /** Can this order fill in a Lithos block's settlement under these parameters and venues? */
+    def settles(params: LD2Settlement.Params, listed: Seq[LD2Settlement.Entry]): Boolean =
+      terms.feeTierMet(params, listed, litId)
 
     /** Bind this order as a settlement fill (mode 0) beside singleton input `singletonIdx`. */
     def settleInput(singletonIdx: Int, payoutOutIdx: Int): InputUTXO =
@@ -90,26 +115,37 @@ object LD2Orders {
         .withCtxVar(1.toByte, ErgoValue.of(singletonIdx))
         .withCtxVar(2.toByte, ErgoValue.of(payoutOutIdx))
 
-    /** Attributed payout box carrying `refundErg` plus `bought` units of `terms.tokenOut`. */
-    def payoutBox(bought: Long): UTXO = {
+    /**
+     * Attributed payout box carrying the fill's refund plus `bought` units of `terms.tokenOut`. A
+     * public fill also returns the LIT fee, merged into the bought LIT when the order buys LIT.
+     */
+    def payoutBox(bought: Long, publicFill: Boolean = false): UTXO = {
       require(bought >= terms.minOut, "Order payout falls below minOut")
-      terms.tokenOut match {
-        case None =>
-          UTXO(recipient, Math.addExact(refundErg, bought), Seq.empty, Seq(bytes(input.id.getBytes)))
-        case Some(outId) =>
-          UTXO(recipient, refundErg, Seq(Token(outId, bought)), Seq(bytes(input.id.getBytes)))
+      val refund   = refundErgFor(publicFill)
+      val litBack  = if (publicFill) terms.lithosExecFeeLit else 0L
+      val tag      = Seq(bytes(input.id.getBytes))
+      val boughtTokens = terms.tokenOut match {
+        case Some(outId) if outId == litId => Seq(Token(outId, Math.addExact(bought, litBack)))
+        case Some(outId)                   => Seq(Token(outId, bought))
+        case None                          => Seq.empty
       }
+      val litTokens = if (litBack > 0L && !terms.tokenOut.contains(litId)) Seq(Token(litId, litBack)) else Seq.empty
+      val ergOut = if (terms.tokenOut.isEmpty) Math.addExact(refund, bought) else refund
+      UTXO(recipient, ergOut, boughtTokens ++ litTokens, tag)
     }
   }
 
-  /** Build a funded, cancellable `LD2_Order` output box. */
+  /**
+   * Build a funded, cancellable `LD2_Order` output box: the sold amount, the larger execution fee
+   * and `refundErg` for the payout box.
+   */
   def fund(scripts: LD2Scripts.Compiled,
            recipient: Contract,
            cancelProp: SigmaBoolean,
            terms: Terms,
            refundErg: Long = Parameters.MinFee): UTXO = {
     require(refundErg >= Parameters.MinFee, "Order refundErg must cover a valid payout box")
-    val totalErg = Math.addExact(terms.principalErg, Math.addExact(terms.execFeeErg, refundErg))
+    val totalErg = Math.addExact(terms.principalErg, Math.addExact(terms.maxExecFeeErg, refundErg))
     val inBytes  = terms.tokenIn.fold(Array.emptyByteArray)(_.getBytes)
     val outBytes = terms.tokenOut.fold(Array.emptyByteArray)(_.getBytes)
     UTXO(
@@ -137,7 +173,7 @@ object LD2Orders {
     val venues = rawVenues.map(new ErgoId(_))
 
     val rawTerms = input.parseCollReg[Long](2)
-    require(rawTerms.size == 7, "Invalid V2 order terms")
+    require(rawTerms.size == 8, "Invalid V2 order terms")
 
     val (rawIn, rawOut) = input.parseReg[(Coll[Byte], Coll[Byte])](3)
     val inArr  = rawIn.toArray
@@ -152,29 +188,24 @@ object LD2Orders {
       amountIn = rawTerms(0),
       minOut = rawTerms(1),
       maxDropBps = rawTerms(2),
-      execFeeErg = rawTerms(3),
-      execFeeLit = rawTerms(4),
-      fallbackHeight = Math.toIntExact(rawTerms(5)),
-      expiryHeight = Math.toIntExact(rawTerms(6)),
+      lithosExecFeeErg = rawTerms(3),
+      lithosExecFeeLit = rawTerms(4),
+      publicExecFeeErg = rawTerms(5),
+      fallbackHeight = Math.toIntExact(rawTerms(6)),
+      expiryHeight = Math.toIntExact(rawTerms(7)),
       venues = venues
     )
 
-    val litId      = scripts.protocol.litId
-    val heldLit    = tokenSum(input, litId)
-    val heldIn     = tokenIn.fold(0L)(tokenSum(input, _))
-    val sellsLit   = tokenIn.contains(litId)
-    val expectedLit = Math.addExact(terms.execFeeLit, if (sellsLit) terms.amountIn else 0L)
-    require(
-      input.tokens.forall(t => tokenIn.contains(t.id) || t.id == litId) &&
-      heldLit == expectedLit &&
-      (tokenIn.isEmpty || sellsLit || heldIn == terms.amountIn),
-      "Order tokens do not match its declared input and LIT fee"
-    )
+    // The box holds what the contract requires: the sold token and the LIT fee, nothing else.
+    val litId = scripts.protocol.litId
+    val held  = input.tokens.groupBy(_.id).map { case (id, ts) => id -> ts.map(t => BigInt(t.amount)).sum }
+    val want  = terms.fundedTokens(litId).map(t => t.id -> BigInt(t.amount)).toMap
+    require(held == want, "Order tokens do not match its declared input and LIT fee")
 
-    val refund = BigInt(input.value) - terms.principalErg - terms.execFeeErg
+    val refund = BigInt(input.value) - terms.principalErg - terms.maxExecFeeErg
     require(refund >= Parameters.MinFee, "Order ERG balance is insufficient to fund a payout")
 
-    Order(input, recipient, terms)
+    Order(input, recipient, terms, litId)
   }
 
   /**
@@ -207,15 +238,14 @@ object LD2Orders {
   /**
    * Build a public fallback fill (mode 3) against one authenticated V2 pool outside a Lithos block.
    *
-   * Data inputs: `[0: emissionBox, 1: singletonBox]`.
-   * Outputs: `[0: poolSuccessor, 1: orderPayout]`. Any execution fees above the miner fee return
-   * to `change`.
+   * Data inputs: the gate's, `[emission, singleton, queue...]`.
+   * Outputs: `[0: poolSuccessor, 1: orderPayout]`. The executor keeps the public execution fee, less
+   * the miner fee, in `change`; every other nanoERG of the order returns in the payout.
    */
   def publicFallback(ctx: BlockchainContext,
                      order: Order,
                      pool: LD2Swaps.Pool,
-                     emissionBox: InputUTXO,
-                     singletonBox: InputUTXO,
+                     gate: LD2PublicGate,
                      funding: Seq[InputUTXO],
                      change: Address): Try[UnsignedTransaction] = Try {
     val terms  = order.terms
@@ -233,20 +263,20 @@ object LD2Orders {
       xIn = xIn,
       minOut = terms.minOut,
       successor = 0,
-      emissionDataIdx = 0,
-      singletonDataIdx = 1
+      gate = gate
     ).get
 
     val orderInput = order.input
       .withCtxVar(0.toByte, ErgoValue.of(ModeFallback))
       .withCtxVar(2.toByte, ErgoValue.of(1))
-      .withCtxVar(3.toByte, ErgoValue.of(0))
-      .withCtxVar(4.toByte, ErgoValue.of(1))
+      .withCtxVar(3.toByte, ErgoValue.of(gate.emissionIdx))
+      .withCtxVar(4.toByte, ErgoValue.of(gate.singletonIdx))
+      .withCtxVar(5.toByte, gate.queueVar)
 
-    val payout = order.payoutBox(poolPlan.outputAmount)
+    val payout = order.payoutBox(poolPlan.outputAmount, publicFill = true)
     TxBuilder(ctx)
       .setInputs((Seq(poolPlan.input, orderInput) ++ funding): _*)
-      .setDataInputs(emissionBox, singletonBox)
+      .setDataInputs(gate.dataInputs: _*)
       .setOutputs(poolPlan.successor, payout)
       .buildTx(Parameters.MinFee, change)
   }

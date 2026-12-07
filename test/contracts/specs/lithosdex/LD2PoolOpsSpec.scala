@@ -33,13 +33,17 @@ class LD2PoolOpsSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
   // ─── Op 0: public swap ─────────────────────────────────────────────────────────────────
 
-  /** A public swap at index 0 with the emission box and singleton as data inputs 0 and 1. */
+  /**
+   * A public swap at index 0 with the emission box and singleton as data inputs 0 and 1, and any
+   * queue boxes after them, which the swap proves in CTX(5).
+   */
   private def publicSwap(b: Block, before: UTXO, after: UTXO, ops: LD2Scripts.PoolOps, payout: UTXO,
                          funding: InputUTXO, minedBy: ErgoProver,
                          data: Seq[InputUTXO] = Seq.empty): UnsignedTransaction = {
+    val dataInputs = if (data.nonEmpty) data else Seq(b.emission, b.singletonData())
     val pool = poolInput(b.ctx, before, ops, OpPublicSwap, 0, 0)
       .withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(3.toByte, ErgoValue.of(1))
-    val dataInputs = if (data.nonEmpty) data else Seq(b.emission, b.singletonData())
+      .withCtxVar(5.toByte, queueVar((2 until dataInputs.size): _*))
     buildMined(b.ctx, minedBy, Seq(pool, funding), Seq(after, payout), b.trader.getAddress, dataInputs)
   }
 
@@ -69,6 +73,31 @@ class LD2PoolOpsSpec extends AnyPropSpec with LD2SettlementSpecBase {
     withCtx { ctx =>
       val b = Block(ctx)
       accepts(b.trader, hubSwap(b, b.lender, Seq(b.emission, b.singletonData(Seq(entryOf(b.lender))))))
+    }
+  }
+
+  property("A public swap mined by a lender waiting in the queue's first five fails, unless excluded") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val queued = (0 until 6).map(i => proverWith(ctx, java.math.BigInteger.valueOf(6100L + i)))
+      def data(length: Int, proven: Seq[Int], excluded: Seq[Array[Byte]] = Seq.empty): Seq[InputUTXO] =
+        Seq(inputAt(emissionBox(ctx, Seq(entryOf(b.lender)), tail = length.toLong), ctx, 0, "72" * 32),
+          b.singletonData(excluded)) ++
+          proven.map(p => inputAt(queueBox(ctx, queued(p), p.toLong), ctx, p, "7f" * 32))
+      val window = 0 until 5
+      accepts(b.trader, hubSwap(b, b.outsider, data(6, window)))
+      rejectsAtSigning(b.trader, hubSwap(b, queued(4), data(6, window)))
+      accepts(b.trader, hubSwap(b, queued(4), data(6, window, Seq(entryOf(queued(4))))))
+      // The sixth activates no earlier than the next block, so it may mine a public swap now.
+      accepts(b.trader, hubSwap(b, queued(5), data(6, window)))
+      // The whole window, in order, and only from the real queue token.
+      rejectsAtSigning(b.trader, hubSwap(b, b.outsider, data(6, 0 until 4)))
+      rejectsAtSigning(b.trader, hubSwap(b, b.outsider, data(6, Seq(1, 0, 2, 3, 4))))
+      val forged = data(6, window).updated(6, inputAt(queueBox(ctx, queued(4), 4L, tokenA), ctx, 4, "7f" * 32))
+      rejectsAtSigning(b.trader, hubSwap(b, b.outsider, forged))
+      // A queue of two proves two boxes.
+      rejectsAtSigning(b.trader, hubSwap(b, queued(1), data(2, 0 until 2)))
+      accepts(b.trader, hubSwap(b, b.outsider, data(2, 0 until 2)))
     }
   }
 

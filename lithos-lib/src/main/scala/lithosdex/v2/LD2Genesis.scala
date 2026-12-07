@@ -160,6 +160,112 @@ object LD2Genesis {
     (unsignedTx, ids, poolScripts)
   }
 
+  // ── Full-range creation through LD2_FullRangeCreate ────────────────────────────────────────────
+
+  /** ERG each creation stage pays as its transaction fee, taken from the box. */
+  val CreationStageFee: Long = Parameters.MinFee
+
+  /**
+   * Name and description of each token the creation mints, in mint order (pool NFT, vault NFT,
+   * provision supply, owner NFT), then the decimals every one of them carries.
+   */
+  val CreationNames: Seq[String] = Seq(
+    "LithosDex V2 pool", "Pool NFT of a LithosDex V2 full-range pool",
+    "LithosDex V2 vault", "Vault NFT of a LithosDex V2 full-range pool",
+    "LithosDex V2 provision token", "Provision token of a LithosDex V2 full-range pool",
+    "LithosDex V2 provision", "Owner unit for a LithosDex V2 full-range provision",
+    "0")
+
+  /** ERG a creation request holds: the X reserve when X is ERG, the rent buffer, every later box and stage fee. */
+  def creationValue(seed: FullRangeSeed): Long =
+    Seq[Long](if (seed.tokenX.isEmpty) seed.realX else 0L, seed.rentBuffer, LDHelpers.VAULT_MIN, LDHelpers.PROVISION_MIN,
+      LDGenesisBuilder.NFT_BOX_VALUE, 4L * CreationStageFee).reduce((a: Long, b: Long) => Math.addExact(a, b))
+
+  /**
+   * A full-range creation request: the starting reserves and the ERG of every later box, under
+   * LD2_FullRangeCreate. Its box ID becomes the pool NFT's ID, and the owner NFT goes to `creator`.
+   */
+  def fullRangeRequest(scripts: LD2Scripts.Compiled, seed: FullRangeSeed, creator: Contract): UTXO = {
+    require(seed.realX > 0L && seed.realY > 0L && seed.rentBuffer >= LDHelpers.MIN_RENT, "Invalid full-range reserves or rent buffer")
+    require(LD2Settlement.canonical(LD2Settlement.canon(seed.tokenX), seed.tokenY.getBytes), "Pair must be in canonical order")
+    require(
+      seed.policy.size == 4 &&
+      inRange(seed.policy(0), 9500L, 9990L) &&
+      inRange(seed.policy(1), seed.policy(0), 10000L) &&
+      inRange(seed.policy(2), 0L, 10000L - seed.policy(0)) &&
+      inRange(seed.policy(3), 0L, 10000L - seed.policy(1)),
+      "Full-range fees must sit within the CL bounds"
+    )
+    val reserves = seed.tokenX.map(Token(_, seed.realX)).toSeq :+ Token(seed.tokenY, seed.realY)
+    UTXO(scripts.fullRangeCreate, creationValue(seed), reserves, Seq(
+      encodeByteColl(Array.emptyByteArray), encodeByteColl(Array.emptyByteArray), encodeByteColl(Array.emptyByteArray),
+      encodeLongColl(Seq(0L, seed.realX, seed.realY) ++ seed.policy),
+      encodeByteColls(Seq(seed.tokenX.fold(Array.emptyByteArray)(_.getBytes), seed.tokenY.getBytes, creator.propBytes))))
+  }
+
+  /** A creation box spent with the creation logic, at input 0 of its stage's transaction. */
+  def creationInput(scripts: LD2Scripts.Compiled, box: InputUTXO): InputUTXO =
+    box.withCtxVar(64.toByte, encodeByteColl(scripts.fullRangeCreateLogic.valueBytes))
+
+  /**
+   * The outputs one stage creates from `box`, in order: the next stage box for stages 0 to 2; the
+   * pool, its vault, the first provision and the owner NFT for stage 3. Its transaction fee is
+   * [[CreationStageFee]], so the outputs and the fee spend the box exactly.
+   */
+  def creationOutputs(scripts: LD2Scripts.Compiled, box: InputUTXO): Seq[UTXO] = {
+    val terms = box.parseCollReg[Long](3)
+    val ids = box.registers(4).getValue.asInstanceOf[Coll[Coll[Byte]]].toArray.map(_.toArray)
+    val stage = terms.head.toInt
+    val tokenX = if (ids(0).isEmpty) None else Some(new ErgoId(ids(0)))
+    val tokenY = new ErgoId(ids(1))
+    val creator = Contract(ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(ids(2)))
+    stage match {
+      case 0 | 1 | 2 =>
+        val minted = Token(box.id, if (stage == 2) LDHelpers.PROV_TOKEN_SUPPLY else 1L)
+        val held = box.tokens
+        Seq(UTXO(scripts.fullRangeCreate, box.value - CreationStageFee,
+          held.take(stage) ++ Seq(minted) ++ held.drop(stage),
+          Seq(encodeByteColl(CreationNames(stage * 2).getBytes(UTF_8)), encodeByteColl(CreationNames(stage * 2 + 1).getBytes(UTF_8)),
+            encodeByteColl(CreationNames(8).getBytes(UTF_8)), encodeLongColl((stage + 1L) +: terms.tail), box.registers(4))))
+      case 3 =>
+        val Seq(poolNft, vaultNft, provToken) = box.tokens.take(3).map(_.id)
+        val ids = LD2Scripts.FullRangeIds(poolNft, vaultNft, provToken, tokenX, tokenY)
+        val poolScripts = scripts.fullRangePool(ids)
+        val realX = terms(1)
+        val realY = terms(2)
+        val poolValue = box.value - LDHelpers.VAULT_MIN - LDHelpers.PROVISION_MIN - LDGenesisBuilder.NFT_BOX_VALUE - CreationStageFee
+        val rent = poolValue - (if (tokenX.isEmpty) realX else 0L)
+        val pool = UTXO(scripts.fullRange.guard, poolValue,
+          Seq(Token(poolNft, 1L)) ++ tokenX.map(Token(_, realX)).toSeq ++
+            Seq(Token(tokenY, realY), Token(provToken, LDHelpers.PROV_TOKEN_SUPPLY - 1L)),
+          Seq(encodeLongColl(terms.slice(3, 7)), ErgoValue.pairOf(bigZeroValue, bigZeroValue), encodeLongColl(Seq(0L, 0L, rent)),
+            encodeByteColls(Seq(tokenX.fold(Array.emptyByteArray)(_.getBytes), tokenY.getBytes, vaultNft.getBytes,
+              provToken.getBytes, poolScripts.provisionGuard.hashedPropBytes)),
+            ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY)))
+        val vault = UTXO(poolScripts.vault, LDHelpers.VAULT_MIN, Seq(Token(vaultNft, 1L)), Seq(bigZeroValue, bigZeroValue))
+        val provision = LDGenesisBuilder.genesisProvision(poolScripts.provisionGuard, provToken, box.id)
+        val owner = LDGenesisBuilder.nftBox(creator, box.id, CreationNames(6), CreationNames(7))
+        Seq(pool, vault, provision, owner)
+      case other => throw new IllegalArgumentException(s"Not a creation stage: $other")
+    }
+  }
+
+  /** One stage's unsigned transaction: `box` alone, its outputs and the stage fee. */
+  def creationStage(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, box: InputUTXO, change: Address): UnsignedTransaction =
+    TxBuilder(ctx).setInputs(creationInput(scripts, box)).setOutputs(creationOutputs(scripts, box): _*)
+      .buildTx(CreationStageFee, change)
+
+  /**
+   * All four stages after `request`, each spending the box the one before made, unsigned. The
+   * default client builds and signs them all before it sends the request.
+   */
+  def fullRangeCreation(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, request: InputUTXO,
+                        change: Address): Vector[UnsignedTransaction] =
+    (0 until 4).foldLeft((Vector.empty[UnsignedTransaction], request)) { case ((built, box), _) =>
+      val tx = creationStage(ctx, scripts, box, change)
+      (built :+ tx, InputUTXO(tx.getOutputs.get(0).convertToInputWith(tx.getId, 0)))
+    }._1
+
   // ── Concentrated-liquidity (CL) mint request & execution ───────────────────────────────────────
 
   /**

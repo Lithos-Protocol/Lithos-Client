@@ -200,8 +200,8 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
   }
 
   /**
-   * A full-range pool box stands when it matches its derived IDs, its genesis is proven and its
-   * vault stands. The genesis verdict is cached with the CL mint verdicts.
+   * A full-range pool box stands when it matches its derived IDs, the creation contract made it and
+   * its vault stands. The creation verdict is cached with the CL mint verdicts.
    */
   private def fullRangeStands(node: NodeApi,
                               scripts: LD2Scripts.Compiled,
@@ -210,7 +210,7 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
     val poolScripts = scripts.fullRangePool(ids)
     LDDeployments.verifyV2FullRange(box, scripts, ids) &&
       positionMints.get(scripts.fullRange.guard.ergoTreeHex -> ids.poolNft.toString,
-        _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2FullRangeGenesis(node, ids, scripts).get)).booleanValue() &&
+        _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2FullRangeCreation(node, ids, scripts).get)).booleanValue() &&
       LDDeployments.checkVault(node, ids.vaultNft.toString, poolScripts.vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
   }
 

@@ -1,0 +1,19 @@
+{
+  // LD2_FullRangeCreate
+  // Value: the creator's liquidity and every later box's ERG, less the stage fees already paid
+  // Carried by a full-range creation request and the three stage boxes after it. The rules live in
+  // LD2_FullRangeCreateLogic, which holds the per-pool script templates and is too large for a box.
+
+  // CONSTANTS
+  // CONST_CREATE_LOGIC_HASH: blake2b256 of LD2_FullRangeCreateLogic's value bytes
+
+  // CONTEXT VARS
+  // CTX_LOGIC(64): Coll[Byte] - value bytes of the creation logic, executed after the hash check
+
+  // ASSUMPTIONS
+  // The logic checks every output a stage creates. Nothing here reads a register.
+
+  val CTX_LOGIC = getVar[Coll[Byte]](64).get
+
+  sigmaProp(blake2b256(CTX_LOGIC) == CONST_CREATE_LOGIC_HASH) && executeFromVar[SigmaProp](64)
+}

@@ -146,15 +146,13 @@ object LD2Swaps {
     /**
      * Prepare an Op 0 (`PublicSwap`) input and successor box targeting output index `successor`.
      *
-     * Callers must include the emission box at `emissionDataIdx` and the settlement singleton at
-     * `singletonDataIdx` in the transaction's data inputs.
+     * Callers attach `gate.dataInputs` as the transaction's data inputs, in that order.
      */
     def publicSwap(amount: Long,
                    xIn: Boolean,
                    minOut: Long,
                    successor: Int,
-                   emissionDataIdx: Int = 0,
-                   singletonDataIdx: Int = 1): Try[Plan] = Try {
+                   gate: LD2PublicGate): Try[Plan] = Try {
       require(amount > 0L && minOut >= 0L, "Invalid public swap input or minimum output")
       val swapQuote = quote(amount, xIn, settle = false).getOrElse(
         throw new IllegalArgumentException("Amount has no executable public quote")
@@ -169,8 +167,9 @@ object LD2Swaps {
       val boundInput = input
         .withCtxVar(0.toByte, ErgoValue.of(LD2Scripts.OpPublicSwap))
         .withCtxVar(1.toByte, ErgoValue.of(successor))
-        .withCtxVar(2.toByte, ErgoValue.of(emissionDataIdx))
-        .withCtxVar(3.toByte, ErgoValue.of(singletonDataIdx))
+        .withCtxVar(2.toByte, ErgoValue.of(gate.emissionIdx))
+        .withCtxVar(3.toByte, ErgoValue.of(gate.singletonIdx))
+        .withCtxVar(5.toByte, gate.queueVar)
         .withCtxVar(64.toByte, encodeByteColl(ops.publicSwap.valueBytes))
 
       Plan(boundInput, nextPoolBox, swapQuote.amountOut)
@@ -420,7 +419,7 @@ object LD2Swaps {
 
   /**
    * Build a single-pool direct public swap transaction (Op 0, successor at output 0, payout at
-   * output 1, with `[emissionBox, singletonBox]` attached as data inputs 0 and 1).
+   * output 1, with the gate's data inputs).
    */
   def direct(ctx: BlockchainContext,
              pool: Pool,
@@ -428,11 +427,10 @@ object LD2Swaps {
              xIn: Boolean,
              minOut: Long,
              funding: Seq[InputUTXO],
-             emissionBox: InputUTXO,
-             singletonBox: InputUTXO,
+             gate: LD2PublicGate,
              recipient: Address,
              change: Address): Try[UnsignedTransaction] =
-    pool.publicSwap(amount, xIn, minOut, successor = 0, emissionDataIdx = 0, singletonDataIdx = 1).map { plan =>
+    pool.publicSwap(amount, xIn, minOut, successor = 0, gate).map { plan =>
       val outToken = if (xIn) Some(pool.tokenY) else pool.tokenX
       val payoutTokens = outToken.map(id => Token(id, plan.outputAmount)).toSeq
       val payoutErg    = if (outToken.isDefined) Parameters.MinFee else math.max(Parameters.MinFee, plan.outputAmount)
@@ -440,7 +438,7 @@ object LD2Swaps {
 
       TxBuilder(ctx)
         .setInputs((plan.input +: funding): _*)
-        .setDataInputs(emissionBox, singletonBox)
+        .setDataInputs(gate.dataInputs: _*)
         .setOutputs(plan.successor, payoutBox)
         .buildTx(Parameters.MinFee, change)
     }
