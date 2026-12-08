@@ -199,7 +199,9 @@ class ErgoDexBatcher(nodeContext: NodeContext,
       val refused = handoff.takeRefused()
       refused.foreach(skipOrder)
       val routes = lithosDexRoutes
-      val (toArb, rest) = candidates.filterNot(order => refused.contains(order.boxId)).partition {
+      val active = candidates.filterNot(order => refused.contains(order.boxId))
+      handoff.offerVisible(blockHeight, active.collect { case m: MachinaOrder => m })
+      val (toArb, rest) = active.partition {
         case machina: MachinaOrder => ErgoDexBatching.tokenGrid(machina) || routes.contains(machina.boxId)
         case _ => false
       }

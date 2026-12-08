@@ -270,30 +270,54 @@ object LD2Scripts {
     /** Proposition hashes of the V2 pool kinds, for the singleton's venue type list. */
     def poolTypes: Vector[Array[Byte]] = Vector(fullRange.guard.hashedPropBytes, cl.guard.hashedPropBytes)
 
-    private val fullRangeCache = new ConcurrentHashMap[FullRangeIds, FullRangeScripts]()
+    private final val MaxFullRangeCacheSize = 256
+
+    private val fullRangeCache =
+      new java.util.LinkedHashMap[FullRangeIds, FullRangeScripts](64, 0.75f, true) {
+        override def removeEldestEntry(eldest: java.util.Map.Entry[FullRangeIds, FullRangeScripts]): Boolean =
+          size() > MaxFullRangeCacheSize
+      }
+
+    /** Current number of compiled per-pool full-range script sets held in the bounded LRU cache. */
+    def cachedFullRangePoolCount: Int = fullRangeCache.synchronized(fullRangeCache.size())
 
     /**
      * Vault, provision logic and provision guard for one full-range pool, built the way the creation
      * logic checks them: the vault and guard by substitution into their sentinel templates, the
      * guard pinning the hash of the provision logic's value bytes spliced with these identities.
      */
-    def fullRangePool(ids: FullRangeIds): FullRangeScripts =
-      fullRangeCache.computeIfAbsent(ids, key => {
-        val slots = slotValues(key)
-        val vault = Contract(ErgoTree.fromBytes(substitute(vaultTemplate.template.propBytes,
-          vaultTemplate.positions, vaultTemplate.slots.map(slots))))
-        val logicBytes = provisionLogicSplice.splice(slots)
-        val provisionLogic = compile("LD2_ProvisionLogic", ConstantsBuilder.create()
-          .item("CONST_PROV_TOKEN", bytes(key.provisionToken))
-          .item("CONST_VAULT_NFT", bytes(key.vaultNft))
-          .item("CONST_POOL_NFT", bytes(key.poolNft))
-          .build())
-        require(java.util.Arrays.equals(provisionLogic.valueBytes, logicBytes),
-          "LD2_ProvisionLogic compiled for this pool differs from its spliced template")
-        val provisionGuard = Contract(ErgoTree.fromBytes(substitute(guardTemplate.template.propBytes,
-          guardTemplate.positions, Seq(Blake2b256.hash(logicBytes)))))
-        FullRangeScripts(vault, provisionLogic, provisionGuard)
-      })
+    def fullRangePool(ids: FullRangeIds): FullRangeScripts = {
+      val cached = fullRangeCache.synchronized(fullRangeCache.get(ids))
+      if (cached != null) cached
+      else {
+        val built = buildFullRangePool(ids)
+        fullRangeCache.synchronized {
+          val existing = fullRangeCache.get(ids)
+          if (existing != null) existing
+          else {
+            fullRangeCache.put(ids, built)
+            built
+          }
+        }
+      }
+    }
+
+    private def buildFullRangePool(key: FullRangeIds): FullRangeScripts = {
+      val slots = slotValues(key)
+      val vault = Contract(ErgoTree.fromBytes(substitute(vaultTemplate.template.propBytes,
+        vaultTemplate.positions, vaultTemplate.slots.map(slots))))
+      val logicBytes = provisionLogicSplice.splice(slots)
+      val provisionLogic = compile("LD2_ProvisionLogic", ConstantsBuilder.create()
+        .item("CONST_PROV_TOKEN", bytes(key.provisionToken))
+        .item("CONST_VAULT_NFT", bytes(key.vaultNft))
+        .item("CONST_POOL_NFT", bytes(key.poolNft))
+        .build())
+      require(java.util.Arrays.equals(provisionLogic.valueBytes, logicBytes),
+        "LD2_ProvisionLogic compiled for this pool differs from its spliced template")
+      val provisionGuard = Contract(ErgoTree.fromBytes(substitute(guardTemplate.template.propBytes,
+        guardTemplate.positions, Seq(Blake2b256.hash(logicBytes)))))
+      FullRangeScripts(vault, provisionLogic, provisionGuard)
+    }
 
     /** The identities a full-range pool's scripts take, by creation-logic slot. */
     private def slotValues(ids: FullRangeIds): Int => Array[Byte] = {

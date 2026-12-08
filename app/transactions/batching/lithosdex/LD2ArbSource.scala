@@ -4,7 +4,7 @@ import akka.actor.ActorRef
 import com.github.benmanes.caffeine.cache.Caffeine
 import configs.NodeContext
 import lithosdex.LDHelpers
-import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Orders, LD2PublicGate, LD2Routes, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Swaps}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2FeeAuctions, LD2Orders, LD2PublicGate, LD2Routes, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Swaps}
 import node.MutationConversions._
 import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
 import org.bouncycastle.util.encoders.Hex
@@ -15,14 +15,18 @@ import play.api.Configuration
 import state.synchronization.CompleteMempool
 import stratum.CollateralData
 import transactions.batching.Batcher
-import transactions.batching.arb.{ArbPoolEntry, LithosDexV2ArbPool}
+import transactions.batching.arb.{ArbDiscovery, ArbIndex, ArbPool, ArbPoolEntry, ArbPoolKind, ErgoDexArbPool, ErgoDexClArbPool, LithosDexArbPool, LithosDexT2TArbPool, LithosDexV2ArbPool, MachinaHandoff, SigmaUsdArbPool}
+import transactions.batching.ergodex.MachinaOrder
+import transactions.batching.sigmafi.SigmaFiBoxes
+import transactions.batching.sigmafi.zc.{ZcAsk, ZcBook, ZcBudget, ZcLot, ZcResolver, ZcRules, ZcTracker}
+import transactions.batching.tracking.{PoolDeployment, PoolTracker}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage}
-import transactions.candidate.{CandidateBudget, CandidateBundle, CapitalEntry, CapitalOrigin}
+import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital, CapitalEntry, CapitalOrigin}
 import transactions.engine.wallet.EngineFunding
 import work.lithos.mutations.{Contract, InputUTXO, UTXO}
 
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.JavaConverters._
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
@@ -49,7 +53,9 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                             val customerOrdersEnabled: Boolean = true,
                                             maxBatchesPerBlock: Int = LD2ArbSource.DefaultMaxBatchesPerBlock,
                                             legacyVenues: Vector[(ErgoId, Byte)] = Vector.empty,
-                                            listV1Hub: Boolean = false) {
+                                            listV1Hub: Boolean = LD2ArbSource.DefaultListV1Hub,
+                                            externalSources: LD2ArbSource.ExternalSources = LD2ArbSource.ExternalSources(),
+                                            useTrueProp: Boolean = false) {
 
   import LD2ArbSource._
 
@@ -58,6 +64,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private val isPreparing  = new AtomicBoolean(false)
   private val positionMints = Caffeine.newBuilder().maximumSize(1024L)
     .expireAfterWrite(5L, TimeUnit.MINUTES).build[String, java.lang.Boolean]()
+  private val cachedArbIndex = new AtomicReference[Option[ArbIndex]](None)
 
   @volatile private var preparedSnapshot: Option[PreparedSnapshot] = None
   private var cachedBundle: Option[(String, String, Option[Long], CandidateBundle)] = None
@@ -192,6 +199,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 
             val feeBoxes = LD2FeeCollection.confirmed(nodeApi, parentCtx, scripts.rollupFeeBox)
             val auctions = LD2FeeCollection.confirmed(nodeApi, parentCtx, scripts.feeAuction)
+            val (externalBase, resalePools) = prepareExternalSources(parentCtx, auctions)
             require(nodeApi.info().get.bestFullHeaderId.contains(parent), "Candidate parent changed during preparation")
 
             PreparedSnapshot(
@@ -207,7 +215,9 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               buyLits = buyLits,
               feeBoxes = feeBoxes,
               auctions = auctions,
-              boxes = boxes.toMap
+              boxes = boxes.toMap,
+              externalBase = externalBase,
+              resalePools = resalePools
             )
           }) match {
             case Success(snapshot) => preparedSnapshot = Some(snapshot)
@@ -279,8 +289,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   }
 
   /**
-   * Merge confirmed ERG-only `LD2_RollupFeeBox`es and sweep fee auctions at their floor, inside the
-   * remaining arb allowance. Both transactions are independent and go in one bundle.
+   * Merge confirmed ERG-only `LD2_RollupFeeBox`es, resell eligible fee auctions through tracked
+   * ErgoDEX/V1 ERG pools, and sweep floor auctions, inside the remaining arb allowance.
    */
   def buildFees(parent: String,
                 height: Int,
@@ -298,14 +308,25 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         logger.warn(s"V2 fee merge omitted at height $height: ${ex.getMessage}")
         None
       }.get
+      val usedAfterMerge = merge.fold(0)(_.members.size)
       val afterMerge = merge.fold(remaining)(m => remaining.less(m.members.map(_.sizeBytes.toLong).sum, m.members.map(_.cost).sum))
-      val sweep = if (slots - merge.fold(0)(_.members.size) <= 0) None
+      val profitTo = CandidateCapital.collectionContract(node.getNodeWallet, useTrueProp)
+      val resales = if (slots - usedAfterMerge <= 0 || state.resalePools.isEmpty) None
+        else Try(LD2FeeCollection.buildAuctionResales(state.context, node.getNodeWallet, genesis, state.emissionConfig,
+          scripts, state.auctions, state.resalePools, profitTo, basis ++ arb ++ merge.toSeq,
+          slots - usedAfterMerge, afterMerge, until)).recover { case ex =>
+          logger.warn(s"V2 auction resale omitted at height $height: ${ex.getMessage}")
+          None
+        }.get
+      val usedAfterResales = usedAfterMerge + resales.fold(0)(_.members.size)
+      val afterResales = resales.fold(afterMerge)(r => afterMerge.less(r.members.map(_.sizeBytes.toLong).sum, r.members.map(_.cost).sum))
+      val sweep = if (slots - usedAfterResales <= 0) None
         else Try(LD2FeeCollection.buildFloorSweep(state.context, node.getNodeWallet, genesis, state.emissionConfig,
-          scripts, state.auctions, basis ++ arb ++ merge.toSeq, afterMerge, until)).recover { case ex =>
+          scripts, state.auctions, basis ++ arb ++ merge.toSeq ++ resales.toSeq, afterResales, until)).recover { case ex =>
           logger.warn(s"V2 auction sweep omitted at height $height: ${ex.getMessage}")
           None
         }.get
-      (merge.toSeq ++ sweep.toSeq).reduceOption((a, b) =>
+      (merge.toSeq ++ resales.toSeq ++ sweep.toSeq).reduceOption((a, b) =>
         CandidateBundle(a.members ++ b.members, a.interactions ++ b.interactions, a.capital ++ b.capital))
     }
   }
@@ -318,7 +339,15 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     preparedSnapshot.filter(s => s.parentHeaderId == parent && s.context.getHeight + 1 == height).toVector.flatMap { state =>
       val v2Pools = state.venues.collect { case v: LD2SettlementBuilder.V2Venue => v.pool }
       val (hubs, positions) = v2Pools.partition(_.isFullRange)
-      val deepest = positions.sortBy(p => (-positionDepth(p), p.input.id.toString)).take(LD2Routes.MaxPools - hubs.size)
+      val hubsByPair = hubs.groupBy(p => pairKey(p.canonicalPair)).mapValues(_.size)
+      val deepest = positions
+        .groupBy(p => pairKey(p.canonicalPair))
+        .toVector
+        .sortBy(_._1)
+        .flatMap { case (key, onPair) =>
+          val cap = math.max(1, LD2Routes.MaxPools - hubsByPair.getOrElse(key, 0))
+          onPair.sortBy(p => (-positionDepth(p), p.input.id.toString)).take(cap)
+        }
       state.publicGate.toVector.flatMap(gate => (hubs ++ deepest).flatMap(pool => state.boxes.get(pool.input.id.toString).map { box =>
         ArbPoolEntry(LithosDexV2ArbPool(pool, gate, height), box)
       }))
@@ -388,9 +417,25 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       val confirmedBuyLits = snapshot.buyLits.filterNot { b =>
         spentInputIds(b.input.id.toString) || mempoolSpent(b.input.id.toString)
       }
+      val extSnapshot = snapshot.externalBase.copy(
+        machina = externalSources.machina.fold(Vector.empty[MachinaOrder])(_.visibleAt(height))
+      )
+      val initialClaims = spentInputIds ++ mempoolSpent
+      val extCandidateKeys = LD2ExternalOrders.activePairs(allPairs, scripts, extSnapshot, initialClaims, height)
+        .map(pairKey).toSet
+      val probedExternal = scala.collection.mutable.HashMap.empty[String, LD2ExternalOrders.Candidate]
       val activePairs = allPairs.filter { pair =>
-        ordersByPair.get(pairKey(pair)).exists(_.nonEmpty) || worthyArb(probeState, pair, pendingOrders = false).nonEmpty ||
-          (pairKey(pair) == ergLitKey && confirmedBuyLits.nonEmpty)
+        val key = pairKey(pair)
+        ordersByPair.get(key).exists(_.nonEmpty) ||
+        worthyArb(probeState, pair, pendingOrders = false).nonEmpty ||
+        (key == ergLitKey && confirmedBuyLits.nonEmpty) ||
+        (extCandidateKeys(key) && until.hasTimeLeft() && {
+          val found = LD2ExternalOrders.best(child.context, scripts, probeState, pair,
+            Vector.empty, Vector.empty, extSnapshot, initialClaims, height, producer,
+            minProfitNanoErg = minMinerReward, deadline = until)
+          found.foreach(probedExternal.put(key, _))
+          found.isDefined
+        })
       }
       if (activePairs.isEmpty || !until.hasTimeLeft()) return None
 
@@ -460,6 +505,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         // Step 2: One-pair batches chained from `initState`, carrying the direction list between batches.
         var chainState     = initState
         var batchesBuilt   = 0
+        val touchedPairs   = scala.collection.mutable.HashSet.empty[String]
 
         // Sign `built`, charge it and the order ancestors it uses to the candidate budget, and advance
         // the chain from it. A batch that does not fit is skipped and the chain stays where it was.
@@ -493,6 +539,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             madeBuyLits ++= signed.getOutputsToSpend.asScala.iterator.map(InputUTXO(_))
               .filter(_.contract.ergoTreeHex == scripts.buyLit.ergoTreeHex)
               .flatMap(LD2BuyLits.parse(_, scripts).toOption)
+            touchedPairs += key
             batchesBuilt += 1
           } match {
             case Success(_) => true
@@ -532,6 +579,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           val priced    = LD2Settlement.litPrice(params, chainState.entries, scripts.protocol.litId.getBytes).isDefined
           var buyLits   = if (priced) offeredBuyLits.filterNot(b => claims(b.input.id.toString)).take(MaxBuyLitsPerBatch)
                           else Vector.empty
+          var pairHandled = false
           Seq(grouping.first, grouping.second).foreach { group =>
             if (roomForBatch && (group.nonEmpty || buyLits.nonEmpty)) {
               val fitting = selectFittingOrders(
@@ -546,11 +594,40 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               val batchAllowance = remainingBudget.less(missingAnc.map(_.sizeBytes.toLong).sum, missingAnc.map(_.cost).sum)
 
               if ((pairOrders.nonEmpty || buyLits.nonEmpty) && batchAllowance.maxBytes > 0L && batchAllowance.maxCost > 0L) {
-                tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, funding, wallet.p2pk, height,
-                  explicitArb = None, requiredDirection = grouping.direction, buyLits = buyLits)
-                  .foreach { case (built, usedOrders, _) => commit(built, usedOrders, selectedOrders, key) }
+                val extOpt =
+                  if (extSnapshot.isEmpty || !until.hasTimeLeft()) None
+                  else LD2ExternalOrders.best(child.context, scripts, chainState, pair, pairOrders, buyLits,
+                    extSnapshot, claims ++ mempoolSpent, height, producer,
+                    requiredDirection = grouping.direction, minProfitNanoErg = 1L, deadline = until).map(_.order)
+                val builtOpt =
+                  extOpt.flatMap(ext => tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, funding,
+                    wallet.p2pk, height, explicitArb = None, requiredDirection = grouping.direction,
+                    buyLits = buyLits, external = Some(ext)))
+                    .orElse(tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, funding, wallet.p2pk,
+                      height, explicitArb = None, requiredDirection = grouping.direction, buyLits = buyLits))
+                builtOpt.foreach { case (built, usedOrders, _) =>
+                  if (commit(built, usedOrders, selectedOrders, key)) pairHandled = true
+                }
               }
               buyLits = Vector.empty
+            }
+          }
+          // Standalone external order batch (e.g. fee auction, SigmaFi, Machina, SigmaUSD, ErgoDEX CL, or V1 LIT/X)
+          // when no customer batch ran on this pair or another profitable external opportunity remains.
+          if (roomForBatch && !pairHandled && extCandidateKeys(key)) {
+            val allClaims = claims ++ mempoolSpent
+            val cached =
+              if (buyLits.isEmpty && !touchedPairs(key))
+                probedExternal.get(key).filter(_.spentBoxIds.forall(id => !allClaims(id)))
+              else None
+            cached.orElse(
+              LD2ExternalOrders.best(child.context, scripts, chainState, pair, Vector.empty, buyLits,
+                extSnapshot, allClaims, height, producer,
+                requiredDirection = None, minProfitNanoErg = minMinerReward, deadline = until)
+            ).foreach { candidate =>
+              tryBuildPairBatch(child, chainState, guardData, pair, Vector.empty, funding, wallet.p2pk, height,
+                explicitArb = None, requiredDirection = None, buyLits = buyLits, external = Some(candidate.order))
+                .foreach { case (built, _, _) => commit(built, Vector.empty, Vector.empty, key) }
             }
           }
         }
@@ -599,7 +676,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                 height: Int,
                                 explicitArb: Option[Vector[LD2SettlementBuilder.PlannedLeg]],
                                 requiredDirection: Option[Boolean],
-                                buyLits: Vector[LD2BuyLits.BuyLitBox] = Vector.empty)
+                                buyLits: Vector[LD2BuyLits.BuyLitBox] = Vector.empty,
+                                external: Option[LD2SettlementBuilder.ExternalOrder] = None)
   : Option[(LD2SettlementBuilder.BuiltBatch, Vector[LD2Orders.Order], Vector[LD2BuyLits.BuyLitBox])] = {
     def attempt(currentOrders: Vector[LD2Orders.Order],
                 currentBuyLits: Vector[LD2BuyLits.BuyLitBox]): Option[LD2SettlementBuilder.BuiltBatch] =
@@ -616,15 +694,18 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         explicitLegs = explicitArb,
         preHeader = Some(child.preHeader),
         fee = 0L,
-        buyLits = currentBuyLits
+        buyLits = currentBuyLits,
+        external = external
       ).toOption.filter(built => requiredDirection.forall(dir => !built.plan.routed || built.plan.sellsX == dir))
 
     // With LD2_BuyLit boxes first; a batch they tip against the block's direction goes without them.
     def withOrders(currentOrders: Vector[LD2Orders.Order]) =
       (if (buyLits.isEmpty) None else attempt(currentOrders, buyLits).map(b => (b, currentOrders, buyLits)))
-        .orElse(if (currentOrders.isEmpty) None else attempt(currentOrders, Vector.empty).map(b => (b, currentOrders, Vector.empty)))
+        .orElse(if (currentOrders.isEmpty && external.isEmpty) None
+          else attempt(currentOrders, Vector.empty).map(b => (b, currentOrders, Vector.empty)))
 
-    if (orders.isEmpty && buyLits.isEmpty) attempt(Vector.empty, Vector.empty).map(b => (b, Vector.empty, Vector.empty))
+    if (orders.isEmpty && buyLits.isEmpty && external.isEmpty)
+      attempt(Vector.empty, Vector.empty).map(b => (b, Vector.empty, Vector.empty))
     else withOrders(orders).orElse {
       orders.iterator.flatMap(single => withOrders(Vector(single))).take(1).toVector.headOption
     }
@@ -698,13 +779,62 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private def producerChangeOutputs(signed: org.ergoplatform.appkit.SignedTransaction,
                                     producer: Contract): Vector[InputUTXO] =
     signed.getOutputsToSpend.asScala.iterator.drop(1).map(InputUTXO(_))
-      .filter(out => out.contract == producer && out.registers.isEmpty && out.tokens.isEmpty)
+      .filter(out => out.contract == producer && out.registers.isEmpty &&
+        out.tokens.forall(_.id == scripts.protocol.litId))
       .toVector
+
+  /** Prepare off-critical-path external source boxes (fee auctions, tracked pools, SigmaFi book/scripts). */
+  private def prepareExternalSources(parentCtx: BlockchainContext,
+                                     rawAuctions: Vector[InputUTXO])
+  : (LD2ExternalOrders.Snapshot, Vector[(ArbPool, NodeBox)]) = {
+    val parsedAuctions = rawAuctions.flatMap(LD2FeeAuctions.parse(_, scripts).toOption)
+    val nodeApi = node.getNodeApi
+    val indexOpt = externalSources.poolTracker.flatMap(_.latest).flatMap { tracked =>
+      Try {
+        val next = ArbDiscovery.index(parentCtx, tracked, cachedArbIndex.get, externalSources.ergoDexConfig,
+          externalSources.deniedPools, {
+            case PoolDeployment.LithosDexNative(c) => LDDeployments.vaultStands(nodeApi, c)
+            case PoolDeployment.LithosDexToken(c)  => LDDeployments.vaultStands(nodeApi, c)
+            case _ => true
+          })
+        cachedArbIndex.set(Some(next))
+        next
+      }.toOption
+    }
+    val parsedPools = indexOpt.map(_.parsed.values.toVector).getOrElse(Vector.empty)
+    val sigmaUsd    = parsedPools.collect { case ArbPoolEntry(p: SigmaUsdArbPool, b) => p -> b }
+    val ergoDexCl   = parsedPools.collect { case ArbPoolEntry(p: ErgoDexClArbPool, b) => p -> b }
+    val v1T2T       = parsedPools.collect { case ArbPoolEntry(p: LithosDexT2TArbPool, b) => p -> b }
+    val resalePools = parsedPools.collect {
+      case ArbPoolEntry(p: ErgoDexArbPool, b) if p.x.isErg   => (p: ArbPool) -> b
+      case ArbPoolEntry(p: LithosDexArbPool, b) if p.x.isErg => (p: ArbPool) -> b
+    }
+
+    val zcBook = externalSources.zcTracker.flatMap(_.book)
+    val zcScripts = (for (book <- zcBook; resolver <- externalSources.zcResolver) yield {
+      val budget = new ZcBudget(MaxExternalResolverReads)
+      val out = scala.collection.mutable.HashMap.empty[String, Contract]
+      book.boxes.valuesIterator.take(LD2ExternalOrders.MaxCandidatesPerSource).foreach { entry =>
+        entry.record match {
+          case l: ZcLot if l.market.tokenId.isEmpty && ZcRules.lotValid(l) && l.box.assets.size == 1 =>
+            resolver.script(l, pending = false, budget).flatMap(SigmaFiBoxes.parse)
+              .foreach(t => out.put(l.boxId, Contract(t)))
+          case a: ZcAsk if !a.priced && a.market.tokenId.isEmpty =>
+            resolver.script(a, pending = false, budget).flatMap(SigmaFiBoxes.parse)
+              .foreach(t => out.put(a.boxId, Contract(t)))
+          case _ => ()
+        }
+      }
+      out.toMap
+    }).getOrElse(Map.empty[String, Contract])
+
+    (LD2ExternalOrders.Snapshot(parsedAuctions, sigmaUsd, ergoDexCl, v1T2T, zcBook, zcScripts), resalePools)
+  }
 
   private def parseOrder(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Order] =
     Try(box.toInputUTXO(ctx)).filter(_.id.toString == box.boxId)
       .flatMap(LD2Orders.parse(_, scripts)).toOption
-      .filter(_.terms.expiryHeight > ctx.getHeight + 1)
+      .filter(o => o.terms.expiryHeight > ctx.getHeight + 1 && payoutMeetsMinimum(ctx, o, publicFill = false))
 
   /**
    * Authenticate genesis-proven full-range pools other than the hub, such as LIT/X, with standing
@@ -817,6 +947,19 @@ object LD2ArbSource {
 
   /** Settlement batches per block when the config does not say: a pair takes at most three. */
   final val DefaultMaxBatchesPerBlock = 16
+  /** Whether the V1 ERG/LIT hub is listed as kind 4 by default when the singleton names its script. */
+  final val DefaultListV1Hub = true
+
+  /** True when `order`'s payout box satisfies the node's box-size and minimum-value-per-byte rules. */
+  private[lithosdex] def payoutMeetsMinimum(ctx: BlockchainContext,
+                                            order: LD2Orders.Order,
+                                            publicFill: Boolean): Boolean = Try {
+    val probeOut = if (order.terms.tokenOut.isDefined) math.max(1L, order.terms.minOut) else order.terms.minOut
+    val box      = order.payoutBox(probeOut, publicFill)
+    val bytes    = utils.BoxMinimum.bytes(ctx, box)
+    bytes <= utils.BoxMinimum.MaxBoxBytes &&
+      box.value >= Math.multiplyExact(bytes.toLong, utils.BoxMinimum.perByte(ctx))
+  }.getOrElse(false)
   private val MaxOrdersPerBatch   = 12
   // A batch's rollup outputs: one ERG-only fee box and an auction for each of the pair's tokens.
   private val ProducerReservePerBatch = 3L
@@ -938,6 +1081,17 @@ object LD2ArbSource {
     kept
   }
 
+  /** Most SigmaFi script resolutions per `prepare` pass for V2 external orders. */
+  private val MaxExternalResolverReads = 16
+
+  /** Optional external source handles wired from the mining server when arb tracking is active. */
+  final case class ExternalSources(poolTracker: Option[PoolTracker] = None,
+                                   zcTracker: Option[ZcTracker] = None,
+                                   zcResolver: Option[ZcResolver] = None,
+                                   machina: Option[MachinaHandoff] = None,
+                                   ergoDexConfig: configs.BatchingConfig = configs.BatchingConfig.ErgoDexDefault,
+                                   deniedPools: Set[String] = Set.empty)
+
   private final case class PreparedSnapshot(parentHeaderId: String,
                                             context: BlockchainContext,
                                             singleton: LD2SettlementBuilder.Singleton,
@@ -950,13 +1104,17 @@ object LD2ArbSource {
                                             buyLits: Vector[LD2BuyLits.BuyLitBox],
                                             feeBoxes: Vector[InputUTXO],
                                             auctions: Vector[InputUTXO],
-                                            boxes: Map[String, NodeBox])
+                                            boxes: Map[String, NodeBox],
+                                            externalBase: LD2ExternalOrders.Snapshot = LD2ExternalOrders.Snapshot(),
+                                            resalePools: Vector[(ArbPool, NodeBox)] = Vector.empty)
 
   /** Instantiate the settlement candidate source when `batching.arb.lithosdexV2.settlementNft` is set. */
   def configured(config: Configuration,
                  node: NodeContext,
                  wallet: ActorRef,
-                 budget: CandidateBudget): Option[LD2ArbSource] =
+                 budget: CandidateBudget,
+                 externalSources: ExternalSources = ExternalSources(),
+                 useTrueProp: Boolean = false): Option[LD2ArbSource] =
     configuredScripts(config, node.getNetwork).map { compiled =>
       val hubIds = configuredHubIds(config, node.getNetwork)
       new LD2ArbSource(
@@ -970,7 +1128,9 @@ object LD2ArbSource {
         maxBatchesPerBlock = math.max(1, config.getOptional[Int]("lithosdex-v2.settlement.maxBatchesPerBlock")
           .getOrElse(DefaultMaxBatchesPerBlock)),
         legacyVenues = configuredLegacyVenues(config),
-        listV1Hub = config.getOptional[Boolean]("lithosdex-v2.settlement.listV1Hub").getOrElse(false)
+        listV1Hub = config.getOptional[Boolean]("lithosdex-v2.settlement.listV1Hub").getOrElse(DefaultListV1Hub),
+        externalSources = externalSources,
+        useTrueProp = useTrueProp
       )
     }
 

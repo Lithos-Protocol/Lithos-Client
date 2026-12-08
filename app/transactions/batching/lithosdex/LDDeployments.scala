@@ -173,13 +173,20 @@ object LDDeployments {
    */
   def verifyV2FullRangeCreation(node: NodeApi,
                                 ids: LD2Scripts.FullRangeIds,
+                                scripts: LD2Scripts.Compiled): Try[Boolean] =
+    verifyV2FullRangeCreation(node, ids.poolNft, scripts)
+
+  /** Verify a pool NFT originated from a confirmed stage-0 spend of `LD2_FullRangeCreate`. */
+  def verifyV2FullRangeCreation(node: NodeApi,
+                                poolNft: ErgoId,
                                 scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
     def stageOf(request: IndexedBox): Option[Long] =
       request.box.additionalRegisters.get(7).flatMap(hex => Try(ErgoValue.fromHex(hex).getValue).toOption).collect {
         case terms: sigma.Coll[_] if terms.length > 0 => terms(0)
       }.collect { case stage: java.lang.Long => stage.longValue; case stage: Long => stage }
 
-    node.indexedBoxById(ids.poolNft.toString).get.exists { request =>
+    node.indexedBoxById(poolNft.toString).get.exists { request =>
+      request.boxId.equalsIgnoreCase(poolNft.toString) &&
       request.ergoTree.equalsIgnoreCase(scripts.fullRangeCreate.ergoTreeHex) &&
       stageOf(request).contains(0L) &&
       request.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists(_.numConfirmations > 0)

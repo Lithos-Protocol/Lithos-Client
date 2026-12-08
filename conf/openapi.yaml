@@ -3177,6 +3177,101 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
+  /dex/v2/pools/create/check:
+    post:
+      summary: Quote creating a V2 full-range pool
+      description: >
+        Validate pair canonicalization, reserves, rent buffer and fee policy for a staged
+        `LD2_FullRangeCreate` full-range pool creation without signing or broadcasting.
+        Requires `lithosdex-v2.client.enabled`.
+      operationId: quoteLD2PoolCreate
+      tags:
+        - lithosdex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tokenX, tokenY, amountX, amountY]
+              properties:
+                tokenX: { type: string }
+                tokenY: { type: string }
+                amountX: { type: string }
+                amountY: { type: string }
+                rentBuffer: { type: string }
+                protectedFeeNum: { type: integer }
+                publicPaidOutBps: { type: integer }
+                protectedPaidOutBps: { type: integer }
+                policy:
+                  type: array
+                  items: { type: string }
+      responses:
+        '200':
+          description: Canonicalized creation quote and warnings
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /dex/v2/pools/create:
+    post:
+      summary: Create a V2 full-range pool via the staged creation contract
+      description: >
+        Build and sign the funding request and all four `LD2_FullRangeCreate` stages before
+        broadcasting, verify the final pool and first provision read back cleanly, and broadcast
+        sequentially stopping on the first refusal. Requires `acknowledgeLocked: true` and `api_key`.
+      operationId: executeLD2PoolCreate
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - lithosdex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tokenX, tokenY, amountX, amountY, acknowledgeLocked]
+              properties:
+                tokenX: { type: string }
+                tokenY: { type: string }
+                amountX: { type: string }
+                amountY: { type: string }
+                rentBuffer: { type: string }
+                protectedFeeNum: { type: integer }
+                publicPaidOutBps: { type: integer }
+                protectedPaidOutBps: { type: integer }
+                policy:
+                  type: array
+                  items: { type: string }
+                acknowledgeLocked: { type: boolean }
+      responses:
+        '200':
+          description: Created pool identities and per-step broadcast outcomes
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
   /dex/swap/check:
     post:
       summary: Quote a swap

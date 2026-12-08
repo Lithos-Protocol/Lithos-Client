@@ -164,6 +164,16 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
     ArbConfig(Configuration.empty) shouldEqual ArbConfig.Default
   }
 
+  "LD2AuctionBuyerConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
+    LD2AuctionBuyerConfig(shipped) shouldEqual LD2AuctionBuyerConfig.Default
+    LD2AuctionBuyerConfig(Configuration.empty) shouldEqual LD2AuctionBuyerConfig.Default
+  }
+
+  "LD2FallbackExecutorConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
+    LD2FallbackExecutorConfig(shipped) shouldEqual LD2FallbackExecutorConfig.Default
+    LD2FallbackExecutorConfig(Configuration.empty) shouldEqual LD2FallbackExecutorConfig.Default
+  }
+
   "ForwardsOffersConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
     ForwardsOffersConfig(shipped) shouldEqual ForwardsOffersConfig.Default
     ForwardsOffersConfig(Configuration.empty) shouldEqual ForwardsOffersConfig.Default
@@ -361,5 +371,41 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
       s"index ${numAddresses - 1} receive funds this client cannot sign for: ") {
       numAddresses should be >= maxLenderKeys
     }
+  }
+
+  "LithosDex V2 config defaults" should "equal what the shipped application.conf parses and pass ConfigValidation" in {
+    LD2AuctionBuyerConfig(shipped) shouldEqual LD2AuctionBuyerConfig.Default
+    LD2AuctionBuyerConfig(Configuration.empty) shouldEqual LD2AuctionBuyerConfig.Default
+    LD2FallbackExecutorConfig(shipped) shouldEqual LD2FallbackExecutorConfig.Default
+    LD2FallbackExecutorConfig(Configuration.empty) shouldEqual LD2FallbackExecutorConfig.Default
+
+    shipped.get[Boolean]("lithosdex-v2.settlement.listV1Hub") shouldBe
+      transactions.batching.lithosdex.LD2ArbSource.DefaultListV1Hub
+    shipped.get[Int]("lithosdex-v2.settlement.maxBatchesPerBlock") shouldBe
+      transactions.batching.lithosdex.LD2ArbSource.DefaultMaxBatchesPerBlock
+
+    // ConfigValidation rejects malformed lithosdex-v2.* and batching.arb.lithosdexV2.* keys.
+    def withOverrides(hocon: String): Configuration =
+      Configuration(ConfigFactory.parseString(hocon).withFallback(shipped.underlying).resolve())
+
+    val badHex = intercept[ConfigValidationException](Configs.validateAll(withOverrides("""
+      node.networkType = "TESTNET"
+      batching.arb.lithosdexV2.settlementNft = "not-a-hex-id"
+      batching.arb.lithosdexV2.poolNft = "1111111111111111111111111111111111111111111111111111111111111111"
+      lithosdex-v2.settlement.maxBatchesPerBlock = 0
+      lithosdex-v2.settlement.legacyVenues = ["bad-entry"]
+      lithosdex-v2.maintenance.interval = 5 seconds
+      lithosdex-v2.auctionBuyer.minReturnPercent = -1
+    """)))
+    val msg = badHex.getMessage
+    Seq(
+      "batching.arb.lithosdexV2.settlementNft",
+      "batching.arb.lithosdexV2.vaultNft",
+      "batching.arb.lithosdexV2.provisionToken",
+      "lithosdex-v2.settlement.maxBatchesPerBlock",
+      "lithosdex-v2.settlement.legacyVenues",
+      "lithosdex-v2.maintenance.interval",
+      "lithosdex-v2.auctionBuyer.minReturnPercent"
+    ).foreach(k => msg should include(k))
   }
 }

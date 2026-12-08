@@ -50,6 +50,18 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     offPool(respond(v2.pool(poolId)))
   }
 
+  /** POST /dex/v2/pools/create/check */
+  def quoteV2PoolCreate(): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.createPool(body[JsObject](request), send = false)))
+  }
+
+  /** POST /dex/v2/pools/create */
+  def executeV2PoolCreate(): Action[AnyContent] = withApiKey {
+    Action.async { request =>
+      offPool(respond(v2.createPool(body[JsObject](request), send = true)))
+    }
+  }
+
   /** GET /dex/v2/hub/provisions/:boxId */
   def getV2Provision(boxId: String): Action[AnyContent] = Action.async { _ =>
     offPool(respond(v2.provision(boxId)))

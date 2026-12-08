@@ -14,7 +14,7 @@ import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
 import org.scalatestplus.mockito.MockitoSugar
 import stratum.{CollateralData, CollateralNotFoundException}
-import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, ChainFromPackage, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs, RequestProtectedArbTxs}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, ChainFromPackage, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs, RequestPostArbTxs, RequestProtectedArbTxs}
 import support.FakeNodeContext
 import transactions.candidate.{CandidateBundle, CapitalEntry, CapitalOrigin}
 import work.lithos.mutations.{InputUTXO, UTXO}
@@ -1010,6 +1010,45 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
     without.sources shouldBe Set("lithosdex", "ergodex")
     without.late shouldBe empty
     withEmptyArb.late shouldBe empty
+  }
+
+  it should "sequence V1 LithosDex after the arb stage when V2 settlements are active (needsGenesis = true)" in {
+    val ld = TestProbe()
+    val ed = TestProbe()
+    val arb = TestProbe()
+    val limits = configs.CandidateSourceConfig.Default.copy(maxTxs = 4)
+    val f = fixture(
+      sources = Seq(
+        CandidateSource(configs.CandidateSourceConfig.LithosDex, ld.ref),
+        CandidateSource(configs.CandidateSourceConfig.ErgoDex, ed.ref),
+        CandidateSource(configs.CandidateSourceConfig.Arb, arb.ref, needsGenesis = true)
+      ),
+      config = collectingConfig.copy(blockTxTimeout = 4000,
+        sources = Map("lithosdex" -> limits, "ergodex" -> limits, "arb" -> limits))
+    )
+    advanceTo(f, 100)
+    // Pre-arb: ErgoDEX is asked immediately; LithosDex is NOT asked until ArbStage answers.
+    requested(ed)
+    ld.expectMsgType[PrepareBlockTxs].blockHeight shouldBe 100
+    ld.expectNoMessage(250.millis)
+
+    ed.reply(BlockTxsReady(100, Seq(run("ed-run", "erg-rsn"))))
+    val arbReq = arb.fishForSpecificMessage(3.seconds) { case r: RequestProtectedArbTxs => r }
+    arbReq.request.basis.flatMap(_.members.map(_.id)) shouldBe Seq("ed-run")
+    ld.expectNoMessage(200.millis)
+
+    val settlement = run("v2-settle", "v1-hub")
+    arb.reply(BlockTxsReady(100, Seq(settlement)))
+
+    val postReq = ld.fishForSpecificMessage(3.seconds) { case r: RequestPostArbTxs => r }
+    postReq.blockHeight shouldBe 100
+    postReq.basis.flatMap(_.members.map(_.id)) shouldBe Seq("v2-settle")
+
+    // V1 LithosDex chains onto the post-settlement V1 hub box via ChainFromPackage.
+    ld.reply(BlockTxsReady(100, Seq(cycle("v1-after-v2", "v2-settle"))))
+    val pkg = f.parent.expectMsgType[BlockPackageReady](3.seconds).pkg
+    pkg.blockTxs.map(_.id) shouldBe Seq("ed-run", "v2-settle", "v1-after-v2")
+    pkg.sources shouldBe Set("ergodex", "arb", "lithosdex")
   }
 
   "Protocol work" should "be named by id, without the ancestors it carries or another source's work" in {

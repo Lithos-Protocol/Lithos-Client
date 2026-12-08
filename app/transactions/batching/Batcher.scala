@@ -10,7 +10,7 @@ import org.ergoplatform.appkit.{BlockchainContext, SignedTransaction}
 import org.slf4j.{Logger, LoggerFactory}
 import play.api.Configuration
 import state.synchronization.CompleteMempool
-import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTxsDropped, PrepareBlockTxs, RequestBlockTxs}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTxsDropped, PrepareBlockTxs, RequestBlockTxs, RequestPostArbTxs}
 import transactions.candidate.{CandidateBundle, CandidatePreparation}
 import transactions.batching.tracking.{PoolTracker, TrackedPools}
 import transactions.engine.EngineBroadcast
@@ -129,6 +129,14 @@ abstract class Batcher(nodeContext: NodeContext,
   /** The bundles offered for one block, built before `deadline`. Runs on the worker; a failure offers nothing. */
   protected def executions(orders: Tracked, blockHeight: Int, slots: Int, deadline: Deadline): Seq[CandidateBundle]
 
+  /**
+   * The bundles offered for one block when this source runs after the arb stage, receiving the arb
+   * stage's admitted bundles as `basis`. Defaults to [[executions]] for sources unaffected by arb.
+   */
+  protected def executionsAfterArb(orders: Tracked, blockHeight: Int, slots: Int, deadline: Deadline,
+                                   basis: Seq[CandidateBundle]): Seq[CandidateBundle] =
+    executions(orders, blockHeight, slots, deadline)
+
   /** The pool tracker a build reads confirmed pool boxes from, for adapters that trade against pools. */
   protected def poolTracker: Option[PoolTracker] = None
 
@@ -221,6 +229,17 @@ abstract class Batcher(nodeContext: NodeContext,
         case None => startBuild(blockHeight, limit, Some(replyTo))
       }
 
+    case RequestPostArbTxs(blockHeight, limit, refresh, basis) =>
+      val replyTo = sender()
+      if (basis.isEmpty) {
+        preparation.preparedFor(blockHeight).filterNot(_ => refresh) match {
+          case Some(bundles) => replyTo ! BlockTxsReady(blockHeight, bundles)
+          case None => startBuild(blockHeight, limit, Some(replyTo))
+        }
+      } else {
+        startPostArbBuild(blockHeight, limit, basis, replyTo)
+      }
+
     // Nothing to reconcile: a candidate execution holds no wallet input and was never broadcast.
     case CandidateTxsDropped(blockHeight, _) => preparation.drop(blockHeight)
 
@@ -281,6 +300,40 @@ abstract class Batcher(nodeContext: NodeContext,
             logger.warn(s"$label build for block $blockHeight failed, offering nothing: ${ex.getMessage}")
             Seq.empty[CandidateBundle]
         } finally buildsRunning.decrementAndGet()
+      }
+    }
+  }
+
+  private def startPostArbBuild(blockHeight: Int, limit: Int, basis: Seq[CandidateBundle], replyTo: ActorRef): Unit = {
+    val slots = math.min(limit, batching.maxOrdersPerBlock)
+    if (!batching.enabled || !servesCandidates || slots <= 0) replyTo ! BlockTxsReady(blockHeight, Seq.empty)
+    else if (buildsRunning.get >= MaxBuildsRunning) {
+      logger.warn(s"$MaxBuildsRunning $label builds are still running; offering nothing after arb for block $blockHeight")
+      replyTo ! BlockTxsReady(blockHeight, Seq.empty)
+    } else {
+      val orders = tracked
+      buildsRunning.incrementAndGet()
+      Try(Future {
+        val deadline = Deadline.now + buildBudgetMs.milliseconds
+        try executionsAfterArb(orders, blockHeight, slots, deadline, basis)
+        catch {
+          case late: BuildDeadlinePassed =>
+            logger.warn(s"$label post-arb build for block $blockHeight ran past its ${buildBudgetMs}ms budget " +
+              s"${late.getMessage}, offering nothing")
+            Seq.empty[CandidateBundle]
+          case NonFatal(ex) =>
+            logger.warn(s"$label post-arb build for block $blockHeight failed, offering nothing: ${ex.getMessage}")
+            Seq.empty[CandidateBundle]
+        } finally buildsRunning.decrementAndGet()
+      }(worker).onComplete {
+        case Success(bundles) => replyTo ! BlockTxsReady(blockHeight, bundles)
+        case Failure(ex) =>
+          logger.warn(s"$label post-arb build for block $blockHeight failed: ${ex.getMessage}")
+          replyTo ! BlockTxsReady(blockHeight, Seq.empty)
+      }(completions)).failed.foreach { ex =>
+        buildsRunning.decrementAndGet()
+        logger.warn(s"$label could not start post-arb build for block $blockHeight: ${ex.getMessage}")
+        replyTo ! BlockTxsReady(blockHeight, Seq.empty)
       }
     }
   }

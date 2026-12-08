@@ -112,13 +112,33 @@ object LD2SettlementBuilder {
 
   /**
    * An external order: a one-sided amount sold into the batch, `extX` or `extY`, funded by inputs
-   * the logic does not read. `place(firstInput, firstOutput)` returns those inputs and any outputs
-   * their own contracts require, built for the indices the batch puts them at. What the external
-   * order is owed, and anything its inputs hold beyond what they sell, goes to the producer's change.
+   * the logic does not read.
+   *
+   * Normal external orders (`headInputs = false`) follow `buyLitInputs` and `buyLitPayouts`:
+   * `place(firstInput, firstOutput)` (or `placeWithData(firstInput, firstOutput, firstDataInput)`)
+   * returns their inputs and protocol outputs built for those indices.
+   *
+   * Slot-0 external orders (`headInputs = true`, such as a V1 `LIT/X` pool or the SigmaUSD bank)
+   * occupy the front of the transaction (`INPUTS(0..)` and `OUTPUTS(0..)`), shifting the singleton
+   * past them; they cannot share a batch with a legacy leg. `prependDataInputs` precede `guardData`
+   * (so SigmaUSD's oracle sits at `dataInputs(0)`); `appendDataInputs` follow `guardData` (so
+   * ErgoDEX CL's config sits at `dataInputs(4)` and its index is passed to `placeWithData`).
+   *
+   * What the external order is owed, and anything its inputs hold beyond what they sell, goes to
+   * the producer's change.
    */
-  final case class ExternalOrder(extX: Long, extY: Long, place: (Int, Int) => (Seq[InputUTXO], Seq[UTXO])) {
+  final case class ExternalOrder(extX: Long,
+                                 extY: Long,
+                                 place: (Int, Int) => (Seq[InputUTXO], Seq[UTXO]),
+                                 headInputs: Boolean = false,
+                                 prependDataInputs: Seq[InputUTXO] = Seq.empty,
+                                 appendDataInputs: Seq[InputUTXO] = Seq.empty,
+                                 placeWithData: Option[(Int, Int, Int) => (Seq[InputUTXO], Seq[UTXO])] = None) {
     require(extX >= 0L && extY >= 0L && (extX == 0L || extY == 0L) && (extX > 0L || extY > 0L),
       "An external order sells one side only")
+
+    def build(firstIn: Int, firstOut: Int, firstAppendedDataIn: Int): (Seq[InputUTXO], Seq[UTXO]) =
+      placeWithData.fold(place(firstIn, firstOut))(_(firstIn, firstOut, firstAppendedDataIn))
   }
 
   /** One live venue box eligible for listing and trading inside a settlement block. */
@@ -657,17 +677,46 @@ object LD2SettlementBuilder {
    * Returns planned legs yielding positive canonical X surplus (`netX < 0`, `netY == 0`) or Y
    * surplus (`netY < 0`, `netX == 0`) that also satisfy `noGap` against `onPair`.
    */
+  /**
+   * Plan a pure cross-venue arbitrage batch (zero customer orders) on one canonical pair across
+   * two or more live venues when prices sit outside the no-arb band, respecting the
+   * single-legacy-venue-per-tx constraint.
+   *
+   * Evaluates every profitable 2-venue pair and, when 3+ venues exist on the pair, multi-venue
+   * equilibrium water-filling across all V2 venues (alone or paired with one legacy venue),
+   * returning the highest-surplus plan that satisfies `noGap` against `onPair`.
+   */
   def planArbitrage(params: LD2Settlement.Params,
                     onPair: Seq[LD2Settlement.Entry],
                     liveVenues: Seq[Venue],
                     minSurplusX: Long = 1L): Option[Vector[PlannedLeg]] = {
+    val pairPlans = planTwoVenueArbitrage(params, onPair, liveVenues, minSurplusX)
+    val multiPlans =
+      if (liveVenues.count(_.entry.inRange) < 3) Seq.empty
+      else {
+        val inRange = liveVenues.filter(_.entry.inRange)
+        val v2Only  = inRange.filter(_.isV2)
+        val legacies = inRange.filterNot(_.isV2)
+        val subsets =
+          (if (v2Only.size >= 3) Seq(v2Only) else Seq.empty) ++
+          legacies.collect { case leg if v2Only.size >= 2 => v2Only :+ leg }
+        subsets.flatMap(planMultiVenueArbitrage(params, onPair, _, minSurplusX))
+      }
+
+    (pairPlans ++ multiPlans).sortBy { case (surplus, legs) => (-surplus, legs.size) }.headOption.map(_._2)
+  }
+
+  private def planTwoVenueArbitrage(params: LD2Settlement.Params,
+                                    onPair: Seq[LD2Settlement.Entry],
+                                    liveVenues: Seq[Venue],
+                                    minSurplusX: Long): Seq[(Long, Vector[PlannedLeg])] = {
     val candidates = for {
       a <- liveVenues if a.entry.inRange
       b <- liveVenues if b.entry.inRange && a.idHex != b.idHex && (a.isV2 || b.isV2)
       if LD2Settlement.bandAbove(a.entry, b.entry)
     } yield (a, b)
 
-    val plans = candidates.flatMap { case (highYPerX, lowYPerX) =>
+    candidates.flatMap { case (highYPerX, lowYPerX) =>
       // Selling X into highYPerX buys cheap Y; selling that Y into lowYPerX recovers more X.
       val maxX = math.min(highYPerX.maxInput(sellsX = true), highYPerX.entry.curX * 4L)
       if (maxX <= 1L) None
@@ -703,8 +752,187 @@ object LD2SettlementBuilder {
         }
       }
     }
+  }
 
-    plans.sortBy(-_._1).headOption.map(_._2)
+  /**
+   * Water-filling multi-venue arbitrage across `poolSet` (all in-range, at most one legacy venue).
+   * Bisects the common Y-per-X equilibrium price `p` where total Y bought from high-priced venues
+   * equals total Y sold into low-priced venues, then balances Y to the exact single raw unit.
+   */
+  private def planMultiVenueArbitrage(params: LD2Settlement.Params,
+                                      onPair: Seq[LD2Settlement.Entry],
+                                      poolSet: Seq[Venue],
+                                      minSurplusX: Long): Option[(Long, Vector[PlannedLeg])] = {
+    def sellXRate(e: LD2Settlement.Entry, curX: Long, curY: Long): Double = {
+      val sx = curX.toDouble + e.virtualX.toDouble
+      val sy = curY.toDouble + e.virtualY.toDouble
+      if (curY <= 0L || sx <= 0.0) 0.0 else (e.feeNum.toDouble / 10000.0) * (sy / sx)
+    }
+    def buyXPrice(e: LD2Settlement.Entry, curX: Long, curY: Long): Double = {
+      val sx = curX.toDouble + e.virtualX.toDouble
+      val sy = curY.toDouble + e.virtualY.toDouble
+      if (curX <= 0L || sy <= 0.0 || e.feeNum <= 0L) Double.PositiveInfinity
+      else (10000.0 / e.feeNum.toDouble) * (sy / sx)
+    }
+
+    val maxSellRate = poolSet.map(v => sellXRate(v.entry, v.entry.curX, v.entry.curY)).max
+    val minBuyPrice = poolSet.map(v => buyXPrice(v.entry, v.entry.curX, v.entry.curY)).min
+    if (!(maxSellRate > minBuyPrice) || minBuyPrice.isInfinite || maxSellRate <= 0.0) return None
+
+    def buyYAt(v: Venue, targetP: Double): (Long, Long) = {
+      if (sellXRate(v.entry, v.entry.curX, v.entry.curY) <= targetP) (0L, 0L)
+      else {
+        val cap = math.min(v.maxInput(sellsX = true), math.max(1L, v.entry.curX.min(Long.MaxValue / 4L) * 4L))
+        var lo = 0L
+        var hi = cap
+        while (lo < hi) {
+          val mid = lo + (hi - lo + 1L) / 2L
+          val above = v.previewSwap(mid, sellsX = true).exists { case (outY, nx, ny) =>
+            outY > 0L && ny > 0L && sellXRate(v.entry, nx, ny) > targetP
+          }
+          if (above) lo = mid else hi = mid - 1L
+        }
+        val dx = (lo + 1L).min(cap)
+        if (dx <= 0L) (0L, 0L)
+        else v.previewSwap(dx, sellsX = true).fold((0L, 0L)) { case (outY, _, _) =>
+          if (outY > 0L) (dx, outY) else (0L, 0L)
+        }
+      }
+    }
+
+    def sellYAt(v: Venue, targetP: Double): (Long, Long) = {
+      if (buyXPrice(v.entry, v.entry.curX, v.entry.curY) >= targetP) (0L, 0L)
+      else {
+        val cap = math.min(v.maxInput(sellsX = false), math.max(1L, v.entry.curY.min(Long.MaxValue / 4L) * 4L))
+        var lo = 0L
+        var hi = cap
+        while (lo < hi) {
+          val mid = lo + (hi - lo + 1L) / 2L
+          val below = v.previewSwap(mid, sellsX = false).exists { case (outX, nx, ny) =>
+            outX > 0L && nx > 0L && buyXPrice(v.entry, nx, ny) < targetP
+          }
+          if (below) lo = mid else hi = mid - 1L
+        }
+        val dy = (lo + 1L).min(cap)
+        if (dy <= 0L) (0L, 0L)
+        else v.previewSwap(dy, sellsX = false).fold((0L, 0L)) { case (outX, _, _) =>
+          if (outX > 0L) (dy, outX) else (0L, 0L)
+        }
+      }
+    }
+
+    var loP = minBuyPrice
+    var hiP = maxSellRate
+    var iter = 0
+    while (iter < 64 && hiP > loP) {
+      val midP = loP + (hiP - loP) * 0.5
+      val yBought = poolSet.map(v => BigInt(buyYAt(v, midP)._2)).sum
+      val ySold   = poolSet.map(v => BigInt(sellYAt(v, midP)._1)).sum
+      if (yBought > ySold) loP = midP else hiP = midP
+      iter += 1
+    }
+
+    // Try both ends of the final bracket so discrete rounding cannot miss a clean balance point.
+    val candidates = Seq(loP, (loP + hiP) * 0.5, hiP).flatMap { eqP =>
+      var buyLegs = poolSet.flatMap { v =>
+        val (dx, outY) = buyYAt(v, eqP)
+        if (dx > 0L && outY > 0L) Some((v, dx, outY)) else None
+      }.toVector
+      val buyIds = buyLegs.map(_._1.idHex).toSet
+      val sellCandidates = poolSet.filterNot(v => buyIds(v.idHex))
+      var sellLegs = sellCandidates.flatMap { v =>
+        val (dy, outX) = sellYAt(v, eqP)
+        val cap = math.min(v.maxInput(sellsX = false), math.max(1L, v.entry.curY.min(Long.MaxValue / 4L) * 4L))
+        if (dy > 0L && outX > 0L) Some((v, dy, outX, cap)) else None
+      }.toVector
+
+      if (buyLegs.isEmpty || sellLegs.isEmpty) None
+      else {
+        // Ensure total Y bought fits within the selling venues' combined input capacity.
+        val maxSellCap = sellLegs.map(l => BigInt(l._4)).sum
+        var totalY = buyLegs.map(l => BigInt(l._3)).sum
+        if (totalY > maxSellCap && maxSellCap > 0) {
+          val scale = BigDecimal(maxSellCap) / BigDecimal(totalY)
+          buyLegs = buyLegs.flatMap { case (v, dx, _) =>
+            val scaledDx = (BigDecimal(dx) * scale).longValue.max(0L).min(dx)
+            if (scaledDx <= 0L) None
+            else v.previewSwap(scaledDx, sellsX = true).collect { case (outY, _, _) if outY > 0L => (v, scaledDx, outY) }
+          }
+          totalY = buyLegs.map(l => BigInt(l._3)).sum
+        }
+
+        // Adjust sellLegs so sum(dy) == totalY exactly (netY == 0).
+        var sellSum = sellLegs.map(l => BigInt(l._2)).sum
+        var guard = 0
+        while (sellSum != totalY && sellLegs.nonEmpty && guard < 128) {
+          val diff = totalY - sellSum
+          if (diff > 0) {
+            val ranked = sellLegs.indices.filter(i => sellLegs(i)._2 < sellLegs(i)._4)
+              .sortBy { i =>
+                val (v, dy, _, _) = sellLegs(i)
+                v.previewSwap(dy, sellsX = false).fold(Double.PositiveInfinity) { case (_, nx, ny) =>
+                  buyXPrice(v.entry, nx, ny)
+                }
+              }
+            if (ranked.isEmpty) guard = 128
+            else {
+              val idx = ranked.head
+              val (v, dy, _, cap) = sellLegs(idx)
+              val step = diff.min(BigInt(cap - dy)).toLong
+              v.previewSwap(dy + step, sellsX = false) match {
+                case Some((outX, _, _)) if outX > 0L =>
+                  sellLegs = sellLegs.updated(idx, (v, dy + step, outX, cap))
+                  sellSum += step
+                case _ => guard = 128
+              }
+            }
+          } else {
+            val needTrim = -diff
+            val ranked = sellLegs.indices.sortBy { i =>
+              val (v, dy, _, _) = sellLegs(i)
+              -v.previewSwap(dy, sellsX = false).fold(0.0) { case (_, nx, ny) =>
+                buyXPrice(v.entry, nx, ny)
+              }
+            }
+            val idx = ranked.head
+            val (v, dy, _, cap) = sellLegs(idx)
+            val nextDy = (BigInt(dy) - needTrim).max(BigInt(0)).toLong
+            val trimmed = dy - nextDy
+            if (nextDy == 0L) {
+              sellLegs = sellLegs.patch(idx, Nil, 1)
+              sellSum -= trimmed
+            } else {
+              v.previewSwap(nextDy, sellsX = false) match {
+                case Some((outX, _, _)) if outX > 0L =>
+                  sellLegs = sellLegs.updated(idx, (v, nextDy, outX, cap))
+                  sellSum -= trimmed
+                case _ =>
+                  sellLegs = sellLegs.patch(idx, Nil, 1)
+                  sellSum -= dy
+              }
+            }
+          }
+          guard += 1
+        }
+
+        if (buyLegs.isEmpty || sellLegs.isEmpty || sellSum != totalY) None
+        else {
+          val totalXIn  = buyLegs.map(l => BigInt(l._2)).sum
+          val totalXOut = sellLegs.map(l => BigInt(l._3)).sum
+          val surplus   = totalXOut - totalXIn
+          if (surplus < minSurplusX || !surplus.isValidLong) None
+          else {
+            val legs = buyLegs.map { case (v, dx, outY) => PlannedLeg(v, sellsX = true, dx, outY) } ++
+              sellLegs.map { case (v, dy, outX, _) => PlannedLeg(v, sellsX = false, dy, outX) }
+            if (legs.size >= 3 && legs.exists(_.venue.isV2) && legs.count(!_.venue.isV2) <= 1 &&
+              noGap(params, onPair, legs)) Some((surplus.toLong, legs))
+            else None
+          }
+        }
+      }
+    }
+
+    candidates.sortBy { case (surplus, legs) => (-surplus, legs.size) }.headOption
   }
 
   /**
@@ -791,13 +1019,15 @@ object LD2SettlementBuilder {
     val crossProbe = LD2Settlement.batch(params, onPair, orderedX, orderedY, Seq.empty)
     require(LD2Settlement.validRef(params, onPair, orderedX, orderedY), "Crossing orders need a priced venue on the pair")
 
+    val extAtHead = external.exists(_.headInputs)
+    val routableVenues = if (extAtHead) liveVenues.filter(_.isV2) else liveVenues
     val tradingLegs: Vector[PlannedLeg] = explicitLegs.getOrElse {
       if (crossProbe.dust) Vector.empty
       else if (crossProbe.residualX > 0) {
-        splitResidual(params, onPair, liveVenues, crossProbe.residualX.toLong, sellsX = true)
+        splitResidual(params, onPair, routableVenues, crossProbe.residualX.toLong, sellsX = true)
           .getOrElse(throw new IllegalArgumentException("Could not find a best-execution route for X residual"))
       } else if (crossProbe.residualY > 0) {
-        splitResidual(params, onPair, liveVenues, crossProbe.residualY.toLong, sellsX = false)
+        splitResidual(params, onPair, routableVenues, crossProbe.residualY.toLong, sellsX = false)
           .getOrElse(throw new IllegalArgumentException("Could not find a best-execution route for Y residual"))
       } else {
         Vector.empty
@@ -843,18 +1073,29 @@ object LD2SettlementBuilder {
       (order, owed.toLong)
     }
 
-    // A legacy leg takes input and output 0, putting the singleton at 1; V2 legs follow it.
+    // Data inputs: optional external prefix (e.g. SigmaUSD oracle at 0), then guardData, then optional suffix (e.g. ErgoDEX CL config).
+    val dataPre    = external.fold(Seq.empty[InputUTXO])(_.prependDataInputs)
+    val dataApp    = external.fold(Seq.empty[InputUTXO])(_.appendDataInputs)
+    val guardBase  = dataPre.size
+    val appDataIdx = guardBase + 4
+
+    // A legacy leg OR a slot-0 external order takes index 0, shifting the singleton past it.
     val legacyLegs = allLegs.filterNot(_.venue.isV2)
     require(legacyLegs.size <= 1, "At most one legacy venue fits in a transaction")
-    val singletonIdx = legacyLegs.size
-    val orderedLegs  = legacyLegs ++ allLegs.filter(_.venue.isV2)
-    val settlementOf = allLegs.zip(settlementLegs).toMap
+    require(!extAtHead || legacyLegs.isEmpty, "A slot-0 external order cannot share a batch with a legacy leg")
+    val (headExtIns, headExtOuts) =
+      if (extAtHead) external.get.build(0, 0, appDataIdx) else (Seq.empty[InputUTXO], Seq.empty[UTXO])
+    val singletonInIdx  = if (extAtHead) headExtIns.size else legacyLegs.size
+    val singletonOutIdx = if (extAtHead) headExtOuts.size else legacyLegs.size
+    val orderedLegs     = legacyLegs ++ allLegs.filter(_.venue.isV2)
+    val settlementOf    = allLegs.zip(settlementLegs).toMap
 
     // Build leg inputs and successors.
     val entryIndexById = state.entries.zipWithIndex.map { case (e, idx) => new ErgoId(e.id).toString -> idx }.toMap
     val legBuilt = orderedLegs.zipWithIndex.map { case (planned, legIdx) =>
       val sLeg    = settlementOf(planned)
-      val slot    = if (planned.venue.isV2) singletonIdx + 1 + (legIdx - legacyLegs.size) else 0
+      val inSlot  = if (planned.venue.isV2) singletonInIdx + 1 + (legIdx - legacyLegs.size) else 0
+      val outSlot = if (planned.venue.isV2) singletonOutIdx + 1 + (legIdx - legacyLegs.size) else 0
       val entryId = planned.venue.idHex
       val entryIx = entryIndexById(entryId)
       planned.venue match {
@@ -867,8 +1108,8 @@ object LD2SettlementBuilder {
           val legPlan = v2.pool.settleLeg(
             amountIn = planned.amountIn,
             xIn = nativeXIn,
-            singletonInputIdx = singletonIdx,
-            successor = slot,
+            singletonInputIdx = singletonInIdx,
+            successor = outSlot,
             extraX = dueNativeX,
             extraY = dueNativeY,
             compoundBps = compBps
@@ -882,7 +1123,7 @@ object LD2SettlementBuilder {
             curX = nextRealX,
             curY = nextRealY
           )
-          (entryIx, slot, legPlan.input, nextBox, nextEntry)
+          (entryIx, inSlot, outSlot, legPlan.input, nextBox, nextEntry)
 
         case leg: LegacyVenue =>
           require(planned.amountIn > 0L, "ErgoDEX legs must carry a positive swap")
@@ -894,7 +1135,7 @@ object LD2SettlementBuilder {
             curX = nx,
             curY = ny
           )
-          (entryIx, slot, leg.input, nextBox, nextEntry)
+          (entryIx, inSlot, outSlot, leg.input, nextBox, nextEntry)
 
         case hub: V1HubVenue =>
           require(planned.amountIn > 0L, "V1 hub legs must carry a positive swap")
@@ -902,11 +1143,11 @@ object LD2SettlementBuilder {
           val nextBox = nextBoxRaw.setCreationHeight(height)
           val (_, nx, ny) = hub.previewSwap(planned.amountIn, planned.sellsX).get
           val nextEntry = hub.entry.copy(state = LD2Settlement.stateOf(toBoxView(nextBox, ctx)), curX = nx, curY = ny)
-          (entryIx, slot, hub.input, nextBox, nextEntry)
+          (entryIx, inSlot, outSlot, hub.input, nextBox, nextEntry)
       }
     }
 
-    val updatedEntries = legBuilt.foldLeft(state.entries) { case (acc, (entryIx, _, _, _, nextEntry)) =>
+    val updatedEntries = legBuilt.foldLeft(state.entries) { case (acc, (entryIx, _, _, _, _, nextEntry)) =>
       acc.updated(entryIx, nextEntry)
     }
     val updatedOnPair = updatedEntries.filter(_.onPair(tokenX, tokenY))
@@ -915,9 +1156,9 @@ object LD2SettlementBuilder {
 
     val directionsAfter = plan.directionsAfter(tokenX, tokenY, state.directions).toVector
 
-    val legCount     = legBuilt.size
-    val firstPayout  = singletonIdx + 1 + legCount - legacyLegs.size
-    val orderInputs  = orders.zipWithIndex.map { case (o, i) => o.settleInput(singletonIdx, firstPayout + i) }
+    val v2LegCount   = legBuilt.size - legacyLegs.size
+    val firstPayout  = singletonOutIdx + 1 + v2LegCount
+    val orderInputs  = orders.zipWithIndex.map { case (o, i) => o.settleInput(singletonInIdx, firstPayout + i) }
     val payoutBoxes  = orderPayouts.map { case (o, bought) => o.payoutBox(bought).setCreationHeight(height) }
 
     // The rollup's ERG: the Lithos execution fees, the external order's ERG-only fee and X when X is
@@ -948,8 +1189,8 @@ object LD2SettlementBuilder {
     // included, is the rollup's: it goes into that token's auction. The external order's sold amount
     // counts as an input and what it is owed as an output; LIT fees are the producer's.
     val litFees = orders.map(o => BigInt(o.terms.lithosExecFeeLit)).sum
-    val nonFundingIns  = (singleton.input +: legBuilt.map(_._3)) ++ orderInputs
-    val nonFundingOuts = legBuilt.map(_._4) ++ payoutBoxes
+    val nonFundingIns  = (singleton.input +: legBuilt.map(_._4)) ++ orderInputs
+    val nonFundingOuts = legBuilt.map(_._5) ++ payoutBoxes
     val pairTokens = Seq(tokenX, tokenY).filterNot(_.sameElements(LD2Settlement.ErgId)).map(new ErgoId(_))
     def leftOver(tid: ErgoId): Long = {
       val isX = tid.getBytes.sameElements(tokenX)
@@ -975,14 +1216,14 @@ object LD2SettlementBuilder {
     val producer   = if (buyLitCount > 0L || buyLits.nonEmpty) Some(guardData.producer(producerFunding)) else None
     val buyLitOuts = if (buyLitCount > 0L) Seq(LD2BuyLits.made(scripts, producer.get, buyLitCount, params).setCreationHeight(height)) else Seq.empty
     val firstGroupPayout = firstPayout + payoutBoxes.size + rollupOuts.size + buyLitOuts.size
-    val firstBuyLitIn    = singletonIdx + 1 + legCount - legacyLegs.size + orderInputs.size
+    val firstBuyLitIn    = singletonInIdx + 1 + v2LegCount + orderInputs.size
     val buyLitPlaced = buyLitGroups.zipWithIndex.flatMap { case (group, g) =>
       val coordIdx = firstBuyLitIn + buyLits.indexWhere(_.input.id == group.head.input.id)
       val payout = UTXO(group.head.producer, Math.multiplyExact(LD2Settlement.BuyLitKeepErg, group.size.toLong),
         Seq(Token(scripts.protocol.litId, groupOwed(g))), Seq(bytes(group.head.input.id.getBytes))).setCreationHeight(height)
       group.zipWithIndex.map { case (member, m) =>
         val spent = member.input
-          .withCtxVar(1.toByte, ErgoValue.of(singletonIdx))
+          .withCtxVar(1.toByte, ErgoValue.of(singletonInIdx))
           .withCtxVar(2.toByte, ErgoValue.of(coordIdx))
         (member.input.id, if (m == 0) spent.withCtxVar(3.toByte, ErgoValue.of(firstGroupPayout + g)) else spent, if (m == 0) Some(payout) else None)
       }
@@ -992,20 +1233,22 @@ object LD2SettlementBuilder {
 
     val firstExtIn  = firstBuyLitIn + buyLitInputs.size
     val firstExtOut = firstGroupPayout + buyLitPayouts.size
-    val (extInputs, extOutputs) = external.fold((Seq.empty[InputUTXO], Seq.empty[UTXO]))(_.place(firstExtIn, firstExtOut))
+    val (tailExtIns, tailExtOuts) =
+      if (extAtHead) (Seq.empty[InputUTXO], Seq.empty[UTXO])
+      else external.fold((Seq.empty[InputUTXO], Seq.empty[UTXO]))(_.build(firstExtIn, firstExtOut, appDataIdx))
 
-    val legTuples = legBuilt.map { case (entryIx, slot, _, _, _) => (entryIx, (slot, slot)) }.toArray
+    val legTuples = legBuilt.map { case (entryIx, inSlot, outSlot, _, _, _) => (entryIx, (inSlot, outSlot)) }.toArray
     val legsVar = ErgoValue.of(
       Colls.fromArray(legTuples),
       ErgoType.pairType(scalaIntType, ErgoType.pairType(scalaIntType, scalaIntType))
     )
     val baseSingletonIn = singleton.input
       .withCtxVar(0.toByte, ErgoValue.of(0.toByte))
-      .withCtxVar(1.toByte, ErgoValue.of(singletonIdx))
-      .withCtxVar(2.toByte, ErgoValue.of(0))
-      .withCtxVar(3.toByte, ErgoValue.of(1))
-      .withCtxVar(4.toByte, ErgoValue.of(2))
-      .withCtxVar(5.toByte, ErgoValue.of(3))
+      .withCtxVar(1.toByte, ErgoValue.of(singletonOutIdx))
+      .withCtxVar(2.toByte, ErgoValue.of(guardBase + 0))
+      .withCtxVar(3.toByte, ErgoValue.of(guardBase + 1))
+      .withCtxVar(4.toByte, ErgoValue.of(guardBase + 2))
+      .withCtxVar(5.toByte, ErgoValue.of(guardBase + 3))
       .withCtxVar(6.toByte, byteColls(state.entries.map(_.bytes)))
       .withCtxVar(9.toByte, legsVar)
       .withCtxVar(10.toByte, ErgoValue.pairOf(bytes(tokenX), bytes(tokenY)))
@@ -1020,16 +1263,17 @@ object LD2SettlementBuilder {
     val nextHash      = LD2Settlement.stateHash(updatedEntries, directionsAfter)
     val nextSingleton = singletonSuccessor(singleton.input, height, nextHash)
 
-    val legacyIns  = legBuilt.filter(_._2 == 0 && legacyLegs.nonEmpty).map(_._3)
-    val legacyOuts = legBuilt.filter(_._2 == 0 && legacyLegs.nonEmpty).map(_._4)
-    val v2Ins      = legBuilt.drop(legacyLegs.size).map(_._3)
-    val v2Outs     = legBuilt.drop(legacyLegs.size).map(_._4)
-    val allInputs  = (legacyIns :+ spentSingleton) ++ v2Ins ++ orderInputs ++ buyLitInputs ++ extInputs ++ producerFunding
-    val allOutputs = (legacyOuts :+ nextSingleton) ++ v2Outs ++ payoutBoxes ++ rollupOuts ++ buyLitOuts ++
-      buyLitPayouts ++ extOutputs
+    val legacyIns  = legBuilt.take(legacyLegs.size).map(_._4)
+    val legacyOuts = legBuilt.take(legacyLegs.size).map(_._5)
+    val v2Ins      = legBuilt.drop(legacyLegs.size).map(_._4)
+    val v2Outs     = legBuilt.drop(legacyLegs.size).map(_._5)
+    val allInputs  = headExtIns ++ legacyIns ++ Seq(spentSingleton) ++ v2Ins ++ orderInputs ++ buyLitInputs ++ tailExtIns ++ producerFunding
+    val allOutputs = headExtOuts ++ legacyOuts ++ Seq(nextSingleton) ++ v2Outs ++ payoutBoxes ++ rollupOuts ++ buyLitOuts ++
+      buyLitPayouts ++ tailExtOuts
+    val allDataInputs = dataPre ++ guardData.toSeq ++ dataApp
     val builder = TxBuilder(ctx)
       .setInputs(allInputs: _*)
-      .setDataInputs(guardData.toSeq: _*)
+      .setDataInputs(allDataInputs: _*)
       .setOutputs(allOutputs: _*)
     val withPreHeader = preHeader.fold(builder)(builder.setPreHeader)
     val tx = withPreHeader.buildTx(fee, producerChange)
@@ -1161,7 +1405,7 @@ object LD2SettlementBuilder {
       .withRegNum(9, bytes(spent.id.getBytes))
       .setCreationHeight(height)
 
-  private def applyToEntries(onPair: Seq[LD2Settlement.Entry], legs: Seq[PlannedLeg]): Seq[LD2Settlement.Entry] = {
+  def applyToEntries(onPair: Seq[LD2Settlement.Entry], legs: Seq[PlannedLeg]): Seq[LD2Settlement.Entry] = {
     val moved = legs.flatMap { leg =>
       if (leg.amountIn == 0L) None
       else leg.venue.previewSwap(leg.amountIn, leg.sellsX).map { case (_, nx, ny) =>

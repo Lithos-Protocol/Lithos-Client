@@ -162,7 +162,16 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
           val arbBudget = stratumParams.candidate.limitsFor(configs.CandidateSourceConfig.Arb).budget
 
           // Opt-in protected V2 close source wired only when batching.arb.lithosdexV2 IDs are configured.
-          val protectedSource = Try(LD2ArbSource.configured(config, nodeConfig, emissionHandler, arbBudget)) match {
+          val externalSources = LD2ArbSource.ExternalSources(
+            poolTracker = Some(poolTracker),
+            zcTracker = Some(zcTracker),
+            zcResolver = Some(zcResolver),
+            machina = Some(machinaHandoff),
+            ergoDexConfig = ergoDexBatching,
+            deniedPools = denied
+          )
+          val protectedSource = Try(LD2ArbSource.configured(config, nodeConfig, emissionHandler, arbBudget,
+            externalSources, stratumParams.candidate.useTruePropCollection)) match {
             case Success(sourceOpt) => sourceOpt
             case Failure(ex) =>
               logger.warn(s"Ignoring invalid V2 arbitrage deployment: ${ex.getMessage}")

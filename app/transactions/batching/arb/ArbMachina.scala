@@ -25,14 +25,24 @@ class MachinaHandoff(val active: Boolean, val deniedPools: Set[String]) {
 
   /** The block height the orders were offered for, and the orders, ERG/token ones routed through their pool. */
   private val held = new AtomicReference(Option.empty[(Int, Vector[MachinaOrder])])
+  /** Every live Machina order seen for `blockHeight`, including ones ErgoDEX left unfilled, for V2 external orders. */
+  private val visible = new AtomicReference(Option.empty[(Int, Vector[MachinaOrder])])
 
   /** Replaces what is offered with `orders`, for the block at `blockHeight` only. */
   def offer(blockHeight: Int, orders: Seq[MachinaOrder]): Unit =
     held.set(Some(blockHeight -> orders.take(MachinaHandoff.MaxOrders).toVector))
 
+  /** Replaces the full live Machina snapshot for `blockHeight`, bounded to [[MachinaHandoff.MaxOrders]]. */
+  def offerVisible(blockHeight: Int, orders: Seq[MachinaOrder]): Unit =
+    visible.set(Some(blockHeight -> orders.take(MachinaHandoff.MaxOrders).toVector))
+
   /** The orders offered for `blockHeight`, or none when the last offer was for another block. */
   def at(blockHeight: Int): Vector[MachinaOrder] =
     held.get.collect { case (height, orders) if height == blockHeight => orders }.getOrElse(Vector.empty)
+
+  /** Every live Machina order seen for `blockHeight`, falling back to `at(blockHeight)` if none was separately recorded. */
+  def visibleAt(blockHeight: Int): Vector[MachinaOrder] =
+    visible.get.collect { case (height, orders) if height == blockHeight => orders }.getOrElse(at(blockHeight))
 
   /** Box ids of orders the arb stage could not build, until the batcher takes them; at most [[MachinaHandoff.MaxOrders]]. */
   private val refused = new AtomicReference(Set.empty[String])

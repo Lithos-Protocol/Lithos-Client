@@ -326,6 +326,39 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(arbLegs.size == 2)
       val arbPlan = LD2Settlement.batch(LD2Settlement.Params(), Seq(vHub.entry, vCheap.entry), 0, 0, arbLegs.map(_.toSettlementLeg))
       assert(arbPlan.surplusX > 0 && arbPlan.lpArbX > 0)
+
+      // 5. Multi-venue arbitrage across 3 venues (H10-12c): two off-market CL positions on the same
+      //    side against the hub capture strictly more surplus than any 2-venue pair and sign cleanly.
+      val clId2 = ErgoId.create("6b" * 32)
+      val cheapCl2 = Position(ErgLit, Reserves(12L * erg, 32L * erg, BigInt(36L * erg), BigInt(96L * erg)), id = clId2)
+      val vCheap2 = LD2SettlementBuilder.V2Venue(LD2Swaps.position(inputAt(cheapCl2.box(ctx), ctx, 10, "b9" * 32), scripts, clId2).get)
+      val threeVenues = Vector(vHub, vCheap, vCheap2).sortBy(_.idHex)
+      val threeEntries = threeVenues.map(_.entry)
+      val multiLegs = LD2SettlementBuilder.planArbitrage(LD2Settlement.Params(), threeEntries, threeVenues).get
+      assert(multiLegs.size == 3)
+      val multiSurplus = -multiLegs.map(_.toSettlementLeg.flowX).sum
+      val bestTwoSurplus = Seq(Seq(vHub, vCheap), Seq(vHub, vCheap2), Seq(vCheap, vCheap2)).flatMap { pair =>
+        LD2SettlementBuilder.planArbitrage(LD2Settlement.Params(), threeEntries, pair)
+          .map(ls => -ls.map(_.toSettlementLeg.flowX).sum)
+      }.foldLeft(BigInt(0))(_ max _)
+      assert(multiSurplus > bestTwoSurplus, s"3-venue surplus $multiSurplus did not beat 2-venue $bestTwoSurplus")
+
+      val multiSingBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
+        bytes(scripts.settlementLogic.hashedValueBytes),
+        ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(threeEntries))),
+        bytes(Array.fill[Byte](32)(0)))), ctx, 0, "ba" * 32)
+      val multiState = LD2SettlementBuilder.ChainState(
+        LD2SettlementBuilder.Singleton.parse(multiSingBox, scripts).get,
+        threeEntries,
+        threeVenues.map(v => v.idHex -> v).toMap,
+        Vector.empty
+      )
+      val multiBatch = LD2SettlementBuilder.buildBatch(
+        ctx, scripts, multiState, guard, pairLit, Seq.empty, Seq(prodIn), producer.getAddress, height,
+        explicitLegs = Some(multiLegs), preHeader = Some(child.preHeader)
+      ).get
+      accepts(producer, multiBatch.tx)
     }
   }
 

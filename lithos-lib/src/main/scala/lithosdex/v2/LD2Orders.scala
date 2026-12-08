@@ -168,6 +168,7 @@ object LD2Orders {
 
     val recipientBytes = input.parseCollReg[Byte](0)
     val recipient      = Contract(ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(recipientBytes))
+    require(java.util.Arrays.equals(recipient.propBytes, recipientBytes), "Order recipient script does not reserialize")
     val rawVenues      = input.parseCollReg[Coll[Byte]](1).toVector.map(_.toArray)
     require(rawVenues.nonEmpty && rawVenues.forall(_.length == 32), "Invalid V2 order venue list")
     val venues = rawVenues.map(new ErgoId(_))
@@ -219,7 +220,7 @@ object LD2Orders {
              change: Address): UnsignedTransaction = {
     val spent  = orderInput.withCtxVar(0.toByte, ErgoValue.of(ModeCancel))
     val payout = UTXO(recipient, orderInput.value, orderInput.tokens, Seq(bytes(orderInput.id.getBytes)))
-    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout).buildTx(Parameters.MinFee, change)
+    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout, UTXO.feeBox(Parameters.MinFee)).buildTx(0L, change)
   }
 
   /** Build a permissionless full refund after `expiryHeight` (mode 2). The caller funds the miner fee. */
@@ -232,15 +233,16 @@ object LD2Orders {
       .withCtxVar(0.toByte, ErgoValue.of(ModeExpire))
       .withCtxVar(2.toByte, ErgoValue.of(0))
     val payout = UTXO(order.recipient, order.input.value, order.input.tokens, Seq(bytes(order.input.id.getBytes)))
-    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout).buildTx(Parameters.MinFee, change)
+    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout, UTXO.feeBox(Parameters.MinFee)).buildTx(0L, change)
   }
 
   /**
    * Build a public fallback fill (mode 3) against one authenticated V2 pool outside a Lithos block.
    *
    * Data inputs: the gate's, `[emission, singleton, queue...]`.
-   * Outputs: `[0: poolSuccessor, 1: orderPayout]`. The executor keeps the public execution fee, less
-   * the miner fee, in `change`; every other nanoERG of the order returns in the payout.
+   * Outputs: `[0: poolSuccessor, 1: orderPayout, 2: minerFee]`. The executor keeps the public
+   * execution fee, less the miner fee, in `change`; every other nanoERG of the order returns in
+   * the payout.
    */
   def publicFallback(ctx: BlockchainContext,
                      order: Order,
@@ -277,8 +279,51 @@ object LD2Orders {
     TxBuilder(ctx)
       .setInputs((Seq(poolPlan.input, orderInput) ++ funding): _*)
       .setDataInputs(gate.dataInputs: _*)
-      .setOutputs(poolPlan.successor, payout)
-      .buildTx(Parameters.MinFee, change)
+      .setOutputs(poolPlan.successor, payout, UTXO.feeBox(Parameters.MinFee))
+      .buildTx(0L, change)
+  }
+
+  /**
+   * Build a public fallback fill (mode 3) routed across up to [[LD2Routes.MaxPools]] authenticated
+   * V2 pools sharing the order's pair outside a Lithos block.
+   *
+   * Pool successors occupy outputs `0 .. legs.size - 1`, followed by the order payout at `legs.size`
+   * and the explicit miner fee box at `legs.size + 1`.
+   */
+  def publicFallbackRouted(ctx: BlockchainContext,
+                           order: Order,
+                           legs: Vector[LD2Routes.Leg],
+                           xIn: Boolean,
+                           gate: LD2PublicGate,
+                           funding: Seq[InputUTXO],
+                           change: Address): Try[UnsignedTransaction] = Try {
+    require(legs.nonEmpty, "Routed public fallback requires at least one pool leg")
+    if (legs.size == 1) return publicFallback(ctx, order, legs.head.pool, gate, funding, change)
+
+    val terms  = order.terms
+    val height = ctx.getHeight
+    require(terms.fallbackHeight > 0 && height >= terms.fallbackHeight && height < terms.expiryHeight,
+      "Order is unavailable for public fallback at this height")
+    require(legs.map(_.in).sum == terms.amountIn, "Route legs must sum to the order's exact input amount")
+    val totalOut = LD2Routes.total(legs)
+    require(totalOut.isValidLong && totalOut.toLong >= terms.minOut, "Routed public quote falls below minOut")
+
+    val swapPlans = legs.zipWithIndex.map { case (leg, outIdx) =>
+      leg.pool.publicSwap(amount = leg.in, xIn = xIn, minOut = leg.out, successor = outIdx, gate = gate).get
+    }
+    val orderInput = order.input
+      .withCtxVar(0.toByte, ErgoValue.of(ModeFallback))
+      .withCtxVar(2.toByte, ErgoValue.of(legs.size))
+      .withCtxVar(3.toByte, ErgoValue.of(gate.emissionIdx))
+      .withCtxVar(4.toByte, ErgoValue.of(gate.singletonIdx))
+      .withCtxVar(5.toByte, gate.queueVar)
+
+    val payout = order.payoutBox(totalOut.toLong, publicFill = true)
+    TxBuilder(ctx)
+      .setInputs((swapPlans.map(_.input) ++ Seq(orderInput) ++ funding): _*)
+      .setDataInputs(gate.dataInputs: _*)
+      .setOutputs((swapPlans.map(_.successor) :+ payout :+ UTXO.feeBox(Parameters.MinFee)): _*)
+      .buildTx(0L, change)
   }
 
   private def tokenSum(box: InputUTXO, tokenId: ErgoId): Long =

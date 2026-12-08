@@ -533,6 +533,94 @@ object Configs {
             "here before running on mainnet")
     }
 
+    // ---- lithosdex-v2 & batching.arb.lithosdexV2 ----
+    def optionalHexId(key: String): Option[String] =
+      v.string(key).map(_.trim).filter(_.nonEmpty).flatMap { raw =>
+        if (raw.matches("(?i)[0-9a-f]{64}")) Some(raw)
+        else {
+          v.problem(key, s""""$raw" is not a 64-character hex token ID""")
+          None
+        }
+      }
+    optionalHexId("batching.arb.lithosdexV2.settlementNft")
+    val v2HubPool = optionalHexId("batching.arb.lithosdexV2.poolNft")
+    val v2HubVault = optionalHexId("batching.arb.lithosdexV2.vaultNft")
+    val v2HubProv = optionalHexId("batching.arb.lithosdexV2.provisionToken")
+    if (v2HubPool.isDefined) {
+      if (v2HubVault.isEmpty && v.string("batching.arb.lithosdexV2.vaultNft").forall(_.trim.isEmpty))
+        v.problem("batching.arb.lithosdexV2.vaultNft", "is required when batching.arb.lithosdexV2.poolNft is set")
+      if (v2HubProv.isEmpty && v.string("batching.arb.lithosdexV2.provisionToken").forall(_.trim.isEmpty))
+        v.problem("batching.arb.lithosdexV2.provisionToken", "is required when batching.arb.lithosdexV2.poolNft is set")
+    }
+
+    v.bool("lithosdex-v2.client.enabled")
+    v.bool("lithosdex-v2.customerOrders.candidate.enabled")
+    v.range("lithosdex-v2.settlement.maxBatchesPerBlock",
+      v.int("lithosdex-v2.settlement.maxBatchesPerBlock"), 1, CandidateSourceConfig.MaxTxs, "settlement batches per block")
+    Try(config.getOptional[Seq[String]]("lithosdex-v2.settlement.legacyVenues")) match {
+      case Success(Some(entries)) =>
+        entries.foreach { raw =>
+          val ok = raw.split(":") match {
+            case Array(nft, kind) =>
+              nft.trim.matches("(?i)[0-9a-f]{64}") &&
+                Try(kind.trim.toByte).toOption.exists(k =>
+                  k == lithosdex.v2.LD2Settlement.KindErgoDexN2T || k == lithosdex.v2.LD2Settlement.KindErgoDexT2T)
+            case _ => false
+          }
+          if (!ok)
+            v.problem("lithosdex-v2.settlement.legacyVenues",
+              s""""$raw" must be "<64-hex-nft>:<kind>" where kind is 2 (ERG/token) or 3 (token/token)""")
+        }
+      case Success(None) => ()
+      case Failure(_) =>
+        v.problem("lithosdex-v2.settlement.legacyVenues", "must be a list of \"<64-hex-nft>:<kind>\" strings")
+    }
+    v.bool("lithosdex-v2.settlement.listV1Hub")
+    v.duration("lithosdex-v2.maintenance.interval").foreach { d =>
+      if (d.toMillis < 60000L || d.toMillis > 604800000L)
+        v.problem("lithosdex-v2.maintenance.interval", s"${d.toString} is outside 60000ms..604800000ms")
+    }
+    v.longRange("lithosdex-v2.maintenance.minPendingNanoErg",
+      v.long("lithosdex-v2.maintenance.minPendingNanoErg"), 0L, Long.MaxValue, "nanoERG")
+    v.longRange("lithosdex-v2.maintenance.minPendingRawLit",
+      v.long("lithosdex-v2.maintenance.minPendingRawLit"), 0L, Long.MaxValue, "raw LIT")
+    v.bool("lithosdex-v2.maintenance.refresh")
+    v.bool("lithosdex-v2.maintenance.refreshProvisions")
+    v.duration("lithosdex-v2.maintenance.refreshInterval").foreach { d =>
+      if (d.toMillis < 60000L || d.toMillis > 604800000L)
+        v.problem("lithosdex-v2.maintenance.refreshInterval", s"${d.toString} is outside 60000ms..604800000ms")
+    }
+    v.bool("lithosdex-v2.maintenance.advanceCreations")
+    v.bool(s"${LD2AuctionBuyerConfig.Prefix}.enabled")
+    v.duration(s"${LD2AuctionBuyerConfig.Prefix}.interval").foreach { d =>
+      if (d.toMillis < 5000L || d.toMillis > 86400000L)
+        v.problem(s"${LD2AuctionBuyerConfig.Prefix}.interval", s"${d.toString} is outside 5000ms..86400000ms")
+    }
+    v.longRange(s"${LD2AuctionBuyerConfig.Prefix}.minProfitNanoErg",
+      v.long(s"${LD2AuctionBuyerConfig.Prefix}.minProfitNanoErg"), 0L, Long.MaxValue, "nanoERG net profit")
+    v.range(s"${LD2AuctionBuyerConfig.Prefix}.minReturnPercent",
+      v.int(s"${LD2AuctionBuyerConfig.Prefix}.minReturnPercent"), 0, 10000, "percent return on ERG paid out")
+    v.longRange(s"${LD2AuctionBuyerConfig.Prefix}.maxErgIn",
+      v.long(s"${LD2AuctionBuyerConfig.Prefix}.maxErgIn"), 0L, Long.MaxValue, "nanoERG cap per auction buy")
+    v.range(s"${LD2AuctionBuyerConfig.Prefix}.maxAuctionsPerTx",
+      v.int(s"${LD2AuctionBuyerConfig.Prefix}.maxAuctionsPerTx"), 1, 32, "auctions per transaction")
+    v.range(s"${LD2AuctionBuyerConfig.Prefix}.maxPerPass",
+      v.int(s"${LD2AuctionBuyerConfig.Prefix}.maxPerPass"), 1, 32, "auction buys per pass")
+
+    v.bool(s"${LD2FallbackExecutorConfig.Prefix}.enabled")
+    v.duration(s"${LD2FallbackExecutorConfig.Prefix}.interval").foreach { d =>
+      if (d.toMillis < 5000L || d.toMillis > 86400000L)
+        v.problem(s"${LD2FallbackExecutorConfig.Prefix}.interval", s"${d.toString} is outside 5000ms..86400000ms")
+    }
+    v.longRange(s"${LD2FallbackExecutorConfig.Prefix}.minRevenueNanoErg",
+      v.long(s"${LD2FallbackExecutorConfig.Prefix}.minRevenueNanoErg"), 0L, Long.MaxValue, "nanoERG net executor reward")
+    v.range(s"${LD2FallbackExecutorConfig.Prefix}.maxPerPass",
+      v.int(s"${LD2FallbackExecutorConfig.Prefix}.maxPerPass"), 1, 32, "fallback fills per pass")
+    v.longRange(s"${LD2FallbackExecutorConfig.Prefix}.skipTtlMs",
+      v.long(s"${LD2FallbackExecutorConfig.Prefix}.skipTtlMs"), 1000L, 3600000L, "milliseconds")
+    v.range(s"${LD2FallbackExecutorConfig.Prefix}.maxSkipped",
+      v.int(s"${LD2FallbackExecutorConfig.Prefix}.maxSkipped"), 1, 4096, "skipped order boxes")
+
     OracleConfig.validate(config)
     v.finish()
   }

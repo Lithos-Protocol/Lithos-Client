@@ -248,15 +248,34 @@ class LDPoolIndexSpec extends TestKit(ActorSystem("ld-pool-index-spec")) with An
 
       val sound  = created(ErgoId.create("91" * 32), ErgoId.create("92" * 32), "93" * 32, "95" * 32, stage = 0L)
       val forged = created(ErgoId.create("a1" * 32), ErgoId.create("a2" * 32), "a3" * 32, "a5" * 32, stage = 2L)
+      // A spam box under scripts.fullRange.guard carrying never-seen IDs and no stage-0 request:
+      // must be rejected BEFORE calling scripts.fullRangePool(ids) so fullRangeCache cannot be DoSed.
+      val spamPoolNft  = ErgoId.create("b1" * 32)
+      val spamVaultNft = ErgoId.create("b2" * 32)
+      val spamProvTok  = ErgoId.create("b3" * 32)
+      val spamBox = LDNodeFixtures.nodeBox(ctx, UTXO(scripts.fullRange.guard, rent,
+        Seq(Token(spamPoolNft, 1L), Token(litId, 500L * Parameters.OneErg), Token(tokenX, 2000L),
+          Token(spamProvTok, LDHelpers.PROV_TOKEN_SUPPLY - 1L)),
+        Seq(longs(LD2Genesis.fullRangePolicy(): _*), ErgoValue.pairOf(zero, zero), longs(0L, 0L, rent),
+          byteColls(Seq(litId.getBytes, tokenX.getBytes, spamVaultNft.getBytes, spamProvTok.getBytes,
+            Array.fill[Byte](32)(7))),
+          ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY))).setCreationHeight(1000), index = 0, txId = "c9" * 32)
+      when(api.indexedBoxById(spamPoolNft.toString)).thenReturn(Success(None))
+      when(api.unspentBoxesByTokenId(spamPoolNft.toString, Paging(0, 3), SortDirection.Desc, MempoolOptions.WithMempool))
+        .thenReturn(Success(Seq(indexed(spamBox))))
       when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
-        SortDirection.Desc, MempoolOptions.WithMempool)).thenReturn(Success(Seq(indexed(sound), indexed(forged))))
+        SortDirection.Desc, MempoolOptions.WithMempool)).thenReturn(Success(Seq(indexed(spamBox), indexed(sound), indexed(forged))))
 
+      val cacheBefore = scripts.cachedFullRangePoolCount
       val (pools, truncated) = index.v2FullRanges(ctx, scripts).get
+      scripts.cachedFullRangePoolCount shouldBe cacheBefore
       truncated shouldBe false
       pools.map(_.id.toString) shouldBe Vector("91" * 32)
       pools.head.tokenX shouldBe Some(litId)
       index.v2FullRange(ctx, ErgoId.create("91" * 32), scripts).get.map(_.input.id.toString) shouldBe Some(sound.boxId)
       index.v2FullRange(ctx, ErgoId.create("a1" * 32), scripts).get shouldBe None
+      index.v2FullRange(ctx, spamPoolNft, scripts).get shouldBe None
+      scripts.cachedFullRangePoolCount shouldBe cacheBefore
     }
   }
 

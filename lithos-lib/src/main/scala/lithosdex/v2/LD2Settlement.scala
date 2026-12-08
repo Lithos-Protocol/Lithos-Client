@@ -182,14 +182,19 @@ object LD2Settlement {
   def auctionPrice(terms: Seq[Long], height: Int): Option[BigInt] = {
     require(terms.size == 4, "Auction terms are four longs")
     val Seq(opening, start, halving, maxHalvings) = terms
-    if (height.toLong <= start) None
+    require(opening >= 0L && halving >= 1L && maxHalvings >= 0L && maxHalvings <= 25L, "Auction terms are malformed")
+    val h = BigInt(height)
+    val s = BigInt(start)
+    if (h <= s) None
     else {
-      val elapsed = height.toLong - start
-      val halvings = elapsed / halving
-      if (halvings >= maxHalvings) Some(BigInt(0))
+      val elapsed = h - s
+      val half = BigInt(halving)
+      val halvings = elapsed / half
+      if (halvings >= BigInt(maxHalvings)) Some(BigInt(0))
       else {
-        val top = opening / (1L << halvings)
-        Some(BigInt(top) * (2L * halving - elapsed % halving) / (2L * halving))
+        val top = BigInt(opening) >> halvings.toInt
+        val twoHalf = half * 2
+        Some(top * (twoHalf - (elapsed % half)) / twoHalf)
       }
     }
   }

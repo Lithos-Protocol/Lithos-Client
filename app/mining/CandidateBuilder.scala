@@ -12,7 +12,7 @@ import node.NodeApi
 import org.ergoplatform.appkit.ErgoClient
 import org.slf4j.{Logger, LoggerFactory}
 import stratum.{CollateralData, CollateralNotFoundException}
-import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs, RequestProtectedArbTxs}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTx, CandidateTxsDropped, PrepareBlockTxs, RequestArbTxs, RequestBlockTxs, RequestPostArbTxs, RequestProtectedArbTxs}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital, CandidateRefusal}
 import java.util.UUID
 
@@ -65,9 +65,23 @@ class CandidateBuilder(client: ErgoClient,
   private val enabledSources: Seq[MiningMessages.CandidateSource] =
     askedSources.filterNot(_.name == configs.CandidateSourceConfig.Arb)
 
+  /**
+   * Sources asked after the arb stage answers rather than before it. When V2 settlements are active
+   * (`arbStage.needsGenesis`), the V1 LithosDex batcher runs after settlements so V2 can list and
+   * settle the confirmed V1 ERG/LIT hub first, and V1 mempool swaps chain onto the hub box V2 leaves.
+   */
+  private val postArbIndices: Seq[Int] =
+    if (arbStage.exists(_.needsGenesis))
+      enabledSources.indices.filter(i => enabledSources(i).name == configs.CandidateSourceConfig.LithosDex)
+    else Seq.empty
+
+  /** Sources asked at the start of a collection round (everything except `postArbIndices`). */
+  private val preArbIndices: Seq[Int] =
+    enabledSources.indices.filterNot(postArbIndices.contains)
+
   /** Where in `enabledSources` the batchers sit whose admitted bundles the arb stage builds on. */
   private val arbBasisIndices: Seq[Int] =
-    enabledSources.indices.filter(i => ArbBasisSources.contains(enabledSources(i).name))
+    preArbIndices.filter(i => ArbBasisSources.contains(enabledSources(i).name))
 
   /** The package cannot hold more than every asked source is allowed between them. */
   private val totalTxLimit: Int = askedSources.map(source => limitsFor(source.name).maxTxs).sum
@@ -112,6 +126,8 @@ class CandidateBuilder(client: ErgoClient,
     /** The arb stage's admitted bundles once it answers, and whether it has been asked this round. */
     var arbAnswer: Option[Seq[CandidateBundle]] = None
     var arbAsked: Boolean = false
+    /** Whether post-arb sources (`postArbIndices`) have been asked for this round. */
+    var postArbAsked: Boolean = postArbIndices.isEmpty
   }
 
   /** Every source asked has answered, the arb stage included when this client runs one. */
@@ -325,6 +341,7 @@ class CandidateBuilder(client: ErgoClient,
         if (nowNanos() - attempt.startedAt >= sourceDeadlineNanos) stopWaiting(round)
         else {
           if (round.arbAnswer.isEmpty) round.arbAnswer = Some(bundles)
+          if (postArbIndices.nonEmpty && !round.postArbAsked) askPostArb(round)
           if (complete(round)) assemble(round)
         }
       }
@@ -520,8 +537,9 @@ class CandidateBuilder(client: ErgoClient,
         config.blockTxTimeout.milliseconds, self, CollectTimedOut(attempt))(context.dispatcher)
 
       // Each source is bounded against its own allowance before anything is combined, so a busy
-      // source cannot take the space a quieter one was given.
-      enabledSources.zipWithIndex.foreach { case (source, index) =>
+      // source cannot take the space a quieter one was given. Post-arb sources wait for `askPostArb`.
+      preArbIndices.foreach { index =>
+        val source = enabledSources(index)
         val limits = limitsFor(source.name)
         // Cap the V2 candidate flush wait at 1s so optional fee flushes never stretch block collection.
         val sourceTimeout =
@@ -551,6 +569,39 @@ class CandidateBuilder(client: ErgoClient,
       // With no DEX batcher asked there is nothing to wait for
       if (arbStage.nonEmpty && arbBasisIndices.isEmpty) askArb(round)
     }
+
+  /**
+   * Asks sources sequenced after the arb stage (V1 LithosDex when V2 settlements are active),
+   * passing the arb stage's admitted bundles as basis so they chain onto post-settlement pool boxes.
+   */
+  private def askPostArb(round: Collection): Unit = {
+    round.postArbAsked = true
+    val attempt = round.attempt
+    val arbBasis = round.arbAnswer.getOrElse(Seq.empty)
+    val arbBasisTxs = arbBasis.iterator.flatMap(_.members.iterator.map(_.id)).toSet
+    postArbIndices.foreach { index =>
+      val source = enabledSources(index)
+      val limits = limitsFor(source.name)
+      (source.ref ? RequestPostArbTxs(attempt.height, limits.maxTxs, attempt.refresh, arbBasis))
+        .mapTo[BlockTxsReady]
+        .map { reply =>
+          if (reply.blockHeight != attempt.height) Seq.empty[CandidateBundle]
+          else {
+            val (fitted, _, refused) =
+              CandidateBundle.admit(reply.bundles, limits.maxTxs, limits.budget, arbBasisTxs)
+            logRefusals(s"${source.name} allowance", attempt.height, refused)
+            fitted
+          }
+        }
+        .recover {
+          case _: AskTimeoutException => Seq.empty[CandidateBundle]
+          case ex =>
+            logger.warn(s"Transaction source ${source.name} failed after arb for block ${attempt.height}: ${ex.getMessage}")
+            Seq.empty[CandidateBundle]
+        }
+        .foreach(bundles => self ! SourceAnswered(attempt, index, bundles))
+    }
+  }
 
   /**
    * Asks the arb stage for its allowance, built on the bundles the DEX batchers answered this round. Its own
@@ -598,7 +649,8 @@ class CandidateBuilder(client: ErgoClient,
    */
   private def stopWaiting(round: Collection): Unit = {
     val attempt = round.attempt
-    val (answeredAt, lateAt) = enabledSources.indices.partition(i => round.answers(i).nonEmpty)
+    val askedIndices = enabledSources.indices.filter(i => preArbIndices.contains(i) || round.postArbAsked)
+    val (answeredAt, lateAt) = askedIndices.partition(i => round.answers(i).nonEmpty)
     val (arbAnswered, arbLate) = arbStage.map(_.name).toSeq.partition(_ => round.arbAnswer.nonEmpty)
     val answered = answeredAt.map(i => enabledSources(i).name) ++ arbAnswered
     val late = lateAt.map(i => enabledSources(i).name) ++ arbLate
@@ -621,6 +673,7 @@ class CandidateBuilder(client: ErgoClient,
     retry.waitingOn = 0
     retry.arbAnswer = round.arbAnswer
     retry.arbAsked = true
+    retry.postArbAsked = true
     collectingFor = Some(retry)
     collectStartedAt = System.nanoTime()
     context.system.scheduler.scheduleOnce(
@@ -643,11 +696,13 @@ class CandidateBuilder(client: ErgoClient,
           "the node left one of their transactions out")
       name -> kept
     }
-    val answers = enabledSources.indices.flatMap(i => round.answers(i).map(withoutLeftOut(enabledSources(i).name, _)))
-    val (v2Flush, otherOffers) = answers.partition(_._1 == configs.CandidateSourceConfig.LithosDexV2Flush)
-    // A cycle is admitted only after the batcher bundle it builds on.
-    val offered = otherOffers ++
-      arbStage.flatMap(stage => round.arbAnswer.map(withoutLeftOut(stage.name, _)))
+    val preAnswers  = preArbIndices.flatMap(i => round.answers(i).map(withoutLeftOut(enabledSources(i).name, _)))
+    val postAnswers = postArbIndices.flatMap(i => round.answers(i).map(withoutLeftOut(enabledSources(i).name, _)))
+    val (v2Flush, otherPreOffers) = preAnswers.partition(_._1 == configs.CandidateSourceConfig.LithosDexV2Flush)
+    // Dependency order: pre-arb batchers, then arb/V2 settlements, then post-arb V1 LithosDex.
+    val offered = otherPreOffers ++
+      arbStage.flatMap(stage => round.arbAnswer.map(withoutLeftOut(stage.name, _))) ++
+      postAnswers
     val late = (enabledSources.indices.filter(i => round.answers(i).isEmpty).map(i => enabledSources(i).name) ++
       arbStage.filter(_ => round.arbAnswer.isEmpty).map(_.name)).toSet
     // Charge the signed genesis bytes and cost before admitting source bundles.
@@ -658,6 +713,8 @@ class CandidateBuilder(client: ErgoClient,
     round.budgets
       .flatMap { case (blockBudget, packageBudget) => collection.submit {
         val budget = packageBudget.less(genesisBytes, genesisCost)
+        def arbStartOf(list: Seq[(String, Seq[CandidateBundle])]): Int =
+          list.takeWhile(_._1 != configs.CandidateSourceConfig.Arb).map(_._2.size).sum
         // Arb's floor: the sources before it leave it its share of the package, up to what it offered
         val arbOffered = arbStage.flatMap(stage => offered.find(_._1 == stage.name)).toSeq.flatMap(_._2)
         val bundles = offered.flatMap(_._2)
@@ -666,16 +723,17 @@ class CandidateBuilder(client: ErgoClient,
         def allCollected(l: CandidateCapital, tu: Option[CandidateTx]): Boolean =
           l.entries.forall(e => e.rollupConfig.nonEmpty || tu.exists(_.inputIds(e.outputId)))
         def admitWith(capBudget: CandidateBudget, candidateBundles: Seq[CandidateBundle],
-                      candidateArb: Seq[CandidateBundle])
+                      candidateArb: Seq[CandidateBundle], arbStart: Int)
         : (Vector[CandidateBundle], Vector[CandidateTx], Vector[CandidateRefusal], CandidateCapital, Option[CandidateTx], Option[CandidateTx]) = {
           val res = CandidateBundle.reserve(capBudget, config.arbReservedShare, candidateArb)
           val (k, t, r) = CandidateBundle.admit(candidateBundles, totalTxLimit, capBudget,
-            reserved = res, reservedFrom = candidateBundles.size - candidateArb.size)
+            reserved = res, reservedFrom = arbStart)
           val l = capitalFor(height, k, t.iterator.flatMap(_.inputIds).toSet)
           val (fittedTopUp, rawTopUp) = buildAndFitTopUp(height, l, t, budget, genesis)
           (k, t, r, l, fittedTopUp, rawTopUp)
         }
-        val (kept0, txs0, refused0, ledger0, topUp0, rawTopUp0) = admitWith(budget, bundles, arbOffered)
+        val (kept0, txs0, refused0, ledger0, topUp0, rawTopUp0) =
+          admitWith(budget, bundles, arbOffered, arbStartOf(offered))
         // Under useTruePropCollection = true, revenue outputs sit at Contract.SIGMA_TRUE: never mine them unless the
         // holding top-up lands in the same block AND spends EVERY revenue entry (respecting MaxRevenueInputs = 74).
         val (kept, txs, refused, ledger, topUp) =
@@ -706,7 +764,7 @@ class CandidateBuilder(client: ErgoClient,
             val cappedBundles = cappedOffered.flatMap(_._2)
             val cappedArb = arbStage.flatMap(stage => cappedOffered.find(_._1 == stage.name)).toSeq.flatMap(_._2)
             val tighter = rawTopUp0.fold(budget)(oversized => budget.less(oversized.sizeBytes.toLong, oversized.cost))
-            val (k2, t2, r2, l2, tu2, _) = admitWith(tighter, cappedBundles, cappedArb)
+            val (k2, t2, r2, l2, tu2, _) = admitWith(tighter, cappedBundles, cappedArb, arbStartOf(cappedOffered))
             if (allCollected(l2, tu2)) (k2, t2, r2, l2, tu2)
             else {
               logger.warn(s"Dropping uncollected SIGMA_TRUE revenue bundles for block $height because holding top-up could not cover all entries")
@@ -728,11 +786,12 @@ class CandidateBuilder(client: ErgoClient,
                 unsecured(b).isEmpty &&
                 !b.members.exists(tx => droppedTxIds.contains(tx.id)) &&
                 !b.packageParents.exists(droppedTxIds.contains)
-              val safeBundles = bundles.filter(isSafe)
-              val safeArb = arbOffered.filter(isSafe)
+              val safeOffered = offered.map { case (n, bs) => n -> bs.filter(isSafe) }
+              val safeBundles = safeOffered.flatMap(_._2)
+              val safeArb = arbStage.flatMap(stage => safeOffered.find(_._1 == stage.name)).toSeq.flatMap(_._2)
               val safeRes = CandidateBundle.reserve(budget, config.arbReservedShare, safeArb)
               val (ks, ts, rs) = CandidateBundle.admit(safeBundles, totalTxLimit, budget,
-                reserved = safeRes, reservedFrom = safeBundles.size - safeArb.size)
+                reserved = safeRes, reservedFrom = arbStartOf(safeOffered))
               val safeLedger = capitalFor(height, ks, ts.iterator.flatMap(_.inputIds).toSet)
               val (safeTopUp, _) = buildAndFitTopUp(height, safeLedger, ts, budget, genesis)
               (ks, ts, rs, safeLedger, safeTopUp)

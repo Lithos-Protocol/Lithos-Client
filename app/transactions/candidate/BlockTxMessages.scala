@@ -134,6 +134,13 @@ object BlockTxMessages {
   case class RequestArbTxs(blockHeight: Int, limit: Int, refresh: Boolean, basis: Seq[CandidateBundle])
 
   /**
+   * Asks a source that runs after the arb stage (the V1 LithosDex batcher when V2 settlements are
+   * active) for its bundles, carrying the arb stage's admitted bundles as `basis` so it can chain
+   * onto pool successors left by settlements and skip any boxes settlements spent.
+   */
+  case class RequestPostArbTxs(blockHeight: Int, limit: Int, refresh: Boolean, basis: Seq[CandidateBundle])
+
+  /**
    * Wraps [[RequestArbTxs]] with the confirmed parent header ID and signed genesis transaction data
    * so an opt-in protected LithosDex V2 close can reference the current-height beacon and holding outputs.
    */

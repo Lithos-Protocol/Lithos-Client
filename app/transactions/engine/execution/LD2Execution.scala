@@ -11,15 +11,16 @@ import node.NodeError
 import node.model.{MempoolOptions, Paging, SortDirection}
 import org.ergoplatform.appkit.{BlockchainContext, ErgoValue, Parameters}
 import org.ergoplatform.sdk.ErgoId
+import org.slf4j.LoggerFactory
 import play.api.Configuration
 import play.api.libs.json._
-import transactions.batching.lithosdex.{LD2ArbSource, LDBoxes}
+import transactions.batching.lithosdex.{LD2ArbSource, LDBoxes, LDDeployments}
 import transactions.engine.EngineBroadcast
 import transactions.engine.wallet.{EngineFunding, FundingAllocation}
 import work.lithos.mutations.{InputUTXO, Token, TxBuilder, UTXO}
 
 import javax.inject.{Inject, Named, Singleton}
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 /**
@@ -40,16 +41,23 @@ class LD2Execution @Inject()(node: NodeContext,
   private val minerFee: Long = Parameters.MinFee
   // Order defaults: a public executor's fee, the drop bound, and the margin a quoted LIT fee keeps
   // over the tier's least value, so it still clears if LIT falls before the order settles.
-  private val DefaultPublicExecFeeErg: Long = 3000000L
-  private val DefaultMaxDropBps: Long       = 200L
-  private val LitFeeCushionBps: Long        = 400L
-  private val MaxProvisionRenewalReads: Int = 32
+  private val DefaultPublicExecFeeErg: Long       = 3000000L
+  private val DefaultPublicOrderExpiryBlocks: Int = 720
+  private val DefaultMaxDropBps: Long             = 200L
+  private val LitFeeCushionBps: Long              = 400L
+  private val MaxProvisionRenewalReads: Int       = 32
+  private val MaxAdvancedCreationsPerPass: Int    = 4
+  private val CreationStepNames: Vector[String]   = Vector(
+    "request", "stage-0-pool-nft", "stage-1-vault-nft", "stage-2-provision-token", "stage-3-create"
+  )
 
+  private val logger         = LoggerFactory.getLogger(getClass)
   private lazy val wallet    = node.getNodeWallet
   private lazy val funding   = EngineFunding(engine, EngineFunding.askTimeout(config), system.dispatcher)
   private lazy val scriptsOpt: Option[LD2Scripts.Compiled] = LD2ArbSource.configuredScripts(config, node.getNetwork)
   private lazy val hubIdsOpt: Option[LD2Scripts.FullRangeIds] = LD2ArbSource.configuredHubIds(config, node.getNetwork)
-  private lazy val listV1Hub: Boolean = config.getOptional[Boolean]("lithosdex-v2.settlement.listV1Hub").contains(true)
+  private lazy val listV1Hub: Boolean =
+    config.getOptional[Boolean]("lithosdex-v2.settlement.listV1Hub").getOrElse(LD2ArbSource.DefaultListV1Hub)
 
   private def nodeApi = node.getNodeApi
 
@@ -155,12 +163,17 @@ class LD2Execution @Inject()(node: NodeContext,
         .getOrElse(throw LithosUnprocessable("The selected positions have no executable public quote"))
       val totalOutput = LD2Routes.total(selectedLegs).toLong
 
+      val defaultExpiryHeight = ctx.getHeight + DefaultPublicOrderExpiryBlocks
+      val publicExecFeeErg    = optionalField[String](body, "publicExecFeeErg")
+        .map(parseRawLong(_, "publicExecFeeErg")).getOrElse(DefaultPublicExecFeeErg)
       val quoteJson = Json.obj(
-        "amountIn"  -> amountIn.toString,
-        "amountOut" -> totalOutput.toString,
-        "tokenIn"   -> formatAsset(tokenInOpt),
-        "tokenOut"  -> formatAsset(tokenOutOpt),
-        "legs"      -> selectedLegs.map { leg =>
+        "amountIn"            -> amountIn.toString,
+        "amountOut"           -> totalOutput.toString,
+        "tokenIn"             -> formatAsset(tokenInOpt),
+        "tokenOut"            -> formatAsset(tokenOutOpt),
+        "publicExecFeeErg"    -> publicExecFeeErg.toString,
+        "defaultExpiryHeight" -> defaultExpiryHeight,
+        "legs"                -> selectedLegs.map { leg =>
           Json.obj(
             "poolId"    -> leg.pool.id.toString,
             "poolBoxId" -> leg.pool.input.id.toString,
@@ -173,36 +186,74 @@ class LD2Execution @Inject()(node: NodeContext,
       if (!send) {
         quoteJson
       } else {
-        val expectedBoxIdsRaw = requireField[Vector[String]](body, "expectedPoolBoxIds")
-        require(expectedBoxIdsRaw.size <= LD2Routes.MaxPools, "The V2 route contains too many expected boxes")
-
-        val expectedBoxIds = expectedBoxIdsRaw.map(parseHexId(_).toString)
-        val actualBoxIds   = selectedLegs.map(_.pool.input.id.toString)
-        if (expectedBoxIds != actualBoxIds) {
-          throw LithosStateChanged("The V2 route changed. Refresh the quote and retry")
-        }
-
-        if (totalOutput < requirePositiveLong(body, "minOutput")) {
+        val minOutput = requirePositiveLong(body, "minOutput")
+        if (totalOutput < minOutput) {
           throw LithosUnprocessable("The V2 quote is below minOutput")
         }
 
-        val gate = loadPublicGate(ctx, scripts)
-        val requiredErg = tokenInOpt match {
-          case None => Math.addExact(amountIn, 2L * minerFee)
-          case Some(_) =>
-            if (tokenOutOpt.isEmpty) minerFee + math.max(minerFee - totalOutput, 0L)
-            else 2L * minerFee
-        }
-        val requiredTokens = tokenInOpt.map(Token(_, amountIn)).toSeq
-        val swapPlan = LD2Custody.Plan(
-          erg = requiredErg,
-          tokens = requiredTokens,
-          build = fundingInputs => LD2Routes.build(
-            ctx, selectedLegs, xIn, fundingInputs, gate, wallet.p2pk
-          )
+        // Public swaps default to order boxes so fallback executors rebuild them across Lithos blocks.
+        // Callers can still request a direct Op 0 swap with `direct: true` or legacy `expectedPoolBoxIds`.
+        val directSwap = optionalField[Boolean](body, "direct").getOrElse(
+          !optionalField[Boolean](body, "asOrder").contains(true) &&
+          optionalField[Vector[String]](body, "expectedPoolBoxIds").isDefined
         )
 
-        quoteJson ++ reserveSignAndBroadcast(swapPlan, "swap")
+        if (!directSwap) {
+          val expiryHeight = optionalField[Int](body, "expiryHeight").getOrElse(defaultExpiryHeight)
+          require(expiryHeight > ctx.getHeight, "Order expiry must be after the execution height")
+          val cancelProp = wallet.contract.sigmaBoolean.getOrElse(
+            throw LithosBadRequest("Wallet contract cannot sign order cancellation")
+          )
+          val terms = LD2Orders.Terms(
+            tokenIn = tokenInOpt,
+            tokenOut = tokenOutOpt,
+            amountIn = amountIn,
+            minOut = minOutput,
+            maxDropBps = optionalField[Long](body, "maxDropBps").getOrElse(DefaultMaxDropBps),
+            lithosExecFeeErg = 0L,
+            publicExecFeeErg = publicExecFeeErg,
+            lithosExecFeeLit = 0L,
+            fallbackHeight = ctx.getHeight,
+            expiryHeight = expiryHeight,
+            venues = selectedLegs.map(_.pool.id)
+          )
+          val orderBox = LD2Orders.fund(scripts, wallet.contract, cancelProp, terms)
+          val orderPlan = LD2Custody.Plan(Math.addExact(orderBox.value, minerFee), orderBox.tokens, inputs =>
+            TxBuilder(ctx).setInputs(inputs: _*).setOutputs(orderBox, UTXO.feeBox(minerFee)).buildTx(0L, wallet.p2pk)
+          )
+          quoteJson ++ Json.obj(
+            "mode"           -> "order",
+            "fallbackHeight" -> terms.fallbackHeight,
+            "expiryHeight"   -> terms.expiryHeight
+          ) ++ reserveSignAndBroadcast(orderPlan, "public-swap-order", Vector("orderBoxId"))
+        } else {
+          val expectedBoxIdsRaw = requireField[Vector[String]](body, "expectedPoolBoxIds")
+          require(expectedBoxIdsRaw.size <= LD2Routes.MaxPools, "The V2 route contains too many expected boxes")
+
+          val expectedBoxIds = expectedBoxIdsRaw.map(parseHexId(_).toString)
+          val actualBoxIds   = selectedLegs.map(_.pool.input.id.toString)
+          if (expectedBoxIds != actualBoxIds) {
+            throw LithosStateChanged("The V2 route changed. Refresh the quote and retry")
+          }
+
+          val gate = loadPublicGate(ctx, scripts)
+          val requiredErg = tokenInOpt match {
+            case None => Math.addExact(amountIn, 2L * minerFee)
+            case Some(_) =>
+              if (tokenOutOpt.isEmpty) minerFee + math.max(minerFee - totalOutput, 0L)
+              else 2L * minerFee
+          }
+          val requiredTokens = tokenInOpt.map(Token(_, amountIn)).toSeq
+          val swapPlan = LD2Custody.Plan(
+            erg = requiredErg,
+            tokens = requiredTokens,
+            build = fundingInputs => LD2Routes.build(
+              ctx, selectedLegs, xIn, fundingInputs, gate, wallet.p2pk
+            )
+          )
+
+          quoteJson ++ Json.obj("mode" -> "direct") ++ reserveSignAndBroadcast(swapPlan, "swap")
+        }
       }
     }
 
@@ -218,10 +269,12 @@ class LD2Execution @Inject()(node: NodeContext,
     val tokenInOpt = parseAssetOpt(requireField[String](body, "tokenIn"))
     val tokenOutOpt = optionalField[String](body, "tokenOut").map(parseAssetOpt)
       .getOrElse(if (tokenInOpt.isEmpty) Some(defaultLit) else None)
+    lazy val singletonOpt = index.v2Singleton(ctx, scripts).get
+    lazy val liveV1Hub    = v1Hub(ctx, scripts, singletonOpt)
     val venues     = optionalField[Vector[String]](body, "venues")
       .orElse(optionalField[String](body, "poolId").map(Vector(_)))
       .map(_.map(parseHexId))
-      .getOrElse(defaultVenues(ctx, scripts, tokenInOpt, tokenOutOpt))
+      .getOrElse(defaultVenues(ctx, scripts, tokenInOpt, tokenOutOpt, liveV1Hub))
     // A protected order fills only in a Lithos block's settlement unless it names a fallback height;
     // a normal one is public from the current height and never settles.
     val isProtected    = optionalField[Boolean](body, "protected").getOrElse(false)
@@ -238,9 +291,9 @@ class LD2Execution @Inject()(node: NodeContext,
     if (!paysLit && optionalField[String](body, "lithosExecFeeLit").isDefined) {
       throw LithosBadRequest("lithosExecFeeLit needs feeTier lit")
     }
-    lazy val params = index.v2Singleton(ctx, scripts).get.map(_.params).getOrElse(
+    lazy val params = singletonOpt.map(_.params).getOrElse(
       throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable"))
-    lazy val ergLit = ergLitEntries(ctx, scripts)
+    lazy val ergLit = ergLitEntries(ctx, scripts, liveV1Hub)
     val lithosExecFeeErg = optionalField[String](body, "lithosExecFeeErg").map(parseRawLong(_, "lithosExecFeeErg"))
       .getOrElse(if (!isProtected) 0L else if (paysLit) params.minLitTierErg else params.minLithosFeeErg)
     val lithosExecFeeLit =
@@ -277,7 +330,7 @@ class LD2Execution @Inject()(node: NodeContext,
     )
     val orderBox = LD2Orders.fund(scripts, wallet.contract, cancelProp, terms)
     val plan = LD2Custody.Plan(Math.addExact(orderBox.value, minerFee), orderBox.tokens, inputs =>
-      TxBuilder(ctx).setInputs(inputs: _*).setOutputs(orderBox).buildTx(minerFee, wallet.p2pk)
+      TxBuilder(ctx).setInputs(inputs: _*).setOutputs(orderBox, UTXO.feeBox(minerFee)).buildTx(0L, wallet.p2pk)
     )
 
     reserveSignAndBroadcast(plan, "place-order", Vector("orderBoxId")) ++ Json.obj(
@@ -314,17 +367,42 @@ class LD2Execution @Inject()(node: NodeContext,
 
       case "fallback" =>
         val order = LD2Orders.parse(input, scripts).get
-        val pool  = order.terms.venues.iterator.flatMap(vid =>
+        val matchingPools = order.terms.venues.iterator.flatMap(vid =>
           Try(fetchAuthenticatedPool(ctx, scripts, vid.toString)).toOption
-        ).find(p =>
+        ).filter(p =>
           (p.tokenX == order.terms.tokenIn && Some(p.tokenY) == order.terms.tokenOut) ||
           (Some(p.tokenY) == order.terms.tokenIn && p.tokenX == order.terms.tokenOut)
-        ).getOrElse(throw LithosNotFound("No authenticated V2 pool found among the order's venues"))
+        ).toVector
+        if (matchingPools.isEmpty) {
+          throw LithosNotFound("No authenticated V2 pool found among the order's venues")
+        }
+        val refX = matchingPools.head.tokenX
+        val refY = matchingPools.head.tokenY
+        val aligned = deduplicateByPoolId(matchingPools.filter(p => p.tokenX == refX && p.tokenY == refY))
+          .sortBy(p => (-(if (p.tokenX == order.terms.tokenIn) p.reserves.realY else p.reserves.realX), p.id.toString))
+          .take(LD2Routes.MaxPools)
+        val xIn = refX == order.terms.tokenIn
+        val legs = LD2Routes.select(aligned, order.terms.amountIn, xIn)
+          .filter(ls => LD2Routes.total(ls) >= BigInt(order.terms.minOut))
+          .getOrElse(throw LithosUnprocessable("No authenticated V2 route clears the order's minOut"))
         val gate = loadPublicGate(ctx, scripts)
-        val plan = LD2Custody.Plan(math.max(0L, minerFee - order.terms.publicExecFeeErg), Seq.empty, inputs =>
-          LD2Orders.publicFallback(ctx, order, pool, gate, inputs, wallet.p2pk).get
+        val deficit = math.max(0L, minerFee - order.terms.publicExecFeeErg)
+        val needErg =
+          if (order.terms.publicExecFeeErg >= Math.addExact(minerFee, UTXO.MIN_CHANGE)) 0L
+          else Math.addExact(deficit, UTXO.MIN_CHANGE)
+        val plan = LD2Custody.Plan(needErg, Seq.empty, inputs =>
+          LD2Orders.publicFallbackRouted(ctx, order, legs, xIn, gate, inputs, wallet.p2pk).get
         )
-        reserveSignAndBroadcast(plan, "order-fallback", Vector("poolBoxId", "payoutBoxId"))
+        val outNames =
+          if (legs.size == 1) Vector("poolBoxId", "payoutBoxId")
+          else legs.indices.map(i => s"poolBoxId_$i").toVector :+ "payoutBoxId"
+        val res = reserveSignAndBroadcast(plan, "order-fallback", outNames)
+        if (legs.size == 1) res
+        else {
+          val ids = legs.indices.map(i => (res \ s"poolBoxId_$i").as[String])
+          val cleaned = legs.indices.foldLeft(res)((obj, i) => obj - s"poolBoxId_$i")
+          cleaned ++ Json.obj("poolBoxId" -> ids.head, "poolBoxIds" -> ids)
+        }
 
       case _ => throw LithosNotFound(s"Unknown V2 order operation $operation")
     }
@@ -577,6 +655,190 @@ class LD2Execution @Inject()(node: NodeContext,
     } yield outcome
   }
 
+  // ── Full-range pool creation & permissionless advancement ──────────────────────────────────────
+
+  /**
+   * `POST /dex/v2/pools/create/check` (`send = false`) and `POST /dex/v2/pools/create` (`send = true`).
+   *
+   * Canonicalizes the pair, builds and signs all 5 transactions (`request` + 4 `LD2_FullRangeCreate`
+   * stages) before broadcasting any, verifies the created pool and first provision read back cleanly,
+   * and broadcasts sequentially stopping on the first refusal.
+   */
+  def createPool(body: JsObject, send: Boolean): JsObject = {
+    def runCreate(ctx: BlockchainContext): JsObject = {
+      val scripts = requireScripts
+      val rawX    = parseAssetOpt(requireField[String](body, "tokenX"))
+      val rawY    = parseAssetOpt(requireField[String](body, "tokenY"))
+      require(rawX != rawY, "tokenX and tokenY must differ")
+      val rawAmountX = requirePositiveLong(body, "amountX")
+      val rawAmountY = requirePositiveLong(body, "amountY")
+
+      // Canonicalize pair ordering: ERG is always X; on token pairs X has the lower signed BigInt.
+      val (canonXBytes, _) = LD2SettlementBuilder.canonicalPair(rawX, rawY)
+      val xMatchesCanon = rawX.fold(LD2Settlement.ErgId)(_.getBytes).sameElements(canonXBytes)
+      val (tokenX, tokenY, amountX, amountY) =
+        if (xMatchesCanon) (rawX, rawY.getOrElse(throw LithosBadRequest("tokenY cannot be ERG")), rawAmountX, rawAmountY)
+        else (rawY, rawX.getOrElse(throw LithosBadRequest("tokenX and tokenY cannot both be ERG")), rawAmountY, rawAmountX)
+
+      val rentBuffer = optionalField[String](body, "rentBuffer").map(parseRawLong(_, "rentBuffer"))
+        .getOrElse(LDHelpers.MIN_RENT)
+      require(rentBuffer >= LDHelpers.MIN_RENT, s"rentBuffer must be at least ${LDHelpers.MIN_RENT}")
+
+      val policy: Vector[Long] =
+        if (body.value.contains("policy")) requirePolicy(body, "policy", 4)
+        else {
+          val prot     = optionalField[Long](body, "protectedFeeNum").getOrElse(LD2Genesis.DefaultFullRangePolicy(1))
+          val pubPaid  = optionalField[Long](body, "publicPaidOutBps").getOrElse(LD2Genesis.DefaultFullRangePolicy(2))
+          val protPaid = optionalField[Long](body, "protectedPaidOutBps").getOrElse(LD2Genesis.DefaultFullRangePolicy(3))
+          LD2Genesis.fullRangePolicy(protectedFeeNum = prot, publicPaidOutBps = pubPaid, protectedPaidOutBps = protPaid)
+        }
+
+      val seed = LD2Genesis.FullRangeSeed(tokenX, tokenY, amountX, amountY, rentBuffer, policy)
+      val requestBox = LD2Genesis.fullRangeRequest(scripts, seed, wallet.contract)
+      val creationValue = requestBox.value
+      val networkFee = Math.multiplyExact(5L, minerFee)
+
+      val existingSamePair = Try(index.v2FullRanges(ctx, scripts).get._1).getOrElse(Vector.empty)
+        .filter(p => p.tokenX == tokenX && p.tokenY == tokenY)
+        .map(p => s"V2 full-range pool ${p.id} already trades this pair")
+      val warnings = existingSamePair ++ (
+        if (tokenX.isEmpty && BigInt(amountX) * LDHelpers.MIN_SUPPLY / LDHelpers.GENESIS_SUPPLY <= LDHelpers.MIN_RENT)
+          Seq(s"initial ERG reserve leaves locked supply near ${LDHelpers.MIN_RENT} nanoERG minimum rent")
+        else Seq.empty
+      )
+
+      val quoteJson = Json.obj(
+        "tokenX"               -> formatAsset(tokenX),
+        "tokenY"               -> tokenY.toString,
+        "amountX"              -> amountX.toString,
+        "amountY"              -> amountY.toString,
+        "rentBuffer"           -> rentBuffer.toString,
+        "policy"               -> policy.map(_.toString),
+        "creationValueNanoErg" -> creationValue.toString,
+        "networkFeeNanoErg"    -> networkFee.toString,
+        "warnings"             -> warnings
+      )
+
+      if (!send) {
+        quoteJson
+      } else {
+        if (!optionalField[Boolean](body, "acknowledgeLocked").contains(true)) {
+          throw LithosBadRequest("A new pool's vault and locked supply cannot be taken back: set 'acknowledgeLocked' to true")
+        }
+        val allocation = funding.reserve(Math.addExact(creationValue, minerFee), requestBox.tokens)
+
+        val signedChain = try {
+          val unsignedReq = TxBuilder(ctx)
+            .setInputs(allocation.inputs: _*)
+            .setOutputs(requestBox, UTXO.feeBox(minerFee))
+            .buildTx(0L, wallet.p2pk)
+          val signedReq = wallet.sign(unsignedReq)
+          val requestOut = InputUTXO(signedReq.getOutputsToSpend.get(0))
+          val stageTxs = LD2Genesis.fullRangeCreation(ctx, scripts, requestOut, wallet.p2pk).map(wallet.sign)
+          require(stageTxs.size == 4, s"Expected 4 creation stages, got ${stageTxs.size}")
+
+          // Verify final pool and first provision read back cleanly before broadcasting anything.
+          val finalOuts = stageTxs.last.getOutputsToSpend
+          val createdPool = LD2Swaps.fullRange(InputUTXO(finalOuts.get(0)), scripts).get
+          val ids = createdPool.fullRangeIds.getOrElse(throw new IllegalStateException("Created pool missing full-range IDs"))
+          val createdVault = InputUTXO(finalOuts.get(1))
+          val createdProv = LD2Custody.provision(InputUTXO(finalOuts.get(2)), scripts.fullRangePool(ids), ids)
+          val createdOwner = InputUTXO(finalOuts.get(3))
+          require(createdVault.tokens.headOption.exists(_.id == ids.vaultNft), "Created vault box missing vault NFT")
+          require(createdOwner.contract == wallet.contract && createdOwner.tokens.headOption.exists(_.id == createdProv.ownerId),
+            "Created owner NFT box does not match creator wallet or provision owner")
+
+          (signedReq +: stageTxs.toVector, ids, createdProv.ownerId, createdProv.box.id)
+        } catch {
+          case NonFatal(ex) =>
+            allocation.release()
+            throw ex
+        }
+
+        val (allTxs, ids, ownerNft, provBoxId) = signedChain
+        val broadcaster = new EngineBroadcast(engine, nodeApi)
+        var stopped = false
+        val steps = allTxs.zipWithIndex.map { case (tx, i) =>
+          val stepName = CreationStepNames(i)
+          val txId = transactions.candidate.BlockTxMessages.CandidateTx.txId(tx)
+          val allocations = if (i == 0) Seq(allocation) else Seq.empty
+          if (stopped) {
+            allocations.foreach(_.release())
+            Json.obj("step" -> stepName, "txId" -> txId, "outcome" -> DexPoolCreation.Unsent,
+              "reason" -> "an earlier creation transaction was not accepted")
+          } else Try(broadcaster.send(tx, allocations, s"dex-v2:create:$stepName", () => true)) match {
+            case Success(r) =>
+              stopped = r.outcome != EngineBroadcast.Accepted
+              Json.obj("step" -> stepName, "txId" -> r.txId, "outcome" -> r.outcome, "reason" -> r.reason)
+            case Failure(ex) if i == 0 =>
+              throw ex
+            case Failure(ex) =>
+              stopped = true
+              Json.obj("step" -> stepName, "txId" -> txId, "outcome" -> DexPoolCreation.Unsent,
+                "reason" -> Option(ex.getMessage))
+          }
+        }
+        val overall = steps.find(s => (s \ "outcome").as[String] != EngineBroadcast.Accepted)
+          .map(s => (s \ "outcome").as[String]).getOrElse(EngineBroadcast.Accepted)
+
+        quoteJson ++ Json.obj(
+          "outcome"        -> overall,
+          "poolNft"        -> ids.poolNft.toString,
+          "vaultNft"       -> ids.vaultNft.toString,
+          "provisionToken" -> ids.provisionToken.toString,
+          "ownerNft"       -> ownerNft.toString,
+          "provisionBoxId" -> provBoxId.toString,
+          "steps"          -> steps
+        )
+      }
+    }
+
+    if (send) withMutationLock("create pool")(runCreate) else withUpcomingContext(runCreate)
+  }
+
+  /**
+   * Permissionlessly advance stranded `LD2_FullRangeCreate` boxes (stage 0..3) through their
+   * remaining creation stages using zero wallet ERG (each stage pays its fee from the stage box).
+   */
+  def advanceCreations(): Option[JsObject] = withMutationLock("advance creations") { ctx =>
+    val scripts = requireScripts
+    val pending = index.v2PendingCreations(ctx, scripts, MaxAdvancedCreationsPerPass).get
+    if (pending.isEmpty) None
+    else {
+      val broadcaster = new EngineBroadcast(engine, nodeApi)
+      val results = pending.flatMap { box =>
+        Try {
+          val startStage = box.parseCollReg[Long](3).headOption.map(_.toInt).getOrElse(-1)
+          require(startStage >= 0 && startStage <= 3, s"Creation box ${box.id} has invalid stage $startStage")
+          if (startStage >= 1) {
+            val poolNft = box.tokens.headOption.map(_.id)
+              .getOrElse(throw new IllegalArgumentException(s"Creation box ${box.id} missing pool NFT"))
+            require(LDDeployments.verifyV2FullRangeCreation(nodeApi, poolNft, scripts).get,
+              s"Creation box ${box.id} failed stage-0 creation provenance for pool NFT $poolNft")
+          }
+          val stages = (startStage until 4).foldLeft((Vector.empty[org.ergoplatform.appkit.SignedTransaction], box)) {
+            case ((built, current), _) =>
+              val signed = wallet.sign(LD2Genesis.creationStage(ctx, scripts, current, wallet.p2pk))
+              val next = InputUTXO(signed.getOutputsToSpend.get(0))
+              (built :+ signed, next)
+          }._1
+          var stopped = false
+          val outcomes = stages.map { tx =>
+            val txId = transactions.candidate.BlockTxMessages.CandidateTx.txId(tx)
+            if (stopped) Json.obj("txId" -> txId, "outcome" -> DexPoolCreation.Unsent)
+            else {
+              val res = broadcaster.send(tx, Seq.empty, "dex-v2:advance-creation", () => true)
+              stopped = res.outcome != EngineBroadcast.Accepted
+              Json.obj("txId" -> res.txId, "outcome" -> res.outcome, "reason" -> res.reason)
+            }
+          }
+          Json.obj("boxId" -> box.id.toString, "stages" -> outcomes)
+        }.toOption
+      }
+      if (results.isEmpty) None else Some(Json.obj("advanced" -> results))
+    }
+  }
+
   // ── Internal lookups, wallet submission & JSON validation helpers ──────────────────────────────
 
   /** The data inputs a public swap or fallback proves its block with: emission, singleton and queue window. */
@@ -614,7 +876,8 @@ class LD2Execution @Inject()(node: NodeContext,
   private def defaultVenues(ctx: BlockchainContext,
                             scripts: LD2Scripts.Compiled,
                             tokenIn: Option[ErgoId],
-                            tokenOut: Option[ErgoId]): Vector[ErgoId] = {
+                            tokenOut: Option[ErgoId],
+                            liveV1Hub: => Option[LD2SettlementBuilder.V1HubVenue]): Vector[ErgoId] = {
     val canonicalHub   = hubIdsOpt.flatMap(index.v2Hub(ctx, scripts, _).get).toVector
     val (fullRange, _) = index.v2FullRanges(ctx, scripts).get
     val onPair = deduplicateByPoolId(canonicalHub ++ fullRange).filter { pool =>
@@ -623,29 +886,53 @@ class LD2Execution @Inject()(node: NodeContext,
     }
     val lit = scripts.protocol.litId
     val ergLitPair = (tokenIn.isEmpty && tokenOut.contains(lit)) || (tokenIn.contains(lit) && tokenOut.isEmpty)
-    val named = onPair.map(_.id) ++ (if (ergLitPair) v1Hub(ctx, scripts).map(_.input.tokens.head.id).toVector else Vector.empty)
+    val named = onPair.map(_.id) ++ (if (ergLitPair) liveV1Hub.map(_.input.tokens.head.id).toVector else Vector.empty)
     if (named.isEmpty) throw LithosBadRequest("No full-range pool on this pair. Name the order's venues")
     named
   }
 
   /** The ERG/LIT venues a settlement lists whose midpoint prices a LIT fee: full-range V2 pools and the V1 hub. */
-  private def ergLitEntries(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Seq[LD2Settlement.Entry] = {
+  private def ergLitEntries(ctx: BlockchainContext,
+                            scripts: LD2Scripts.Compiled,
+                            liveV1Hub: => Option[LD2SettlementBuilder.V1HubVenue]): Seq[LD2Settlement.Entry] = {
     val lit            = scripts.protocol.litId
     val canonicalHub   = hubIdsOpt.flatMap(index.v2Hub(ctx, scripts, _).get).toVector
     val (fullRange, _) = index.v2FullRanges(ctx, scripts).get
     val v2 = deduplicateByPoolId(canonicalHub ++ fullRange).filter(p => p.tokenX.isEmpty && p.tokenY == lit).map(_.toEntry)
-    v2 ++ v1Hub(ctx, scripts).map(_.entry).toSeq
+    v2 ++ liveV1Hub.map(_.entry).toSeq
   }
 
   /** The V1 ERG/LIT hub, when configured to be listed and the live singleton's venue types name its script. */
-  private def v1Hub(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Option[LD2SettlementBuilder.V1HubVenue] =
+  private def v1Hub(ctx: BlockchainContext,
+                    scripts: LD2Scripts.Compiled,
+                    singletonOpt: Option[LD2SettlementBuilder.Singleton]): Option[LD2SettlementBuilder.V1HubVenue] =
     if (!listV1Hub) None
-    else Try {
-      val box   = LDBoxes.poolBox(ctx, nodeApi)
-      val types = index.v2Singleton(ctx, scripts).get.map(_.venueTypes).getOrElse(Seq.empty)
-      require(types.lift(LD2Settlement.KindV1Hub).exists(_.sameElements(box.contract.hashedPropBytes)))
-      LD2SettlementBuilder.V1HubVenue.parse(box, scripts.protocol.litId).get
-    }.toOption
+    else singletonOpt.flatMap(_.venueTypes.lift(LD2Settlement.KindV1Hub)).flatMap { expectedHash =>
+      try {
+        val box = LDBoxes.poolBox(ctx, nodeApi)
+        if (!expectedHash.sameElements(box.contract.hashedPropBytes)) {
+          logger.warn("V1 ERG/LIT hub script hash does not match singleton R6(4); omitting V1 hub")
+          None
+        } else {
+          LD2SettlementBuilder.V1HubVenue.parse(box, scripts.protocol.litId) match {
+            case Success(venue) => Some(venue)
+            case Failure(ex) =>
+              logger.warn(s"V1 ERG/LIT hub failed to parse: ${ex.getMessage}")
+              None
+          }
+        }
+      } catch {
+        case ex: LDBoxes.NoSuchBoxException =>
+          logger.debug(s"V1 ERG/LIT hub absent: ${ex.getMessage}")
+          None
+        case ex: LDBoxes.IndexUnavailableException =>
+          logger.warn(s"V1 ERG/LIT hub lookup unavailable: ${ex.getMessage}")
+          throw LithosUnavailable(ex.getMessage)
+        case ex: NodeError =>
+          logger.warn(s"V1 ERG/LIT hub lookup failed: ${ex.getMessage}")
+          throw ex
+      }
+    }
 
   private def fetchAuthenticatedPosition(ctx: BlockchainContext,
                                          scripts: LD2Scripts.Compiled,

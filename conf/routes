@@ -60,6 +60,10 @@ GET  /dex/pool                                  controllers.LithosDexApiControll
 # LithosDex V2 client routes
 GET  /dex/v2/pools                              controllers.LDPoolsApiController.listV2Pools()
 GET  /dex/v2/pools/:poolId                      controllers.LDPoolsApiController.getV2Pool(poolId: String)
++ nocsrf
+POST /dex/v2/pools/create/check                 controllers.LDPoolsApiController.quoteV2PoolCreate()
++ nocsrf
+POST /dex/v2/pools/create                       controllers.LDPoolsApiController.executeV2PoolCreate()
 GET  /dex/v2/hub/provisions/:boxId              controllers.LDPoolsApiController.getV2Provision(boxId: String)
 + nocsrf
 POST /dex/v2/swap/check                         controllers.LDPoolsApiController.quoteV2Swap()
@@ -67,7 +71,9 @@ POST /dex/v2/swap/check                         controllers.LDPoolsApiController
 POST /dex/v2/swap                               controllers.LDPoolsApiController.executeV2Swap()
 + nocsrf
 POST /dex/v2/hub/:operation                     controllers.LDPoolsApiController.executeV2Hub(operation: String)
-POST /dex/v2/orders                            controllers.LDPoolsApiController.placeV2Order()
++ nocsrf
+POST /dex/v2/orders                             controllers.LDPoolsApiController.placeV2Order()
++ nocsrf
 POST /dex/v2/orders/:orderId/:operation         controllers.LDPoolsApiController.finishV2Order(orderId: String, operation: String)
 + nocsrf
 POST /dex/v2/positions/mint                     controllers.LDPoolsApiController.fundV2Mint()

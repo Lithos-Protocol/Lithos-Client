@@ -129,15 +129,34 @@ object LD2FeeAuctions {
   def output(scripts: LD2Scripts.Compiled, token: Token, terms: Seq[Long], nanoErg: Long): UTXO =
     UTXO(scripts.feeAuction, nanoErg, Seq(token), Seq(ErgoValue.of(Colls.fromArray(terms.toArray), scalaLongType)))
 
+  /** Maximum halving period accepted when parsing auctions (~4 years of blocks, prevents 2 * halving Long overflow). */
+  final val MaxHalvingBlocks: Long = 1000000L
+
   /** Parse an auction box, requiring well-formed terms and exactly one token. */
   def parse(input: InputUTXO, scripts: LD2Scripts.Compiled): scala.util.Try[Auction] = scala.util.Try {
     require(input.contract == scripts.feeAuction, "Not a fee auction")
     require(input.tokens.size == 1, "A fee auction holds one token")
     val terms = input.parseCollReg[Long](0).toVector
-    require(terms.size == 4 && terms(0) >= 0L && terms(2) >= 1L && terms(3) >= 0L && terms(3) <= 25L,
-      "Fee auction terms are malformed")
+    require(
+      terms.size == 4 &&
+        terms(0) >= 0L &&
+        terms(1) >= 0L &&
+        terms(2) >= 1L &&
+        terms(2) <= MaxHalvingBlocks &&
+        terms(3) >= 0L &&
+        terms(3) <= 25L,
+      "Fee auction terms are malformed"
+    )
     Auction(input, input.tokens.head, terms)
   }
+
+  /** Aggregate tokens by token ID so multi-auction outputs or burns never carry duplicate token IDs. */
+  def mergeTokens(tokens: Seq[Token]): Vector[Token] =
+    tokens
+      .groupBy(_.id)
+      .toVector
+      .sortBy(_._1.toString)
+      .map { case (id, ts) => Token(id, ts.map(_.amount).foldLeft(0L)(Math.addExact)) }
 
   /**
    * Bind `auctions` for one batch buy: the first is the coordinator and declares the payout at
@@ -155,6 +174,7 @@ object LD2FeeAuctions {
     require(auctions.nonEmpty, "A buy takes at least one auction")
     val owed = auctions.map(a => a.costAt(height).getOrElse(
       throw new IllegalArgumentException(s"Auction ${a.input.id} cannot be bought before height ${a.startHeight + 1}"))).sum
+    require(owed.isValidLong, s"Auction payout overflows Long: $owed")
     LD2RollupFees.output(scripts.rollupFeeBox, owed.toLong, Some(auctions.head.input.id))
   }
 
@@ -171,7 +191,7 @@ object LD2FeeAuctions {
           burn: Boolean = false): UnsignedTransaction = {
     val height = ctx.getHeight
     val payoutBox = payout(scripts, auctions, height).setCreationHeight(height)
-    val tokens = auctions.map(_.token)
+    val tokens = mergeTokens(auctions.map(_.token))
     val delivered = if (burn || tokens.isEmpty) Seq.empty else Seq(UTXO(Contract.fromAddress(recipient), Parameters.MinFee, tokens))
     TxBuilder(ctx)
       .setInputs((buyInputs(auctions, payoutIdx = 0) ++ funding): _*)

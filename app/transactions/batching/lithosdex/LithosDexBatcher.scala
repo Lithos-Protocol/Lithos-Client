@@ -11,9 +11,10 @@ import org.ergoplatform.appkit.BlockchainContext
 import play.api.Configuration
 import state.synchronization.CompleteMempool
 import transactions.batching.Batcher.{BroadcastResult, Tracked}
+import transactions.batching.arb.ArbBasis
 import transactions.batching.tracking.{PoolTracker, TrackedPools}
 import transactions.batching.{Batcher, BatchingMempool}
-import transactions.candidate.BlockTxMessages.CandidateTx
+import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromPackage}
 import transactions.candidate.CandidateBundle
 import work.lithos.mutations.InputUTXO
 
@@ -205,13 +206,36 @@ class LithosDexBatcher(nodeContext: NodeContext,
    * at, and a placement two runs share takes one slot. A pool that cannot be read or run costs that pool alone.
    */
   override protected def executions(orders: Tracked, blockHeight: Int, slots: Int,
-                                    deadline: Deadline): Seq[CandidateBundle] = {
+                                    deadline: Deadline): Seq[CandidateBundle] =
+    buildExecutions(orders, blockHeight, slots, deadline, arbBasis = None)
+
+  /**
+   * Runs after the arb stage when V2 settlements are active: skips boxes spent by `basis` and
+   * chains onto any V1 pool successor left unspent by `basis` via [[ChainFromPackage]].
+   */
+  override protected def executionsAfterArb(orders: Tracked, blockHeight: Int, slots: Int, deadline: Deadline,
+                                            basis: Seq[CandidateBundle]): Seq[CandidateBundle] =
+    buildExecutions(orders, blockHeight, slots, deadline, arbBasis = Some(ArbBasis.of(basis)))
+
+  private def buildExecutions(orders: Tracked, blockHeight: Int, slots: Int, deadline: Deadline,
+                              arbBasis: Option[ArbBasis]): Seq[CandidateBundle] = {
     val observed = observation(Some(deadline))
     if (!observed.fresh) {
       logger.info(s"No fresh mempool observation for block $blockHeight, offering no LithosDEX " +
         s"executions: ${observed.failure.getOrElse("observation too old")}")
       Seq.empty
     } else nodeContext.getClient.execute { ctx =>
+      val arbSpent = arbBasis.fold(Set.empty[String])(_.spent)
+      // Latest unspent successor per NFT created by earlier arb/V2 settlement transactions in this block.
+      val arbSuccessors: Map[String, (NodeBox, String)] = arbBasis.fold(Map.empty[String, (NodeBox, String)]) { b =>
+        val out = scala.collection.mutable.HashMap.empty[String, (NodeBox, String)]
+        b.created.foreach { c =>
+          if (!arbSpent(c.box.boxId)) {
+            c.box.assets.headOption.filter(_.amount == 1L).foreach(a => out.put(a.tokenId, c.box -> c.txId))
+          }
+        }
+        out.toMap
+      }
       val snapshot = evictedPlacements.restore(observed.snapshot.get, blockHeight, nodeApi)
       val spenders = BatchingMempool.spenders(snapshot)
       val creators = BatchingMempool.creators(snapshot)
@@ -220,11 +244,11 @@ class LithosDexBatcher(nodeContext: NodeContext,
       val (unconfirmed, unconfirmedT2T) = unconfirmedOrders(snapshot)
       val candidates = (live ++ unconfirmed)
         .groupBy(_.boxId).values.map(_.head).toSeq
-        .filterNot(order => !eligible(order.poolNft) || skipped.contains(order.boxId) ||
+        .filterNot(order => !eligible(order.poolNft) || skipped.contains(order.boxId) || arbSpent(order.boxId) ||
           BatchingMempool.withdrawn(order.boxId, order.poolNft, spenders))
       val t2tCandidates = (liveT2T ++ unconfirmedT2T)
         .groupBy(_.boxId).values.map(_.head).toSeq
-        .filterNot(order => !eligibleT2T(order.poolNft) || skipped.contains(order.boxId) ||
+        .filterNot(order => !eligibleT2T(order.poolNft) || skipped.contains(order.boxId) || arbSpent(order.boxId) ||
           BatchingMempool.withdrawn(order.boxId, order.poolNft, spenders))
       within(deadline, "reading tracked orders")
 
@@ -233,7 +257,7 @@ class LithosDexBatcher(nodeContext: NodeContext,
       val plans = candidates.groupBy(_.poolNft).toSeq.sortBy { case (nft, _) => readOrder(nft, known) }.flatMap {
         case (nft, poolOrders) =>
           if (deadline.isOverdue()) None
-          else Try(plan(ctx, nft, poolOrders, known, creators, tracked)) match {
+          else Try(plan(ctx, nft, poolOrders, known, creators, tracked, arbSpent, arbSuccessors)) match {
             case Success(found) => found
             case Failure(ex) =>
               logger.warn(s"Could not read LithosDEX pool $nft for block $blockHeight, the other pools go on: " +
@@ -245,7 +269,7 @@ class LithosDexBatcher(nodeContext: NodeContext,
       val t2tPlans = t2tCandidates.groupBy(_.poolNft).toSeq.sortBy { case (nft, _) => (!knownT2T.contains(nft), nft) }
         .flatMap { case (nft, poolOrders) =>
           if (deadline.isOverdue()) None
-          else Try(t2tPlan(ctx, nft, poolOrders, knownT2T, creators, tracked)) match {
+          else Try(t2tPlan(ctx, nft, poolOrders, knownT2T, creators, tracked, arbSpent, arbSuccessors)) match {
             case Success(found) => found
             case Failure(ex) =>
               logger.warn(s"Could not read LithosDEX token/token pool $nft for block $blockHeight, the other pools " +
@@ -283,9 +307,9 @@ class LithosDexBatcher(nodeContext: NodeContext,
         if (runSlots <= 0 || deadline.isOverdue()) None
         else Try(plan match {
           case Left(n2t) => runPlan(ctx, n2t, runSlots, blockHeight, deadline, spenders, creators, placed,
-            order => placementOfBox(order.boxId), carried.map(_.id).toSet)
+            order => placementOfBox(order.boxId), carried.map(_.id).toSet, arbSpent)
           case Right(t2t) => runT2TPlan(ctx, t2t, runSlots, blockHeight, deadline, spenders, creators, placed,
-            order => placementOfBox(order.boxId), carried.map(_.id).toSet)
+            order => placementOfBox(order.boxId), carried.map(_.id).toSet, arbSpent)
         }) match {
           case Success(Some(RunOutcome(members, bundle, placements))) =>
             val added = placements.filterNot(tx => carried.exists(_.id == tx.id))
@@ -305,37 +329,61 @@ class LithosDexBatcher(nodeContext: NodeContext,
   }
 
   /**
-   * `nft`'s pool as this block would run it: its confirmed box, provisions and the fills its orders price at.
-   * None when the box is not a served deployment's pool, a mempool transaction created it, or nothing prices.
+   * `nft`'s pool as this block would run it: its post-arb successor (if V2 settlement or arb moved
+   * it) or confirmed box, provisions and the fills its orders price at. None when the box is not a
+   * served deployment's pool, a mempool transaction created it, arb spent it without leaving a valid
+   * successor, or nothing prices.
    */
   private def plan(ctx: BlockchainContext, nft: String, orders: Seq[LithosDexOrder], known: Map[String, LDContracts],
-                   creators: Map[String, CompleteMempool.MempoolTx], tracked: Option[TrackedPools]): Option[PoolPlan] =
+                   creators: Map[String, CompleteMempool.MempoolTx], tracked: Option[TrackedPools],
+                   arbSpent: Set[String], arbSuccessors: Map[String, (NodeBox, String)]): Option[PoolPlan] = {
+    val resolved: Option[(NodeBox, LDContracts, Option[String])] =
+      arbSuccessors.get(nft).flatMap { case (box, parentTxId) =>
+        deploymentOf(box, known).map(c => (box, c, Some(parentTxId)))
+      }.orElse {
+        currentPool(nft, known, tracked)
+          .filterNot { case (box, _) => creators.contains(box.boxId) || arbSpent(box.boxId) }
+          .map { case (box, c) => (box, c, None) }
+      }
     for {
-      (box, contracts) <- currentPool(nft, known, tracked).filterNot { case (box, _) => creators.contains(box.boxId) }
+      (box, contracts, packageParent) <- resolved
       poolBox = box.toInputUTXO(ctx)
       // A pool box that will not read costs its own orders, as a malformed ErgoDEX pool does
       pool <- Try(LDLiquidityPool(poolBox)).toOption
       claims = claimPlacement(contracts)
       // Confirmed provisions, including one a refresh is spending, since this block supersedes the refresh
-      provisions = claimedProvisions(ctx, claims,
+      rawProvisions = claimedProvisions(ctx, claims,
         provisionsFor(ctx, contracts, orders, MempoolOptions.ConfirmedOnly), orders, creators)
+      provisions: LithosDexExecution.Provisions = owner => rawProvisions(owner).filterNot(p => arbSpent(p.boxId))
       fills = orders.flatMap(order =>
         LithosDexExecution.price(order, pool, batching.minRevenueNanoErg, provisions, fundsItsOwnBox = false))
       if fills.nonEmpty
-    } yield PoolPlan(contracts, poolBox, claims, provisions, fills)
+    } yield PoolPlan(contracts, poolBox, claims, provisions, fills, packageParent)
+  }
 
   /** The same for a token/token pool. Redemptions placed by a claim are not followed here; they wait to confirm. */
   private def t2tPlan(ctx: BlockchainContext, nft: String, orders: Seq[LDT2TOrder], known: Map[String, LDT2TContracts],
-                      creators: Map[String, CompleteMempool.MempoolTx], tracked: Option[TrackedPools]): Option[T2TPoolPlan] =
+                      creators: Map[String, CompleteMempool.MempoolTx], tracked: Option[TrackedPools],
+                      arbSpent: Set[String], arbSuccessors: Map[String, (NodeBox, String)]): Option[T2TPoolPlan] = {
+    val resolved: Option[(NodeBox, LDT2TContracts, Option[String])] =
+      arbSuccessors.get(nft).flatMap { case (box, parentTxId) =>
+        t2tDeploymentOf(box, known).map(c => (box, c, Some(parentTxId)))
+      }.orElse {
+        currentT2TPool(nft, known, tracked)
+          .filterNot { case (box, _) => creators.contains(box.boxId) || arbSpent(box.boxId) }
+          .map { case (box, c) => (box, c, None) }
+      }
     for {
-      (box, contracts) <- currentT2TPool(nft, known, tracked).filterNot { case (box, _) => creators.contains(box.boxId) }
+      (box, contracts, packageParent) <- resolved
       poolBox = box.toInputUTXO(ctx)
       pool <- Try(LDT2TLiquidityPool(poolBox)).toOption
-      provisions = t2tProvisionsFor(ctx, contracts, orders, MempoolOptions.ConfirmedOnly)
+      rawProvisions = t2tProvisionsFor(ctx, contracts, orders, MempoolOptions.ConfirmedOnly)
+      provisions: LithosDexExecution.Provisions = owner => rawProvisions(owner).filterNot(p => arbSpent(p.boxId))
       fills = orders.flatMap(order =>
         LDT2TExecution.price(order, pool, batching.minRevenueNanoErg, provisions, fundsItsOwnBox = false))
       if fills.nonEmpty
-    } yield T2TPoolPlan(contracts, poolBox, provisions, fills)
+    } yield T2TPoolPlan(contracts, poolBox, provisions, fills, packageParent)
+  }
 
   /**
    * The order pools are read in: the canonical one first, then those the last scan served, then new ones, so
@@ -348,7 +396,8 @@ class LithosDexBatcher(nodeContext: NodeContext,
   private def runPlan(ctx: BlockchainContext, plan: PoolPlan, runSlots: Int, blockHeight: Int, deadline: Deadline,
                       spenders: BatchingMempool.Spenders, creators: Map[String, CompleteMempool.MempoolTx],
                       placed: Map[String, Vector[CompleteMempool.MempoolTx]],
-                      placementOf: LithosDexOrder => Vector[CompleteMempool.MempoolTx], alreadyCarried: Set[String])
+                      placementOf: LithosDexOrder => Vector[CompleteMempool.MempoolTx], alreadyCarried: Set[String],
+                      arbSpent: Set[String])
   : Option[RunOutcome] = {
     val usable = plan.fills.map(_.order).filter(order => creators.get(order.boxId).forall(tx => placed.contains(tx.id)))
     val run = LithosDexExecution.run(ctx, nodeContext.getNodeWallet, plan.contracts, plan.poolBox, usable, runSlots,
@@ -356,13 +405,16 @@ class LithosDexBatcher(nodeContext: NodeContext,
       Batcher.UnbuildableLimits(batching), alreadyCarried, strategy, searchBudget)
     settle(run.unbuildable, run.cutShort, run.chain.map(_.transactions.size), blockHeight)
     run.chain.map { chain =>
-      val claimed = plan.poolBox.id.toString +: (chain.fills.map(_.order.boxId) ++
-        chain.fills.flatMap(_.provision.map(_.boxId)))
+      val poolClaim = if (plan.packageParent.isDefined) Seq.empty else Seq(plan.poolBox.id.toString)
+      val claimed = poolClaim ++ chain.fills.map(_.order.boxId) ++ chain.fills.flatMap(_.provision.map(_.boxId))
       val competitors = BatchingMempool.competitors(spenders, claimed)
       // The vault is one more node read, so a run that has used its budget goes without the flush
       val closed = if (settings.autoFlush && !deadline.isOverdue())
-        flushed(ctx, plan.contracts, chain, blockHeight, spenders, creators, competitors) else chain
-      RunOutcome(closed.members.size, closed.bundle(competitors, _), run.placements)
+        flushed(ctx, plan.contracts, chain, blockHeight, spenders, creators, competitors, arbSpent) else chain
+      RunOutcome(closed.members.size, ancestors => {
+        val base = closed.bundle(competitors, ancestors)
+        plan.packageParent.fold(base)(p => base.copy(interactions = base.interactions :+ ChainFromPackage(p)))
+      }, run.placements)
     }
   }
 
@@ -370,7 +422,8 @@ class LithosDexBatcher(nodeContext: NodeContext,
   private def runT2TPlan(ctx: BlockchainContext, plan: T2TPoolPlan, runSlots: Int, blockHeight: Int, deadline: Deadline,
                          spenders: BatchingMempool.Spenders, creators: Map[String, CompleteMempool.MempoolTx],
                          placed: Map[String, Vector[CompleteMempool.MempoolTx]],
-                         placementOf: LDT2TOrder => Vector[CompleteMempool.MempoolTx], alreadyCarried: Set[String])
+                         placementOf: LDT2TOrder => Vector[CompleteMempool.MempoolTx], alreadyCarried: Set[String],
+                         arbSpent: Set[String])
   : Option[RunOutcome] = {
     val usable = plan.fills.map(_.order).filter(order => creators.get(order.boxId).forall(tx => placed.contains(tx.id)))
     val run = LDT2TExecution.run(ctx, nodeContext.getNodeWallet, plan.contracts, plan.poolBox, usable, runSlots,
@@ -378,12 +431,15 @@ class LithosDexBatcher(nodeContext: NodeContext,
       Batcher.UnbuildableLimits(batching), alreadyCarried, strategy, searchBudget)
     settle(run.unbuildable, run.cutShort, run.chain.map(_.transactions.size), blockHeight)
     run.chain.map { chain =>
-      val claimed = plan.poolBox.id.toString +: (chain.fills.map(_.order.boxId) ++
-        chain.fills.flatMap(_.provision.map(_.boxId)))
+      val poolClaim = if (plan.packageParent.isDefined) Seq.empty else Seq(plan.poolBox.id.toString)
+      val claimed = poolClaim ++ chain.fills.map(_.order.boxId) ++ chain.fills.flatMap(_.provision.map(_.boxId))
       val competitors = BatchingMempool.competitors(spenders, claimed)
       val closed = if (settings.autoFlush && !deadline.isOverdue())
-        t2tFlushed(ctx, plan.contracts, chain, blockHeight, spenders, creators, competitors) else chain
-      RunOutcome(closed.members.size, closed.bundle(competitors, _), run.placements)
+        t2tFlushed(ctx, plan.contracts, chain, blockHeight, spenders, creators, competitors, arbSpent) else chain
+      RunOutcome(closed.members.size, ancestors => {
+        val base = closed.bundle(competitors, ancestors)
+        plan.packageParent.fold(base)(p => base.copy(interactions = base.interactions :+ ChainFromPackage(p)))
+      }, run.placements)
     }
   }
 
@@ -420,26 +476,27 @@ class LithosDexBatcher(nodeContext: NodeContext,
    */
   private def flushed(ctx: BlockchainContext, contracts: LDContracts, chain: LithosDexChain, blockHeight: Int,
                       spenders: BatchingMempool.Spenders, creators: Map[String, CompleteMempool.MempoolTx],
-                      competitors: Set[String]): LithosDexChain =
+                      competitors: Set[String], arbSpent: Set[String]): LithosDexChain =
     // A vault that cannot be read costs the flush, never the run
-    flushableVault(contracts.vaultNFT.toString, contracts.feeVault.ergoTreeHex, spenders, creators, competitors)
+    flushableVault(contracts.vaultNFT.toString, contracts.feeVault.ergoTreeHex, spenders, creators, competitors, arbSpent)
       .map(box => LithosDexExecution.withFlush(ctx, nodeContext.getNodeWallet, contracts, chain, box.toInputUTXO(ctx),
         blockHeight))
       .getOrElse(chain)
 
   private def t2tFlushed(ctx: BlockchainContext, contracts: LDT2TContracts, chain: LDT2TChain, blockHeight: Int,
                          spenders: BatchingMempool.Spenders, creators: Map[String, CompleteMempool.MempoolTx],
-                         competitors: Set[String]): LDT2TChain =
-    flushableVault(contracts.vaultNFT.toString, contracts.feeVault.ergoTreeHex, spenders, creators, competitors)
+                         competitors: Set[String], arbSpent: Set[String]): LDT2TChain =
+    flushableVault(contracts.vaultNFT.toString, contracts.feeVault.ergoTreeHex, spenders, creators, competitors, arbSpent)
       .map(box => LDT2TExecution.withFlush(ctx, nodeContext.getNodeWallet, contracts, chain, box.toInputUTXO(ctx),
         blockHeight))
       .getOrElse(chain)
 
   /** The confirmed vault, when no mempool transaction outside the run's own competitors creates or spends it. */
   private def flushableVault(nft: String, tree: String, spenders: BatchingMempool.Spenders,
-                             creators: Map[String, CompleteMempool.MempoolTx], competitors: Set[String]): Option[NodeBox] =
+                             creators: Map[String, CompleteMempool.MempoolTx], competitors: Set[String],
+                             arbSpent: Set[String]): Option[NodeBox] =
     Try(currentSingleton(nft, tree)).toOption.flatten
-      .filter(box => !creators.contains(box.boxId) &&
+      .filter(box => !creators.contains(box.boxId) && !arbSpent(box.boxId) &&
         spenders.getOrElse(box.boxId, Vector.empty).forall(tx => competitors.contains(tx.id)))
 
   /**
@@ -666,13 +723,15 @@ object LithosDexBatcher {
   /** Most pools one scan reads, as for ErgoDEX; each costs a node read, and a new deployment one more for its vault. */
   private final val MaxPoolReads = 512
 
-  /** One pool as a block would run it: its deployment, confirmed box, claim check, provisions and fills. */
+  /** One pool as a block would run it: its deployment, box, claim check, provisions, fills and optional arb parent. */
   private final case class PoolPlan(contracts: LDContracts, poolBox: InputUTXO, claims: LDClaimPlacement,
-                                    provisions: LithosDexExecution.Provisions, fills: Seq[LithosDexFill])
+                                    provisions: LithosDexExecution.Provisions, fills: Seq[LithosDexFill],
+                                    packageParent: Option[String] = None)
 
   /** The same for a token/token pool, which has no claim placements to follow. */
   private final case class T2TPoolPlan(contracts: LDT2TContracts, poolBox: InputUTXO,
-                                       provisions: LithosDexExecution.Provisions, fills: Seq[LDT2TFill])
+                                       provisions: LithosDexExecution.Provisions, fills: Seq[LDT2TFill],
+                                       packageParent: Option[String] = None)
 
   /** A pool one scan read: which kind, its deployment, its state, and when its box was included. */
   private sealed trait ReadPool {

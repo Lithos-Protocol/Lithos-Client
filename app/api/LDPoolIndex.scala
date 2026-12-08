@@ -206,13 +206,11 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
   private def fullRangeStands(node: NodeApi,
                               scripts: LD2Scripts.Compiled,
                               box: NodeBox,
-                              ids: LD2Scripts.FullRangeIds): Boolean = {
-    val poolScripts = scripts.fullRangePool(ids)
+                              ids: LD2Scripts.FullRangeIds): Boolean =
     LDDeployments.verifyV2FullRange(box, scripts, ids) &&
       positionMints.get(scripts.fullRange.guard.ergoTreeHex -> ids.poolNft.toString,
         _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2FullRangeCreation(node, ids, scripts).get)).booleanValue() &&
-      LDDeployments.checkVault(node, ids.vaultNft.toString, poolScripts.vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
-  }
+      LDDeployments.checkVault(node, ids.vaultNft.toString, scripts.fullRangePool(ids).vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
 
   /** Load a single mint-proven V2 CL position box by its 32-byte position token ID. */
   def v2Position(ctx: BlockchainContext,
@@ -297,6 +295,22 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
     val poolScripts = scripts.fullRangePool(ids)
     findAuthenticatedV2Singleton(ids.vaultNft)((_, box) => LDDeployments.verifyV2Vault(box, poolScripts, ids))
       .map(_.map(_.toInputUTXO(ctx)))
+  }
+
+  /**
+   * Scan up to 32 live `LD2_FullRangeCreate` boxes (stage 0..3) that have not yet finished creating
+   * their full-range pool, so permissionless maintenance can advance stranded creation chains.
+   */
+  def v2PendingCreations(ctx: BlockchainContext,
+                         scripts: LD2Scripts.Compiled,
+                         limit: Int = 32): Try[Vector[InputUTXO]] = Try {
+    val api = nodeContext.getNodeApi
+    api.unspentBoxesByErgoTree(scripts.fullRangeCreate.ergoTreeHex, Paging(0, math.min(limit, 32)),
+      SortDirection.Asc, MempoolOptions(excludeMempoolSpent = true)).get
+      .take(math.min(limit, 32))
+      .flatMap(indexed => Try(indexed.box.toInputUTXO(ctx)).toOption.filter(in =>
+        in.id.toString == indexed.boxId && in.contract == scripts.fullRangeCreate))
+      .toVector
   }
 
   /** Look up a singleton V2 box by token ID (mempool-aware) and return it only if uniquely authenticated. */
