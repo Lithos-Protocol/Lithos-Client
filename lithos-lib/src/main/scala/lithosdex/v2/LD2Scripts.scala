@@ -17,8 +17,8 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Compiled LithosDex V2 contracts for the settlement design: one exact guard for every full-range
  * pool and one for every CL position, the per-pool vault and provision scripts, the position mint,
- * the settlement singleton, the rollup fee box, the fee auction, the order and the producer's
- * LD2_BuyLit box.
+ * the settlement singleton, the rollup fee box, the fee auction, the order, the stream order and
+ * the producer's LD2_BuyLit box.
  *
  * A pool's pair and identities live in its registers, so the pool ops and guards are the same for
  * every pair and the singleton's venue type list can name them by proposition hash. Compiling is
@@ -248,6 +248,13 @@ object LD2Scripts {
         .item("CONST_LIT_ID", bytes(protocol.litId))
         .build())
 
+    /** The streamed TWAP order for every pair: equal chunks, one per settlement fill. */
+    lazy val streamOrder: Contract =
+      compile("LD2_StreamOrder", ConstantsBuilder.create()
+        .item("CONST_SETTLEMENT_NFT", bytes(protocol.settlementNft))
+        .item("CONST_LIT_ID", bytes(protocol.litId))
+        .build())
+
     /** A producer's ERG share of execution fees, spent buying LIT in an ERG/LIT settlement batch. */
     lazy val buyLit: Contract =
       compile("LD2_BuyLit", ConstantsBuilder.create()
@@ -260,6 +267,7 @@ object LD2Scripts {
       compile("LD2_SettlementLogic", ConstantsBuilder.create()
         .item("CONST_ERG_ID", Colls.fromArray(Array.fill[Byte](32)(0)))
         .item("CONST_ORDER_HASH", hash(order))
+        .item("CONST_STREAM_HASH", hash(streamOrder))
         .item("CONST_FEE_BOX_HASH", hash(rollupFeeBox))
         .item("CONST_AUCTION_HASH", hash(feeAuction))
         .item("CONST_BUYLIT_HASH", hash(buyLit))

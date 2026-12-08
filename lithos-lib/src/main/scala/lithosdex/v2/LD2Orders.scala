@@ -87,8 +87,45 @@ object LD2Orders {
     }
   }
 
+  /**
+   * An input a settlement batch fills as an order: an `LD2_Order`, or one chunk of an
+   * `LD2_StreamOrder`. `terms` are what this fill sells and is held to, read by the logic from R6
+   * indices 0 to 4 and R7 alike. A fill may leave carry outputs beside its payout, such as a
+   * stream's successor; the builder places them after every payout.
+   */
+  trait Fill {
+    def input: InputUTXO
+    def terms: Terms
+    def litId: ErgoId
+
+    /** Canonical `(tokenX, tokenY)` pair bytes. */
+    def canonicalPair: (Array[Byte], Array[Byte]) = terms.canonicalSide._1
+
+    /** True when this fill sells canonical `tokenX` for canonical `tokenY`. */
+    def sellsCanonicalX: Boolean = terms.canonicalSide._2
+
+    /** Can this fill settle in a Lithos block under these parameters and venues? */
+    def settles(params: LD2Settlement.Params, listed: Seq[LD2Settlement.Entry]): Boolean =
+      terms.feeTierMet(params, listed, litId)
+
+    /** Can this fill settle in a batch at `height`? */
+    def fillableAt(height: Int): Boolean = height < terms.expiryHeight
+
+    /** Outputs this fill leaves beside its payout, in order. */
+    def carryOutputs(height: Int): Seq[UTXO] = Seq.empty
+
+    /**
+     * Bind this input as a settlement fill (mode 0) beside singleton input `singletonIdx`, paying
+     * out at `payoutOutIdx`, with its carry outputs from `carryOutIdx` on.
+     */
+    def settleFill(singletonIdx: Int, payoutOutIdx: Int, carryOutIdx: Int): InputUTXO
+
+    /** The payout box of a settlement fill that bought `bought` units of `terms.tokenOut`. */
+    def settledPayout(bought: Long): UTXO
+  }
+
   /** Parsed live `LD2_Order` box. `litId` is the network's LIT, which a LIT fee is paid in. */
-  final case class Order(input: InputUTXO, recipient: Contract, terms: Terms, litId: ErgoId) {
+  final case class Order(input: InputUTXO, recipient: Contract, terms: Terms, litId: ErgoId) extends Fill {
 
     /** ERG returned to the recipient alongside bought assets on a settlement fill. */
     def refundErg: Long = refundErgFor(publicFill = false)
@@ -98,22 +135,17 @@ object LD2Orders {
       Math.subtractExact(Math.subtractExact(input.value, terms.principalErg),
         if (publicFill) terms.publicExecFeeErg else terms.lithosExecFeeErg)
 
-    /** Canonical `(tokenX, tokenY)` pair bytes. */
-    def canonicalPair: (Array[Byte], Array[Byte]) = terms.canonicalSide._1
-
-    /** True when this order sells canonical `tokenX` for canonical `tokenY`. */
-    def sellsCanonicalX: Boolean = terms.canonicalSide._2
-
-    /** Can this order fill in a Lithos block's settlement under these parameters and venues? */
-    def settles(params: LD2Settlement.Params, listed: Seq[LD2Settlement.Entry]): Boolean =
-      terms.feeTierMet(params, listed, litId)
-
     /** Bind this order as a settlement fill (mode 0) beside singleton input `singletonIdx`. */
     def settleInput(singletonIdx: Int, payoutOutIdx: Int): InputUTXO =
       input
         .withCtxVar(0.toByte, ErgoValue.of(ModeSettle))
         .withCtxVar(1.toByte, ErgoValue.of(singletonIdx))
         .withCtxVar(2.toByte, ErgoValue.of(payoutOutIdx))
+
+    override def settleFill(singletonIdx: Int, payoutOutIdx: Int, carryOutIdx: Int): InputUTXO =
+      settleInput(singletonIdx, payoutOutIdx)
+
+    override def settledPayout(bought: Long): UTXO = payoutBox(bought)
 
     /**
      * Attributed payout box carrying the fill's refund plus `bought` units of `terms.tokenOut`. A

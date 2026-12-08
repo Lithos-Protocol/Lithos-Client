@@ -1,0 +1,175 @@
+{
+  // LD2_StreamOrder
+  // Value: per chunk left, the ERG it sells (selling ERG), its ERG execution fee and, buying a
+  // token, the payout's box value; plus one box value for the last chunk's refund
+  // Streamed TWAP order: equal chunks of tokenIn, each sold for tokenOut inside a Lithos block's
+  // settlement, one per fill and no sooner than minInterval blocks after the last. The settlement
+  // logic fills a chunk as an order of chunkIn, reading R6 indices 0 to 4 as on LD2_Order: the
+  // side's price, maxDropBps against the previous-block quote of the named venues and a full
+  // Lithos fee tier. This contract enforces the chunk's floor, the successor holding the rest and
+  // the last chunk's refund. A chunk that misses a Lithos block waits: there is no public fill.
+
+  // TOKENS
+  // chunksLeft x chunkIn of tokenIn (none selling ERG) and chunksLeft x lithosExecFeeLit of LIT.
+  // Selling LIT, one LIT balance holds both.
+
+  // REGISTERS
+  // R4: Coll[Byte] - recipient ErgoTree
+  // R5: Coll[Coll[Byte]] - venues each chunk may settle against: pool NFTs and position token IDs
+  // R6: Coll[Long] - [chunkIn, chunkMinOut, maxDropBps, lithosExecFeeErg, lithosExecFeeLit,
+  //     chunksLeft, nextFillHeight, minInterval, expiryHeight]. Fees are per chunk, amounts raw.
+  // R7: (Coll[Byte], Coll[Byte]) - (tokenIn, tokenOut), an empty ID meaning ERG
+  // R8: SigmaProp - cancellation authorization
+  // R9: Coll[Byte] - the first stream box's ID, absent on that box. Every payout and refund
+  //     carries it in R4.
+
+  // CONSTANTS
+  // CONST_SETTLEMENT_NFT: settlement singleton NFT
+  // CONST_LIT_ID: LIT token ID, the only token a stream holds besides tokenIn
+
+  // CONTEXT VARS
+  // CTX(0): Byte - 0 settlement fill, 1 cancel, 2 expiry refund
+  // CTX(1): Int - fill: singleton input index
+  // CTX(2): Int - fill: the chunk's payout output; expiry: the refund output
+  // CTX(3): Int - fill: the successor output, or on the last chunk the refund output
+
+  // ASSUMPTIONS
+  // - The settlement logic prices each chunk, charges its fee tier and holds it to maxDropBps. A
+  //   bad logic version can cost a chunk everything above chunkMinOut and its fees, never more,
+  //   and at most one chunk per minInterval blocks.
+  // - A payout buying a token takes 0.001 ERG of the stream's value; one buying ERG holds only
+  //   what was bought, so the logic reads its whole value as bought.
+  // - A stream holding any token other than tokenIn and its LIT fees, or too little ERG for its
+  //   chunks, can only be cancelled or expire, which returns everything.
+
+  // A value used on more than one path is evaluated on every path. Each mode's boxes therefore
+  // fall back to this box, index variables default to -1, and a cancel reads only R8: every other
+  // register read goes to index 10, which no box has, so a malformed stream can always be cancelled.
+  val mode       = getVar[Byte](0).get
+  val settleFill = mode == 0.toByte
+  val expiring   = mode == 2.toByte
+  val cancelling = mode == 1.toByte
+
+  val recipient = SELF.getReg[Coll[Byte]](if (cancelling) 10 else 4).getOrElse(Coll[Byte]())
+  val venues    = SELF.getReg[Coll[Coll[Byte]]](if (cancelling) 10 else 5).getOrElse(Coll[Coll[Byte]]())
+  val terms     = SELF.getReg[Coll[Long]](if (cancelling) 10 else 6).getOrElse(Coll[Long]())
+  val pair      = SELF.getReg[(Coll[Byte], Coll[Byte])](if (cancelling) 10 else 7).getOrElse((Coll[Byte](), Coll[Byte]()))
+  val origin    = SELF.getReg[Coll[Byte]](if (cancelling) 10 else 9).getOrElse(SELF.id)
+  val expiry    = terms.getOrElse(8, 0L)
+
+  val payoutIdx = getVar[Int](2).getOrElse(-1)
+  val carryIdx  = getVar[Int](3).getOrElse(-1)
+  val payout    = if (settleFill || expiring) OUTPUTS(payoutIdx) else SELF
+  val carryOut  = if (settleFill) OUTPUTS(carryIdx) else SELF
+  val singletonIdx = getVar[Int](1).getOrElse(-1)
+  val singletonIn  = if (settleFill) INPUTS(singletonIdx) else SELF
+
+  // Box registers read only on the paths that use them.
+  val outReg = if (settleFill || expiring) 4 else 10
+  val carryReg = if (settleFill) 4 else 10
+
+  val attributed =
+    payout.propositionBytes == recipient &&
+    payout.getReg[Coll[Byte]](outReg).getOrElse(Coll[Byte]()) == origin
+
+  // Units of a token a box holds.
+  def held(of: (Box, Coll[Byte])): Long =
+    of._1.tokens.fold(0L, { (sum: Long, entry: (Coll[Byte], Long)) => if (entry._1 == of._2) sum + entry._2 else sum })
+
+  if (cancelling) {
+    SELF.R8[SigmaProp].get
+  } else if (expiring) {
+    sigmaProp(
+      terms.size == 9 &&
+      HEIGHT >= expiry &&
+      attributed &&
+      payout.value >= SELF.value &&
+      payout.tokens == SELF.tokens
+    )
+  } else if (settleFill && terms.size == 9 && HEIGHT < expiry) {
+    val tokenIn    = pair._1
+    val tokenOut   = pair._2
+    val ergIn      = tokenIn.size == 0
+    val ergOut     = tokenOut.size == 0
+    val chunkIn    = terms.getOrElse(0, 0L)
+    val chunkMin   = terms.getOrElse(1, 0L)
+    val maxDrop    = terms.getOrElse(2, -1L)
+    val feeErg     = terms.getOrElse(3, -1L)
+    val feeLit     = terms.getOrElse(4, -1L)
+    val chunksLeft = terms.getOrElse(5, 0L)
+    val nextFill   = terms.getOrElse(6, 0L)
+    val interval   = terms.getOrElse(7, 0L)
+    val sellsLit   = tokenIn == CONST_LIT_ID
+    val lastChunk  = chunksLeft == 1L
+
+    // ERG one chunk spends: what it sells, its fee and, buying a token, the payout's box value.
+    val chunkErg = (if (ergIn) chunkIn else 0L) + feeErg + (if (ergOut) 0L else 1000000L)
+
+    // Does a box hold exactly `count` chunks' tokenIn and LIT fees, and no other token?
+    def holdsChunks(holding: (Box, Long)): Boolean = {
+      val count   = holding._2.toBigInt
+      val inHeld  = held((holding._1, tokenIn)).toBigInt
+      val litHeld = held((holding._1, CONST_LIT_ID)).toBigInt
+      holding._1.tokens.forall { (heldEntry: (Coll[Byte], Long)) =>
+        heldEntry._1 == tokenIn || (heldEntry._1 == CONST_LIT_ID && feeLit > 0L)
+      } &&
+      (if (sellsLit) inHeld == count * chunkIn + count * feeLit
+       else (ergIn || inHeld == count * chunkIn) && litHeld == count * feeLit)
+    }
+
+    val validTerms =
+      (ergIn || tokenIn.size == 32) &&
+      (ergOut || tokenOut.size == 32) &&
+      tokenIn != tokenOut &&
+      chunkIn > 0L &&
+      chunkMin > 0L &&
+      maxDrop >= 0L &&
+      maxDrop <= 10000L &&
+      feeErg >= 0L &&
+      feeLit >= 0L &&
+      chunksLeft >= 1L &&
+      interval >= 1L &&
+      HEIGHT >= nextFill &&
+      holdsChunks((SELF, chunksLeft)) &&
+      SELF.value.toBigInt >= chunksLeft.toBigInt * chunkErg + 1000000L
+
+    // The chunk's payout: at least chunkMinOut bought, plus 0.001 ERG when buying a token.
+    val bought = if (ergOut) payout.value else held((payout, tokenOut))
+    val paid =
+      attributed &&
+      payoutIdx != carryIdx &&
+      bought >= chunkMin &&
+      (ergOut || payout.value >= 1000000L)
+
+    // Every chunk but the last leaves a successor holding one chunk less, fillable minInterval
+    // blocks on; the last refunds what is left to the recipient.
+    val nextTerms = terms.slice(0, 5) ++ Coll(chunksLeft - 1L, HEIGHT.toLong + interval, interval, expiry)
+    val carried =
+      if (lastChunk) {
+        carryOut.propositionBytes == recipient &&
+        carryOut.getReg[Coll[Byte]](carryReg).getOrElse(Coll[Byte]()) == origin &&
+        carryOut.value >= SELF.value - chunkErg
+      } else {
+        carryOut.propositionBytes == SELF.propositionBytes &&
+        carryOut.getReg[Coll[Byte]](carryReg).getOrElse(Coll[Byte]()) == recipient &&
+        carryOut.getReg[Coll[Coll[Byte]]](if (settleFill) 5 else 10).getOrElse(Coll[Coll[Byte]]()) == venues &&
+        carryOut.getReg[Coll[Long]](if (settleFill) 6 else 10).getOrElse(Coll[Long]()) == nextTerms &&
+        carryOut.getReg[(Coll[Byte], Coll[Byte])](if (settleFill) 7 else 10).getOrElse((Coll[Byte](), Coll[Byte]())) == pair &&
+        carryOut.getReg[SigmaProp](if (settleFill) 8 else 10).getOrElse(sigmaProp(false)).propBytes ==
+          SELF.getReg[SigmaProp](if (settleFill) 8 else 10).getOrElse(sigmaProp(true)).propBytes &&
+        carryOut.getReg[Coll[Byte]](if (settleFill) 9 else 10).getOrElse(Coll[Byte]()) == origin &&
+        holdsChunks((carryOut, chunksLeft - 1L)) &&
+        carryOut.value >= SELF.value - chunkErg
+      }
+
+    // The singleton is spent under its settlement op.
+    val settled =
+      singletonIn.tokens.size > 0 &&
+      singletonIn.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_SETTLEMENT_NFT &&
+      CONTEXT.getVarFromInput[Byte](singletonIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte
+
+    sigmaProp(validTerms && paid && carried && settled)
+  } else {
+    sigmaProp(false)
+  }
+}

@@ -80,6 +80,7 @@ object LD2ContractPins {
           row(sharedPrefix, "RollupFeeBox", scripts.rollupFeeBox),
           row(sharedPrefix, "FeeAuction", scripts.feeAuction),
           row(sharedPrefix, "Order", scripts.order),
+          row(sharedPrefix, "StreamOrder", scripts.streamOrder),
           row(sharedPrefix, "BuyLit", scripts.buyLit),
           row(sharedPrefix, "FullRangeCreate", scripts.fullRangeCreate,
             pins = Hex.toHexString(scripts.fullRangeCreateLogic.hashedValueBytes)),

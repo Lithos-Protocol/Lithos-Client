@@ -8,12 +8,12 @@ import transactions.candidate.BlockTxMessages.CandidateTx
 
 import scala.concurrent.duration.Deadline
 
-/** Reads V2 placements from the client's existing, parent-pinned mempool snapshot. */
+/** Reads V2 order and stream placements from the client's existing, parent-pinned mempool snapshot. */
 private[lithosdex] object LD2OrderDiscovery {
   final val MaxScannedOrders = 64
   private val MaxPlacementTransactions = 4
 
-  final case class Prepared(order: LD2Orders.Order, ancestors: Vector[CandidateTx] = Vector.empty)
+  final case class Prepared(order: LD2Orders.Fill, ancestors: Vector[CandidateTx] = Vector.empty)
 
   /**
    * Carry every spending and data-input dependency in node order. The complete snapshot supplies the
@@ -23,7 +23,7 @@ private[lithosdex] object LD2OrderDiscovery {
   def pending(snapshot: CompleteMempool.Snapshot,
               orderTrees: Set[String],
               deadline: Deadline)
-             (parse: NodeBox => Option[LD2Orders.Order]): Vector[Prepared] = {
+             (parse: NodeBox => Option[LD2Orders.Fill]): Vector[Prepared] = {
     lazy val creators = BatchingMempool.creators(snapshot)
     snapshot.transactions.iterator.flatMap(tx => tx.body.outputs.iterator.map(tx -> _))
       .takeWhile(_ => deadline.hasTimeLeft())

@@ -45,6 +45,8 @@
   //      producer's boxes share one payout, which gets the ERG sellers' rate and at least the best
   //      previous-block quote less parameter 15. Fee auctions may be bought beside a batch; their
   //      payout is never counted as the batch's rollup payment.
+  //   9. An LD2_StreamOrder fills one chunk as an order of R6(0) under every rule above, a full fee
+  //      tier included. Its payout holds only what it bought.
   // Every recipient is checked against a lower bound. The transaction must balance, so whoever
   // builds it funds any rounding, and nothing it could keep is left unassigned.
 
@@ -95,6 +97,7 @@
   // CONSTANTS
   // CONST_ERG_ID: 32 zero bytes, standing for ERG in entries
   // CONST_ORDER_HASH: blake2b256 of the LD2_Order proposition
+  // CONST_STREAM_HASH: blake2b256 of the LD2_StreamOrder proposition
   // CONST_FEE_BOX_HASH: blake2b256 of the LD2_RollupFeeBox proposition
   // CONST_AUCTION_HASH: blake2b256 of the LD2_FeeAuction proposition
   // CONST_BUYLIT_HASH: blake2b256 of the LD2_BuyLit proposition
@@ -117,9 +120,9 @@
   // ASSUMPTIONS
   // - Each V2 pool checks its own curve, fee extraction and deposit proportionality on its Op 1 leg.
   //   Each legacy venue checks its own curve. This logic reads only their reserve deltas.
-  // - Orders check their own floor, payout tag and terms under mode 0; this logic adds the batch
-  //   price, maxDropBps and the venue list. LP income is checked per currency; how much of it
-  //   compounds is the builder's choice, and either way it belongs to the pool's LPs.
+  // - Orders and streams check their own floor, payout tag and terms under mode 0; this logic
+  //   adds the batch price, maxDropBps and the venue list. LP income is checked per currency; how
+  //   much of it compounds is the builder's choice, and either way it belongs to the pool's LPs.
   // - A value used on more than one path is evaluated on every path, so path-only context vars
   //   default to empty collections, every division sits alone in a guarded branch, and register
   //   reads that only some venue kinds have go through getReg with an index that is absent on the
@@ -408,12 +411,12 @@
       venueValid((listedBox, kind)) &&
       listed == entryFor((listedBox, (kind, xOf(listed))))
     }
-    // Nothing trades, and no fee box, fee auction or LD2_BuyLit box is spent.
+    // Nothing trades, and no stream, fee box, fee auction or LD2_BuyLit box is spent.
     val noTrades = INPUTS.forall { (anyInput: Box) =>
       val inputHash = blake2b256(anyInput.propositionBytes)
       val isVenue   = types.exists { (typeHash: Coll[Byte]) => typeHash == inputHash }
-      inputHash != CONST_ORDER_HASH && inputHash != CONST_FEE_BOX_HASH && inputHash != CONST_AUCTION_HASH &&
-      inputHash != CONST_BUYLIT_HASH && !isVenue
+      inputHash != CONST_ORDER_HASH && inputHash != CONST_STREAM_HASH && inputHash != CONST_FEE_BOX_HASH &&
+      inputHash != CONST_AUCTION_HASH && inputHash != CONST_BUYLIT_HASH && !isVenue
     }
     sigmaProp(
       entries.size > 0 &&
@@ -517,8 +520,10 @@
     val netX  = flows.fold(big0, { (xSum: BigInt, legFlow: Coll[BigInt]) => xSum + legFlow(0) })
     val netY  = flows.fold(big0, { (ySum: BigInt, legFlow: Coll[BigInt]) => ySum + legFlow(1) })
 
-    // Orders of this pair. X sellers sell tokenX for tokenY.
-    val orderIdx = INPUTS.indices.filter { (oi: Int) => blake2b256(INPUTS(oi).propositionBytes) == CONST_ORDER_HASH }
+    // Orders of this pair. X sellers sell tokenX for tokenY. A stream chunk is an order of R6(0),
+    // read with the same registers.
+    def orderLike(scriptHash: Coll[Byte]): Boolean = scriptHash == CONST_ORDER_HASH || scriptHash == CONST_STREAM_HASH
+    val orderIdx = INPUTS.indices.filter { (oi: Int) => orderLike(blake2b256(INPUTS(oi).propositionBytes)) }
     val orders   = orderIdx.map { (om: Int) => INPUTS(om) }
     def sellsX(orderBox: Box): Boolean = canon(orderBox.R7[(Coll[Byte], Coll[Byte])].get._1) == tokenX
     val pairedOrders = orders.forall { (pairedIn: Box) =>
@@ -658,9 +663,11 @@
     // Each order: spent as a settlement fill (mode 0, the only mode that checks its terms), its
     // venues all listed on this pair, it gets its side's uniform rate, that rate is within its
     // maxDropBps of the best previous-block quote among its venues, and it pays a Lithos execution
-    // fee in one of the two tiers. A LIT fee is worth parameter 12 at the ERG/LIT midpoint.
+    // fee in one of the two tiers. A LIT fee is worth parameter 12 at the ERG/LIT midpoint. A
+    // stream chunk's payout holds only what it bought, so none of its ERG is a refund.
     val validOrders = orderIdx.forall { (filledIdx: Int) =>
       val filled    = INPUTS(filledIdx)
+      val streamed  = blake2b256(filled.propositionBytes) == CONST_STREAM_HASH
       val terms     = filled.R6[Coll[Long]].get
       val litFee    = terms(4)
       val feePaid   =
@@ -674,7 +681,9 @@
       val reference = bestQuote((named, (amountIn, xSide)))
       val payout    = OUTPUTS(CONTEXT.getVarFromInput[Int](filledIdx.toShort, 2.toByte).getOrElse(-1))
       val outId     = if (xSide) tokenY else tokenX
-      val refundErg = filled.value - (if (canon(filled.R7[(Coll[Byte], Coll[Byte])].get._1) == CONST_ERG_ID) terms(0) else 0L) - terms(3)
+      val refundErg =
+        if (streamed) 0L
+        else filled.value - (if (canon(filled.R7[(Coll[Byte], Coll[Byte])].get._1) == CONST_ERG_ID) terms(0) else 0L) - terms(3)
       val bought    = if (outId == CONST_ERG_ID) payout.value.toBigInt - refundErg else amountOf((payout, outId))
       CONTEXT.getVarFromInput[Byte](filledIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte &&
       feePaid &&

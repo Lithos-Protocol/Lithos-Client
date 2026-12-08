@@ -4,7 +4,7 @@ import akka.actor.ActorRef
 import com.github.benmanes.caffeine.cache.Caffeine
 import configs.NodeContext
 import lithosdex.LDHelpers
-import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2FeeAuctions, LD2Orders, LD2PublicGate, LD2Routes, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Swaps}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2FeeAuctions, LD2Orders, LD2PublicGate, LD2Routes, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Streams, LD2Swaps}
 import node.MutationConversions._
 import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
 import org.bouncycastle.util.encoders.Hex
@@ -177,16 +177,19 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 fetched.toOption
               }
 
-            val confirmedOrders =
+            // Orders and streams, each capped on its own so neither crowds out the other.
+            def confirmedFills(tree: String, kind: String): Vector[LD2Orders.Fill] =
               if (!customerOrdersEnabled) Vector.empty
-              else Try(nodeApi.unspentBoxesByErgoTree(scripts.order.ergoTreeHex,
+              else Try(nodeApi.unspentBoxesByErgoTree(tree,
                 Paging(0, LD2OrderDiscovery.MaxScannedOrders), SortDirection.Desc,
                 MempoolOptions(excludeMempoolSpent = true)).get)
-                .map(_.take(LD2OrderDiscovery.MaxScannedOrders).flatMap(b => parseOrder(b.box, parentCtx)).toVector)
+                .map(_.take(LD2OrderDiscovery.MaxScannedOrders).flatMap(b => parseFill(b.box, parentCtx)).toVector)
                 .recover { case ex =>
-                  logger.warn(s"V2 order discovery skipped: ${ex.getMessage}")
+                  logger.warn(s"V2 $kind discovery skipped: ${ex.getMessage}")
                   Vector.empty
                 }.get
+            val confirmedOrders = confirmedFills(scripts.order.ergoTreeHex, "order") ++
+              confirmedFills(scripts.streamOrder.ergoTreeHex, "stream")
 
             // Oldest first, so boxes that missed a block settle before newer ones.
             val buyLits = Try(nodeApi.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, MaxScannedBuyLits),
@@ -381,12 +384,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       if (listedVenues.isEmpty) return None
       val listedVenueIds = listedVenues.map(_.idHex).toSet
 
-      // Gather pending + confirmed orders whose named venues are all listed on their pair.
-      val orderTreeSet = Set(scripts.order.ergoTreeHex)
+      // Gather pending + confirmed orders and streams due at this height whose named venues are all
+      // listed on their pair.
+      val orderTreeSet = Set(scripts.order.ergoTreeHex, scripts.streamOrder.ergoTreeHex)
       val pendingOrders =
         if (!customerOrdersEnabled) Vector.empty
         else observed.toVector.flatMap(_.snapshot).flatMap { pool =>
-          LD2OrderDiscovery.pending(pool, orderTreeSet, until)(parseOrder(_, snapshot.context))
+          LD2OrderDiscovery.pending(pool, orderTreeSet, until)(parseFill(_, snapshot.context))
         }
       val confirmedOrders = snapshot.orders.iterator
         .filterNot(o => mempoolSpent(o.input.id.toString))
@@ -396,7 +400,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         .filter { item =>
           val o = item.order
           !spentInputIds(o.input.id.toString) &&
-          height < o.terms.expiryHeight &&
+          o.fillableAt(height) &&
           o.settles(snapshot.singleton.params, listedVenues.map(_.entry)) &&
           o.terms.venues.forall(v => listedVenueIds(v.toString))
         }
@@ -510,7 +514,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         // Sign `built`, charge it and the order ancestors it uses to the candidate budget, and advance
         // the chain from it. A batch that does not fit is skipped and the chain stays where it was.
         def commit(built: LD2SettlementBuilder.BuiltBatch,
-                   usedOrders: Vector[LD2Orders.Order],
+                   usedOrders: Vector[LD2Orders.Fill],
                    selected: Vector[LD2OrderDiscovery.Prepared],
                    key: String): Boolean =
           Try {
@@ -670,7 +674,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                 chainState: LD2SettlementBuilder.ChainState,
                                 guardData: LD2SettlementBuilder.GuardData,
                                 pair: (Array[Byte], Array[Byte]),
-                                orders: Vector[LD2Orders.Order],
+                                orders: Vector[LD2Orders.Fill],
                                 funding: Seq[InputUTXO],
                                 change: Address,
                                 height: Int,
@@ -678,8 +682,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                 requiredDirection: Option[Boolean],
                                 buyLits: Vector[LD2BuyLits.BuyLitBox] = Vector.empty,
                                 external: Option[LD2SettlementBuilder.ExternalOrder] = None)
-  : Option[(LD2SettlementBuilder.BuiltBatch, Vector[LD2Orders.Order], Vector[LD2BuyLits.BuyLitBox])] = {
-    def attempt(currentOrders: Vector[LD2Orders.Order],
+  : Option[(LD2SettlementBuilder.BuiltBatch, Vector[LD2Orders.Fill], Vector[LD2BuyLits.BuyLitBox])] = {
+    def attempt(currentOrders: Vector[LD2Orders.Fill],
                 currentBuyLits: Vector[LD2BuyLits.BuyLitBox]): Option[LD2SettlementBuilder.BuiltBatch] =
       LD2SettlementBuilder.buildBatch(
         ctx = child.context,
@@ -699,7 +703,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       ).toOption.filter(built => requiredDirection.forall(dir => !built.plan.routed || built.plan.sellsX == dir))
 
     // With LD2_BuyLit boxes first; a batch they tip against the block's direction goes without them.
-    def withOrders(currentOrders: Vector[LD2Orders.Order]) =
+    def withOrders(currentOrders: Vector[LD2Orders.Fill]) =
       (if (buyLits.isEmpty) None else attempt(currentOrders, buyLits).map(b => (b, currentOrders, buyLits)))
         .orElse(if (currentOrders.isEmpty && external.isEmpty) None
           else attempt(currentOrders, Vector.empty).map(b => (b, currentOrders, Vector.empty)))
@@ -831,10 +835,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     (LD2ExternalOrders.Snapshot(parsedAuctions, sigmaUsd, ergoDexCl, v1T2T, zcBook, zcScripts), resalePools)
   }
 
-  private def parseOrder(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Order] =
-    Try(box.toInputUTXO(ctx)).filter(_.id.toString == box.boxId)
-      .flatMap(LD2Orders.parse(_, scripts)).toOption
-      .filter(o => o.terms.expiryHeight > ctx.getHeight + 1 && payoutMeetsMinimum(ctx, o, publicFill = false))
+  /** An order or a stream, live past the next block, whose settlement payout the node accepts. */
+  private def parseFill(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Fill] =
+    Try(box.toInputUTXO(ctx)).filter(_.id.toString == box.boxId).toOption.flatMap { in =>
+      val parsed: Try[LD2Orders.Fill] =
+        if (in.contract == scripts.streamOrder) LD2Streams.parse(in, scripts) else LD2Orders.parse(in, scripts)
+      parsed.toOption.filter(f => f.terms.expiryHeight > ctx.getHeight + 1 && settledPayoutFits(ctx, f))
+    }
 
   /**
    * Authenticate genesis-proven full-range pools other than the hub, such as LIT/X, with standing
@@ -953,13 +960,22 @@ object LD2ArbSource {
   /** True when `order`'s payout box satisfies the node's box-size and minimum-value-per-byte rules. */
   private[lithosdex] def payoutMeetsMinimum(ctx: BlockchainContext,
                                             order: LD2Orders.Order,
-                                            publicFill: Boolean): Boolean = Try {
-    val probeOut = if (order.terms.tokenOut.isDefined) math.max(1L, order.terms.minOut) else order.terms.minOut
-    val box      = order.payoutBox(probeOut, publicFill)
-    val bytes    = utils.BoxMinimum.bytes(ctx, box)
+                                            publicFill: Boolean): Boolean =
+    Try(boxFits(ctx, order.payoutBox(probeOut(order), publicFill))).getOrElse(false)
+
+  /** True when a fill's settlement payout at its minimum, and every carry output, meet the node's rules. */
+  private[lithosdex] def settledPayoutFits(ctx: BlockchainContext, fill: LD2Orders.Fill): Boolean =
+    Try(boxFits(ctx, fill.settledPayout(probeOut(fill))) &&
+      fill.carryOutputs(ctx.getHeight + 1).forall(boxFits(ctx, _))).getOrElse(false)
+
+  private def probeOut(fill: LD2Orders.Fill): Long =
+    if (fill.terms.tokenOut.isDefined) math.max(1L, fill.terms.minOut) else fill.terms.minOut
+
+  private def boxFits(ctx: BlockchainContext, box: UTXO): Boolean = {
+    val bytes = utils.BoxMinimum.bytes(ctx, box)
     bytes <= utils.BoxMinimum.MaxBoxBytes &&
       box.value >= Math.multiplyExact(bytes.toLong, utils.BoxMinimum.perByte(ctx))
-  }.getOrElse(false)
+  }
   private val MaxOrdersPerBatch   = 12
   // A batch's rollup outputs: one ERG-only fee box and an auction for each of the pair's tokens.
   private val ProducerReservePerBatch = 3L
@@ -1013,7 +1029,7 @@ object LD2ArbSource {
     if (orders.isEmpty) return Grouping(Vector.empty, Vector.empty, None, refs)
 
     def best(amount: BigInt, sellsX: Boolean): BigInt = onPair.map(_.quote(amount, sellsX)).foldLeft(BigInt(0))(_ max _)
-    def large(order: LD2Orders.Order): Boolean = {
+    def large(order: LD2Orders.Fill): Boolean = {
       val amount = BigInt(order.terms.amountIn)
       val probe  = amount / ImpactProbeDivisor
       probe > 0 && best(amount, order.sellsCanonicalX) * 10000 <
@@ -1100,7 +1116,7 @@ object LD2ArbSource {
                                             emissionConfig: InputUTXO,
                                             venues: Vector[LD2SettlementBuilder.Venue],
                                             initProof: Option[Array[Byte]],
-                                            orders: Vector[LD2Orders.Order],
+                                            orders: Vector[LD2Orders.Fill],
                                             buyLits: Vector[LD2BuyLits.BuyLitBox],
                                             feeBoxes: Vector[InputUTXO],
                                             auctions: Vector[InputUTXO],

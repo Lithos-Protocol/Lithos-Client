@@ -45,6 +45,8 @@ class LD2Execution @Inject()(node: NodeContext,
   private val DefaultPublicOrderExpiryBlocks: Int = 720
   private val DefaultMaxDropBps: Long             = 200L
   private val LitFeeCushionBps: Long              = 400L
+  // A stream's chunks: each is one input and two outputs of some batch, so more only adds rent.
+  private val MaxStreamChunks: Int                = 720
   private val MaxProvisionRenewalReads: Int       = 32
   private val MaxAdvancedCreationsPerPass: Int    = 4
   private val CreationStepNames: Vector[String]   = Vector(
@@ -340,7 +342,111 @@ class LD2Execution @Inject()(node: NodeContext,
     )
   }
 
-  /** Cancel, return a fully expired order, or execute its opted-in public fallback. */
+  /**
+   * `POST /dex/v2/streams/check` (`send = false`) and `POST /dex/v2/streams` (`send = true`): plan,
+   * and with `send` fund, a wallet-owned `LD2_StreamOrder` selling `amountIn` in equal chunks, one
+   * per Lithos settlement fill. Defaults: 24 chunks, one block between fills, the pair's
+   * full-range pools as venues, the ERG-only fee tier per chunk.
+   */
+  def placeStream(body: JsObject, send: Boolean): JsObject = {
+    def run(ctx: BlockchainContext): JsObject = {
+      val scripts    = requireScripts
+      val defaultLit = scripts.protocol.litId
+      val tokenInOpt = parseAssetOpt(requireField[String](body, "tokenIn"))
+      val tokenOutOpt = optionalField[String](body, "tokenOut").map(parseAssetOpt)
+        .getOrElse(if (tokenInOpt.isEmpty) Some(defaultLit) else None)
+      if (tokenInOpt == tokenOutOpt) throw LithosBadRequest("tokenIn and tokenOut must differ")
+      lazy val singletonOpt = index.v2Singleton(ctx, scripts).get
+      lazy val liveV1Hub    = v1Hub(ctx, scripts, singletonOpt)
+      lazy val params = singletonOpt.map(_.params).getOrElse(
+        throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable"))
+      lazy val ergLit = ergLitEntries(ctx, scripts, liveV1Hub)
+
+      val chunks   = optionalField[Int](body, "chunks").getOrElse(LD2Streams.DefaultChunks)
+      val interval = optionalField[Int](body, "minInterval").getOrElse(LD2Streams.DefaultMinInterval)
+      if (chunks < 1 || chunks > MaxStreamChunks) throw LithosBadRequest(s"chunks must be between 1 and $MaxStreamChunks")
+      if (interval < 1) throw LithosBadRequest("minInterval must be at least 1")
+      val amountIn = requirePositiveLong(body, "amountIn")
+      val chunkIn  = amountIn / chunks
+      if (chunkIn <= 0L) throw LithosBadRequest("amountIn is smaller than one raw unit per chunk")
+      val minOutput   = requirePositiveLong(body, "minOutput")
+      val chunkMinOut = math.max(1L, (minOutput + chunks - 1) / chunks)
+      val startHeight = optionalField[Int](body, "startHeight").getOrElse(ctx.getHeight)
+      if (startHeight < ctx.getHeight) throw LithosBadRequest("startHeight is in the past")
+      val expiryHeight = optionalField[Int](body, "expiryHeight").getOrElse(
+        startHeight + math.max(DefaultPublicOrderExpiryBlocks, chunks * math.max(interval, 6) * 5))
+      if (expiryHeight <= startHeight) throw LithosBadRequest("Stream expiry must be after its start height")
+
+      val paysLit = optionalField[String](body, "feeTier").getOrElse("erg") match {
+        case "erg" => false
+        case "lit" => true
+        case other => throw LithosBadRequest(s"Unknown fee tier $other: use erg or lit")
+      }
+      if (!paysLit && optionalField[String](body, "lithosExecFeeLit").isDefined) {
+        throw LithosBadRequest("lithosExecFeeLit needs feeTier lit")
+      }
+      val lithosExecFeeErg = optionalField[String](body, "lithosExecFeeErg").map(parseRawLong(_, "lithosExecFeeErg"))
+        .getOrElse(if (paysLit) params.minLitTierErg else params.minLithosFeeErg)
+      val lithosExecFeeLit =
+        if (!paysLit) 0L
+        else optionalField[String](body, "lithosExecFeeLit").map(parseRawLong(_, "lithosExecFeeLit")).getOrElse(
+          LD2Settlement.litFeeQuote(params, ergLit, defaultLit.getBytes, LitFeeCushionBps).getOrElse(
+            throw LithosUnavailable("The listed ERG/LIT venues are too shallow to price a LIT fee")))
+      val venues = optionalField[Vector[String]](body, "venues").map(_.map(parseHexId))
+        .getOrElse(defaultVenues(ctx, scripts, tokenInOpt, tokenOutOpt, liveV1Hub))
+
+      val terms = Try(LD2Streams.Terms(
+        tokenIn = tokenInOpt,
+        tokenOut = tokenOutOpt,
+        chunkIn = chunkIn,
+        chunkMinOut = chunkMinOut,
+        maxDropBps = optionalField[Long](body, "maxDropBps").getOrElse(DefaultMaxDropBps),
+        lithosExecFeeErg = lithosExecFeeErg,
+        lithosExecFeeLit = lithosExecFeeLit,
+        chunksLeft = chunks,
+        nextFillHeight = startHeight,
+        minInterval = interval,
+        expiryHeight = expiryHeight,
+        venues = venues
+      )).recover { case ex: IllegalArgumentException => throw LithosBadRequest(ex.getMessage) }.get
+      if (!terms.chunkTerms.feeTierMet(params, ergLit, defaultLit)) {
+        throw LithosBadRequest(
+          if (paysLit) s"The LIT tier needs at least ${params.minLitTierErg} nanoERG and LIT worth ${params.minLitFeeValueErg} nanoERG per chunk"
+          else s"A stream needs a Lithos execution fee of at least ${params.minLithosFeeErg} nanoERG per chunk")
+      }
+      if (tokenOutOpt.isEmpty && chunkMinOut < LD2Streams.PayoutBoxErg) {
+        throw LithosBadRequest(s"Buying ERG, each chunk's minimum output must be at least ${LD2Streams.PayoutBoxErg} nanoERG")
+      }
+
+      val cancelProp = wallet.contract.sigmaBoolean.getOrElse(
+        throw LithosBadRequest("Wallet contract cannot sign stream cancellation"))
+      val streamBox = LD2Streams.fund(scripts, wallet.contract, cancelProp, terms)
+      val summary = Json.obj(
+        "executionHeight"  -> ctx.getHeight,
+        "chunks"           -> chunks,
+        "chunkIn"          -> chunkIn.toString,
+        "chunkMinOut"      -> chunkMinOut.toString,
+        "amountIn"         -> Math.multiplyExact(chunkIn, chunks.toLong).toString,
+        "minInterval"      -> interval,
+        "startHeight"      -> startHeight,
+        "expiryHeight"     -> expiryHeight,
+        "maxDropBps"       -> terms.maxDropBps,
+        "lithosExecFeeErg" -> lithosExecFeeErg.toString,
+        "lithosExecFeeLit" -> lithosExecFeeLit.toString,
+        "streamValue"      -> streamBox.value.toString,
+        "venues"           -> venues.map(_.toString)
+      )
+      if (!send) summary
+      else {
+        val plan = LD2Custody.Plan(Math.addExact(streamBox.value, minerFee), streamBox.tokens, inputs =>
+          TxBuilder(ctx).setInputs(inputs: _*).setOutputs(streamBox, UTXO.feeBox(minerFee)).buildTx(0L, wallet.p2pk))
+        reserveSignAndBroadcast(plan, "place-stream", Vector("streamBoxId")) ++ summary
+      }
+    }
+    if (send) withMutationLock("stream")(run) else withUpcomingContext(run)
+  }
+
+  /** Cancel, return a fully expired order or stream, or execute an order's opted-in public fallback. */
   def finishOrder(rawId: String, operation: String): JsObject = withMutationLock(s"order $operation") { ctx =>
     val scripts = requireScripts
     val id      = parseHexId(rawId).toString
@@ -350,10 +456,21 @@ class LD2Execution @Inject()(node: NodeContext,
     val input = nodeApi.indexedBoxById(id).get.filterNot(_.isSpent).map(_.box)
       .orElse(nodeApi.unconfirmedOutputByBoxId(id).get)
       .map(_.toInputUTXO(ctx))
-      .filter(_.contract == scripts.order)
+      .filter(in => in.contract == scripts.order || in.contract == scripts.streamOrder)
       .getOrElse(throw LithosNotFound(s"No live V2 order $id"))
 
-    operation match {
+    if (input.contract == scripts.streamOrder) operation match {
+      case "cancel" =>
+        val plan = LD2Custody.Plan(minerFee, Seq.empty,
+          inputs => LD2Streams.cancel(ctx, input, wallet.contract, inputs, wallet.p2pk))
+        reserveSignAndBroadcast(plan, "stream-cancel", Vector("payoutBoxId"))
+      case "expire" =>
+        val stream = LD2Streams.parse(input, scripts).get
+        val plan = LD2Custody.Plan(minerFee, Seq.empty, inputs => LD2Streams.expire(ctx, stream, inputs, wallet.p2pk))
+        reserveSignAndBroadcast(plan, "stream-expire", Vector("payoutBoxId"))
+      case "fallback" => throw LithosBadRequest("A stream has no public fallback")
+      case _ => throw LithosNotFound(s"Unknown V2 order operation $operation")
+    } else operation match {
       case "cancel" =>
         val plan = LD2Custody.Plan(minerFee, Seq.empty,
           inputs => LD2Orders.cancel(ctx, input, wallet.contract, inputs, wallet.p2pk))

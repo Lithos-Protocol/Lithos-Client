@@ -81,7 +81,7 @@ object LD2ExternalOrders {
            scripts: LD2Scripts.Compiled,
            state: LD2SettlementBuilder.ChainState,
            pair: (Array[Byte], Array[Byte]),
-           orders: Seq[LD2Orders.Order],
+           orders: Seq[LD2Orders.Fill],
            buyLits: Seq[LD2BuyLits.BuyLitBox],
            snapshot: Snapshot,
            claimed: Set[String],

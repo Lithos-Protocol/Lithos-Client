@@ -471,4 +471,81 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(outsOver.forall(_.contract != scripts.rollupFeeBox))
     }
   }
+
+  property("LD2Streams funds, fills a chunk and a last chunk through buildBatch, cancels and expires") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      val hubIn   = inputAt(FullRange(ErgLit, Reserves(100L * erg, 200L * erg, 0, 0)).box(bctx), bctx, 1, "e1" * 32)
+      val vHub    = LD2SettlementBuilder.V2Venue(LD2Swaps.fullRange(hubIn, scripts).get)
+      val entries = Vector(vHub.entry)
+      val pairLit = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val prodIn  = inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 2, "e2" * 32)
+      val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
+        bytes(scripts.settlementLogic.hashedValueBytes),
+        ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
+        bytes(Array.fill[Byte](32)(0)))), bctx, 0, "e0" * 32)
+      val state = LD2SettlementBuilder.ChainState(LD2SettlementBuilder.Singleton.parse(singBox, scripts).get, entries,
+        Map(vHub.idHex -> vHub), Vector.empty)
+
+      val minFee = LD2Settlement.Params().minLithosFeeErg
+      def streamOf(terms: LD2Streams.Terms, index: Int, tx: String): LD2Streams.Stream =
+        LD2Streams.parse(inputAt(LD2Streams.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms),
+          bctx, index, tx * 32), scripts).get
+
+      // Two chunks of 1 ERG, three blocks apart, and the last chunk of a LIT seller's stream buying ERG.
+      val ergTerms = LD2Streams.Terms(None, Some(litId), erg, 1L, 1000L, minFee, 0L, chunksLeft = 2,
+        nextFillHeight = height, minInterval = 3, expiryHeight = height + 100, venues = Vector(poolNft))
+      val litTerms = LD2Streams.Terms(Some(litId), None, erg / 2, Parameters.MinFee, 1000L, minFee, 0L, chunksLeft = 1,
+        nextFillHeight = height - 5, minInterval = 1, expiryHeight = height + 100, venues = Vector(poolNft))
+      val ergStream = streamOf(ergTerms, 3, "e3")
+      val litStream = streamOf(litTerms, 4, "e4")
+      assert(ergStream.input.value == 2L * (erg + minFee + LD2Streams.PayoutBoxErg) + LD2Streams.PayoutBoxErg)
+      assert(ergStream.stream == ergTerms && ergStream.origin.sameElements(ergStream.input.id.getBytes))
+      assert(!ergStream.fillableAt(height - 1) && ergStream.fillableAt(height) && !ergStream.fillableAt(height + 100))
+
+      val built = LD2SettlementBuilder.buildBatch(bctx, scripts, state, guard, pairLit, Seq(ergStream, litStream), Seq(prodIn),
+        producer.getAddress, height, preHeader = Some(child.preHeader)).get
+      assert(built.plan.crossing)
+      val outs = accepts(producer, built.tx).getOutputsToSpend.asScala.map(InputUTXO(_)).toVector
+      def tagged(origin: Array[Byte]) = outs.filter(o => o.contract == contractOf(trader) && o.registers.nonEmpty &&
+        o.parseCollReg[Byte](0).sameElements(origin))
+
+      // The ERG seller's payout holds its LIT and 0.001 ERG; its successor one chunk less, three blocks on.
+      val ergPayout = tagged(ergStream.origin)
+      assert(ergPayout.size == 1 && ergPayout.head.value == LD2Streams.PayoutBoxErg &&
+        ergPayout.head.tokens.map(_.amount).sum.toLong == built.plan.owedFor(BigInt(erg), sellsX = true))
+      val next = LD2Streams.parse(outs.find(_.contract == scripts.streamOrder).get, scripts).get
+      assert(next.stream == ergTerms.next(height) && next.origin.sameElements(ergStream.origin))
+      assert(next.input.value == ergStream.input.value - ergTerms.chunkErg && !next.fillableAt(height))
+      assert(LD2SettlementBuilder.buildBatch(bctx, scripts, state, guard, pairLit, Seq(next), Seq(prodIn),
+        producer.getAddress, height, preHeader = Some(child.preHeader)).isFailure)
+
+      // The LIT seller's last chunk: a payout of the ERG it bought alone, and a refund of the rest.
+      val litBoxes = tagged(litStream.origin).sortBy(_.value)
+      val owedErg = built.plan.owedFor(BigInt(erg / 2), sellsX = false).toLong
+      assert(litBoxes.map(_.value) == Seq(owedErg, litStream.input.value - litTerms.chunkErg).sorted)
+      assert(litBoxes.forall(_.tokens.isEmpty))
+
+      // Cancel returns everything, even from a malformed stream; expiry is open to anyone.
+      val fundIn = inputAt(UTXO(contractOf(trader), erg), ctx, 5, "e5" * 32)
+      accepts(trader, LD2Streams.cancel(ctx, next.input, contractOf(trader), Seq(fundIn), trader.getAddress))
+      val malformed = inputAt(UTXO(scripts.streamOrder, erg, Seq.empty, Seq(bytes(Array.emptyByteArray), longs(1L),
+        longs(0L), longs(0L), ErgoValue.of(trader.getAddress.getSigmaBoolean))), ctx, 6, "e6" * 32)
+      accepts(trader, LD2Streams.cancel(ctx, malformed, contractOf(trader), Seq(fundIn), trader.getAddress))
+      val lapsed = LD2Streams.parse(inputAt(LD2Streams.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
+        ergTerms.copy(nextFillHeight = 0, expiryHeight = ctx.getHeight)), ctx, 7, "e7" * 32), scripts).get
+      val anyone = inputAt(UTXO(contractOf(producer), erg), ctx, 8, "e8" * 32)
+      accepts(producer, LD2Streams.expire(ctx, lapsed, Seq(anyone), producer.getAddress))
+      assertThrows[IllegalArgumentException](LD2Streams.expire(ctx, ergStream, Seq(anyone), producer.getAddress))
+    }
+  }
 }

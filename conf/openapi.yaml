@@ -3115,12 +3115,13 @@ paths:
 
   /dex/v2/orders/{orderId}/{operation}:
     post:
-      summary: Cancel, expire or publicly fill a V2 order
+      summary: Cancel, expire or publicly fill a V2 order or stream
       description: >
-        `cancel` returns a live order's ERG and tokens to this wallet. `expire` returns an order past
-        its expiry height to its recipient. `fallback` fills an order past its public fallback
-        height against one of its named V2 pools outside a Lithos block, paying `publicExecFeeErg`
-        to the executor and refunding any LIT fee. No body.
+        `cancel` returns a live order's or stream's ERG and tokens to this wallet. `expire` returns
+        an order or stream past its expiry height to its recipient. `fallback` fills an order past
+        its public fallback height against one of its named V2 pools outside a Lithos block, paying
+        `publicExecFeeErg` to the executor and refunding any LIT fee; a stream has no fallback. No
+        body.
       operationId: finishLD2Order
       security:
         - ApiKeyAuth: []
@@ -3166,6 +3167,126 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '503':
           description: Node or wallet unavailable. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /dex/v2/streams/check:
+    post:
+      summary: Plan a V2 stream
+      description: >
+        Plan a streamed order selling `amountIn` in equal chunks, without signing or broadcasting.
+        Each chunk fills inside a Lithos block's settlement batch, at one price with the orders on
+        its pair, and pays a full Lithos execution fee tier, as an order does. At most one chunk
+        fills per `minInterval` blocks, so a stream crosses many blocks' opposite flow at their
+        previous-block midpoints. A chunk that misses a Lithos block waits: a stream has no public
+        fallback. Requires `lithosdex-v2.client.enabled`.
+      operationId: planLD2Stream
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - lithosdex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LD2StreamRequest'
+      responses:
+        '200':
+          description: The stream's chunks, heights, fees and funding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LD2StreamPlan'
+        '400':
+          description: >
+            Malformed body, an amount under one raw unit per chunk, an unknown `feeTier`, a Lithos fee
+            under its tier's minimum, a start in the past, or an expiry not after the start.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: V2 routes disabled, or no V2 settlement deployment configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Node or wallet unavailable, or no live settlement singleton. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /dex/v2/streams:
+    post:
+      summary: Place a V2 stream
+      description: >
+        Fund the stream `/dex/v2/streams/check` plans, from this wallet. Each chunk's payout carries
+        the first stream box's ID in R4; the last chunk returns the stream's remaining ERG in a box
+        of its own. Cancel or expire it under `/dex/v2/orders/{orderId}/{operation}`. Requires
+        `lithosdex-v2.client.enabled`.
+      operationId: placeLD2Stream
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - lithosdex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LD2StreamRequest'
+      responses:
+        '200':
+          description: The placement transaction and the stream box
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LD2StreamPlacementResult'
+        '400':
+          description: As for `/dex/v2/streams/check`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: V2 routes disabled, or no V2 settlement deployment configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: >
+            Node or wallet unavailable, no live settlement singleton, or ERG/LIT venues too shallow to
+            price a LIT fee. Retry.
           content:
             application/json:
               schema:
@@ -13742,6 +13863,145 @@ components:
           items:
             type: string
           description: Pool NFTs the order names.
+    LD2StreamRequest:
+      description: A V2 stream. Raw amounts are decimal strings.
+      type: object
+      x-tags: lithosdex
+      required:
+        - tokenIn
+        - amountIn
+        - minOutput
+      properties:
+        tokenIn:
+          type: string
+          description: Token sold, or `ERG`.
+          example: 'ERG'
+        tokenOut:
+          type: string
+          description: Token bought, or `ERG`. LIT when selling ERG and left out.
+        amountIn:
+          type: string
+          description: Raw amount sold over all chunks. Each chunk sells `amountIn / chunks`, rounded down.
+          example: '24000000000'
+        minOutput:
+          type: string
+          description: >
+            Least raw amount the recipient accepts over all chunks. Each chunk must buy at least
+            `minOutput / chunks`, rounded up; buying ERG, at least 1000000.
+          example: '45000000000'
+        chunks:
+          type: integer
+          description: Number of equal chunks, 1 to 720. Default 24.
+        minInterval:
+          type: integer
+          description: Least blocks between two fills, at least 1. Default 1.
+        startHeight:
+          type: integer
+          description: First height a chunk may fill at. Default the next block.
+        expiryHeight:
+          type: integer
+          description: >
+            First height at which no chunk fills and the stream can be returned. Default the start
+            plus 720 blocks, or 5 × chunks × max(minInterval, 6) when longer.
+        maxDropBps:
+          type: integer
+          format: int64
+          description: Largest drop from the previous block's price each chunk accepts, in basis points. Default 200.
+        feeTier:
+          type: string
+          enum: [erg, lit]
+          description: The Lithos fee tier each chunk pays. Default `erg`.
+        lithosExecFeeErg:
+          type: string
+          description: Lithos execution fee per chunk in nanoERG. Defaults to the tier's minimum.
+        lithosExecFeeLit:
+          type: string
+          description: Raw LIT fee per chunk, `lit` tier only. Defaults to a quote at the ERG/LIT midpoint plus 4%.
+        venues:
+          type: array
+          items:
+            type: string
+          description: >
+            Pool NFTs each chunk may fill on; every one must be listed in a block for a chunk to fill
+            there. Default every full-range pool on the pair, and on ERG/LIT the V1 pool while
+            settlements list it.
+    LD2StreamPlan:
+      description: A planned V2 stream
+      type: object
+      x-tags: lithosdex
+      required:
+        - executionHeight
+        - chunks
+        - chunkIn
+        - chunkMinOut
+        - amountIn
+        - minInterval
+        - startHeight
+        - expiryHeight
+        - maxDropBps
+        - lithosExecFeeErg
+        - lithosExecFeeLit
+        - streamValue
+        - venues
+      properties:
+        executionHeight:
+          type: integer
+        chunks:
+          type: integer
+        chunkIn:
+          type: string
+          description: Raw amount each chunk sells.
+        chunkMinOut:
+          type: string
+          description: Least raw amount each chunk buys.
+        amountIn:
+          type: string
+          description: Raw amount the stream sells over all chunks, `chunks × chunkIn`.
+        minInterval:
+          type: integer
+        startHeight:
+          type: integer
+        expiryHeight:
+          type: integer
+        maxDropBps:
+          type: integer
+          format: int64
+        lithosExecFeeErg:
+          type: string
+          description: Lithos execution fee per chunk in nanoERG.
+        lithosExecFeeLit:
+          type: string
+          description: Raw LIT fee per chunk, 0 for the ERG tier.
+        streamValue:
+          type: string
+          description: >
+            nanoERG the stream box holds: per chunk its ERG sold, its fee and, buying a token, a
+            0.001 ERG payout box; plus 0.001 ERG for the last chunk's refund.
+        venues:
+          type: array
+          items:
+            type: string
+    LD2StreamPlacementResult:
+      description: Result of placing a V2 stream, with its plan
+      allOf:
+        - $ref: '#/components/schemas/LD2StreamPlan'
+        - type: object
+          required:
+            - outcome
+            - txId
+            - streamBoxId
+          properties:
+            outcome:
+              type: string
+              enum: [accepted, rejected, uncertain]
+              description: Node submission outcome; uncertain retains the known transaction ID and input ownership.
+            txId:
+              type: string
+            reason:
+              type: string
+              description: Why the node refused or could not confirm the submission.
+            streamBoxId:
+              type: string
     LD2TxResult:
       description: A submitted V2 transaction
       type: object

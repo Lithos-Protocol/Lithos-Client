@@ -3,7 +3,7 @@ package contracts.specs.lithosdex
 import com.google.gson.JsonParser
 import lithosdex.v2.LD2Scripts.{OpRefresh, OpSettle}
 import lithosdex.{LDHelpers, LDLiquidityPool}
-import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2FeeAuctions, LD2RollupFees, LD2Settlement, LD2SettlementBuilder}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2FeeAuctions, LD2RollupFees, LD2Settlement, LD2SettlementBuilder, LD2Streams}
 import lithosdex.v2.LD2Settlement.{Entry, ErgId, Leg, Params}
 import lithosdex.v2.LD2SwapMath.Reserves
 import org.bouncycastle.util.encoders.Hex
@@ -373,6 +373,19 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
+  property("Initialization spends no stream, even one whose own terms its fill meets") {
+    initialized(ctx => Seq(hub.box(ctx))) { init =>
+      val b = init.b
+      val hubE = hubEntry(init.venues.head, hub)
+      val streamIn = streamInput(b, streamTerms(b, 2, -1, feeErg), 7, continued = false)
+      val stream = LD2Streams.parse(streamIn, v2(b.ctx)).get
+      val litIn = inputAt(UTXO(contractOf(b.producer), erg, Seq(Token(litId, 10L))), b.ctx, 8, "8d" * 32)
+      accepts(b.producer, init.tx(Seq(hubE), init.venues))
+      rejectsAtSigning(b.producer, init.tx(Seq(hubE), init.venues, extraInputs = Seq(streamFill(streamIn, 1, 2), litIn),
+        extraOutputs = Seq(stream.settledPayout(10L), stream.carryOutputs(b.height).head)))
+    }
+  }
+
   // ─── one venue ─────────────────────────────────────────────────────────────────────────
 
   /** An ErgoDEX ERG/A pool listed beside the hub, on another pair. */
@@ -495,9 +508,109 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
+  // ─── streams ───────────────────────────────────────────────────────────────────────────
+
+  private val streamOrigin: Array[Byte] = Array.fill[Byte](32)(0x5c)
+
+  /** A stream selling 5 ERG chunks for LIT through the hub, `left` chunks left, two blocks apart. */
+  private def streamTerms(b: Block, left: Int, nextFill: Int, fee: Long): LD2Streams.Terms =
+    LD2Streams.Terms(None, Some(litId), 5L * erg, 1L, 1000L, fee, 0L, left, if (nextFill >= 0) nextFill else b.height, 2,
+      b.height + 100, Vector(poolNft))
+
+  /** A stream box at input `index`: fresh, or a continuation carrying its origin in R9. */
+  private def streamInput(b: Block, terms: LD2Streams.Terms, index: Int, continued: Boolean): InputUTXO = {
+    val fresh = LD2Streams.fund(v2(b.ctx), contractOf(b.trader), b.trader.getAddress.getSigmaBoolean, terms)
+    inputAt(if (continued) fresh.copy(registers = fresh.registers :+ bytes(streamOrigin)) else fresh,
+      b.ctx, index, "8" + index.toString + "c" + "0" * 61)
+  }
+
+  /** A stream input bound as a fill beside the singleton at input 0. */
+  private def streamFill(in: InputUTXO, payoutIdx: Int, carryIdx: Int): InputUTXO =
+    in.withCtxVar(0.toByte, ErgoValue.of(0.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
+      .withCtxVar(2.toByte, ErgoValue.of(payoutIdx)).withCtxVar(3.toByte, ErgoValue.of(carryIdx))
+
+  /**
+   * One 5 ERG stream chunk beside a 6 LIT seller on ERG/LIT, the hub the only venue: the chunk
+   * crosses part at the hub's midpoint and routes the rest. Outputs: singleton, hub, the chunk's
+   * payout, the seller's payout, the stream's successor or last refund, the rollup's boxes. Each
+   * parameter changes one thing for the negatives.
+   */
+  private def streamBatch(b: Block, left: Int = 3, continued: Boolean = false, nextFill: Int = -1, payShort: Long = 0L,
+                          carryTweak: UTXO => UTXO = identity, merged: Boolean = false, fee: Long = feeErg,
+                          payoutErg: Long = LD2Streams.PayoutBoxErg): UnsignedTransaction = {
+    val ctx = b.ctx
+    val pool = hub
+    val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
+    val entry = hubEntry(hubIn, pool)
+    val streamIn = streamInput(b, streamTerms(b, left, nextFill, fee), 2, continued)
+    val stream = LD2Streams.parse(streamIn, v2(ctx)).get
+    val seller = ergLitOrder(b, 6L * erg, sellsErg = false, 1000L, 3)
+
+    val residual = 2L * erg
+    val quoteOut = pool.reserves.swap(residual, xIn = true, pool.policy(1), pool.policy(3)).get.amountOut
+    val leg = Leg(entry, residual, -quoteOut)
+    val plan = LD2Settlement.batch(params, Seq(entry), 5L * erg, 6L * erg, Seq(leg))
+    require(plan.residualX == residual, s"planned residual ${plan.residualX}")
+    val (dueX, dueY) = plan.lpDue(leg)
+    val (nextPool, out) = pool.swapped(residual, xIn = true, pool.policy(1), pool.policy(3), extra = (dueX.toLong, dueY.toLong))
+    val nextBox = nextPool.box(ctx).setCreationHeight(b.height)
+    val nextEntry = moved(entry, ctx, nextBox, nextPool.reserves)
+    val spent = b.spend(b.singleton(b.height, stateHash(Seq(entry))), 0, batchVars(Seq(entry), Seq((0, (1, 1)))): _*)
+
+    val chunkPayout = stream.settledPayout((plan.owedFor(BigInt(5L * erg), sellsX = true) - payShort).toLong).copy(value = payoutErg)
+    val carry = carryTweak(stream.carryOutputs(b.height).head)
+    val payouts =
+      if (merged) Seq(chunkPayout.copy(value = chunkPayout.value + carry.value), paid(b, seller, None, plan.owedFor(BigInt(6L * erg), sellsX = false)))
+      else Seq(chunkPayout, paid(b, seller, None, plan.owedFor(BigInt(6L * erg), sellsX = false)), carry)
+    val (rollX, rollY) = plan.rollup
+    val rollup = rollupOuts(b, Seq(entry), BigInt(fee - params.buyLitErg) + rollFee + rollX, litId -> rollY) ++ buyLitOut(b, 2)
+    b.mined(Seq(spent, legInput(hubIn, xIn = true, residual, out), streamFill(streamIn, 2, if (merged) 2 else 4), filled(seller, 3),
+        b.producerInput(5L * erg, Seq(Token(litId, 10L * erg)))),
+      Seq(b.successor(spent, stateHash(Seq(nextEntry), dirsAfter(plan))), nextBox) ++ payouts ++ rollup)
+  }
+
+  property("A stream chunk fills as an order: it crosses, routes, pays a full fee tier and leaves the rest in a successor") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      accepts(b.producer, streamBatch(b))
+      accepts(b.producer, streamBatch(b, left = 2, continued = true))
+    }
+  }
+
+  property("A stream's successor keeps every term but its chunks left and next fill, and holds the rest") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val heldTerms = streamTerms(b, 3, -1, feeErg).next(b.height).copy(nextFillHeight = b.height)
+      rejectsAtSigning(b.producer, streamBatch(b, carryTweak = u => u.copy(registers = u.registers.updated(2, longs(heldTerms.fields: _*)))))
+      rejectsAtSigning(b.producer, streamBatch(b, carryTweak = u => u.copy(value = u.value - 1L)))
+      rejectsAtSigning(b.producer, streamBatch(b, continued = true, carryTweak = u => u.copy(registers = u.registers.updated(5, bytes(Array.fill[Byte](32)(1))))))
+      rejectsAtSigning(b.producer, streamBatch(b, carryTweak = u => u.copy(registers = u.registers.updated(0, bytes(contractOf(b.producer).propBytes)))))
+    }
+  }
+
+  property("A stream's last chunk refunds what is left in a box of its own, tagged with the stream's origin") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      accepts(b.producer, streamBatch(b, left = 1, continued = true))
+      rejectsAtSigning(b.producer, streamBatch(b, left = 1, continued = true, carryTweak = u => u.copy(value = u.value - 1L)))
+      rejectsAtSigning(b.producer, streamBatch(b, left = 1, continued = true, carryTweak = u => u.copy(registers = Seq(bytes(Array.fill[Byte](32)(1))))))
+      rejectsAtSigning(b.producer, streamBatch(b, left = 1, continued = true, merged = true))
+    }
+  }
+
+  property("A stream chunk fills no sooner than its next fill height, at its side's rate, with a full fee tier and payout box") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      rejectsAtSigning(b.producer, streamBatch(b, nextFill = b.height + 1))
+      rejectsAtSigning(b.producer, streamBatch(b, payShort = 1L))
+      rejectsAtSigning(b.producer, streamBatch(b, fee = feeErg - 1L))
+      rejectsAtSigning(b.producer, streamBatch(b, payoutErg = LD2Streams.PayoutBoxErg - 1L))
+    }
+  }
+
   // ─── routing ───────────────────────────────────────────────────────────────────────────
 
-  private val basePosition = Position(ErgLit, Reserves(10L * erg, 20L * erg, BigInt(30L * erg), BigInt(60L * erg)))
+  private val basePosition =Position(ErgLit, Reserves(10L * erg, 20L * erg, BigInt(30L * erg), BigInt(60L * erg)))
 
   private case class Routed(tx: UnsignedTransaction, after: Seq[Entry], plan: LD2Settlement.Batch)
 
