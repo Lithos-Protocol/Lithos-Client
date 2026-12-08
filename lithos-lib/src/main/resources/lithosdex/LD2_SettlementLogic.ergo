@@ -47,6 +47,19 @@
   //      payout is never counted as the batch's rollup payment.
   //   9. An LD2_StreamOrder fills one chunk as an order of R6(0) under every rule above, a full fee
   //      tier included. Its payout holds only what it bought.
+  //  10. An LD2_ChainOrder hop fills as an order of R6(0) on its pair, held to maxDropBps against
+  //      the venues it names there, every one of its venues listed, paying no fee before its last
+  //      hop. Every other hop checks the record its continuation appends: the chain's routed
+  //      fraction, whether a legacy venue was a leg, what it sold and got, its share of the
+  //      rollup's and each V2 leg's routed split (its advances), each such pool's weight (routed
+  //      fraction x the leg's share of the X moved) and the producer's holdback. The last hop
+  //      settles the route (SETTLING A ROUTE).
+  //  11. A V2 pool may be a leg of a batch on another pair when it trades nothing, to take a
+  //      chain's or a surplus box's share as a deposit.
+  //  12. An LD2_ChainSurplus box pays each owed pool that is a leg its share, keeps the rest in a
+  //      successor and pays the rollup's share once no pool's is left. From 720 blocks after its
+  //      chain's last hop, a share no pool took goes to the rollup. The rollup's tokens from a
+  //      surplus box leave in fee auctions on any pair.
   // Every recipient is checked against a lower bound. The transaction must balance, so whoever
   // builds it funds any rounding, and nothing it could keep is left unassigned.
 
@@ -94,10 +107,30 @@
   //   Any other token, or a zero quote: 1,000 ERG, halving every 10 blocks, 25 times.
   //   The start height is this block's.
 
+  // SETTLING A ROUTE, at a chain's last hop, all amounts in the final asset unless named otherwise
+  //   F, what the chain gets at this hop. v(), an amount's value carried along the rest of the path
+  //   at each pair's previous-block midpoint, or at the chain's own rate on a pair with none. B, the
+  //   best quote from one listed venue on the direct pair for the original amount at current
+  //   reserves. With no listed direct venue there is no saving.
+  //   saving S = (F + v(holdbacks) + v(advances) - B) x the mean routed fraction, at least 0.
+  //   The rollup's share is parameter 2 of S, the LPs' parameter 1 split by weight over every pool
+  //   of the route (the rollup's with none), the trader the rest. Each party is topped up to its
+  //   share less its advances, never below 0. A last-hop pool's top-up is a due of its leg; an
+  //   earlier pool's comes out of its hop's holdback in that hop's output asset: the excess
+  //   returns to the trader unless it is within 1 raw unit, which goes to the pool of the hop with
+  //   the largest weight, as does the remainder of a short holdback's split; a short holdback's
+  //   gap goes to the rollup from F. An earlier pool that is not a leg is paid through a surplus
+  //   box, which then also holds the rollup's top-up. Fees: one tier, plus one per legacy hop
+  //   after the first. The payout gets F less the top-ups, the holdbacks' excess in kind, the
+  //   unused LIT fees and the reserve ERG less the fees and a surplus box's value, and holds the
+  //   route to maxDropBps below the best previous-block quote among the named direct venues.
+
   // CONSTANTS
   // CONST_ERG_ID: 32 zero bytes, standing for ERG in entries
   // CONST_ORDER_HASH: blake2b256 of the LD2_Order proposition
   // CONST_STREAM_HASH: blake2b256 of the LD2_StreamOrder proposition
+  // CONST_CHAIN_HASH: blake2b256 of the LD2_ChainOrder proposition
+  // CONST_SURPLUS_HASH: blake2b256 of the LD2_ChainSurplus proposition
   // CONST_FEE_BOX_HASH: blake2b256 of the LD2_RollupFeeBox proposition
   // CONST_AUCTION_HASH: blake2b256 of the LD2_FeeAuction proposition
   // CONST_BUYLIT_HASH: blake2b256 of the LD2_BuyLit proposition
@@ -411,12 +444,13 @@
       venueValid((listedBox, kind)) &&
       listed == entryFor((listedBox, (kind, xOf(listed))))
     }
-    // Nothing trades, and no stream, fee box, fee auction or LD2_BuyLit box is spent.
+    // Nothing trades, and no stream, chain, surplus box, fee box, fee auction or LD2_BuyLit box is spent.
     val noTrades = INPUTS.forall { (anyInput: Box) =>
       val inputHash = blake2b256(anyInput.propositionBytes)
       val isVenue   = types.exists { (typeHash: Coll[Byte]) => typeHash == inputHash }
-      inputHash != CONST_ORDER_HASH && inputHash != CONST_STREAM_HASH && inputHash != CONST_FEE_BOX_HASH &&
-      inputHash != CONST_AUCTION_HASH && inputHash != CONST_BUYLIT_HASH && !isVenue
+      inputHash != CONST_ORDER_HASH && inputHash != CONST_STREAM_HASH && inputHash != CONST_CHAIN_HASH &&
+      inputHash != CONST_SURPLUS_HASH && inputHash != CONST_FEE_BOX_HASH && inputHash != CONST_AUCTION_HASH &&
+      inputHash != CONST_BUYLIT_HASH && !isVenue
     }
     sigmaProp(
       entries.size > 0 &&
@@ -487,7 +521,10 @@
       val soleOut   = OUTPUTS.indices.forall { (oi: Int) =>
         oi == leg._2._2 || OUTPUTS(oi).tokens.forall { (ot: (Coll[Byte], Long)) => ot._1 != idOf(listed) }
       }
-      xOf(listed) == tokenX && yOf(listed) == tokenY &&
+      // A V2 pool on another pair trades nothing: it only takes a deposit.
+      val legTerms  = CONTEXT.getVarFromInput[Coll[Long]](leg._2._1.toShort, 4.toByte).getOrElse(Coll(0L, -1L, -1L))
+      val depositOnly = legKind < 2 && legTerms.getOrElse(1, -1L) == 0L && legTerms.getOrElse(2, -1L) == 0L
+      ((xOf(listed) == tokenX && yOf(listed) == tokenY) || depositOnly) &&
       blake2b256(legIn.bytesWithoutRef) == stateOf(listed) &&
       blake2b256(legIn.propositionBytes) == types(legKind) &&
       legOut.propositionBytes == legIn.propositionBytes &&
@@ -520,9 +557,10 @@
     val netX  = flows.fold(big0, { (xSum: BigInt, legFlow: Coll[BigInt]) => xSum + legFlow(0) })
     val netY  = flows.fold(big0, { (ySum: BigInt, legFlow: Coll[BigInt]) => ySum + legFlow(1) })
 
-    // Orders of this pair. X sellers sell tokenX for tokenY. A stream chunk is an order of R6(0),
-    // read with the same registers.
-    def orderLike(scriptHash: Coll[Byte]): Boolean = scriptHash == CONST_ORDER_HASH || scriptHash == CONST_STREAM_HASH
+    // Orders of this pair. X sellers sell tokenX for tokenY. A stream chunk and a chain hop are
+    // orders of R6(0), read with the same registers.
+    def orderLike(scriptHash: Coll[Byte]): Boolean =
+      scriptHash == CONST_ORDER_HASH || scriptHash == CONST_STREAM_HASH || scriptHash == CONST_CHAIN_HASH
     val orderIdx = INPUTS.indices.filter { (oi: Int) => orderLike(blake2b256(INPUTS(oi).propositionBytes)) }
     val orders   = orderIdx.map { (om: Int) => INPUTS(om) }
     def sellsX(orderBox: Box): Boolean = canon(orderBox.R7[(Coll[Byte], Coll[Byte])].get._1) == tokenX
@@ -665,33 +703,305 @@
     // maxDropBps of the best previous-block quote among its venues, and it pays a Lithos execution
     // fee in one of the two tiers. A LIT fee is worth parameter 12 at the ERG/LIT midpoint. A
     // stream chunk's payout holds only what it bought, so none of its ERG is a refund.
+    // A chain's fee and payout are checked with its route (chainOutcomes), and it may name venues on
+    // every pair of its path.
+    def feeTier(tierTerms: Coll[Long]): Boolean =
+      if (tierTerms(4) > 0L) tierTerms(3) >= params(11) && litPriced && tierTerms(4) * litRefX >= params(12) * litRefY
+      else tierTerms(3) >= params(6)
+    // What a fill of `amountIn` on side X (true) or Y is owed at the side's rate.
+    def owedFor(owedOf: (BigInt, Boolean)): BigInt =
+      if (owedOf._2) (if (totalX > 0) owedOf._1 * owedToXSellers / totalX else big0)
+      else (if (totalY > 0) owedOf._1 * owedToYSellers / totalY else big0)
     val validOrders = orderIdx.forall { (filledIdx: Int) =>
       val filled    = INPUTS(filledIdx)
-      val streamed  = blake2b256(filled.propositionBytes) == CONST_STREAM_HASH
+      val fillHash  = blake2b256(filled.propositionBytes)
+      val streamed  = fillHash == CONST_STREAM_HASH
+      val chained   = fillHash == CONST_CHAIN_HASH
       val terms     = filled.R6[Coll[Long]].get
-      val litFee    = terms(4)
-      val feePaid   =
-        if (litFee > 0L) terms(3) >= params(11) && litPriced && litFee * litRefX >= params(12) * litRefY
-        else terms(3) >= params(6)
       val named     = filled.R5[Coll[Coll[Byte]]].get
       val xSide     = sellsX(filled)
       val amountIn  = terms(0).toBigInt
-      val owed      = if (xSide) (if (totalX > 0) amountIn * owedToXSellers / totalX else big0)
-                      else (if (totalY > 0) amountIn * owedToYSellers / totalY else big0)
+      val owed      = owedFor((amountIn, xSide))
       val reference = bestQuote((named, (amountIn, xSide)))
-      val payout    = OUTPUTS(CONTEXT.getVarFromInput[Int](filledIdx.toShort, 2.toByte).getOrElse(-1))
+      val payout    = OUTPUTS.getOrElse(CONTEXT.getVarFromInput[Int](filledIdx.toShort, 2.toByte).getOrElse(-1), SELF)
       val outId     = if (xSide) tokenY else tokenX
       val refundErg =
-        if (streamed) 0L
+        if (streamed || chained) 0L
         else filled.value - (if (canon(filled.R7[(Coll[Byte], Coll[Byte])].get._1) == CONST_ERG_ID) terms(0) else 0L) - terms(3)
       val bought    = if (outId == CONST_ERG_ID) payout.value.toBigInt - refundErg else amountOf((payout, outId))
+      val namedIn   = if (chained) entries else onPair
       CONTEXT.getVarFromInput[Byte](filledIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte &&
-      feePaid &&
+      (chained || feeTier(terms)) &&
       named.size > 0 &&
-      named.forall { (namedVenue: Coll[Byte]) => onPair.exists { (pairVenue: Coll[Byte]) => idOf(pairVenue) == namedVenue } } &&
-      bought >= owed &&
+      named.forall { (namedVenue: Coll[Byte]) => namedIn.exists { (listedVenue: Coll[Byte]) => idOf(listedVenue) == namedVenue } } &&
+      (chained || bought >= owed) &&
       owed * 10000L >= reference * (10000L - terms(2))
     }
+
+    // ─── chains ────────────────────────────────────────────────────────────────────────────
+    // Each chain input's outcome: whether its hop holds, the dues it adds to legs as (pool ID,
+    // (asset, amount)), what it owes the rollup as (asset, amount), and the fee it pays as (ERG,
+    // ERG-only tiers).
+    val noChain   = (Coll[(Coll[Byte], Long)](), (Coll[Byte](), (Coll[Coll[Long]](), Coll[Coll[Coll[Byte]]]())))
+    val noDues    = Coll[(Coll[Byte], (Coll[Byte], BigInt))]()
+    val noRoll    = Coll[(Coll[Byte], BigInt)]()
+    def isLegId(legId: Coll[Byte]): Boolean = legEntries.exists { (legEntry: Coll[Byte]) => idOf(legEntry) == legId }
+    def movedOf(movedLeg: Int): BigInt = { val mx = flows(movedLeg)(0); if (mx < 0) big0 - mx else mx }
+    val anyLegacyLeg = legEntries.exists { (legacyEntry: Coll[Byte]) => kindOf(legacyEntry) >= 2 }
+    // Does a box hold at least these shares, and 0.001 ERG beside them?
+    def holdsShares(holding: (Box, Coll[(Coll[Byte], Long)])): Boolean =
+      (holding._2.map { (share: (Coll[Byte], Long)) => share._1 } ++ Coll(CONST_ERG_ID)).forall { (asset: Coll[Byte]) =>
+        val owedAsset = holding._2.fold(big0, { (sum: BigInt, share: (Coll[Byte], Long)) => if (share._1 == asset) sum + share._2 else sum })
+        amountOf((holding._1, asset)) >= owedAsset + (if (asset == CONST_ERG_ID) 1000000L else 0L)
+      }
+    // Sum of a record's LP advances (from index 6) or weights (from index 7), every other field.
+    def recordSum(summed: (Coll[Long], Int)): BigInt =
+      summed._1.indices.fold(big0, { (sum: BigInt, fi: Int) =>
+        if (fi >= summed._2 && (fi - summed._2) % 2 == 0) sum + summed._1(fi) else sum
+      })
+
+    val chainIdx = orderIdx.filter { (ci: Int) => blake2b256(INPUTS(ci).propositionBytes) == CONST_CHAIN_HASH }
+    val chainOutcomes = chainIdx.map { (ci: Int) =>
+      val chainBox   = INPUTS(ci)
+      val cTerms     = chainBox.R6[Coll[Long]].get
+      val cState     = chainBox.R9[(Coll[(Coll[Byte], Long)], (Coll[Byte], (Coll[Coll[Long]], Coll[Coll[Coll[Byte]]])))].get
+      val path       = cState._1
+      val records    = cState._2._2._1
+      val hops       = path.size - 1
+      val hop        = cTerms(6).toInt
+      val lastHop    = hop == hops - 1
+      val cIn        = cTerms(0).toBigInt
+      val cSellsX    = sellsX(chainBox)
+      val sideTotal  = if (cSellsX) totalX else totalY
+      val sideRest   = if (cSellsX) residualX else residualY
+      val cOwed      = owedFor((cIn, cSellsX))
+
+      // This hop's record: its share of the routed split and each V2 leg's weight.
+      val routedHere = routed && sideRest > 0
+      val routedBps  = if (routedHere && sideTotal > 0) sideRest * 10000 / sideTotal else big0
+      val hopRoll    = if (routedHere && sideTotal > 0) rollRouted * cIn / sideTotal else big0
+      val poolLegs   = legs.indices.filter { (pl: Int) => routedHere && kindOf(legEntries(pl)) < 2 && movedOf(pl) > 0 }
+      val hopPools   = poolLegs.map { (pl: Int) => idOf(legEntries(pl)) }
+      val poolNums   = poolLegs.fold(Coll[Long](), { (numsSoFar: Coll[Long], pl: Int) =>
+        val lpPart = if (v2Moved > 0 && sideTotal > 0) lpRouted * movedOf(pl) * cIn / (v2Moved * sideTotal) else big0
+        val weight = if (v2Moved > 0) routedBps * movedOf(pl) * 10000 / v2Moved else big0
+        numsSoFar ++ Coll(lpPart.toLong, weight.toLong)
+      })
+      val recordHead = Coll(routedBps.toLong, if (routedHere && anyLegacyLeg) 1L else 0L, cTerms(0))
+
+      // Every hop but the last: the continuation appends this hop's record and pool list. What the
+      // chain got is the next asset it gained; its holdback is that less what it carries forward.
+      val nextOut    = OUTPUTS.getOrElse(CONTEXT.getVarFromInput[Int](ci.toShort, 3.toByte).getOrElse(-1), SELF)
+      val nextChain  = !lastHop && blake2b256(nextOut.propositionBytes) == CONST_CHAIN_HASH
+      val nextState  = nextOut.getReg[(Coll[(Coll[Byte], Long)], (Coll[Byte], (Coll[Coll[Long]], Coll[Coll[Coll[Byte]]])))](if (nextChain) 9 else 10).getOrElse(noChain)
+      val nextFwd    = nextOut.getReg[Coll[Long]](if (nextChain) 6 else 10).getOrElse(Coll[Long]()).getOrElse(0, 0L)
+      val hopOutId   = canon(chainBox.R7[(Coll[Byte], Coll[Byte])].get._2)
+      val hopOut     = amountOf((nextOut, hopOutId)) - amountOf((chainBox, hopOutId))
+      val hopValid   =
+        nextChain &&
+        hopOut >= cOwed &&
+        nextState._2._2._1 == records ++ Coll(recordHead ++ Coll(hopOut.toLong, hopRoll.toLong, hopOut.toLong - nextFwd) ++ poolNums) &&
+        nextState._2._2._2 == cState._2._2._2 ++ Coll(hopPools)
+
+      // The last hop settles the route. Records index hops; asset k + 1 is hop k's output.
+      val allRecs    = records ++ Coll(recordHead ++ Coll(cOwed.toLong, hopRoll.toLong, 0L) ++ poolNums)
+      val allPools   = cState._2._2._2 ++ Coll(hopPools)
+      val lastId     = canon(path.getOrElse(hops, (Coll[Byte](), 0L))._1)
+      // Each hop's rate as (output, input): its pair's previous-block midpoint, or the chain's own.
+      val rates = path.indices.filter { (ri: Int) => ri < hops }.map { (ri: Int) =>
+        val fromId = canon(path(ri)._1)
+        val toId   = canon(path(ri + 1)._1)
+        val fromX  = canonical((fromId, toId))
+        val hopRef = midpoint(entries.filter { (re: Coll[Byte]) =>
+          xOf(re) == (if (fromX) fromId else toId) && yOf(re) == (if (fromX) toId else fromId)
+        })
+        val rec = allRecs.getOrElse(ri, Coll[Long]())
+        if (hopRef._1 > 0 && hopRef._2 > 0) (if (fromX) (hopRef._2, hopRef._1) else (hopRef._1, hopRef._2))
+        else (rec.getOrElse(3, 0L).toBigInt, rec.getOrElse(2, 0L).toBigInt)
+      }
+      // An amount of asset `index` carried to the final asset, and the reverse.
+      val toFinal = { (carriedAt: (Int, BigInt)) =>
+        rates.indices.fold(carriedAt._2, { (valued: BigInt, ri: Int) =>
+          if (ri >= carriedAt._1 && rates(ri)._2 > 0) valued * rates(ri)._1 / rates(ri)._2 else valued
+        })
+      }
+      val toAsset = { (returnedAt: (Int, BigInt)) =>
+        rates.indices.fold(returnedAt._2, { (valued: BigInt, ri: Int) =>
+          if (ri >= returnedAt._1 && rates(ri)._1 > 0) valued * rates(ri)._2 / rates(ri)._1 else valued
+        })
+      }
+      val vHeld      = records.indices.fold(big0, { (sum: BigInt, hk: Int) => sum + toFinal((hk + 1, records(hk).getOrElse(5, 0L).toBigInt)) })
+      val vRollAdv   = allRecs.indices.fold(big0, { (sum: BigInt, ak: Int) => sum + toFinal((ak + 1, allRecs(ak).getOrElse(4, 0L).toBigInt)) })
+      val vLpAdv     = allRecs.indices.fold(big0, { (sum: BigInt, ak: Int) => sum + toFinal((ak + 1, recordSum((allRecs(ak), 6)))) })
+      val vAdvanced  = vRollAdv + vLpAdv
+      val totalWeight = allRecs.fold(big0, { (sum: BigInt, rec: Coll[Long]) => sum + recordSum((rec, 7)) })
+      val routedSum  = allRecs.fold(big0, { (sum: BigInt, rec: Coll[Long]) => sum + rec.getOrElse(0, 0L) })
+      val firstId    = canon(path.getOrElse(0, (Coll[Byte](), 0L))._1)
+      val directX    = canonical((firstId, lastId))
+      val directSet  = entries.filter { (de: Coll[Byte]) =>
+        xOf(de) == (if (directX) firstId else lastId) && yOf(de) == (if (directX) lastId else firstId)
+      }
+      val original   = cTerms(5).toBigInt
+      val bestDirect = directSet.fold(big0, { (best: BigInt, de: Coll[Byte]) =>
+        val offered = quoteAt((de, (original, (directX, 169))))
+        if (offered > best) offered else best
+      })
+      val grossOut   = cOwed + vHeld + vAdvanced - bestDirect
+      val routeSaving = if (bestDirect > 0 && grossOut > 0) grossOut * routedSum / (hops.toBigInt * 10000) else big0
+      val lpShareAll = if (totalWeight > 0) routeSaving * params(1) / 10000L else big0
+      val rollShare  = routeSaving * params(2) / 10000L + (if (totalWeight > 0) big0 else routeSaving * params(1) / 10000L)
+      val rollTop    = if (rollShare > vRollAdv) rollShare - vRollAdv else big0
+      // A pool's top-up in its hop's output asset: its share of the LPs' part, less its advance.
+      val poolTop = { (topAt: (Int, Int)) =>
+        val rec   = allRecs.getOrElse(topAt._1, Coll[Long]())
+        val share = if (totalWeight > 0) lpShareAll * rec.getOrElse(7 + 2 * topAt._2, 0L) / totalWeight else big0
+        val top   = toAsset((topAt._1 + 1, share)) - rec.getOrElse(6 + 2 * topAt._2, 0L)
+        if (top > 0) top else big0
+      }
+      // Each earlier hop's holdback: its pools' payments, the excess back to the trader and the
+      // gap the rollup takes.
+      val held = records.indices.map { (hk: Int) =>
+        val hkPools  = allPools.getOrElse(hk, Coll[Coll[Byte]]())
+        val hkRec    = records(hk)
+        val tops     = hkPools.indices.map { (pi: Int) => poolTop((hk, pi)) }
+        val owedHere = tops.fold(big0, { (sum: BigInt, top: BigInt) => sum + top })
+        val heldHere = hkRec.getOrElse(5, 0L).toBigInt
+        val enough   = heldHere >= owedHere
+        val leftover = heldHere - owedHere
+        val largest  = hkPools.indices.fold(0, { (best: Int, pi: Int) =>
+          if (hkRec.getOrElse(7 + 2 * pi, 0L) > hkRec.getOrElse(7 + 2 * best, 0L)) pi else best
+        })
+        val split    = tops.map { (top: BigInt) => if (owedHere > 0) heldHere * top / owedHere else big0 }
+        val splitRest = heldHere - split.fold(big0, { (sum: BigInt, part: BigInt) => sum + part })
+        val leftDust = if (leftover <= 1) leftover else big0
+        val pays = hkPools.indices.map { (pi: Int) =>
+          if (enough) tops(pi) + (if (pi == largest) leftDust else big0)
+          else split(pi) + (if (pi == largest) splitRest else big0)
+        }
+        val excess = if (enough && (leftover > 1 || hkPools.size == 0)) leftover else big0
+        (pays, (excess, if (enough) big0 else toFinal((hk + 1, owedHere - heldHere))))
+      }
+      val earlierDues = held.indices.fold(noDues, { (dues: Coll[(Coll[Byte], (Coll[Byte], BigInt))], hk: Int) =>
+        val hkPools = allPools.getOrElse(hk, Coll[Coll[Byte]]())
+        val asset   = canon(path.getOrElse(hk + 1, (Coll[Byte](), 0L))._1)
+        dues ++ hkPools.indices.filter { (pi: Int) => held(hk)._1(pi) > 0 }.map { (pi: Int) => (hkPools(pi), (asset, held(hk)._1(pi))) }
+      })
+      val finalDues = hopPools.indices.map { (pi: Int) => (hopPools(pi), (lastId, poolTop((hops - 1, pi)))) }
+        .filter { (due: (Coll[Byte], (Coll[Byte], BigInt))) => due._2._2 > 0 }
+      val heldGaps   = held.fold(big0, { (sum: BigInt, hd: (Coll[BigInt], (BigInt, BigInt))) => sum + hd._2._2 })
+      val rollOwed   = rollTop + heldGaps
+      val finalNet   = cOwed - rollOwed - finalDues.fold(big0, { (sum: BigInt, due: (Coll[Byte], (Coll[Byte], BigInt))) => sum + due._2._2 })
+      val legacyHops = allRecs.fold(0L, { (sum: Long, rec: Coll[Long]) => sum + rec.getOrElse(1, 0L) })
+      val tiers      = if (legacyHops > 1L) legacyHops else 1L
+
+      // Earlier pools that are not legs are paid through a surplus box, which also takes the
+      // rollup's part; without one, every such pool is a leg.
+      val surplusIdx = CONTEXT.getVarFromInput[Int](ci.toShort, 4.toByte).getOrElse(-1)
+      val surplusOut = OUTPUTS.getOrElse(surplusIdx, SELF)
+      val surplusMade = surplusIdx >= 0 && blake2b256(surplusOut.propositionBytes) == CONST_SURPLUS_HASH
+      val undelivered = earlierDues.filter { (due: (Coll[Byte], (Coll[Byte], BigInt))) => isLegId(due._1) == false }
+      val undeliveredShares = undelivered.map { (due: (Coll[Byte], (Coll[Byte], BigInt))) => (due._2._1, due._2._2.toLong) }
+      val surplusOk =
+        if (surplusIdx >= 0) {
+          surplusMade &&
+          surplusOut.getReg[Coll[Coll[Byte]]](if (surplusMade) 4 else 10).getOrElse(Coll[Coll[Byte]]()) ==
+            undelivered.map { (due: (Coll[Byte], (Coll[Byte], BigInt))) => due._1 } &&
+          surplusOut.getReg[Coll[(Coll[Byte], Long)]](if (surplusMade) 5 else 10).getOrElse(Coll[(Coll[Byte], Long)]()) == undeliveredShares &&
+          surplusOut.getReg[(Coll[Byte], Long)](if (surplusMade) 6 else 10).getOrElse((Coll[Byte](), 0L)) == (lastId, rollOwed.toLong) &&
+          surplusOut.getReg[(Coll[Byte], Int)](if (surplusMade) 7 else 10).getOrElse((Coll[Byte](), 0)) == (cState._2._1, HEIGHT) &&
+          holdsShares((surplusOut, undeliveredShares ++ Coll((lastId, rollOwed.toLong))))
+        } else undelivered.size == 0
+
+      // The payout: F less the top-ups, each holdback's excess, the unused LIT fees, and the reserve
+      // ERG less the fees and a surplus box's value. The route is held to maxDropBps against the
+      // named direct venues' best previous-block quote.
+      val ergOnPath = path.indices.fold(big0, { (sum: BigInt, pj: Int) =>
+        val earlierAt = pj >= 1 && pj <= hop
+        val heldBack  = if (earlierAt) records.getOrElse(pj - 1, Coll[Long]()).getOrElse(5, 0L).toBigInt else big0
+        val heldAt    = (if (pj == hop) cIn else big0) + heldBack
+        if (path(pj)._1.size == 0) sum + heldAt else sum
+      })
+      val payoutOut = OUTPUTS.getOrElse(CONTEXT.getVarFromInput[Int](ci.toShort, 2.toByte).getOrElse(-1), SELF)
+      val backs = Coll((lastId, finalNet)) ++
+        held.indices.map { (hk: Int) => (canon(path.getOrElse(hk + 1, (Coll[Byte](), 0L))._1), held(hk)._2._1) } ++
+        Coll((CONST_LIT_ID, (hops.toLong - tiers).toBigInt * cTerms(4)),
+          (CONST_ERG_ID, chainBox.value.toBigInt - ergOnPath - tiers.toBigInt * cTerms(3) - (if (surplusMade) 1000000L else 0L)))
+      val paidBack = backs.forall { (back: (Coll[Byte], BigInt)) =>
+        amountOf((payoutOut, back._1)) >= backs.fold(big0, { (sum: BigInt, other: (Coll[Byte], BigInt)) =>
+          if (other._1 == back._1) sum + other._2 else sum
+        })
+      }
+      val namedDirect = chainBox.R5[Coll[Coll[Byte]]].get
+      val directRef = directSet.fold(big0, { (best: BigInt, de: Coll[Byte]) =>
+        val offered = if (namedDirect.exists { (nd: Coll[Byte]) => nd == idOf(de) }) quote((de, (original, directX))) else big0
+        if (offered > best) offered else best
+      })
+      val routeValid =
+        feeTier(cTerms) &&
+        surplusOk &&
+        paidBack &&
+        finalNet * 10000L >= directRef * (10000L - cTerms(2))
+
+      if (lastHop)
+        (routeValid, (if (surplusMade) surplusIdx else -1,
+          (finalDues ++ earlierDues.filter { (due: (Coll[Byte], (Coll[Byte], BigInt))) => isLegId(due._1) },
+          (if (surplusMade) noRoll else Coll((lastId, rollOwed)),
+          (tiers.toBigInt * cTerms(3), if (cTerms(4) == 0L) tiers else 0L)))))
+      else (hopValid, (-1, (noDues, (noRoll, (big0, 0L)))))
+    }
+
+    // Each surplus box: pools that are legs take their shares, the rest stays in a successor, and
+    // the rollup takes its share once no pool's is left, or every share 720 blocks after the
+    // chain's last hop.
+    val surplusIns = INPUTS.indices.filter { (si: Int) => blake2b256(INPUTS(si).propositionBytes) == CONST_SURPLUS_HASH }
+    val surplusOutcomes = surplusIns.map { (si: Int) =>
+      val sBox    = INPUTS(si)
+      val sIds    = sBox.R4[Coll[Coll[Byte]]].get
+      val sOwed   = sBox.R5[Coll[(Coll[Byte], Long)]].get
+      val sRoll   = sBox.R6[(Coll[Byte], Long)].get
+      val sMeta   = sBox.R7[(Coll[Byte], Int)].get
+      val timedOut = HEIGHT >= sMeta._2 + 720
+      val keptAt  = sIds.indices.filter { (sj: Int) => isLegId(sIds(sj)) == false && !timedOut }
+      val keptOwed = keptAt.map { (sj: Int) => sOwed(sj) }
+      val succIdx = if (keptAt.size > 0) CONTEXT.getVarFromInput[Int](si.toShort, 3.toByte).getOrElse(-1) else -1
+      val succ    = OUTPUTS.getOrElse(succIdx, SELF)
+      val succSurplus = succIdx >= 0 && blake2b256(succ.propositionBytes) == CONST_SURPLUS_HASH
+      val succOk  =
+        keptAt.size == 0 || (
+          succSurplus &&
+          succ.getReg[Coll[Coll[Byte]]](if (succSurplus) 4 else 10).getOrElse(Coll[Coll[Byte]]()) == keptAt.map { (sj: Int) => sIds(sj) } &&
+          succ.getReg[Coll[(Coll[Byte], Long)]](if (succSurplus) 5 else 10).getOrElse(Coll[(Coll[Byte], Long)]()) == keptOwed &&
+          succ.getReg[(Coll[Byte], Long)](if (succSurplus) 6 else 10).getOrElse((Coll[Byte](), 0L)) == sRoll &&
+          succ.getReg[(Coll[Byte], Int)](if (succSurplus) 7 else 10).getOrElse((Coll[Byte](), 0)) == sMeta &&
+          holdsShares((succ, keptOwed ++ Coll(sRoll)))
+        )
+      val sDues = sIds.indices.filter { (sj: Int) => isLegId(sIds(sj)) }.map { (sj: Int) => (sIds(sj), (sOwed(sj)._1, sOwed(sj)._2.toBigInt)) }
+      val sRollOut = sIds.indices.filter { (sj: Int) => isLegId(sIds(sj)) == false && timedOut }.map { (sj: Int) => (sOwed(sj)._1, sOwed(sj)._2.toBigInt) } ++
+        (if (keptAt.size == 0) Coll((sRoll._1, sRoll._2.toBigInt)) else noRoll)
+      (succOk, (succIdx, (sDues, (sRollOut, (big0, 0L)))))
+    }
+
+    // Surplus boxes made or kept here are distinct outputs.
+    val outcomes = chainOutcomes ++ surplusOutcomes
+    val made = outcomes.map { (outcome: (Boolean, (Int, (Coll[(Coll[Byte], (Coll[Byte], BigInt))], (Coll[(Coll[Byte], BigInt)], (BigInt, Long)))))) => outcome._2._1 }.filter { (madeIdx: Int) => madeIdx >= 0 }
+    val routesValid =
+      outcomes.forall { (outcome: (Boolean, (Int, (Coll[(Coll[Byte], (Coll[Byte], BigInt))], (Coll[(Coll[Byte], BigInt)], (BigInt, Long)))))) => outcome._1 } &&
+      made.indices.forall { (ma: Int) => made.indices.forall { (mb: Int) => ma == mb || made(ma) != made(mb) } }
+    val extraDues = outcomes.fold(noDues, { (dues: Coll[(Coll[Byte], (Coll[Byte], BigInt))], outcome: (Boolean, (Int, (Coll[(Coll[Byte], (Coll[Byte], BigInt))], (Coll[(Coll[Byte], BigInt)], (BigInt, Long)))))) =>
+      dues ++ outcome._2._2._1
+    })
+    val extraRoll = outcomes.fold(noRoll, { (rolls: Coll[(Coll[Byte], BigInt)], outcome: (Boolean, (Int, (Coll[(Coll[Byte], (Coll[Byte], BigInt))], (Coll[(Coll[Byte], BigInt)], (BigInt, Long)))))) =>
+      rolls ++ outcome._2._2._2._1
+    })
+    val chainFeeErg = chainOutcomes.fold(big0, { (sum: BigInt, outcome: (Boolean, (Int, (Coll[(Coll[Byte], (Coll[Byte], BigInt))], (Coll[(Coll[Byte], BigInt)], (BigInt, Long)))))) => sum + outcome._2._2._2._2._1 })
+    val chainTiers  = chainOutcomes.fold(0L, { (sum: Long, outcome: (Boolean, (Int, (Coll[(Coll[Byte], (Coll[Byte], BigInt))], (Coll[(Coll[Byte], BigInt)], (BigInt, Long)))))) => sum + outcome._2._2._2._2._2 })
+    // What the chains and surplus boxes owe a pool in one asset, and the rollup in one asset.
+    def dueIn(dueAt: (Coll[Byte], Coll[Byte])): BigInt =
+      extraDues.fold(big0, { (sum: BigInt, due: (Coll[Byte], (Coll[Byte], BigInt))) =>
+        if (due._1 == dueAt._1 && due._2._1 == dueAt._2) sum + due._2._2 else sum
+      })
+    def rollIn(rollAsset: Coll[Byte]): BigInt =
+      extraRoll.fold(big0, { (sum: BigInt, roll: (Coll[Byte], BigInt)) => if (roll._1 == rollAsset) sum + roll._2 else sum })
 
     // 4. Direction lock. A routed batch may not reverse its pair's direction this block, and records
     //    its own, whether its residual comes from orders, LD2_BuyLit boxes or the external order.
@@ -708,7 +1018,8 @@
     // real reserves; a venue's share is paid when it is a leg, and an eligible venue holding
     // parameter 9 of both currencies' eligible reserves must be one. The shares of eligible venues
     // that are not legs, and the whole fee when none is eligible, go to the rollup. Routed and arb
-    // shares go to the V2 legs by the X they moved.
+    // shares go to the V2 legs by the X they moved. Chains and surplus boxes add their dues, in the
+    // leg's own assets on any pair.
     val eligible = onPair.filter { (eligibleEntry: Coll[Byte]) =>
       kindOf(eligibleEntry) < 2 &&
       longAt((eligibleEntry, 137)) > 0L && longAt((eligibleEntry, 145)) > 0L &&
@@ -739,10 +1050,15 @@
     //    as this batch's. Each ERG-only order and the external order put min(parameter 13,
     //    parameter 6) into the producer's one LD2_BuyLit box instead when above 0.001 ERG, which
     //    never counts as rollup ERG either.
-    val execErg = orders.fold(big0, { (ergFees: BigInt, ergPayer: Box) => ergFees + ergPayer.R6[Coll[Long]].get(3) })
-    val ergOnlyCount = orders.fold(0L, { (onlySoFar: Long, counted: Box) =>
-      if (counted.R6[Coll[Long]].get(4) == 0L) onlySoFar + 1L else onlySoFar
+    // A chain pays its tiers at its last hop alone.
+    val orderErg = orders.fold(big0, { (ergFees: BigInt, ergPayer: Box) =>
+      if (blake2b256(ergPayer.propositionBytes) == CONST_CHAIN_HASH) ergFees else ergFees + ergPayer.R6[Coll[Long]].get(3)
     })
+    val orderErgOnly = orders.fold(0L, { (onlySoFar: Long, counted: Box) =>
+      if (blake2b256(counted.propositionBytes) != CONST_CHAIN_HASH && counted.R6[Coll[Long]].get(4) == 0L) onlySoFar + 1L else onlySoFar
+    })
+    val execErg      = orderErg + chainFeeErg
+    val ergOnlyCount = orderErgOnly + chainTiers
     val rawBuyLitErg  = if (params(13) > params(6)) params(6) else params(13)
     val buyLitUnitErg = if (rawBuyLitErg > 1000000L) rawBuyLitErg else 0L
     val buyLitCount   = if (buyLitUnitErg > 0L) ergOnlyCount + (if (extActive) 1L else 0L) else 0L
@@ -776,15 +1092,19 @@
     val auctionsValid = auctionIdx.forall { (ai: Int) =>
       val auction   = OUTPUTS(ai)
       val onSale    = auction.tokens.getOrElse(0, (CONST_ERG_ID, 0L))
+      val onPairSale = onSale._1 == tokenX || onSale._1 == tokenY
+      // A surplus box's token off this pair is quoted over the listed ERG venues of its own pair.
       val quoted    =
-        if (tokenX == CONST_ERG_ID) bestOver((onPair, (onSale._2.toBigInt, false)))
+        if (onPairSale && tokenX == CONST_ERG_ID) bestOver((onPair, (onSale._2.toBigInt, false)))
         else if (onSale._1 == CONST_LIT_ID) bestOver((ergLitVenues, (onSale._2.toBigInt, false)))
+        else if (!onPairSale) bestOver((entries.filter { (ergEntry: Coll[Byte]) =>
+          xOf(ergEntry) == CONST_ERG_ID && yOf(ergEntry) == onSale._1 }, (onSale._2.toBigInt, false)))
         else big0
       val fast      = quoted > 0
       val opening   = if (fast) quoted * 110 / 100 else 1000000000000L.toBigInt
       val expected  = Coll(opening.toLong, HEIGHT.toLong, if (fast) 15L else 10L, if (fast) 4L else 25L)
       auction.tokens.size == 1 &&
-      (onSale._1 == tokenX || onSale._1 == tokenY) &&
+      (onPairSale || rollIn(onSale._1) > 0) &&
       onSale._1 != CONST_ERG_ID &&
       auction.value >= 1000000L &&
       auction.value < 2000000L &&
@@ -795,9 +1115,12 @@
       noFeeInputs &&
       feeIdx.forall { (ergOnlyIdx: Int) => OUTPUTS(ergOnlyIdx).tokens.size == 0 } &&
       auctionsValid &&
-      ergPaid >= rollupExecErg + (if (tokenX == CONST_ERG_ID) rollX else big0) &&
-      (tokenX == CONST_ERG_ID || auctioned(tokenX) >= rollX) &&
-      auctioned(tokenY) >= rollY
+      ergPaid >= rollupExecErg + (if (tokenX == CONST_ERG_ID) rollX else big0) + rollIn(CONST_ERG_ID) &&
+      (tokenX == CONST_ERG_ID || auctioned(tokenX) >= rollX + rollIn(tokenX)) &&
+      auctioned(tokenY) >= rollY + rollIn(tokenY) &&
+      extraRoll.forall { (roll: (Coll[Byte], BigInt)) =>
+        roll._1 == CONST_ERG_ID || roll._1 == tokenX || roll._1 == tokenY || auctioned(roll._1) >= rollIn(roll._1)
+      }
 
     // 7. The producer's LD2_BuyLit box: exactly one when buy-LIT is enabled and the batch holds an
     //    ERG-only order or an external order, holding no token, buyLitUnitErg per such order, and
@@ -842,7 +1165,7 @@
       val legOut   = OUTPUTS(leg._2._2)
       val movedX   = flows(paidLeg)(0)
       val weight   = if (movedX < 0) (big0 - movedX) else movedX
-      val flipped  = venuePair((legIn, kind))._1 != tokenX
+      val flipped  = venuePair((legIn, kind))._1 != xOf(listed)
       val terms    = CONTEXT.getVarFromInput[Coll[Long]](leg._2._1.toShort, 4.toByte).getOrElse(Coll(0L, 0L, 0L, 0L, 0L))
       val balances0 = legIn.getReg[Coll[Long]](if (kind < 2) 6 else 10).getOrElse(Coll(0L, 0L, 0L))
       val balances1 = legOut.getReg[Coll[Long]](if (kind < 2) 6 else 10).getOrElse(Coll(0L, 0L, 0L))
@@ -870,8 +1193,8 @@
       val routedShare = if (v2Moved > 0) lpRouted * weight / v2Moved else big0
       val arbShareX   = if (v2Moved > 0) lpArbX * weight / v2Moved else big0
       val arbShareY   = if (v2Moved > 0) lpArbY * weight / v2Moved else big0
-      val dueX = cowShare((listed, true)) + arbShareX + (if (residualY > 0) routedShare else big0)
-      val dueY = cowShare((listed, false)) + arbShareY + (if (residualX > 0) routedShare else big0)
+      val dueX = cowShare((listed, true)) + arbShareX + (if (residualY > 0) routedShare else big0) + dueIn((idOf(listed), xOf(listed)))
+      val dueY = cowShare((listed, false)) + arbShareY + (if (residualX > 0) routedShare else big0) + dueIn((idOf(listed), yOf(listed)))
       kind >= 2 || (gainX >= dueX && gainY >= dueY)
     }
 
@@ -926,7 +1249,8 @@
     //    swapped and emptied its output side is checked on the side it was pushed toward: emptied
     //    of Y by taking X, it may not sit below another venue's band; emptied of X, not above.
     //    Otherwise an arb batch could empty a producer's off-market position and leave the surplus
-    //    in it. A leg with no swap that sits out of range is skipped.
+    //    in it. A leg with no swap that sits out of range is skipped, and so is a deposit-only leg
+    //    on another pair.
     def priceTerms(priced: Coll[Byte]): (BigInt, BigInt) =
       (longAt((priced, 169)).toBigInt + longAt((priced, 153)), longAt((priced, 177)).toBigInt + longAt((priced, 161)))
     def inRange(ranged: Coll[Byte]): Boolean = longAt((ranged, 169)) > 0L && longAt((ranged, 177)) > 0L
@@ -953,6 +1277,7 @@
       val gapFlow    = flows(gapIdx)
       val emptiedY   = gapFlow(0) > 0 && longAt((traded, 177)) == 0L
       val emptiedX   = gapFlow(1) > 0 && longAt((traded, 169)) == 0L
+      xOf(traded) != tokenX || yOf(traded) != tokenY ||
       kindOf(traded) >= 2 || !(tradedLive || emptiedY || emptiedX) || updatedPair.forall { (other: Coll[Byte]) =>
         val legacyOther = kindOf(other) >= 2
         val otherLive   = inRange(other)
@@ -978,6 +1303,7 @@
       extValid &&
       pairedOrders &&
       validOrders &&
+      routesValid &&
       buyLitSold &&
       buyLitMade &&
       buyLitPaid &&

@@ -1,0 +1,221 @@
+{
+  // LD2_ChainOrder
+  // Value: the ERG on the path while the chain holds it, one execution fee tier per hop, the final
+  // payout's box value and 0.001 ERG for a surplus box
+  // Chained order: sells tokenIn for tokenOut along a path of 2 to 4 hops the trader signs. Each
+  // hop fills inside a settlement batch of its pair, in this block or a later one, where the chain
+  // sells its whole balance of the hop's asset as one more participant on its side. The settlement
+  // logic records each hop's split as advances and what the producer holds back for the hop's
+  // pools, and the last hop settles the whole route's saving over the best direct quote. Fees are
+  // paid at the last hop: one tier, plus one per legacy hop after the first.
+  // This contract enforces what the trader signed, whatever the logic: the path, the least of each
+  // asset carried on arrival, every holdback kept until the last hop, and minOut to the recipient.
+
+  // TOKENS
+  // The path assets the chain holds: what it sells at this hop and earlier hops' holdbacks. LIT,
+  // hops x lithosExecFeeLit, as the LIT fees until the last hop.
+
+  // REGISTERS
+  // R4: Coll[Byte] - recipient ErgoTree
+  // R5: Coll[Coll[Byte]] - venues on the direct pair and every hop's pair; each one must be listed
+  // R6: Coll[Long] - [amountIn, minOut, maxDropBps, lithosExecFeeErg, lithosExecFeeLit,
+  //     originalAmountIn, hop, expiryHeight]. Indices 0 to 4 as on LD2_Order for this hop: the amount
+  //     sold and the least of the next asset. Fees per tier. maxDropBps holds each hop to its pair's
+  //     previous-block quote and the last hop's payout to the direct pair's.
+  // R7: (Coll[Byte], Coll[Byte]) - this hop's (tokenIn, tokenOut), an empty ID meaning ERG
+  // R8: SigmaProp - cancellation authorization
+  // R9: (Coll[(Coll[Byte], Long)], (Coll[Byte], (Coll[Coll[Long]], Coll[Coll[Coll[Byte]]]))) -
+  //     (path, (origin, (records, pools))). The path lists 3 to 5 distinct assets, each with the
+  //     least the chain may carry of it on arrival: first (tokenIn, original amount), last (tokenOut,
+  //     minOut). The origin is the first chain box's ID, empty on that box; payouts carry it in R4.
+  //     One record and one pool list per finished hop: [routedBps, legacy, amountIn, amountOut,
+  //     rollupAdvance, holdback, then per pool its LP advance and weight], amounts in the hop's
+  //     output asset.
+
+  // CONSTANTS
+  // CONST_SETTLEMENT_NFT: settlement singleton NFT
+  // CONST_LIT_ID: LIT token ID
+
+  // CONTEXT VARS
+  // CTX(0): Byte - 0 settlement fill, 1 cancel, 2 expiry refund
+  // CTX(1): Int - fill: singleton input index
+  // CTX(2): Int - last hop: the payout output; expiry: the refund output
+  // CTX(3): Int - other hops: the continuation output
+  // CTX(4): Int - last hop: the surplus box output, -1 for none (read by the logic)
+
+  // ASSUMPTIONS
+  // - The settlement logic prices each hop, checks its record and pays the route's shares. A bad
+  //   logic version can cost the chain everything above each asset's minimum and its fees, never
+  //   more: it cannot move a holdback before the last hop, and the last hop pays minOut.
+  // - Selling ERG at the last hop, the payout's ERG counts as bought beyond what the chain held,
+  //   less every fee tier and a surplus box's value: the most the logic can take as fees.
+  // - A chain holding any token off its path or LIT fees can only be cancelled or expire.
+
+  // A value used on more than one path is evaluated on every path. Each mode's boxes therefore
+  // fall back to this box, index variables default to -1, and a cancel reads only R8: every other
+  // register read goes to index 10, which no box has, so a malformed chain can always be cancelled.
+  val mode       = getVar[Byte](0).get
+  val settleFill = mode == 0.toByte
+  val expiring   = mode == 2.toByte
+  val cancelling = mode == 1.toByte
+
+  val recipient = SELF.getReg[Coll[Byte]](if (cancelling) 10 else 4).getOrElse(Coll[Byte]())
+  val venues    = SELF.getReg[Coll[Coll[Byte]]](if (cancelling) 10 else 5).getOrElse(Coll[Coll[Byte]]())
+  val terms     = SELF.getReg[Coll[Long]](if (cancelling) 10 else 6).getOrElse(Coll[Long]())
+  val hopPair   = SELF.getReg[(Coll[Byte], Coll[Byte])](if (cancelling) 10 else 7).getOrElse((Coll[Byte](), Coll[Byte]()))
+  val noState   = (Coll[(Coll[Byte], Long)](), (Coll[Byte](), (Coll[Coll[Long]](), Coll[Coll[Coll[Byte]]]())))
+  val state     = SELF.getReg[(Coll[(Coll[Byte], Long)], (Coll[Byte], (Coll[Coll[Long]], Coll[Coll[Coll[Byte]]])))](if (cancelling) 10 else 9).getOrElse(noState)
+  val path      = state._1
+  val origin    = if (state._2._1.size == 0) SELF.id else state._2._1
+  val records   = state._2._2._1
+  val pools     = state._2._2._2
+  val hops      = path.size - 1
+  val hopField  = terms.getOrElse(6, -1L)
+  val hop       = if (hopField >= 0L && hopField < 8L) hopField.toInt else -1
+  val lastHop   = hop == hops - 1
+  val expiry    = terms.getOrElse(7, 0L)
+
+  val payoutIdx = getVar[Int](2).getOrElse(-1)
+  val nextIdx   = getVar[Int](3).getOrElse(-1)
+  val payout    = if (expiring || (settleFill && lastHop)) OUTPUTS(payoutIdx) else SELF
+  val next      = if (settleFill && !lastHop) OUTPUTS(nextIdx) else SELF
+  val singletonIdx = getVar[Int](1).getOrElse(-1)
+  val singletonIn  = if (settleFill) INPUTS(singletonIdx) else SELF
+
+  // Box registers read only on the paths that use them.
+  val payoutReg = if (expiring || (settleFill && lastHop)) 4 else 10
+  val nextOn    = settleFill && !lastHop
+
+  val attributed =
+    payout.propositionBytes == recipient &&
+    payout.getReg[Coll[Byte]](payoutReg).getOrElse(Coll[Byte]()) == origin
+
+  // Units a box holds of an asset: its value for ERG.
+  def amountOf(of: (Box, Coll[Byte])): Long =
+    if (of._2.size == 0) of._1.value
+    else of._1.tokens.fold(0L, { (sum: Long, entry: (Coll[Byte], Long)) => if (entry._1 == of._2) sum + entry._2 else sum })
+
+  if (cancelling) {
+    SELF.R8[SigmaProp].get
+  } else if (expiring) {
+    sigmaProp(
+      terms.size == 8 &&
+      HEIGHT >= expiry &&
+      attributed &&
+      payout.value >= SELF.value &&
+      payout.tokens == SELF.tokens
+    )
+  } else if (settleFill && terms.size == 8 && HEIGHT < expiry) {
+    val amountIn = terms.getOrElse(0, 0L)
+    val maxDrop  = terms.getOrElse(2, -1L)
+    val feeErg   = terms.getOrElse(3, -1L)
+    val feeLit   = terms.getOrElse(4, -1L)
+    val litFees  = hops.toLong * feeLit
+    val original = path.getOrElse(0, (Coll[Byte](), 0L))._2
+
+    // What a chain box at hop `h`, selling `forward`, holds of each path asset: the forward amount
+    // of the hop's asset and each earlier hop's holdback of its output asset.
+    // The typer types a numeric operand twice and cannot retype `&&`, so the conditions are vals.
+    def carried(at: (Int, (Long, Coll[Coll[Long]]))): Coll[Long] = {
+      val atHop   = at._1
+      val forward = at._2._1
+      val recs    = at._2._2
+      path.indices.map { (j: Int) =>
+        val earlier  = j >= 1 && j <= atHop
+        val holdback = recs.getOrElse(j - 1, Coll[Long]()).getOrElse(5, 0L)
+        val held     = if (earlier) holdback else 0L
+        (if (j == atHop) forward else 0L) + held
+      }
+    }
+    // Does a box hold exactly these path amounts and the LIT fees, and no other token? Returns the
+    // ERG it holds beyond the path's: its reserve, or -1 when the holdings are wrong.
+    def reserveOf(at: (Box, Coll[Long])): Long = {
+      val box     = at._1
+      val amounts = at._2
+      val litOnPath = path.exists { (onPath: (Coll[Byte], Long)) => onPath._1 == CONST_LIT_ID }
+      val ergHeld = path.indices.fold(0L, { (sum: Long, j: Int) => if (path(j)._1.size == 0) sum + amounts(j) else sum })
+      val exact =
+        box.tokens.forall { (heldEntry: (Coll[Byte], Long)) =>
+          path.exists { (onPath: (Coll[Byte], Long)) => onPath._1 == heldEntry._1 } ||
+          (heldEntry._1 == CONST_LIT_ID && feeLit > 0L)
+        } &&
+        path.indices.forall { (j: Int) =>
+          path(j)._1.size == 0 ||
+          amountOf((box, path(j)._1)) == amounts(j) + (if (path(j)._1 == CONST_LIT_ID) litFees else 0L)
+        } &&
+        (litOnPath || amountOf((box, CONST_LIT_ID)) == litFees)
+      if (exact) box.value - ergHeld else -1L
+    }
+
+    val distinct = path.indices.forall { (i: Int) =>
+      path.indices.forall { (j: Int) => i == j || path(i)._1 != path(j)._1 }
+    }
+    val validTerms =
+      hops >= 2 && hops <= 4 &&
+      distinct &&
+      path.forall { (onPath: (Coll[Byte], Long)) => (onPath._1.size == 0 || onPath._1.size == 32) && onPath._2 > 0L } &&
+      hop >= 0 && hop < hops &&
+      records.size == hop &&
+      pools.size == hop &&
+      hopPair == (path.getOrElse(hop, (Coll[Byte](), 0L))._1, path.getOrElse(hop + 1, (Coll[Byte](), 0L))._1) &&
+      amountIn > 0L &&
+      (hop > 0 || amountIn == original) &&
+      terms.getOrElse(1, 0L) == path.getOrElse(hop + 1, (Coll[Byte](), 0L))._2 &&
+      terms.getOrElse(5, 0L) == original &&
+      maxDrop >= 0L && maxDrop <= 10000L &&
+      feeErg >= 0L && feeLit >= 0L &&
+      venues.size > 0
+
+    val selfReserve = reserveOf((SELF, carried((hop, (amountIn, records)))))
+
+    // Each hop but the last leaves a continuation: the same terms on the next hop, this hop's
+    // record and pool list appended, carrying at least the next asset's minimum beyond its holdback,
+    // every earlier holdback and the reserve.
+    val nextTerms   = next.getReg[Coll[Long]](if (nextOn) 6 else 10).getOrElse(Coll[Long]())
+    val nextForward = nextTerms.getOrElse(0, 0L)
+    val nextState   = next.getReg[(Coll[(Coll[Byte], Long)], (Coll[Byte], (Coll[Coll[Long]], Coll[Coll[Coll[Byte]]])))](if (nextOn) 9 else 10).getOrElse(noState)
+    val nextRecords = nextState._2._2._1
+    val continued =
+      lastHop || (
+        next.propositionBytes == SELF.propositionBytes &&
+        next.getReg[Coll[Byte]](if (nextOn) 4 else 10).getOrElse(Coll[Byte]()) == recipient &&
+        next.getReg[Coll[Coll[Byte]]](if (nextOn) 5 else 10).getOrElse(Coll[Coll[Byte]]()) == venues &&
+        next.getReg[(Coll[Byte], Coll[Byte])](if (nextOn) 7 else 10).getOrElse((Coll[Byte](), Coll[Byte]())) ==
+          (path.getOrElse(hop + 1, (Coll[Byte](), 0L))._1, path.getOrElse(hop + 2, (Coll[Byte](), 0L))._1) &&
+        next.getReg[SigmaProp](if (nextOn) 8 else 10).getOrElse(sigmaProp(false)).propBytes ==
+          SELF.getReg[SigmaProp](if (nextOn) 8 else 10).getOrElse(sigmaProp(true)).propBytes &&
+        nextTerms == Coll(nextForward, path.getOrElse(hop + 2, (Coll[Byte](), 0L))._2, maxDrop, feeErg, feeLit,
+          original, hop.toLong + 1L, expiry) &&
+        nextState._1 == path &&
+        nextState._2._1 == origin &&
+        nextRecords.size == hop + 1 &&
+        nextRecords.slice(0, hop) == records &&
+        nextState._2._2._2.size == hop + 1 &&
+        nextState._2._2._2.slice(0, hop) == pools &&
+        nextForward >= path.getOrElse(hop + 1, (Coll[Byte](), 0L))._2 &&
+        nextRecords.getOrElse(hop, Coll[Long]()).getOrElse(5, -1L) >= 0L &&
+        reserveOf((next, carried((hop + 1, (nextForward, nextRecords))))) >= selfReserve &&
+        next.creationInfo._1 == HEIGHT
+      )
+
+    // The last hop pays the recipient at least minOut. Buying ERG, the payout's ERG beyond what the
+    // chain held, less the most the logic may take as fees, counts as bought.
+    val finalAsset = path.getOrElse(hops, (Coll[Byte](), 0L))
+    val ergBack    = if (finalAsset._1.size == 0) selfReserve - hops.toLong * feeErg - 1000000L else 0L
+    val paid =
+      !lastHop || (
+        attributed &&
+        amountOf((payout, finalAsset._1)) >= finalAsset._2 + (if (ergBack > 0L) ergBack else 0L)
+      )
+
+    // The singleton is spent under its settlement op.
+    val settled =
+      singletonIn.tokens.size > 0 &&
+      singletonIn.tokens.getOrElse(0, (Coll[Byte](), 0L))._1 == CONST_SETTLEMENT_NFT &&
+      CONTEXT.getVarFromInput[Byte](singletonIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte
+
+    sigmaProp(validTerms && selfReserve >= 0L && continued && paid && settled)
+  } else {
+    sigmaProp(false)
+  }
+}

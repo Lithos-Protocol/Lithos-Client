@@ -1,0 +1,34 @@
+{
+  // LD2_ChainSurplus
+  // Value: 0.001 ERG and the ERG shares it holds
+  // What a chained order's last hop could not pay in its own transaction: LP shares of V2 pools on
+  // earlier hops, each in the pool's own asset, and the rollup's share in the final asset. It spends
+  // only beside the settlement singleton under its settlement op. The settlement logic pays a pool
+  // its share as a deposit in any batch where the pool is a leg, keeps the rest in a successor and
+  // pays the rollup's share once no pool's is left. From 720 blocks after the last hop, a share no
+  // pool took goes to the rollup.
+
+  // REGISTERS
+  // R4: Coll[Coll[Byte]] - pool IDs still owed
+  // R5: Coll[(Coll[Byte], Long)] - each pool's share: (asset, amount), 32 zero bytes for ERG
+  // R6: (Coll[Byte], Long) - the rollup's share: (asset, amount)
+  // R7: (Coll[Byte], Int) - (the chain's origin, the height of its last hop)
+
+  // CONSTANTS
+  // CONST_SETTLEMENT_NFT: settlement singleton NFT
+
+  // CONTEXT VARS
+  // CTX(1): Int - singleton input index
+  // CTX(3): Int - the successor output, -1 when nothing is kept (read by the logic)
+
+  // ASSUMPTIONS
+  // - The settlement logic created this box in a chain's last hop and checks every release. A logic
+  //   version that does not release surplus boxes refuses them.
+  val singletonIdx = getVar[Int](1).get
+  val singletonIn  = INPUTS(singletonIdx)
+  sigmaProp(
+    singletonIn.tokens.size > 0 &&
+    singletonIn.tokens(0)._1 == CONST_SETTLEMENT_NFT &&
+    CONTEXT.getVarFromInput[Byte](singletonIdx.toShort, 0.toByte).getOrElse(-1.toByte) == 0.toByte
+  )
+}

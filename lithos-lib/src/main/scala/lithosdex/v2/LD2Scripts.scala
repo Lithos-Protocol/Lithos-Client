@@ -17,8 +17,8 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Compiled LithosDex V2 contracts for the settlement design: one exact guard for every full-range
  * pool and one for every CL position, the per-pool vault and provision scripts, the position mint,
- * the settlement singleton, the rollup fee box, the fee auction, the order, the stream order and
- * the producer's LD2_BuyLit box.
+ * the settlement singleton, the rollup fee box, the fee auction, the order, the stream order,
+ * the chained order and its surplus box, and the producer's LD2_BuyLit box.
  *
  * A pool's pair and identities live in its registers, so the pool ops and guards are the same for
  * every pair and the singleton's venue type list can name them by proposition hash. Compiling is
@@ -255,6 +255,19 @@ object LD2Scripts {
         .item("CONST_LIT_ID", bytes(protocol.litId))
         .build())
 
+    /** The chained order for every path: 2 to 4 hops, one per settlement batch of the hop's pair. */
+    lazy val chainOrder: Contract =
+      compile("LD2_ChainOrder", ConstantsBuilder.create()
+        .item("CONST_SETTLEMENT_NFT", bytes(protocol.settlementNft))
+        .item("CONST_LIT_ID", bytes(protocol.litId))
+        .build())
+
+    /** What a chain's last hop still owes pools and the rollup, released in later batches. */
+    lazy val chainSurplus: Contract =
+      compile("LD2_ChainSurplus", ConstantsBuilder.create()
+        .item("CONST_SETTLEMENT_NFT", bytes(protocol.settlementNft))
+        .build())
+
     /** A producer's ERG share of execution fees, spent buying LIT in an ERG/LIT settlement batch. */
     lazy val buyLit: Contract =
       compile("LD2_BuyLit", ConstantsBuilder.create()
@@ -268,6 +281,8 @@ object LD2Scripts {
         .item("CONST_ERG_ID", Colls.fromArray(Array.fill[Byte](32)(0)))
         .item("CONST_ORDER_HASH", hash(order))
         .item("CONST_STREAM_HASH", hash(streamOrder))
+        .item("CONST_CHAIN_HASH", hash(chainOrder))
+        .item("CONST_SURPLUS_HASH", hash(chainSurplus))
         .item("CONST_FEE_BOX_HASH", hash(rollupFeeBox))
         .item("CONST_AUCTION_HASH", hash(feeAuction))
         .item("CONST_BUYLIT_HASH", hash(buyLit))
