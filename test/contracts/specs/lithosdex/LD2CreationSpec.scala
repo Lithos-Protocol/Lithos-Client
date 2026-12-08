@@ -153,7 +153,14 @@ class LD2CreationSpec extends AnyPropSpec with LD2SettlementSpecBase {
           bytes("LithosDex V2".getBytes(UTF_8)))))))
         // Under another script.
         rejectsAtSigning(advancer(ctx), stage(ctx, box, next(outs)(o => o.copy(contract = contractOf(advancer(ctx))))))
+        // Extra R9 on the next stage box, of matching or mismatched type.
+        rejectsAtSigning(advancer(ctx), stage(ctx, box, next(outs)(o => o.copy(registers = o.registers :+ bytes(Array[Byte](1))))))
+        rejectsAtSigning(advancer(ctx), stage(ctx, box, next(outs)(o => o.copy(registers = o.registers :+ ErgoValue.of(7L)))))
       }
+      // A stage-0 request created with a stray R9 still advances cleanly into a stage-1 box without R9.
+      val dirtyReq = LD2Genesis.fullRangeRequest(v2(ctx), ergLit(), owner)
+      val dirtyBox = creationBox(ctx, dirtyReq.copy(registers = dirtyReq.registers :+ ErgoValue.of(9L)), tag = "c8")
+      accepts(advancer(ctx), stage(ctx, dirtyBox, outputsOf(ctx, dirtyBox)))
     }
   }
 
@@ -184,6 +191,14 @@ class LD2CreationSpec extends AnyPropSpec with LD2SettlementSpecBase {
       // The vault starting with a checkpoint above zero.
       rejectsAtSigning(advancer(ctx), stage(ctx, box, at(1)(v => v.copy(registers = Seq(ErgoValue.of(BigInteger.ONE),
         ErgoValue.of(BigInteger.ZERO))))))
+      // Extra unread registers on any stage-3 output (pool R9, vault R6, provision R8, owner R7),
+      // tested with both Coll[Byte] and another type; an R8 on provOut would otherwise lock the LP.
+      for {
+        outIdx <- 0 to 3
+        extraReg <- Seq(bytes(Array[Byte](1)), ErgoValue.of(7L))
+      } {
+        rejectsAtSigning(advancer(ctx), stage(ctx, box, at(outIdx)(o => o.copy(registers = o.registers :+ extraReg))))
+      }
     }
   }
 

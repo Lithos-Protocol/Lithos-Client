@@ -55,4 +55,15 @@ class LD2LitFeeSpec extends AnyFlatSpec with Matchers {
     // A LIT fee prices nothing without depth, so the order cannot meet its tier.
     terms(params.minLitTierErg, 20000000L).feeTierMet(params, listed.take(1).map(_.copy(prevX = 50L * erg, prevY = 100L * erg)), lit) shouldBe false
   }
+
+  "Params.effectiveBuyLitErg" should "disable at or below BuyLitKeepErg and clamp at minLithosFeeErg" in {
+    params.effectiveBuyLitErg shouldBe 10000000L
+    params.copy(buyLitErg = 0L).effectiveBuyLitErg shouldBe 0L
+    params.copy(buyLitErg = -5L).effectiveBuyLitErg shouldBe 0L
+    params.copy(buyLitErg = LD2Settlement.BuyLitKeepErg).effectiveBuyLitErg shouldBe 0L
+    params.copy(buyLitErg = LD2Settlement.BuyLitKeepErg + 1L).effectiveBuyLitErg shouldBe LD2Settlement.BuyLitKeepErg + 1L
+    params.copy(buyLitErg = params.minLithosFeeErg + 5000000L).effectiveBuyLitErg shouldBe params.minLithosFeeErg
+    params.copy(minLithosFeeErg = 8000000L).effectiveBuyLitErg shouldBe 8000000L
+    params.copy(minLithosFeeErg = LD2Settlement.BuyLitKeepErg).effectiveBuyLitErg shouldBe 0L
+  }
 }

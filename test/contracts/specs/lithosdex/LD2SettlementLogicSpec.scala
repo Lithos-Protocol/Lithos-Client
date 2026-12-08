@@ -206,7 +206,7 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
   /** The producer's LD2_BuyLit box for `count` ERG-only orders or external orders. */
   private def buyLitOut(b: Block, count: Int, p: Params = params): Seq[UTXO] =
-    if (count == 0) Seq.empty
+    if (count == 0 || p.effectiveBuyLitErg == 0L) Seq.empty
     else Seq(LD2BuyLits.made(v2(b.ctx), contractOf(b.producer), count.toLong, p).setCreationHeight(b.height))
 
   /** A 1 LIT auction made long ago, now at its floor, bound as coordinator at `inputIdx`, and its payout. */
@@ -1518,14 +1518,16 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
         Seq(Token(litId, owed.toLong)), Seq(bytes(head.id.getBytes))))
     }
 
-    // Fees: each ERG-only order and the external order put parameter 13 into one LD2_BuyLit box.
+    // Fees: each ERG-only order and the external order put effectiveBuyLitErg into one LD2_BuyLit box.
     val ergOnly = orders.count(_._3 == 0L) + (if (ext != 0L) 1 else 0)
+    val buyLitUnit = p.effectiveBuyLitErg
+    val buyLitCount = if (buyLitUnit > 0L) ergOnly else 0
     val (rollX, rollY) = plan.rollup
-    val rollErg = BigInt(orders.map(_._2).sum + (if (ext != 0L) p.minLithosFeeErg else 0L) - ergOnly * p.buyLitErg) + rollX
+    val rollErg = BigInt(orders.map(_._2).sum + (if (ext != 0L) p.minLithosFeeErg else 0L)) - BigInt(buyLitCount) * buyLitUnit + rollX
     val outs = Seq(b.successor(spent, stateHash(after +: others, recorded.getOrElse(plan.directionsAfter(pair._1, pair._2, before)))),
       nextBox) ++
       orderIns.zip(orders).map { case (o, (amountIn, _, _)) => paid(b, o, Some(tokenY), plan.owedFor(BigInt(amountIn), sellsX = true)) } ++
-      groupPaid.map(_._3) ++ rollupOuts(b, pairOn, rollErg, tokenY -> rollY) ++ buyLitOut(b, ergOnly, p)
+      groupPaid.map(_._3) ++ rollupOuts(b, pairOn, rollErg, tokenY -> rollY) ++ buyLitOut(b, buyLitCount, p)
     val (fundIns, fundOuts) = fund(firstBox + boxes.size, outs.size)
     val tx = b.mined(Seq(spent, legInput(poolIn, xIn, amount, out)) ++ orderIns.zipWithIndex.map { case (o, i) => filled(o, 2 + i) } ++
         boxIns ++ fundIns :+ b.producerInput(10L * erg + extX, Seq(Token(litId, 20L * erg + extY))),
@@ -1588,6 +1590,70 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       // A batch whose orders all pay in LIT makes none.
       val litOnly = Seq((2L * erg, params.minLitTierErg, litTierFee))
       rejectsAtSigning(b.producer, litFlow(b, litOnly, outsTweak = _ ++ buyLitOut(b, 1)).tx)
+    }
+  }
+
+  property("Parameter 13 disables LD2_BuyLit at or below 0.001 ERG and clamps at parameter 6 without draining rollup ERG (A14)") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val one = Seq((2L * erg, feeErg, 0L))
+      val box = v2(ctx).buyLit
+      val dummyBuyLit = UTXO(box, 2000000L, Seq.empty, Seq(bytes(contractOf(b.producer).propBytes))).setCreationHeight(b.height)
+
+      // Parameter 13 at 0, at the 0.001 ERG keep floor, or negative: buy-LIT disabled, full fee to rollup.
+      Seq(0L, LD2Settlement.BuyLitKeepErg, -1000000L).foreach { disabled =>
+        val pOff = params.copy(buyLitErg = disabled)
+        assert(pOff.effectiveBuyLitErg == 0L)
+        accepts(b.producer, litFlow(b, one, p = pOff).tx)
+        accepts(b.producer, litFlow(b, ext = 2L * erg, p = pOff).tx)
+        rejectsAtSigning(b.producer, litFlow(b, one, p = pOff, outsTweak = _ :+ dummyBuyLit).tx)
+        rejectsAtSigning(b.producer, litFlow(b, one, p = pOff, outsTweak = under(v2(ctx).rollupFeeBox)(o => o.copy(value = o.value - 1))).tx)
+      }
+
+      // 1 nanoERG above the keep floor enables buy-LIT and leaves a spendable box.
+      val pMin = params.copy(buyLitErg = LD2Settlement.BuyLitKeepErg + 1L)
+      assert(pMin.effectiveBuyLitErg == LD2Settlement.BuyLitKeepErg + 1L)
+      accepts(b.producer, litFlow(b, one, p = pMin).tx)
+      rejectsAtSigning(b.producer, litFlow(b, one, p = pMin, outsTweak = _.filterNot(_.contract == box)).tx)
+
+      // Parameter 13 above parameter 6: clamped to parameter 6 so rollup CoW ERG (rollX) cannot be drained.
+      // 8 ERG vs -4 LIT crosses 2 ERG -> rollX = 0.003 ERG (0.001 in LIT auction + 0.002 in rollupFeeBox).
+      val overCap = params.copy(buyLitErg = feeErg + 8000000L)
+      assert(overCap.effectiveBuyLitErg == feeErg)
+      val crossed = litFlow(b, Seq((8L * erg, feeErg, 0L)), ext = -4L * erg, p = overCap)
+      assert(crossed.plan.rollup._1 >= 2000000L)
+      accepts(b.producer, crossed.tx)
+      // Underpaying the clamped LD2_BuyLit box by 1 nanoERG fails.
+      rejectsAtSigning(b.producer, litFlow(b, Seq((8L * erg, feeErg, 0L)), ext = -4L * erg, p = overCap,
+        outsTweak = under(box)(o => o.copy(value = o.value - 1))).tx)
+      // Draining 1 nanoERG from rollX into LD2_BuyLit (as unclamped params(13) > params(6) allowed) fails.
+      rejectsAtSigning(b.producer, litFlow(b, Seq((8L * erg, feeErg, 0L)), ext = -4L * erg, p = overCap,
+        outsTweak = outs => {
+          assert(outs.exists(_.contract == v2(ctx).rollupFeeBox))
+          outs.map { o =>
+            if (o.contract == box) o.copy(value = o.value + 1)
+            else if (o.contract == v2(ctx).rollupFeeBox) o.copy(value = o.value - 1) else o
+          }
+        }).tx)
+
+      // Parameter 6 lowered below default parameter 13: clamps to parameter 6, or disables if <= 0.001 ERG.
+      val lowerCap = params.copy(minLithosFeeErg = 8000000L)
+      assert(lowerCap.effectiveBuyLitErg == 8000000L)
+      accepts(b.producer, litFlow(b, Seq((8L * erg, 8000000L, 0L)), ext = -4L * erg, p = lowerCap).tx)
+      rejectsAtSigning(b.producer, litFlow(b, Seq((8L * erg, 8000000L, 0L)), ext = -4L * erg, p = lowerCap,
+        outsTweak = outs => {
+          assert(outs.exists(_.contract == v2(ctx).rollupFeeBox))
+          outs.map { o =>
+            if (o.contract == box) o.copy(value = o.value + 1)
+            else if (o.contract == v2(ctx).rollupFeeBox) o.copy(value = o.value - 1) else o
+          }
+        }).tx)
+
+      val floorCap = params.copy(minLithosFeeErg = LD2Settlement.BuyLitKeepErg)
+      assert(floorCap.effectiveBuyLitErg == 0L)
+      accepts(b.producer, litFlow(b, Seq((2L * erg, LD2Settlement.BuyLitKeepErg, 0L)), p = floorCap).tx)
+      rejectsAtSigning(b.producer, litFlow(b, Seq((2L * erg, LD2Settlement.BuyLitKeepErg, 0L)), p = floorCap,
+        outsTweak = _ :+ dummyBuyLit).tx)
     }
   }
 

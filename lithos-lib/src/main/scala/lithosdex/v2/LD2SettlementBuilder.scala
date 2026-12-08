@@ -1162,11 +1162,14 @@ object LD2SettlementBuilder {
     val payoutBoxes  = orderPayouts.map { case (o, bought) => o.payoutBox(bought).setCreationHeight(height) }
 
     // The rollup's ERG: the Lithos execution fees, the external order's ERG-only fee and X when X is
-    // ERG, less the buy-LIT share of each ERG-only order and of the external order.
+    // ERG, less the effective buy-LIT share of each ERG-only order and of the external order.
     val (rollX, rollY) = plan.rollup
-    val buyLitCount = orders.count(!_.terms.paysLit).toLong + (if (external.isDefined) 1L else 0L)
+    val buyLitUnit = params.effectiveBuyLitErg
+    val buyLitCount =
+      if (buyLitUnit > 0L) orders.count(!_.terms.paysLit).toLong + (if (external.isDefined) 1L else 0L)
+      else 0L
     val execErg = orders.map(o => BigInt(o.terms.lithosExecFeeErg)).sum +
-      (if (external.isDefined) BigInt(params.minLithosFeeErg) else BigInt(0)) - BigInt(buyLitCount) * params.buyLitErg
+      (if (external.isDefined) BigInt(params.minLithosFeeErg) else BigInt(0)) - BigInt(buyLitCount) * buyLitUnit
     val xIsErg = tokenX.sameElements(LD2Settlement.ErgId)
     val rollupErg = execErg + (if (xIsErg) rollX else BigInt(0))
 

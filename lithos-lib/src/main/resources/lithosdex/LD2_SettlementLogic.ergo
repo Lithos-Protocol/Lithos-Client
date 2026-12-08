@@ -81,6 +81,7 @@
   //   11 least ERG execution fee beside a LIT fee, nanoERG
   //   12 least value of a LIT execution fee, nanoERG at the ERG/LIT midpoint
   //   13 ERG per ERG-only order, and per external order, into the producer's LD2_BuyLit box
+  //      (capped at parameter 6; disabled when at or below 1,000,000 nanoERG)
   //   14 least real ERG weight (refX) of the listed ERG/LIT venues for LIT to be priced
   //   15 LD2_BuyLit limit below the best previous-block ERG/LIT quote (bps)
 
@@ -726,14 +727,17 @@
 
     // 6. Rollup income per currency, paid into ERG-only fee boxes and fee auctions. No fee box is
     //    spent here, and a fee auction bought beside the batch names its payout, which never counts
-    //    as this batch's. Each ERG-only order and the external order put parameter 13 into the
-    //    producer's one LD2_BuyLit box instead, which never counts as rollup ERG either.
+    //    as this batch's. Each ERG-only order and the external order put min(parameter 13,
+    //    parameter 6) into the producer's one LD2_BuyLit box instead when above 0.001 ERG, which
+    //    never counts as rollup ERG either.
     val execErg = orders.fold(big0, { (ergFees: BigInt, ergPayer: Box) => ergFees + ergPayer.R6[Coll[Long]].get(3) })
     val ergOnlyCount = orders.fold(0L, { (onlySoFar: Long, counted: Box) =>
       if (counted.R6[Coll[Long]].get(4) == 0L) onlySoFar + 1L else onlySoFar
     })
-    val buyLitCount   = ergOnlyCount + (if (extActive) 1L else 0L)
-    val rollupExecErg = execErg + (if (extActive) params(6) else 0L) - buyLitCount * params(13)
+    val rawBuyLitErg  = if (params(13) > params(6)) params(6) else params(13)
+    val buyLitUnitErg = if (rawBuyLitErg > 1000000L) rawBuyLitErg else 0L
+    val buyLitCount   = if (buyLitUnitErg > 0L) ergOnlyCount + (if (extActive) 1L else 0L) else 0L
+    val rollupExecErg = execErg + (if (extActive) params(6) else 0L) - buyLitCount.toBigInt * buyLitUnitErg
     val rollX = cowRollX + cowUnownedX + (if (residualY > 0) rollRouted else big0) + (surplusX - lpArbX) +
       (if (dust) residualX else big0)
     val rollY = cowRollY + cowUnownedY + (if (residualX > 0) rollRouted else big0) + (surplusY - lpArbY) +
@@ -786,16 +790,16 @@
       (tokenX == CONST_ERG_ID || auctioned(tokenX) >= rollX) &&
       auctioned(tokenY) >= rollY
 
-    // 7. The producer's LD2_BuyLit box: exactly one when the batch holds an ERG-only order or an
-    //    external order, holding no token, parameter 13 per such order, and the script of the
-    //    producer the guard authenticated.
+    // 7. The producer's LD2_BuyLit box: exactly one when buy-LIT is enabled and the batch holds an
+    //    ERG-only order or an external order, holding no token, buyLitUnitErg per such order, and
+    //    the script of the producer the guard authenticated.
     val producerHash = CONTEXT.dataInputs(getVar[Int](5).get).R8[Coll[Byte]].get
     val buyLitOuts   = OUTPUTS.filter { (madeOut: Box) => blake2b256(madeOut.propositionBytes) == CONST_BUYLIT_HASH }
     val buyLitMade =
       buyLitOuts.size == (if (buyLitCount > 0L) 1 else 0) &&
       buyLitOuts.forall { (made: Box) =>
         made.tokens.size == 0 &&
-        made.value >= buyLitCount * params(13) &&
+        made.value.toBigInt >= buyLitCount.toBigInt * buyLitUnitErg &&
         blake2b256(made.R4[Coll[Byte]].getOrElse(Coll[Byte]())) == producerHash
       }
 

@@ -77,6 +77,16 @@ object LD2Settlement {
 
     /** Does a venue's fee numerator fall within the CoW cap, so it sets the price and earns the fee? */
     def withinCowCap(feeNum: Long): Boolean = feeNum >= 10000L - cowEligibleFeeBps
+
+    /**
+     * Effective per-order ERG routed into the producer's `LD2_BuyLit` box, mirroring
+     * `LD2_SettlementLogic`: capped at `minLithosFeeErg` so rollup income cannot be drained, and
+     * disabled (`0L`) at or below [[BuyLitKeepErg]] so no unspendable box is ever required.
+     */
+    def effectiveBuyLitErg: Long = {
+      val capped = math.min(buyLitErg, minLithosFeeErg)
+      if (capped > BuyLitKeepErg) capped else 0L
+    }
   }
 
   /**

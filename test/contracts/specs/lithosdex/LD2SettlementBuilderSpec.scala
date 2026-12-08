@@ -417,4 +417,58 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(enactedSing.params.bestExecutionBps == 15L && enactedSing.pendingVote.isEmpty)
     }
   }
+
+  property("LD2SettlementBuilder mirrors A14 buy-LIT disablement and parameter-6 clamping against real LD2_SettlementLogic") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      val hubIn   = inputAt(FullRange(ErgLit, Reserves(100L * erg, 200L * erg, 0, 0)).box(bctx), bctx, 1, "d1" * 32)
+      val vHub    = LD2SettlementBuilder.V2Venue(LD2Swaps.fullRange(hubIn, scripts).get)
+      val entries = Vector(vHub.entry)
+      val pairLit = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val prodIn  = inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 2, "d2" * 32)
+
+      def runWith(p: LD2Settlement.Params, tag: String): SignedTransaction = {
+        val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+          longs(p.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
+          bytes(scripts.settlementLogic.hashedValueBytes),
+          ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
+          bytes(Array.fill[Byte](32)(0)))), bctx, 0, tag * 32)
+        val state = LD2SettlementBuilder.ChainState(
+          LD2SettlementBuilder.Singleton.parse(singBox, scripts).get,
+          entries,
+          Map(vHub.idHex -> vHub),
+          Vector.empty
+        )
+        val terms = LD2Orders.Terms(None, Some(litId), 2L * erg, 1L, 1000L, p.minLithosFeeErg, 0L, 0, height + 50, Vector(poolNft))
+        val ord = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms),
+          bctx, 3, (tag.head.toString + "9") * 32), scripts).get
+        val built = LD2SettlementBuilder.buildBatch(
+          bctx, scripts, state, guard, pairLit, Seq(ord), Seq(prodIn), producer.getAddress, height,
+          preHeader = Some(child.preHeader)
+        ).get
+        accepts(producer, built.tx)
+      }
+
+      val pDisabled = LD2Settlement.Params(buyLitErg = 0L)
+      val signedOff = runWith(pDisabled, "d3")
+      val outsOff = signedOff.getOutputsToSpend.asScala.map(InputUTXO(_))
+      assert(outsOff.forall(_.contract != scripts.buyLit))
+      assert(outsOff.filter(_.contract == scripts.rollupFeeBox).map(_.value).sum == pDisabled.minLithosFeeErg)
+
+      val pOver = LD2Settlement.Params(buyLitErg = 30000000L)
+      val signedOver = runWith(pOver, "d4")
+      val outsOver = signedOver.getOutputsToSpend.asScala.map(InputUTXO(_))
+      val buyLitBoxes = outsOver.filter(_.contract == scripts.buyLit)
+      assert(buyLitBoxes.size == 1 && buyLitBoxes.head.value == pOver.minLithosFeeErg)
+      assert(outsOver.forall(_.contract != scripts.rollupFeeBox))
+    }
+  }
 }

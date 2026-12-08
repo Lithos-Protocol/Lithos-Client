@@ -113,7 +113,8 @@
       next.R5[Coll[Byte]].getOrElse(Coll[Byte]()) == CONST_TOKEN_NAMES.getOrElse(nameAt + 1, Coll[Byte]()) &&
       next.R6[Coll[Byte]].getOrElse(Coll[Byte]()) == decimals &&
       next.R7[Coll[Long]].getOrElse(Coll[Long]()) == nextTerms &&
-      next.R8[Coll[Coll[Byte]]].getOrElse(Coll[Coll[Byte]]()) == ids
+      next.R8[Coll[Coll[Byte]]].getOrElse(Coll[Coll[Byte]]()) == ids &&
+      next.R9[Coll[Byte]].isDefined == false
     )
   } else if (stage == 3L) {
     // ─── stage 3: the pool, its vault, the first provision and its owner NFT ──────────────
@@ -156,7 +157,8 @@
       poolOut.R6[Coll[Long]].getOrElse(Coll[Long]()) == Coll(0L, 0L, rent) &&
       poolOut.R7[Coll[Coll[Byte]]].getOrElse(Coll[Coll[Byte]]()) ==
         Coll(tokenX, tokenY, vaultNft, provToken, blake2b256(guardScript)) &&
-      poolOut.R8[Long].getOrElse(-1L) == CONST_LOCKED_LP - CONST_GENESIS_SUPPLY
+      poolOut.R8[Long].getOrElse(-1L) == CONST_LOCKED_LP - CONST_GENESIS_SUPPLY &&
+      poolOut.R9[Coll[Byte]].isDefined == false
 
     // The vault holds only its NFT, at zero checkpoints.
     val vaultMade =
@@ -164,7 +166,8 @@
       vaultOut.value == CONST_VAULT_MIN &&
       vaultOut.tokens == Coll((vaultNft, 1L)) &&
       vaultOut.R4[BigInt].getOrElse(bigUnset) == big0 &&
-      vaultOut.R5[BigInt].getOrElse(bigUnset) == big0
+      vaultOut.R5[BigInt].getOrElse(bigUnset) == big0 &&
+      vaultOut.R6[Coll[Byte]].isDefined == false
 
     // The first provision: one provision token, zero checkpoints, owned by the NFT minted here, for
     // every genesis share but the minimum supply, which stays in the pool for good.
@@ -175,7 +178,8 @@
       provOut.R4[BigInt].getOrElse(bigUnset) == big0 &&
       provOut.R5[BigInt].getOrElse(bigUnset) == big0 &&
       provOut.R6[Coll[Byte]].getOrElse(Coll[Byte]()) == newId &&
-      provOut.R7[Long].getOrElse(-1L) == CONST_GENESIS_SUPPLY - CONST_MIN_SUPPLY
+      provOut.R7[Long].getOrElse(-1L) == CONST_GENESIS_SUPPLY - CONST_MIN_SUPPLY &&
+      provOut.R8[Coll[Byte]].isDefined == false
 
     val ownerMade =
       ownerOut.propositionBytes == creator &&
@@ -183,7 +187,8 @@
       ownerOut.tokens == Coll((newId, 1L)) &&
       ownerOut.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == CONST_TOKEN_NAMES.getOrElse(6, Coll[Byte]()) &&
       ownerOut.R5[Coll[Byte]].getOrElse(Coll[Byte]()) == CONST_TOKEN_NAMES.getOrElse(7, Coll[Byte]()) &&
-      ownerOut.R6[Coll[Byte]].getOrElse(Coll[Byte]()) == decimals
+      ownerOut.R6[Coll[Byte]].getOrElse(Coll[Byte]()) == decimals &&
+      ownerOut.R7[Coll[Byte]].isDefined == false
 
     sigmaProp(
       firstInput &&

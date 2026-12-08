@@ -42,10 +42,13 @@ object LD2BuyLits {
     box
   }
 
-  /** The box a batch makes for `producer`: `count` times the buy-LIT parameter, no token. */
-  def made(scripts: LD2Scripts.Compiled, producer: Contract, count: Long, params: LD2Settlement.Params): UTXO =
-    UTXO(scripts.buyLit, Math.multiplyExact(count, params.buyLitErg), Seq.empty,
+  /** The box a batch makes for `producer`: `count` times the effective buy-LIT parameter, no token. */
+  def made(scripts: LD2Scripts.Compiled, producer: Contract, count: Long, params: LD2Settlement.Params): UTXO = {
+    val unit = params.effectiveBuyLitErg
+    require(count > 0L && unit > 0L, "Cannot build an LD2_BuyLit box when buy-LIT is disabled or count is zero")
+    UTXO(scripts.buyLit, Math.multiplyExact(count, unit), Seq.empty,
       Seq(ErgoValue.of(Colls.fromArray(producer.propBytes), scalaByteType)))
+  }
 
   /** Boxes grouped by producer, groups and members in input order: each group's head coordinates. */
   def groups(boxes: Seq[BuyLitBox]): Vector[Vector[BuyLitBox]] = {
