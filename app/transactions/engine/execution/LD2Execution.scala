@@ -20,6 +20,7 @@ import transactions.engine.wallet.{EngineFunding, FundingAllocation}
 import work.lithos.mutations.{InputUTXO, Token, TxBuilder, UTXO}
 
 import javax.inject.{Inject, Named, Singleton}
+import scala.collection.JavaConverters._
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
@@ -60,6 +61,7 @@ class LD2Execution @Inject()(node: NodeContext,
   private lazy val hubIdsOpt: Option[LD2Scripts.FullRangeIds] = LD2ArbSource.configuredHubIds(config, node.getNetwork)
   private lazy val listV1Hub: Boolean =
     config.getOptional[Boolean]("lithosdex-v2.settlement.listV1Hub").getOrElse(LD2ArbSource.DefaultListV1Hub)
+  private lazy val legacyVenues: Vector[(ErgoId, Byte)] = LD2ArbSource.configuredLegacyVenues(config)
 
   private def nodeApi = node.getNodeApi
 
@@ -446,7 +448,262 @@ class LD2Execution @Inject()(node: NodeContext,
     if (send) withMutationLock("stream")(run) else withUpcomingContext(run)
   }
 
-  /** Cancel, return a fully expired order or stream, or execute an order's opted-in public fallback. */
+  /**
+   * `POST /dex/v2/chains/check` (`send = false`) and `POST /dex/v2/chains` (`send = true`): plan,
+   * and with `send` fund, a wallet-owned `LD2_ChainOrder` (and when a direct/chain split at equal
+   * marginal price beats either alone, a companion protected `LD2_Order` signed in its own
+   * transaction). Intermediate arrival minimums are derived from `minOutput` unless supplied
+   * explicitly via `stepMins`.
+   */
+  def placeChain(body: JsObject, send: Boolean): JsObject = {
+    def run(ctx: BlockchainContext): JsObject = {
+      val scripts    = requireScripts
+      val defaultLit = scripts.protocol.litId
+      val tokenInOpt = parseAssetOpt(requireField[String](body, "tokenIn"))
+      val tokenOutOpt = optionalField[String](body, "tokenOut").map(parseAssetOpt)
+        .getOrElse(if (tokenInOpt.isEmpty) Some(defaultLit) else None)
+      if (tokenInOpt == tokenOutOpt) throw LithosBadRequest("tokenIn and tokenOut must differ")
+
+      val amountIn  = requirePositiveLong(body, "amountIn")
+      val minOutput = requirePositiveLong(body, "minOutput")
+      val maxDropBps = optionalField[Long](body, "maxDropBps").getOrElse(DefaultMaxDropBps)
+      if (maxDropBps < 0L || maxDropBps > 10000L) throw LithosBadRequest("maxDropBps must be between 0 and 10000")
+
+      val expiryHeight = optionalField[Int](body, "expiryHeight").getOrElse(ctx.getHeight + DefaultPublicOrderExpiryBlocks)
+      if (expiryHeight <= ctx.getHeight) throw LithosBadRequest("Chain expiry must be after the execution height")
+
+      val explicitPathOpt: Option[Vector[Option[ErgoId]]] = optionalField[Vector[String]](body, "path").map { raw =>
+        val assets = raw.map(parseAssetOpt)
+        if (assets.size < LD2Chains.MinHops + 1 || assets.size > LD2Chains.MaxHops + 1)
+          throw LithosBadRequest(s"path must contain ${LD2Chains.MinHops + 1} to ${LD2Chains.MaxHops + 1} assets")
+        if (assets.distinct.size != assets.size) throw LithosBadRequest("path assets must be distinct")
+        if (assets.head != tokenInOpt || assets.last != tokenOutOpt)
+          throw LithosBadRequest("path must start at tokenIn and end at tokenOut")
+        assets
+      }
+      val explicitStepMinsOpt: Option[Vector[Long]] = optionalField[Vector[String]](body, "stepMins").map { raw =>
+        val pathAssets = explicitPathOpt.getOrElse(throw LithosBadRequest("stepMins requires an explicit path"))
+        val mins = raw.map(parseRawLong(_, "stepMins"))
+        if (mins.size != pathAssets.size) throw LithosBadRequest("stepMins length must match path length")
+        if (mins.exists(_ <= 0L)) throw LithosBadRequest("stepMins must all be positive")
+        if (mins.head != amountIn || mins.last != minOutput)
+          throw LithosBadRequest("stepMins must start at amountIn and end at minOutput")
+        mins
+      }
+      val splitDirect = optionalField[Boolean](body, "splitDirect").getOrElse(true) && explicitPathOpt.isEmpty
+
+      val paysLit = optionalField[String](body, "feeTier").getOrElse("erg") match {
+        case "erg" => false
+        case "lit" => true
+        case other => throw LithosBadRequest(s"Unknown fee tier $other: use erg or lit")
+      }
+      if (!paysLit && optionalField[String](body, "lithosExecFeeLit").isDefined) {
+        throw LithosBadRequest("lithosExecFeeLit needs feeTier lit")
+      }
+
+      val singleton = index.v2Singleton(ctx, scripts).get.getOrElse(
+        throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable"))
+      val params = singleton.params
+      val liveVenues = planningVenues(ctx, scripts, Some(singleton))
+      val entries    = liveVenues.map(_.entry)
+      val ergLit     = LD2Settlement.ergLitEntries(entries, defaultLit.getBytes)
+
+      val lithosExecFeeErg = optionalField[String](body, "lithosExecFeeErg").map(parseRawLong(_, "lithosExecFeeErg"))
+        .getOrElse(if (paysLit) params.minLitTierErg else params.minLithosFeeErg)
+      val lithosExecFeeLit =
+        if (!paysLit) 0L
+        else optionalField[String](body, "lithosExecFeeLit").map(parseRawLong(_, "lithosExecFeeLit")).getOrElse(
+          LD2Settlement.litFeeQuote(params, ergLit, defaultLit.getBytes, LitFeeCushionBps).getOrElse(
+            throw LithosUnavailable("The listed ERG/LIT venues are too shallow to price a LIT fee")))
+
+      val explicitVenuesOpt = optionalField[Vector[String]](body, "venues").map(_.map(parseHexId))
+      if (explicitVenuesOpt.exists(_.isEmpty)) throw LithosBadRequest("venues cannot be empty")
+
+      val splitPlan = LD2ChainPlanner.plan(
+        params = params,
+        entries = entries,
+        liveVenues = liveVenues,
+        tokenIn = tokenInOpt,
+        tokenOut = tokenOutOpt,
+        amountIn = amountIn,
+        minOutput = minOutput,
+        splitDirect = splitDirect,
+        explicitPath = explicitPathOpt,
+        explicitStepMins = explicitStepMinsOpt
+      ).getOrElse(throw LithosUnprocessable("No executable route found between tokenIn and tokenOut"))
+
+      val chainTermsOpt = splitPlan.chain.map { cp =>
+        val chosenVenues = explicitVenuesOpt.getOrElse(cp.namedVenues)
+        Try(LD2Chains.Terms(
+          path = cp.path,
+          maxDropBps = maxDropBps,
+          lithosExecFeeErg = lithosExecFeeErg,
+          lithosExecFeeLit = lithosExecFeeLit,
+          expiryHeight = expiryHeight,
+          venues = chosenVenues
+        )).recover { case ex: IllegalArgumentException => throw LithosBadRequest(ex.getMessage) }.get
+      }
+      chainTermsOpt.foreach { t =>
+        if (!t.hopOrderTerms(t.originalAmountIn, t.hops - 1).feeTierMet(params, ergLit, defaultLit)) {
+          throw LithosBadRequest(
+            if (paysLit) s"The LIT tier needs at least ${params.minLitTierErg} nanoERG and LIT worth ${params.minLitFeeValueErg} nanoERG per tier"
+            else s"A chained order needs a Lithos execution fee of at least ${params.minLithosFeeErg} nanoERG per tier")
+        }
+      }
+
+      val directTermsOpt =
+        if (splitPlan.directAmountIn <= 0L) None
+        else Some(LD2Orders.Terms(
+          tokenIn = tokenInOpt,
+          tokenOut = tokenOutOpt,
+          amountIn = splitPlan.directAmountIn,
+          minOut = splitPlan.directMinOut,
+          maxDropBps = maxDropBps,
+          lithosExecFeeErg = lithosExecFeeErg,
+          publicExecFeeErg = 0L,
+          fallbackHeight = 0,
+          expiryHeight = expiryHeight,
+          venues = splitPlan.directVenues,
+          lithosExecFeeLit = lithosExecFeeLit
+        ))
+
+      val directJson: JsValue = directTermsOpt.fold[JsValue](JsNull) { dt =>
+        val orderErg = Math.addExact(dt.principalErg, Math.addExact(dt.maxExecFeeErg, Parameters.MinFee))
+        Json.obj(
+          "amountIn"    -> dt.amountIn.toString,
+          "expectedOut" -> splitPlan.directExpectedOut.toString,
+          "minOutput"   -> dt.minOut.toString,
+          "orderValue"  -> orderErg.toString,
+          "venues"      -> dt.venues.map(_.toString)
+        )
+      }
+      val chainJson: JsValue = (splitPlan.chain, chainTermsOpt) match {
+        case (Some(cp), Some(ct)) =>
+          Json.obj(
+            "amountIn"          -> ct.originalAmountIn.toString,
+            "expectedFinalNet"  -> cp.expectedFinalNet.toString,
+            "minOutput"         -> ct.minOut.toString,
+            "routeSaving"       -> cp.routeSaving.toString,
+            "estimatedFeeTiers" -> cp.feeTiers,
+            "fundedFeeTiers"    -> ct.hops,
+            "requiredErg"       -> ct.requiredErg().toString,
+            "path"              -> ct.path.map(s => Json.obj("asset" -> formatAsset(s.asset), "minAmount" -> s.minAmount.toString)),
+            "hops"              -> cp.hops.map(h => Json.obj(
+              "tokenIn"       -> formatAsset(h.tokenIn),
+              "tokenOut"      -> formatAsset(h.tokenOut),
+              "amountIn"      -> h.amountIn.toString,
+              "amountOut"     -> h.amountOut.toString,
+              "holdback"      -> h.holdback.toString,
+              "forwardAmount" -> h.forwardAmount.toString,
+              "legacy"        -> h.legacy,
+              "venuesUsed"    -> h.venuesUsed.map(_.toString)
+            )),
+            "expectedExcess"    -> cp.expectedExcess.map { case (a, amt) =>
+              Json.obj("asset" -> formatAsset(a), "amount" -> amt.toString)
+            },
+            "venues"            -> ct.venues.map(_.toString)
+          )
+        case _ => JsNull
+      }
+
+      val summary = Json.obj(
+        "executionHeight"  -> ctx.getHeight,
+        "mode"             -> splitPlan.mode,
+        "tokenIn"          -> formatAsset(tokenInOpt),
+        "tokenOut"         -> formatAsset(tokenOutOpt),
+        "amountIn"         -> amountIn.toString,
+        "minOutput"        -> minOutput.toString,
+        "totalExpectedOut" -> splitPlan.totalExpectedOut.toString,
+        "directOnlyOut"    -> splitPlan.directOnlyOut.toString,
+        "chainOnlyOut"     -> splitPlan.chainOnlyOut.toString,
+        "maxDropBps"       -> maxDropBps,
+        "expiryHeight"     -> expiryHeight,
+        "lithosExecFeeErg" -> lithosExecFeeErg.toString,
+        "lithosExecFeeLit" -> lithosExecFeeLit.toString,
+        "direct"           -> directJson,
+        "chain"            -> chainJson
+      )
+
+      if (!send) {
+        summary
+      } else {
+        if (splitPlan.mode == "direct-only") {
+          throw LithosUnprocessable("The direct pair beats all multi-hop routes; place a direct order via /dex/v2/orders or set splitDirect=false")
+        }
+        if (splitPlan.totalExpectedOut < minOutput) {
+          throw LithosUnprocessable("The planned route quote is below minOutput")
+        }
+        val ct = chainTermsOpt.getOrElse(throw LithosUnprocessable("No chained route available"))
+        val cancelProp = wallet.contract.sigmaBoolean.getOrElse(
+          throw LithosBadRequest("Wallet contract cannot sign chain cancellation"))
+        val chainBox = LD2Chains.fund(scripts, wallet.contract, cancelProp, ct)
+
+        if (splitPlan.mode == "chain-only") {
+          val plan = LD2Custody.Plan(Math.addExact(chainBox.value, minerFee), chainBox.tokens, inputs =>
+            TxBuilder(ctx).setInputs(inputs: _*).setOutputs(chainBox, UTXO.feeBox(minerFee)).buildTx(0L, wallet.p2pk))
+          reserveSignAndBroadcast(plan, "place-chain", Vector("chainBoxId")) ++ summary
+        } else {
+          // Equal-marginal-price split: sign the chain box and direct order box in separate transactions,
+          // chaining Tx 2 off Tx 1's wallet change so a single wallet UTXO can fund both atomically.
+          val dt = directTermsOpt.get
+          val directBox = LD2Orders.fund(scripts, wallet.contract, cancelProp, dt)
+          val totalErg = Math.addExact(
+            Math.addExact(chainBox.value, directBox.value),
+            Math.addExact(Math.multiplyExact(2L, minerFee), UTXO.MIN_CHANGE)
+          )
+          val mergedTokens = (chainBox.tokens ++ directBox.tokens)
+            .groupBy(_.id)
+            .map { case (id, ts) => Token(id, ts.map(_.amount).reduce((a, b) => Math.addExact(a, b))) }
+            .toSeq
+          val allocation = funding.reserve(totalErg, mergedTokens)
+          val (signedChainTx, signedDirectTx, chainBoxId, directBoxId) = try {
+            val uChain = TxBuilder(ctx)
+              .setInputs(allocation.inputs: _*)
+              .setOutputs(chainBox, UTXO.feeBox(minerFee))
+              .buildTx(0L, wallet.p2pk)
+            val sChain = wallet.sign(uChain)
+            val changeForDirect = sChain.getOutputsToSpend.asScala.drop(2).map(InputUTXO(_)).toVector
+            require(changeForDirect.nonEmpty, "Chain funding transaction produced no change output for direct split")
+            val uDirect = TxBuilder(ctx)
+              .setInputs(changeForDirect: _*)
+              .setOutputs(directBox, UTXO.feeBox(minerFee))
+              .buildTx(0L, wallet.p2pk)
+            val sDirect = wallet.sign(uDirect)
+            (sChain, sDirect, sChain.getOutputsToSpend.get(0).getId.toString, sDirect.getOutputsToSpend.get(0).getId.toString)
+          } catch {
+            case NonFatal(ex) =>
+              allocation.release()
+              throw ex
+          }
+          val broadcaster = new EngineBroadcast(engine, nodeApi)
+          val r1 = broadcaster.send(signedChainTx, Seq(allocation), "dex-v2:place-chain", () => true)
+          val directResult =
+            if (r1.outcome != EngineBroadcast.Accepted) {
+              val dTxId = transactions.candidate.BlockTxMessages.CandidateTx.txId(signedDirectTx)
+              Json.obj("txId" -> dTxId, "outcome" -> DexPoolCreation.Unsent,
+                "reason" -> "chained order placement was not accepted", "orderBoxId" -> directBoxId)
+            } else {
+              val r2 = broadcaster.send(signedDirectTx, Seq.empty, "dex-v2:place-chain-direct", () => true)
+              Json.obj("txId" -> r2.txId, "outcome" -> r2.outcome, "reason" -> r2.reason, "orderBoxId" -> directBoxId)
+            }
+          val overallOutcome =
+            if (r1.outcome != EngineBroadcast.Accepted) r1.outcome
+            else (directResult \ "outcome").as[String]
+          val overallReason = r1.reason.orElse((directResult \ "reason").asOpt[String])
+          summary ++ Json.obj(
+            "txId"        -> r1.txId,
+            "outcome"     -> overallOutcome,
+            "reason"      -> overallReason,
+            "chainBoxId"  -> chainBoxId,
+            "directOrder" -> directResult
+          )
+        }
+      }
+    }
+    if (send) withMutationLock("chain")(run) else withUpcomingContext(run)
+  }
+
+  /** Cancel, return a fully expired order, stream, or chain, or execute an order's opted-in public fallback. */
   def finishOrder(rawId: String, operation: String): JsObject = withMutationLock(s"order $operation") { ctx =>
     val scripts = requireScripts
     val id      = parseHexId(rawId).toString
@@ -456,10 +713,21 @@ class LD2Execution @Inject()(node: NodeContext,
     val input = nodeApi.indexedBoxById(id).get.filterNot(_.isSpent).map(_.box)
       .orElse(nodeApi.unconfirmedOutputByBoxId(id).get)
       .map(_.toInputUTXO(ctx))
-      .filter(in => in.contract == scripts.order || in.contract == scripts.streamOrder)
+      .filter(in => in.contract == scripts.order || in.contract == scripts.streamOrder || in.contract == scripts.chainOrder)
       .getOrElse(throw LithosNotFound(s"No live V2 order $id"))
 
-    if (input.contract == scripts.streamOrder) operation match {
+    if (input.contract == scripts.chainOrder) operation match {
+      case "cancel" =>
+        val plan = LD2Custody.Plan(minerFee, Seq.empty,
+          inputs => LD2Chains.cancel(ctx, input, wallet.contract, inputs, wallet.p2pk))
+        reserveSignAndBroadcast(plan, "chain-cancel", Vector("payoutBoxId"))
+      case "expire" =>
+        val chain = LD2Chains.parse(input, scripts).get
+        val plan = LD2Custody.Plan(minerFee, Seq.empty, inputs => LD2Chains.expire(ctx, chain, inputs, wallet.p2pk))
+        reserveSignAndBroadcast(plan, "chain-expire", Vector("payoutBoxId"))
+      case "fallback" => throw LithosBadRequest("A chained order has no public fallback")
+      case _ => throw LithosNotFound(s"Unknown V2 order operation $operation")
+    } else if (input.contract == scripts.streamOrder) operation match {
       case "cancel" =>
         val plan = LD2Custody.Plan(minerFee, Seq.empty,
           inputs => LD2Streams.cancel(ctx, input, wallet.contract, inputs, wallet.p2pk))
@@ -1006,6 +1274,33 @@ class LD2Execution @Inject()(node: NodeContext,
     val named = onPair.map(_.id) ++ (if (ergLitPair) liveV1Hub.map(_.input.tokens.head.id).toVector else Vector.empty)
     if (named.isEmpty) throw LithosBadRequest("No full-range pool on this pair. Name the order's venues")
     named
+  }
+
+  /** Live V2 pools, V1 hub, and configured legacy ErgoDEX venues used by the chain route planner. */
+  private def planningVenues(ctx: BlockchainContext,
+                             scripts: LD2Scripts.Compiled,
+                             singletonOpt: Option[LD2SettlementBuilder.Singleton]): Vector[LD2SettlementBuilder.Venue] = {
+    val canonicalHub   = hubIdsOpt.flatMap(index.v2Hub(ctx, scripts, _).get).toVector
+    val (fullRange, _) = index.v2FullRanges(ctx, scripts).get
+    val (positions, _) = index.v2Positions(ctx, scripts).get
+    val v2List = deduplicateByPoolId(canonicalHub ++ fullRange ++ positions).map(LD2SettlementBuilder.V2Venue(_))
+    val v1List = v1Hub(ctx, scripts, singletonOpt).toVector
+    val legList = singletonOpt.toVector.flatMap { singleton =>
+      legacyVenues.flatMap { case (nft, kind) =>
+        Try {
+          val matches = nodeApi.unspentBoxesByTokenId(nft.toString, Paging(0, 2),
+            SortDirection.Desc, MempoolOptions.ConfirmedOnly).get
+          require(matches.size == 1, s"Expected one confirmed box for legacy venue $nft")
+          val in = matches.head.box.toInputUTXO(ctx)
+          require(kind >= 2 && kind < singleton.venueTypes.size &&
+            in.contract.hashedPropBytes.sameElements(singleton.venueTypes(kind)),
+            s"Legacy venue $nft script does not match singleton R6($kind)")
+          LD2SettlementBuilder.LegacyVenue.parse(in, kind).get
+        }.toOption
+      }
+    }
+    (v2List ++ v1List ++ legList)
+      .foldLeft(Vector.empty[LD2SettlementBuilder.Venue])((acc, v) => if (acc.exists(_.idHex == v.idHex)) acc else acc :+ v)
   }
 
   /** The ERG/LIT venues a settlement lists whose midpoint prices a LIT fee: full-range V2 pools and the V1 hub. */

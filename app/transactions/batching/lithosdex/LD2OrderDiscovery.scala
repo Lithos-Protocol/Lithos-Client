@@ -8,7 +8,7 @@ import transactions.candidate.BlockTxMessages.CandidateTx
 
 import scala.concurrent.duration.Deadline
 
-/** Reads V2 order and stream placements from the client's existing, parent-pinned mempool snapshot. */
+/** Reads V2 order, stream, and chain placements from the client's existing, parent-pinned mempool snapshot. */
 private[lithosdex] object LD2OrderDiscovery {
   final val MaxScannedOrders = 64
   private val MaxPlacementTransactions = 4

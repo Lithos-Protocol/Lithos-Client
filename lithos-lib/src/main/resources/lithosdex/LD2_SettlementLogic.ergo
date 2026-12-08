@@ -149,6 +149,8 @@
   //         0; absent means none;
   //         CTX(12): Coll[Coll[Byte]] - the direction list the previous spend left
   // The guard's CTX(5) names the Holding data input it authenticated; its R8 is the producer hash.
+  // Chain and surplus context vars (CTX 0-4 on LD2_ChainOrder, CTX 1 and 3 on LD2_ChainSurplus)
+  // are documented in those contracts.
 
   // ASSUMPTIONS
   // - Each V2 pool checks its own curve, fee extraction and deposit proportionality on its Op 1 leg.

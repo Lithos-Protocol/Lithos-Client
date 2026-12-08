@@ -1,0 +1,526 @@
+package lithosdex.v2
+
+import org.ergoplatform.sdk.ErgoId
+
+import scala.collection.mutable
+
+/**
+ * Off-chain route planner for LithosDex V2 chained orders (`LD2_ChainOrder`).
+ *
+ * Given the listed venue set (full-range V2 pools, CL positions, the V1 ERG/LIT hub, and any
+ * configured legacy ErgoDEX venues), finds simple 2-to-4-hop paths from `tokenIn` to `tokenOut`,
+ * simulates each hop's batch settlement and the whole-route 65/20/15 split (`LD2Settlement.settleRoute`),
+ * splits a trade between a direct order and a chained order at equal marginal price when both beat
+ * either alone, and derives per-step arrival minimums consistent with `minOutput` so an over-holding
+ * producer cannot stall a route within the trader's slippage tolerance.
+ */
+object LD2ChainPlanner {
+
+  private final val MaxCandidatePaths: Int   = 64
+  private final val MaxSplitPaths: Int       = 4
+  private final val MinSplitLegBps: Long     = 100L // at least 1% of amountIn on each leg of a split
+  private final val FullRoutedWeight: Long   = 100000000L
+  private final val FallbackPoolId: Array[Byte] = Array.fill[Byte](32)(0)
+
+  /** One simulated hop along a planned route. */
+  final case class HopQuote(tokenIn: Option[ErgoId],
+                            tokenOut: Option[ErgoId],
+                            amountIn: Long,
+                            amountOut: Long,
+                            holdback: Long,
+                            forwardAmount: Long,
+                            legacy: Boolean,
+                            venuesUsed: Vector[ErgoId])
+
+  /** Complete planned chained order for one path and input amount. */
+  final case class ChainPlan(path: Vector[LD2Chains.Step],
+                             hops: Vector[HopQuote],
+                             expectedFinalNet: Long,
+                             expectedExcess: Vector[(Option[ErgoId], Long)],
+                             routeSaving: Long,
+                             feeTiers: Long,
+                             namedVenues: Vector[ErgoId]) {
+    def amountIn: Long = path.head.minAmount
+    def minOut: Long   = path.last.minAmount
+  }
+
+  /**
+   * Combined wallet plan for a trade: either `"chain-only"`, `"split"` (direct `LD2_Order` +
+   * `LD2_ChainOrder` at equal marginal price), or `"direct-only"` when no chain improves on the
+   * direct pair.
+   */
+  final case class SplitPlan(mode: String,
+                             tokenIn: Option[ErgoId],
+                             tokenOut: Option[ErgoId],
+                             totalAmountIn: Long,
+                             directAmountIn: Long,
+                             directExpectedOut: Long,
+                             directMinOut: Long,
+                             directVenues: Vector[ErgoId],
+                             chainAmountIn: Long,
+                             chain: Option[ChainPlan],
+                             totalExpectedOut: Long,
+                             directOnlyOut: Long,
+                             chainOnlyOut: Long)
+
+  /**
+   * Find simple paths of 2 to `maxHops` hops (3 to `maxHops + 1` distinct assets) from `tokenIn`
+   * to `tokenOut` across listed pairs with positive output liquidity, capped at [[MaxCandidatePaths]].
+   */
+  def findPaths(entries: Seq[LD2Settlement.Entry],
+                tokenIn: Option[ErgoId],
+                tokenOut: Option[ErgoId],
+                maxHops: Int = LD2Chains.MaxHops): Vector[Vector[Option[ErgoId]]] = {
+    if (tokenIn == tokenOut || maxHops < LD2Chains.MinHops) return Vector.empty
+    val cappedMax = math.min(maxHops, LD2Chains.MaxHops)
+
+    // Directed adjacency: asset -> neighbor assets that have at least one usable venue in that direction.
+    val adj = mutable.LinkedHashMap.empty[Option[ErgoId], mutable.LinkedHashSet[Option[ErgoId]]]
+    val edgeDepth = mutable.HashMap.empty[(Option[ErgoId], Option[ErgoId]), BigInt]
+    entries.foreach { e =>
+      val aX = fromCanon(e.tokenX)
+      val aY = fromCanon(e.tokenY)
+      if (e.usable(sellsX = true)) {
+        adj.getOrElseUpdate(aX, mutable.LinkedHashSet.empty) += aY
+        val k = (aX, aY)
+        edgeDepth.put(k, edgeDepth.getOrElse(k, BigInt(0)) + BigInt(e.curY))
+      }
+      if (e.usable(sellsX = false)) {
+        adj.getOrElseUpdate(aY, mutable.LinkedHashSet.empty) += aX
+        val k = (aY, aX)
+        edgeDepth.put(k, edgeDepth.getOrElse(k, BigInt(0)) + BigInt(e.curX))
+      }
+    }
+
+    val found = Vector.newBuilder[Vector[Option[ErgoId]]]
+    var count = 0
+
+    def dfs(cur: Option[ErgoId], path: Vector[Option[ErgoId]], visited: Set[Option[ErgoId]]): Unit = {
+      if (count >= MaxCandidatePaths) return
+      val hops = path.size - 1
+      if (hops >= cappedMax) return
+      val neighbors = adj.getOrElse(cur, mutable.LinkedHashSet.empty).toVector
+        .filterNot(visited)
+        .sortBy { n =>
+          // Prefer reaching target directly once >= 1 hop done, then ERG/LIT hubs, then deeper pools.
+          val hit = if (n == tokenOut && hops >= 1) 0 else 1
+          val hub = if (n.isEmpty) 0 else 1
+          (hit, hub, -edgeDepth.getOrElse((cur, n), BigInt(0)), assetSortKey(n))
+        }
+      neighbors.foreach { next =>
+        if (count < MaxCandidatePaths) {
+          val nextPath = path :+ next
+          if (next == tokenOut) {
+            if (nextPath.size - 1 >= LD2Chains.MinHops) {
+              found += nextPath
+              count += 1
+            }
+          } else if (nextPath.size - 1 < cappedMax) {
+            dfs(next, nextPath, visited + next)
+          }
+        }
+      }
+    }
+
+    dfs(tokenIn, Vector(tokenIn), Set(tokenIn))
+    found.result()
+  }
+
+  /**
+   * Simulate a direct settlement order selling `amountIn` of `tokenIn` for `tokenOut`.
+   * Returns `(expectedNetOut, usedVenueIds)`.
+   */
+  def quoteDirect(params: LD2Settlement.Params,
+                  entries: Seq[LD2Settlement.Entry],
+                  liveVenues: Seq[LD2SettlementBuilder.Venue],
+                  tokenIn: Option[ErgoId],
+                  tokenOut: Option[ErgoId],
+                  amountIn: Long): Option[(Long, Vector[ErgoId])] = {
+    if (amountIn <= 0L || tokenIn == tokenOut) return None
+    val (px, py) = LD2SettlementBuilder.canonicalPair(tokenIn, tokenOut)
+    val sellsX   = LD2Settlement.canon(tokenIn).sameElements(px)
+    val onPair   = entries.filter(_.onPair(px, py))
+    if (onPair.isEmpty) return None
+    val liveOnPair = liveVenues.filter(v => v.entry.onPair(px, py))
+
+    simulateHop(params, onPair, liveOnPair, amountIn, sellsX).map { case (out, _, usedIds) => (out, usedIds) }
+  }
+
+  /**
+   * Simulate a chained order along `pathAssets` for `amountIn`, including the default producer's
+   * low-biased holdback estimate, whole-route 65/20/15 settlement (`LD2Settlement.settleRoute`),
+   * per-step arrival minimums consistent with `minOut`, and default named venues.
+   */
+  def quoteChain(params: LD2Settlement.Params,
+                 entries: Seq[LD2Settlement.Entry],
+                 liveVenues: Seq[LD2SettlementBuilder.Venue],
+                 pathAssets: Vector[Option[ErgoId]],
+                 amountIn: Long,
+                 minOut: Long = 1L,
+                 explicitStepMins: Option[Vector[Long]] = None): Option[ChainPlan] = {
+    val hops = pathAssets.size - 1
+    if (amountIn <= 0L || minOut <= 0L || hops < LD2Chains.MinHops || hops > LD2Chains.MaxHops) return None
+    if (pathAssets.distinct.size != pathAssets.size) return None
+    val pathCanon = pathAssets.map(LD2Settlement.canon)
+
+    // Pass 1: simulate with zero holdback to estimate baseline hop outputs and per-hop top-ups.
+    def runPass(holdbacks: Vector[Long]): Option[(Vector[HopQuote], Vector[LD2Settlement.HopRecord], LD2Settlement.RouteSettlement)] = {
+      var curIn = amountIn
+      val quotesBuf = Vector.newBuilder[HopQuote]
+      val recsBuf   = Vector.newBuilder[LD2Settlement.HopRecord]
+      var h = 0
+      while (h < hops) {
+        val fromA = pathAssets(h)
+        val toA   = pathAssets(h + 1)
+        val (px, py) = LD2SettlementBuilder.canonicalPair(fromA, toA)
+        val sellsX   = pathCanon(h).sameElements(px)
+        val onPair   = entries.filter(_.onPair(px, py))
+        val live     = liveVenues.filter(v => v.entry.onPair(px, py))
+        val (hopOut, rawRec, usedIds) = simulateHop(params, onPair, live, curIn, sellsX).getOrElse(return None)
+        val hb = if (h == hops - 1 || rawRec.pools.isEmpty) 0L else math.max(0L, math.min(holdbacks(h), hopOut - 1L))
+        val fwd = hopOut - hb
+        if (fwd <= 0L) return None
+        quotesBuf += HopQuote(fromA, toA, curIn, hopOut, hb, fwd, rawRec.legacy, usedIds)
+        recsBuf += rawRec.copy(holdback = hb)
+        curIn = fwd
+        h += 1
+      }
+      val recs = recsBuf.result()
+      val settled = LD2Settlement.settleRoute(params, entries, pathCanon, amountIn, recs.init, recs.last)
+      Some((quotesBuf.result(), recs, settled))
+    }
+
+    val (_, _, baseSettled) = runPass(Vector.fill(hops)(0L)).getOrElse(return None)
+    // Pass 2: apply the default producer's 85% holdback aim on non-last V2 hops (capped by minOut headroom).
+    val targetFinal = (BigInt(minOut) * (10000L + LD2Chains.HoldbackMinOutMarginBps) + 9999L) / 10000L
+    val headroom    = (baseSettled.finalNet - targetFinal).max(BigInt(0))
+    val aimedHbs: Vector[Long] = (0 until hops).map { h =>
+      if (h == hops - 1) 0L
+      else {
+        val estTopUp = baseSettled.heldSplits(h).owed
+        val aimed    = estTopUp * LD2Chains.HoldbackDiscountBps / 10000L
+        val cap      = if (headroom > 0) LD2Settlement.valueToAsset(baseSettled.rates, h + 1, headroom) else BigInt(0)
+        aimed.min(cap).max(BigInt(0)).toLong
+      }
+    }.toVector
+
+    val (hopQuotes, _, settled) = runPass(aimedHbs)
+      .filter(_._3.finalNet > 0)
+      .orElse(runPass(Vector.fill(hops)(0L)))
+      .getOrElse(return None)
+
+    if (settled.finalNet <= 0 || !settled.finalNet.isValidLong) return None
+    val expFinalNet = settled.finalNet.toLong
+
+    val steps: Vector[LD2Chains.Step] = explicitStepMins match {
+      case Some(mins) if mins.size == pathAssets.size =>
+        pathAssets.zip(mins).map { case (a, m) => LD2Chains.Step(a, m) }
+      case _ =>
+        pathAssets.indices.map { i =>
+          val minAmt =
+            if (i == 0) amountIn
+            else if (i == hops) minOut
+            else {
+              val fwd = hopQuotes(i - 1).forwardAmount
+              val scaled = BigInt(fwd) * BigInt(minOut) / BigInt(expFinalNet)
+              scaled.max(BigInt(1)).min(BigInt(fwd)).toLong
+            }
+          LD2Chains.Step(pathAssets(i), minAmt)
+        }.toVector
+    }
+
+    val excess: Vector[(Option[ErgoId], Long)] = settled.heldSplits.collect {
+      case hs if hs.excess > 0 && hs.excess.isValidLong => (pathAssets(hs.hopIndex + 1), hs.excess.toLong)
+    }
+
+    val namedVenues = defaultNamedVenues(entries, pathAssets, hopQuotes)
+    if (namedVenues.isEmpty) return None
+
+    Some(ChainPlan(
+      path = steps,
+      hops = hopQuotes,
+      expectedFinalNet = expFinalNet,
+      expectedExcess = excess,
+      routeSaving = settled.routeSaving.toLong,
+      feeTiers = settled.tiers,
+      namedVenues = namedVenues
+    ))
+  }
+
+  /**
+   * Plan a trade from `tokenIn` to `tokenOut` of size `amountIn` with total minimum `minOutput`.
+   *
+   * When `splitDirect` is true and both a direct pair and a 2–4 hop route exist, solves the
+   * equal-marginal-price split `(directAmount, chainAmount)` maximizing `directOut(d) + chainOut(amountIn - d)`.
+   */
+  def plan(params: LD2Settlement.Params,
+           entries: Seq[LD2Settlement.Entry],
+           liveVenues: Seq[LD2SettlementBuilder.Venue],
+           tokenIn: Option[ErgoId],
+           tokenOut: Option[ErgoId],
+           amountIn: Long,
+           minOutput: Long,
+           splitDirect: Boolean = true,
+           explicitPath: Option[Vector[Option[ErgoId]]] = None,
+           explicitStepMins: Option[Vector[Long]] = None): Option[SplitPlan] = {
+    if (amountIn <= 0L || minOutput <= 0L || tokenIn == tokenOut) return None
+
+    val directOnlyOpt = quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, amountIn)
+    val directOnlyOut = directOnlyOpt.map(_._1).getOrElse(0L)
+    val directDefaultVenues = defaultPairVenues(entries, tokenIn, tokenOut, directOnlyOpt.map(_._2).getOrElse(Vector.empty))
+
+    val candidates: Vector[Vector[Option[ErgoId]]] = explicitPath match {
+      case Some(p) => Vector(p)
+      case None    => findPaths(entries, tokenIn, tokenOut)
+    }
+
+    val quotedFull: Vector[(Vector[Option[ErgoId]], ChainPlan)] = candidates.flatMap { path =>
+      quoteChain(params, entries, liveVenues, path, amountIn, minOutput, explicitStepMins).map(path -> _)
+    }.sortBy { case (p, cp) => (-cp.expectedFinalNet, p.size, p.map(assetSortKey).mkString(",")) }
+
+    if (quotedFull.isEmpty) {
+      return directOnlyOpt.map { case (dOut, _) =>
+        SplitPlan(
+          mode = "direct-only",
+          tokenIn = tokenIn,
+          tokenOut = tokenOut,
+          totalAmountIn = amountIn,
+          directAmountIn = amountIn,
+          directExpectedOut = dOut,
+          directMinOut = minOutput,
+          directVenues = directDefaultVenues,
+          chainAmountIn = 0L,
+          chain = None,
+          totalExpectedOut = dOut,
+          directOnlyOut = dOut,
+          chainOnlyOut = 0L
+        )
+      }
+    }
+
+    val (bestFullPath, bestFullChain) = quotedFull.head
+    val chainOnlyOut = bestFullChain.expectedFinalNet
+
+    // If caller supplied an explicit path or disabled direct splitting, return chain-only directly.
+    if (!splitDirect || explicitPath.isDefined || directOnlyOut <= 0L) {
+      return Some(SplitPlan(
+        mode = "chain-only",
+        tokenIn = tokenIn,
+        tokenOut = tokenOut,
+        totalAmountIn = amountIn,
+        directAmountIn = 0L,
+        directExpectedOut = 0L,
+        directMinOut = 0L,
+        directVenues = Vector.empty,
+        chainAmountIn = amountIn,
+        chain = Some(bestFullChain),
+        totalExpectedOut = chainOnlyOut,
+        directOnlyOut = directOnlyOut,
+        chainOnlyOut = chainOnlyOut
+      ))
+    }
+
+    // Optimize directAmount `d in [minLeg, amountIn - minLeg]` at equal marginal price over the top paths.
+    val minLeg = math.max(1L, amountIn * MinSplitLegBps / 10000L)
+    var bestSplit: Option[(Long, Long, Long, Vector[Option[ErgoId]])] = None // (totalOut, d, dOut, path)
+
+    if (amountIn >= 2L * minLeg) {
+      quotedFull.take(MaxSplitPaths).foreach { case (path, _) =>
+        def evalSplit(d: Long): (Long, Long) = {
+          val c = amountIn - d
+          val dOut = quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, d).map(_._1).getOrElse(0L)
+          val cOut = quoteChain(params, entries, liveVenues, path, c, minOut = 1L).map(_.expectedFinalNet).getOrElse(0L)
+          (dOut + cOut, dOut)
+        }
+
+        var lo = minLeg
+        var hi = amountIn - minLeg
+        var guard = 0
+        while (hi - lo > 4L && guard < 64) {
+          val third = (hi - lo) / 3L
+          val m1 = lo + third
+          val m2 = hi - third
+          val (s1, _) = evalSplit(m1)
+          val (s2, _) = evalSplit(m2)
+          if (s1 < s2) lo = m1 + 1L else hi = m2
+          guard += 1
+        }
+        var d = lo
+        while (d <= hi) {
+          val (tot, dOut) = evalSplit(d)
+          if (dOut > 0L && tot > dOut && bestSplit.forall(_._1 < tot)) {
+            bestSplit = Some((tot, d, dOut, path))
+          }
+          d += 1L
+        }
+      }
+    }
+
+    val bestSingle = math.max(directOnlyOut, chainOnlyOut)
+    bestSplit match {
+      case Some((splitTot, d, dOut, splitPath)) if splitTot > bestSingle =>
+        val cAmt = amountIn - d
+        val dMin = math.max(1L, (BigInt(minOutput) * BigInt(dOut) / BigInt(splitTot)).toLong)
+        val cMin = math.max(1L, minOutput - dMin)
+        quoteChain(params, entries, liveVenues, splitPath, cAmt, cMin).map { splitChain =>
+          val dVenues = defaultPairVenues(entries, tokenIn, tokenOut,
+            quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, d).map(_._2).getOrElse(Vector.empty))
+          SplitPlan(
+            mode = "split",
+            tokenIn = tokenIn,
+            tokenOut = tokenOut,
+            totalAmountIn = amountIn,
+            directAmountIn = d,
+            directExpectedOut = dOut,
+            directMinOut = dMin,
+            directVenues = dVenues,
+            chainAmountIn = cAmt,
+            chain = Some(splitChain),
+            totalExpectedOut = dOut + splitChain.expectedFinalNet,
+            directOnlyOut = directOnlyOut,
+            chainOnlyOut = chainOnlyOut
+          )
+        }.orElse(Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain)))
+
+      case _ =>
+        Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain))
+    }
+  }
+
+  private def fallbackSingle(tokenIn: Option[ErgoId],
+                             tokenOut: Option[ErgoId],
+                             amountIn: Long,
+                             minOutput: Long,
+                             directOnlyOut: Long,
+                             directVenues: Vector[ErgoId],
+                             bestChain: ChainPlan): SplitPlan =
+    if (bestChain.expectedFinalNet > directOnlyOut) {
+      SplitPlan(
+        mode = "chain-only",
+        tokenIn = tokenIn,
+        tokenOut = tokenOut,
+        totalAmountIn = amountIn,
+        directAmountIn = 0L,
+        directExpectedOut = 0L,
+        directMinOut = 0L,
+        directVenues = Vector.empty,
+        chainAmountIn = amountIn,
+        chain = Some(bestChain),
+        totalExpectedOut = bestChain.expectedFinalNet,
+        directOnlyOut = directOnlyOut,
+        chainOnlyOut = bestChain.expectedFinalNet
+      )
+    } else {
+      SplitPlan(
+        mode = "direct-only",
+        tokenIn = tokenIn,
+        tokenOut = tokenOut,
+        totalAmountIn = amountIn,
+        directAmountIn = amountIn,
+        directExpectedOut = directOnlyOut,
+        directMinOut = minOutput,
+        directVenues = directVenues,
+        chainAmountIn = 0L,
+        chain = Some(bestChain),
+        totalExpectedOut = directOnlyOut,
+        directOnlyOut = directOnlyOut,
+        chainOnlyOut = bestChain.expectedFinalNet
+      )
+    }
+
+  /**
+   * Simulate one hop on `onPair` using `LD2SettlementBuilder.splitResidual` when live venue boxes
+   * exist, falling back to the best single `Entry.quoteNow` otherwise.
+   */
+  private def simulateHop(params: LD2Settlement.Params,
+                          onPair: Seq[LD2Settlement.Entry],
+                          liveOnPair: Seq[LD2SettlementBuilder.Venue],
+                          amountIn: Long,
+                          sellsX: Boolean): Option[(Long, LD2Settlement.HopRecord, Vector[ErgoId])] = {
+    if (amountIn <= 0L || onPair.isEmpty) return None
+    val plannedOpt =
+      if (liveOnPair.nonEmpty) LD2SettlementBuilder.splitResidual(params, onPair, liveOnPair, amountIn, sellsX)
+      else None
+
+    plannedOpt match {
+      case Some(legs) if legs.nonEmpty =>
+        val legacyLegs = legs.filterNot(_.venue.isV2)
+        val ordered    = legacyLegs ++ legs.filter(_.venue.isV2)
+        val plan = LD2Settlement.batch(
+          params, onPair,
+          orderedX = if (sellsX) BigInt(amountIn) else BigInt(0),
+          orderedY = if (sellsX) BigInt(0) else BigInt(amountIn),
+          legs = ordered.map(_.toSettlementLeg)
+        )
+        val owed = plan.owedFor(BigInt(amountIn), sellsX)
+        if (owed <= 0 || !owed.isValidLong) None
+        else {
+          val rec = plan.hopRecord(amountIn, sellsX, owed.toLong, holdback = 0L)
+          val usedIds = ordered.map(l => new ErgoId(l.venue.entry.id))
+          Some((owed.toLong, rec, usedIds))
+        }
+
+      case _ =>
+        // Single-entry fallback (when only `Entry` snapshots are available).
+        val bestOpt = onPair
+          .filter(_.usable(sellsX))
+          .map(e => e -> e.quoteNow(BigInt(amountIn), sellsX))
+          .filter { case (_, out) => out > 0 && out.isValidLong }
+          .sortBy { case (e, out) => (-out, new ErgoId(e.id).toString) }
+          .headOption
+        bestOpt.map { case (best, out) =>
+          val pools =
+            if (best.isV2) Vector(LD2Settlement.HopPool(best.id, 0L, FullRoutedWeight))
+            else Vector.empty
+          val rec = LD2Settlement.HopRecord(
+            routedBps = 10000L,
+            legacy = !best.isV2,
+            amountIn = amountIn,
+            amountOut = out.toLong,
+            rollupAdvance = 0L,
+            holdback = 0L,
+            pools = pools
+          )
+          (out.toLong, rec, Vector(new ErgoId(best.id)))
+        }
+    }
+  }
+
+  /**
+   * Default permanent venues (`R5`) for a chain: all full-range V2 pools, V1 hub, and legacy
+   * ErgoDEX pools across every hop pair and the direct pair, falling back to used CL positions
+   * only on pairs with no permanent venue.
+   */
+  private def defaultNamedVenues(entries: Seq[LD2Settlement.Entry],
+                                 pathAssets: Vector[Option[ErgoId]],
+                                 hopQuotes: Vector[HopQuote]): Vector[ErgoId] = {
+    val ids = mutable.LinkedHashSet.empty[ErgoId]
+    // Direct pair first, so the chain always carries a direct-pair limit whenever one is listed.
+    defaultPairVenues(entries, pathAssets.head, pathAssets.last, Vector.empty).foreach(ids += _)
+    hopQuotes.foreach { hq =>
+      defaultPairVenues(entries, hq.tokenIn, hq.tokenOut, hq.venuesUsed).foreach(ids += _)
+    }
+    ids.toVector
+  }
+
+  /** Permanent venues on `(a, b)`, falling back to `fallbackUsed` (e.g. CL positions) when none exist. */
+  private def defaultPairVenues(entries: Seq[LD2Settlement.Entry],
+                                a: Option[ErgoId],
+                                b: Option[ErgoId],
+                                fallbackUsed: Vector[ErgoId]): Vector[ErgoId] = {
+    val (px, py) = LD2SettlementBuilder.canonicalPair(a, b)
+    val onPair   = entries.filter(_.onPair(px, py))
+    val permanent = onPair.filter(e => e.kind != LD2Settlement.KindCL).map(e => new ErgoId(e.id)).toVector
+    if (permanent.nonEmpty) permanent.distinct
+    else {
+      val fromUsed = fallbackUsed.filter(id => onPair.exists(e => e.id.sameElements(id.getBytes)))
+      if (fromUsed.nonEmpty) fromUsed.distinct
+      else onPair.map(e => new ErgoId(e.id)).toVector.distinct
+    }
+  }
+
+  private def fromCanon(id: Array[Byte]): Option[ErgoId] =
+    if (id.sameElements(LD2Settlement.ErgId)) None else Some(new ErgoId(id))
+
+  private def assetSortKey(a: Option[ErgoId]): String = a.fold("")(_.toString)
+}

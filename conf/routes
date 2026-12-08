@@ -80,6 +80,10 @@ POST /dex/v2/streams/check                      controllers.LDPoolsApiController
 + nocsrf
 POST /dex/v2/streams                            controllers.LDPoolsApiController.placeV2Stream()
 + nocsrf
+POST /dex/v2/chains/check                       controllers.LDPoolsApiController.quoteV2Chain()
++ nocsrf
+POST /dex/v2/chains                             controllers.LDPoolsApiController.placeV2Chain()
++ nocsrf
 POST /dex/v2/positions/mint                     controllers.LDPoolsApiController.fundV2Mint()
 + nocsrf
 POST /dex/v2/positions/mint/:requestId/execute  controllers.LDPoolsApiController.finishV2Mint(requestId: String)

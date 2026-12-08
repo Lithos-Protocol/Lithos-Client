@@ -48,6 +48,12 @@ object LD2Settlement {
   final val DirX: Byte = 1
   final val DirY: Byte = 2
 
+  /** Blocks after a chained order's last hop before unreleased surplus pool shares go to the rollup. */
+  final val SurplusTimeoutBlocks: Int = 720
+
+  /** Minimum ERG held by an `LD2_ChainSurplus` box beside any ERG shares it carries. */
+  final val SurplusBoxErg: Long = 1000000L
+
   /**
    * Settlement parameters as the singleton's R4 holds them. The last three are set from measured
    * batches:
@@ -170,19 +176,29 @@ object LD2Settlement {
 
   /**
    * The terms a settlement pins on a fee auction of `amount` of `token`, made at `height` by a
-   * batch on the pair whose X is `tokenX`: `[opening, height, halvingBlocks, maxHalvings]`.
-   * `onPair` are the pair's listed entries and `listed` every listed entry, for LIT's ERG/LIT quote.
+   * batch on canonical pair `(tokenX, tokenY)`: `[opening, height, halvingBlocks, maxHalvings]`.
+   *
+   * On-pair tokens on an ERG pair quote over `onPair`; LIT on any pair quotes over listed ERG/LIT
+   * venues; off-pair tokens (from a released surplus box) quote over their own listed ERG venues;
+   * any other token or a zero quote falls back to the slow 1,000 ERG schedule.
    */
-  def auctionTerms(onPair: Seq[Entry], listed: Seq[Entry], tokenX: Array[Byte], token: Array[Byte],
-                   litId: Array[Byte], amount: Long, height: Int): Seq[Long] = {
+  def auctionTerms(onPair: Seq[Entry], listed: Seq[Entry], tokenX: Array[Byte], tokenY: Array[Byte],
+                   token: Array[Byte], litId: Array[Byte], amount: Long, height: Int): Seq[Long] = {
     def best(over: Seq[Entry]): BigInt = over.map(_.quote(BigInt(amount), sellsX = false)).foldLeft(BigInt(0))(_ max _)
+    val onPairSale = token.sameElements(tokenX) || token.sameElements(tokenY)
     val quoted =
-      if (tokenX.sameElements(ErgId)) best(onPair)
-      else if (token.sameElements(litId)) best(listed.filter(e => e.tokenX.sameElements(ErgId) && e.tokenY.sameElements(litId)))
+      if (onPairSale && tokenX.sameElements(ErgId)) best(onPair)
+      else if (token.sameElements(litId)) best(ergLitEntries(listed, litId))
+      else if (!onPairSale) best(listed.filter(e => e.tokenX.sameElements(ErgId) && e.tokenY.sameElements(token)))
       else BigInt(0)
     if (quoted > 0) Seq((quoted * 110 / 100).toLong, height.toLong, FastHalvingBlocks, FastMaxHalvings)
     else Seq(SlowOpening, height.toLong, SlowHalvingBlocks, SlowMaxHalvings)
   }
+
+  /** Convenience overload inferring `tokenY` from `onPair` for callers quoting an on-pair token. */
+  def auctionTerms(onPair: Seq[Entry], listed: Seq[Entry], tokenX: Array[Byte], token: Array[Byte],
+                   litId: Array[Byte], amount: Long, height: Int): Seq[Long] =
+    auctionTerms(onPair, listed, tokenX, onPair.headOption.map(_.tokenY).getOrElse(token), token, litId, amount, height)
 
   /**
    * An auction's price at `height`, as LD2_FeeAuction computes it: 0 before its start block ends,
@@ -320,17 +336,43 @@ object LD2Settlement {
       (cowRollX + cowUnownedX + (if (residualY > 0) rollRouted else 0) + (surplusX - lpArbX) + (if (dust) residualX else 0),
         cowRollY + cowUnownedY + (if (residualX > 0) rollRouted else 0) + (surplusY - lpArbY) + (if (dust) residualY else 0))
 
+    private def isOnPair(entry: Entry): Boolean = onPair.exists(_.sameVenue(entry))
+
+    /**
+     * One chain hop's record from this batch, mirroring `LD2_SettlementLogic`. `amountOut` is the
+     * hop output gained (`hopOut` for non-last hops, `owedFor` for the last hop), and `holdback`
+     * is what the producer holds back on non-last hops (`0L` on the last hop).
+     */
+    def hopRecord(amountIn: Long, sellsX: Boolean, amountOut: Long, holdback: Long): HopRecord = {
+      val cIn        = BigInt(amountIn)
+      val sideTotal  = if (sellsX) totalX else totalY
+      val sideRest   = if (sellsX) residualX else residualY
+      val routedHere = routed && sideRest > 0
+      val routedBps  = if (routedHere && sideTotal > 0) sideRest * 10000 / sideTotal else BigInt(0)
+      val hopRoll    = if (routedHere && sideTotal > 0) rollRouted * cIn / sideTotal else BigInt(0)
+      val anyLegacy  = legs.exists(!_.entry.isV2)
+      val moved      = v2Moved
+      val poolLegs   = if (!routedHere) Vector.empty else legs.filter(l => l.entry.isV2 && l.movedX > 0).toVector
+      val hopPools   = poolLegs.map { leg =>
+        val lpPart = if (moved > 0 && sideTotal > 0) lpRouted * leg.movedX * cIn / (moved * sideTotal) else BigInt(0)
+        val weight = if (moved > 0) routedBps * leg.movedX * 10000 / moved else BigInt(0)
+        HopPool(leg.entry.id, lpPart.toLong, weight.toLong)
+      }
+      HopRecord(routedBps.toLong, routedHere && anyLegacy, amountIn, amountOut, hopRoll.toLong, holdback, hopPools)
+    }
+
     /**
      * Best execution, given every on-pair entry after the batch: each leg that took the residual's
      * input is no worse at the margin than any other usable venue, and an ErgoDEX leg is the best
-     * ErgoDEX venue at the start, with the other ErgoDEX venues then left out.
+     * ErgoDEX venue at the start, with the other ErgoDEX venues then left out. Off-pair
+     * deposit-only legs trade nothing and are skipped.
      */
     def bestExecution(after: Seq[Entry]): Boolean = !routed || {
       val dexLegs = legs.map(_.entry).filter(!_.isV2)
       val bestDex = dexLegs.forall(used => onPair.forall(rival =>
         rival.isV2 || rival.sameVenue(used) || !rival.usable(sellsX) ||
           rateAtLeast(used, rival, sellsX, params.bestExecutionBps)))
-      val margins = legs.filter(leg => (if (sellsX) leg.flowX else leg.flowY) > 0).forall { leg =>
+      val margins = legs.filter(leg => isOnPair(leg.entry) && (if (sellsX) leg.flowX else leg.flowY) > 0).forall { leg =>
         val legAfter = after.find(_.sameVenue(leg.entry)).get
         after.forall(rival => rival.sameVenue(legAfter) || !rival.usable(sellsX) ||
           !(rival.isV2 || dexLegs.isEmpty || isLeg(rival)) ||
@@ -343,22 +385,25 @@ object LD2Settlement {
      * The no-gap check, given every on-pair entry after the batch: each V2 leg in range sits inside
      * the no-arb band of every deep enough in-range venue, or between two disagreeing legacy
      * venues. A leg that swapped and emptied its output side is checked only on the side it was
-     * pushed toward; a leg with no swap that sits out of range is skipped. A legacy venue that is a
-     * leg always counts as deep enough.
+     * pushed toward; a leg with no swap that sits out of range is skipped, and so is any off-pair
+     * deposit-only leg. A legacy venue that is a leg always counts as deep enough.
      */
     def noGap(after: Seq[Entry]): Boolean = legs.forall { leg =>
-      val traded = after.find(_.sameVenue(leg.entry)).get
-      val emptiedY = leg.flowX > 0 && traded.curY == 0L
-      val emptiedX = leg.flowY > 0 && traded.curX == 0L
-      !traded.isV2 || !(traded.inRange || emptiedY || emptiedX) || after.forall { other =>
-        val high = !emptiedY && bandAbove(traded, other)
-        val low  = !emptiedX && bandAbove(other, traded)
-        other.sameVenue(traded) || !other.inRange || !deepEnough(other, traded) || (!high && !low) ||
-          (!other.isV2 && after.exists { bound =>
-            !bound.isV2 && bound.inRange && deepEnough(bound, traded) &&
-              (if (high) priceAbove(bound, traded) && bandAbove(bound, other)
-               else priceAbove(traded, bound) && bandAbove(other, bound))
-          })
+      if (!isOnPair(leg.entry)) true
+      else {
+        val traded = after.find(_.sameVenue(leg.entry)).get
+        val emptiedY = leg.flowX > 0 && traded.curY == 0L
+        val emptiedX = leg.flowY > 0 && traded.curX == 0L
+        !traded.isV2 || !(traded.inRange || emptiedY || emptiedX) || after.forall { other =>
+          val high = !emptiedY && bandAbove(traded, other)
+          val low  = !emptiedX && bandAbove(other, traded)
+          other.sameVenue(traded) || !other.inRange || !deepEnough(other, traded) || (!high && !low) ||
+            (!other.isV2 && after.exists { bound =>
+              !bound.isV2 && bound.inRange && deepEnough(bound, traded) &&
+                (if (high) priceAbove(bound, traded) && bandAbove(bound, other)
+                 else priceAbove(traded, bound) && bandAbove(other, bound))
+            })
+        }
       }
     }
 
@@ -471,6 +516,225 @@ object LD2Settlement {
       surplusX, surplusY, lpArbX, lpArbY,
       owedToXSellers = crossY - cowLpY - cowRollY + (if (residualX > 0) traderRouted else BigInt(0)),
       owedToYSellers = crossX - cowLpX - cowRollX + (if (residualY > 0) traderRouted else BigInt(0)))
+  }
+
+  // ─── chained orders ───────────────────────────────────────────────────────────────────
+
+  /** One V2 pool's LP advance and weight recorded on a finished chain hop (in the hop's output asset). */
+  final case class HopPool(poolId: Array[Byte], lpAdvance: Long, weight: Long) {
+    def idHex: String = new ErgoId(poolId).toString
+  }
+
+  /**
+   * One finished hop of a chained order, matching the R9 record layout of `LD2_ChainOrder`:
+   * `[routedBps, legacy, amountIn, amountOut, rollupAdvance, holdback, lpAdv_0, weight_0, ...]`
+   * beside the parallel list of V2 pool IDs. Every amount is in this hop's output asset.
+   */
+  final case class HopRecord(routedBps: Long,
+                             legacy: Boolean,
+                             amountIn: Long,
+                             amountOut: Long,
+                             rollupAdvance: Long,
+                             holdback: Long,
+                             pools: Vector[HopPool]) {
+    def longs: Vector[Long] =
+      Vector(routedBps, if (legacy) 1L else 0L, amountIn, amountOut, rollupAdvance, holdback) ++
+        pools.flatMap(p => Vector(p.lpAdvance, p.weight))
+
+    def poolIds: Vector[Array[Byte]] = pools.map(_.poolId)
+    def lpAdvanceSum: BigInt = pools.map(p => BigInt(p.lpAdvance)).sum
+    def weightSum: BigInt = pools.map(p => BigInt(p.weight)).sum
+  }
+
+  object HopRecord {
+    def fromRaw(nums: Seq[Long], ids: Seq[Array[Byte]]): HopRecord = {
+      require(nums.size == 6 + 2 * ids.size, s"Hop record length ${nums.size} disagrees with ${ids.size} pools")
+      require(nums(1) == 0L || nums(1) == 1L, s"Hop record legacy flag must be 0 or 1, got ${nums(1)}")
+      require(nums(5) >= 0L, s"Hop record holdback must be nonnegative, got ${nums(5)}")
+      val hopPools = ids.indices.map { i =>
+        require(ids(i).length == 32, "Hop pool ID must be 32 bytes")
+        HopPool(ids(i), nums(6 + 2 * i), nums(7 + 2 * i))
+      }.toVector
+      HopRecord(nums(0), nums(1) == 1L, nums(2), nums(3), nums(4), nums(5), hopPools)
+    }
+  }
+
+  /** One earlier hop's holdback distribution at a chained order's last hop. */
+  final case class HoldbackSplit(hopIndex: Int,
+                                 asset: Array[Byte],
+                                 owed: BigInt,
+                                 poolPays: Vector[(Array[Byte], BigInt)],
+                                 excess: BigInt,
+                                 gapFinal: BigInt)
+
+  /**
+   * Whole-route settlement at a chained order's last hop, mirroring `LD2_SettlementLogic`:
+   * rates, valuations, saving over `bestDirect`, LP/rollup shares, top-ups, holdback splits,
+   * dues to earlier and final-hop V2 pools, rollup owed, net final asset to the trader, and fee tiers.
+   */
+  final case class RouteSettlement(rates: Vector[(BigInt, BigInt)],
+                                   vHeld: BigInt,
+                                   vRollAdv: BigInt,
+                                   vLpAdv: BigInt,
+                                   totalWeight: BigInt,
+                                   routedSum: BigInt,
+                                   bestDirect: BigInt,
+                                   routeSaving: BigInt,
+                                   lpShareAll: BigInt,
+                                   rollShare: BigInt,
+                                   rollTop: BigInt,
+                                   heldSplits: Vector[HoldbackSplit],
+                                   earlierDues: Vector[(Array[Byte], Array[Byte], BigInt)],
+                                   finalDues: Vector[(Array[Byte], Array[Byte], BigInt)],
+                                   heldGaps: BigInt,
+                                   rollOwed: BigInt,
+                                   finalNet: BigInt,
+                                   legacyHops: Long,
+                                   tiers: Long) {
+    /** Earlier-hop pool dues whose pools are legs of this batch (`legPoolIds` as lowercase hex). */
+    def deliveredEarlierDues(legPoolIds: Set[String]): Vector[(Array[Byte], Array[Byte], BigInt)] =
+      earlierDues.filter { case (pid, _, _) => legPoolIds(new ErgoId(pid).toString) }
+
+    /** Earlier-hop pool dues whose pools are not legs of this batch, requiring a surplus box. */
+    def undeliveredEarlierDues(legPoolIds: Set[String]): Vector[(Array[Byte], Array[Byte], BigInt)] =
+      earlierDues.filterNot { case (pid, _, _) => legPoolIds(new ErgoId(pid).toString) }
+
+    /** All dues this chain adds to V2 legs in this batch: final-hop pools plus delivered earlier pools. */
+    def legDues(legPoolIds: Set[String]): Vector[(Array[Byte], Array[Byte], BigInt)] =
+      finalDues ++ deliveredEarlierDues(legPoolIds)
+  }
+
+  /**
+   * Per-hop valuation rates `(output, input)` along `pathAssets` (canonical 32-byte IDs):
+   * each pair's previous-block midpoint when priced, falling back to `hopFallback(ri)` (the
+   * chain's own `(amountOut, amountIn)` on that hop).
+   */
+  def routeRates(params: Params,
+                 entries: Seq[Entry],
+                 pathAssets: Vector[Array[Byte]],
+                 hopFallback: Int => (BigInt, BigInt)): Vector[(BigInt, BigInt)] = {
+    val hops = pathAssets.size - 1
+    (0 until hops).map { ri =>
+      val fromId = pathAssets(ri)
+      val toId   = pathAssets(ri + 1)
+      val fromX  = canonical(fromId, toId)
+      val (px, py) = if (fromX) (fromId, toId) else (toId, fromId)
+      val (refY, refX) = midpoint(params, entries.filter(_.onPair(px, py)))
+      if (refX > 0 && refY > 0) (if (fromX) (refY, refX) else (refX, refY))
+      else hopFallback(ri)
+    }.toVector
+  }
+
+  /** Value `amount` of `pathAssets(assetIdx)` in the final asset by folding `rates` forward. */
+  def valueToFinal(rates: Vector[(BigInt, BigInt)], assetIdx: Int, amount: BigInt): BigInt =
+    rates.indices.foldLeft(amount) { (valued, ri) =>
+      if (ri >= assetIdx && rates(ri)._2 > 0) valued * rates(ri)._1 / rates(ri)._2 else valued
+    }
+
+  /** Convert `amount` of the final asset back to `pathAssets(assetIdx)` with the contract's exact fold order. */
+  def valueToAsset(rates: Vector[(BigInt, BigInt)], assetIdx: Int, amount: BigInt): BigInt =
+    rates.indices.foldLeft(amount) { (valued, ri) =>
+      if (ri >= assetIdx && rates(ri)._1 > 0) valued * rates(ri)._2 / rates(ri)._1 else valued
+    }
+
+  /** Best previous-block quote over `namedVenues` on the direct pair `(firstId, lastId)` for `originalAmountIn`. */
+  def directReference(entries: Seq[Entry],
+                      firstId: Array[Byte],
+                      lastId: Array[Byte],
+                      namedVenues: Seq[Array[Byte]],
+                      originalAmountIn: BigInt): BigInt = {
+    val directX = canonical(firstId, lastId)
+    val (px, py) = if (directX) (firstId, lastId) else (lastId, firstId)
+    entries.filter(_.onPair(px, py)).foldLeft(BigInt(0)) { (best, entry) =>
+      val offered = if (namedVenues.exists(_.sameElements(entry.id))) entry.quote(originalAmountIn, directX) else BigInt(0)
+      best max offered
+    }
+  }
+
+  /**
+   * Compute the last hop's whole-route settlement for a chained order, matching
+   * `LD2_SettlementLogic` lines 806–895 bit-for-bit.
+   */
+  def settleRoute(params: Params,
+                  entries: Seq[Entry],
+                  pathAssets: Vector[Array[Byte]],
+                  originalAmountIn: Long,
+                  priorRecords: Vector[HopRecord],
+                  lastRecord: HopRecord): RouteSettlement = {
+    val hops = pathAssets.size - 1
+    require(hops >= 2 && hops <= 4 && priorRecords.size == hops - 1,
+      s"Invalid chain route: $hops hops with ${priorRecords.size} prior records")
+    val allRecs = priorRecords :+ lastRecord
+    val lastId  = pathAssets(hops)
+    val cOwed   = BigInt(lastRecord.amountOut)
+    val rates   = routeRates(params, entries, pathAssets, ri => (BigInt(allRecs(ri).amountOut), BigInt(allRecs(ri).amountIn)))
+
+    val vHeld     = priorRecords.indices.map(hk => valueToFinal(rates, hk + 1, BigInt(priorRecords(hk).holdback))).sum
+    val vRollAdv  = allRecs.indices.map(ak => valueToFinal(rates, ak + 1, BigInt(allRecs(ak).rollupAdvance))).sum
+    val vLpAdv    = allRecs.indices.map(ak => valueToFinal(rates, ak + 1, allRecs(ak).lpAdvanceSum)).sum
+    val vAdvanced = vRollAdv + vLpAdv
+    val totalWeight = allRecs.map(_.weightSum).sum
+    val routedSum   = allRecs.map(r => BigInt(r.routedBps)).sum
+
+    val firstId    = pathAssets(0)
+    val directX    = canonical(firstId, lastId)
+    val (dpx, dpy) = if (directX) (firstId, lastId) else (lastId, firstId)
+    val bestDirect = entries.filter(_.onPair(dpx, dpy))
+      .map(_.quoteNow(BigInt(originalAmountIn), directX))
+      .foldLeft(BigInt(0))(_ max _)
+    val grossOut    = cOwed + vHeld + vAdvanced - bestDirect
+    val routeSaving = if (bestDirect > 0 && grossOut > 0) grossOut * routedSum / (BigInt(hops) * 10000) else BigInt(0)
+    val lpShareAll  = if (totalWeight > 0) routeSaving * params.routedLpBps / 10000 else BigInt(0)
+    val rollShare   = routeSaving * params.routedRollupBps / 10000 +
+      (if (totalWeight > 0) BigInt(0) else routeSaving * params.routedLpBps / 10000)
+    val rollTop     = (rollShare - vRollAdv).max(BigInt(0))
+
+    def poolTop(hk: Int, pi: Int): BigInt = {
+      val pool  = allRecs(hk).pools(pi)
+      val share = if (totalWeight > 0) lpShareAll * pool.weight / totalWeight else BigInt(0)
+      (valueToAsset(rates, hk + 1, share) - pool.lpAdvance).max(BigInt(0))
+    }
+
+    val heldSplits = priorRecords.indices.map { hk =>
+      val rec      = priorRecords(hk)
+      val asset    = pathAssets(hk + 1)
+      val tops     = rec.pools.indices.map(pi => poolTop(hk, pi)).toVector
+      val owedHere = tops.sum
+      val heldHere = BigInt(rec.holdback)
+      val enough   = heldHere >= owedHere
+      val leftover = heldHere - owedHere
+      val largest  = rec.pools.indices.foldLeft(0)((best, pi) =>
+        if (rec.pools(pi).weight > rec.pools(best).weight) pi else best)
+      val split     = tops.map(top => if (owedHere > 0) heldHere * top / owedHere else BigInt(0))
+      val splitRest = heldHere - split.sum
+      val leftDust  = if (leftover <= 1) leftover else BigInt(0)
+      val pays = rec.pools.indices.map { pi =>
+        val pay =
+          if (enough) tops(pi) + (if (pi == largest) leftDust else BigInt(0))
+          else split(pi) + (if (pi == largest) splitRest else BigInt(0))
+        rec.pools(pi).poolId -> pay
+      }.toVector
+      val excess = if (enough && (leftover > 1 || rec.pools.isEmpty)) leftover else BigInt(0)
+      val gap    = if (enough) BigInt(0) else valueToFinal(rates, hk + 1, owedHere - heldHere)
+      HoldbackSplit(hk, asset, owedHere, pays, excess, gap)
+    }.toVector
+
+    val earlierDues = heldSplits.flatMap { hs =>
+      hs.poolPays.collect { case (pid, amt) if amt > 0 => (pid, hs.asset, amt) }
+    }
+    val finalDues = lastRecord.pools.indices.flatMap { pi =>
+      val top = poolTop(hops - 1, pi)
+      if (top > 0) Some((lastRecord.pools(pi).poolId, lastId, top)) else None
+    }.toVector
+    val heldGaps   = heldSplits.map(_.gapFinal).sum
+    val rollOwed   = rollTop + heldGaps
+    val finalNet   = cOwed - rollOwed - finalDues.map(_._3).sum
+    val legacyHops = allRecs.count(_.legacy).toLong
+    val tiers      = math.max(1L, legacyHops)
+
+    RouteSettlement(rates, vHeld, vRollAdv, vLpAdv, totalWeight, routedSum, bestDirect, routeSaving,
+      lpShareAll, rollShare, rollTop, heldSplits, earlierDues, finalDues, heldGaps, rollOwed,
+      finalNet, legacyHops, tiers)
   }
 
   // ─── singleton votes ───────────────────────────────────────────────────────────────────

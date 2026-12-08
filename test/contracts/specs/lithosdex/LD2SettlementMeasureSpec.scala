@@ -6,7 +6,7 @@ import lithosdex.LDHelpers
 import lithosdex.v2.LD2Scripts.{OpPublicSwap, OpSettle}
 import lithosdex.v2.LD2Settlement.{Entry, ErgId, Leg, Params}
 import lithosdex.v2.LD2SwapMath.Reserves
-import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2RollupFees, LD2Scripts, LD2Settlement}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Chains, LD2Orders, LD2RollupFees, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Swaps}
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit._
 import org.ergoplatform.appkit.scalaapi._
@@ -149,9 +149,14 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         "settlement" -> s.settlement,
         "rollupFeeBox" -> s.rollupFeeBox,
         "order" -> s.order,
+        "streamOrder" -> s.streamOrder,
+        "chainOrder" -> s.chainOrder,
+        "chainSurplus" -> s.chainSurplus,
         "buyLit" -> s.buyLit,
         "feeAuction" -> s.feeAuction,
         "settlementLogic" -> s.settlementLogic,
+        "fullRangeCreate" -> s.fullRangeCreate,
+        "fullRangeCreateLogic" -> s.fullRangeCreateLogic,
         "vault (ERG/LIT)" -> frScripts.vault,
         "provisionLogic" -> frScripts.provisionLogic,
         "provisionGuard" -> frScripts.provisionGuard
@@ -161,7 +166,8 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         println(f"[MEASURE] $name%-32s | propBytes=${c.propBytes.length}%5d | template=${c.ergoTree.template.length}%5d | valueBytes=${c.valueBytes.length}%5d")
       }
       // Every box-carried proposition must stay well below Ergo's 4096-byte MaxPropositionBytes limit.
-      items.filterNot(_._1 == "settlementLogic").foreach { case (name, c) =>
+      val logicModules = Set("settlementLogic", "fullRangeCreateLogic")
+      items.filterNot(i => logicModules(i._1)).foreach { case (name, c) =>
         assert(c.propBytes.length <= 4096, s"$name exceeds 4096 propBytes")
       }
     }
@@ -591,6 +597,156 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         }
       }
       println(f"[MEASURE] 2-dec $label%-34s | worstSplitGap=$worst%.4f bps")
+    }
+  }
+
+  property("6. Measure 4-hop chain batches, off-pair deposit legs, surplus release, and multi-chain last-hop scaling") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val gate     = scripts.protocol.gate
+      val holdingScript = contractOf(proverWith(bctx, BigInteger.valueOf(4404L)))
+      val guard = LD2SettlementBuilder.GuardData(
+        emission = inputAt(emissionBox(bctx, Seq(entryOf(lender))), bctx, 0, "72" * 32),
+        beacon   = inputAt(UTXO(gate, erg, Seq(Token(collatToken, 1L))).setCreationHeight(height), bctx, 5, "74" * 32),
+        config   = inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)),
+          Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)), bctx, 9, "76" * 32),
+        holding  = inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
+          Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), bctx, 6, "74" * 32)
+      )
+
+      val tokenB = ErgoId.create("59" * 32)
+      val tokenC = ErgoId.create("5a" * 32)
+      val legacyDirectNft = ErgoId.create("81" * 32)
+      val legacyLpToken   = ErgoId.create("89" * 32)
+      val vTypes = venueTypes(bctx).toVector
+      val legN2t = legacyTypes(bctx).head
+
+      def mkFr(pair: Pair, rx: Long, ry: Long, seed: Int): LD2SettlementBuilder.V2Venue = {
+        val fr = FullRange(pair, Reserves(rx, ry, 0, 0), policy = HubPolicy,
+          nft = idOf(0xd0, seed), vault = idOf(0xd0, seed + 1), provision = idOf(0xd0, seed + 2))
+        LD2SettlementBuilder.V2Venue(LD2Swaps.fullRange(inputAt(fr.box(bctx), bctx, 1, hexTxId(800 + seed)), scripts).get)
+      }
+      def mkDir(tok: ErgoId): LD2SettlementBuilder.LegacyVenue = {
+        val box = UTXO(legN2t, 50L * erg, Seq(Token(legacyDirectNft, 1L), Token(legacyLpToken, 1000L), Token(tok, 50L * erg)),
+          Seq(ErgoValue.of(970)))
+        LD2SettlementBuilder.LegacyVenue.parse(inputAt(box, bctx, 0, hexTxId(900)), LD2Settlement.KindErgoDexN2T).get
+      }
+      def mkState(venues: Vector[LD2SettlementBuilder.Venue], extraEntries: Vector[Entry] = Vector.empty): LD2SettlementBuilder.ChainState = {
+        val sorted  = venues.sortBy(_.idHex)
+        val entries = (sorted.map(_.entry) ++ extraEntries).sortBy(e => new ErgoId(e.id).toString)
+        val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+          longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(vTypes),
+          bytes(scripts.settlementLogic.hashedValueBytes),
+          ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
+          bytes(Array.fill[Byte](32)(0))
+        )), bctx, 0, "70" * 32)
+        LD2SettlementBuilder.ChainState(
+          LD2SettlementBuilder.Singleton.parse(singBox, scripts).get,
+          entries, sorted.map(v => v.idHex -> v).toMap, Vector.empty
+        )
+      }
+      def offEntry(i: Int): Entry =
+        Entry(idOf(0xe0, i).getBytes, Array.fill[Byte](32)(7), ErgId, idOf(0x21, i % 10).getBytes,
+          LD2Settlement.KindErgoDexN2T, 9970L, 50L * erg, 100L * erg, 0L, 0L, 50L * erg, 100L * erg)
+
+      val v0   = mkFr(ErgLit, 2000L * erg, 4000L * erg, 1)
+      val v1   = mkFr(LitA, 4000L * erg, 2000L * erg, 5)
+      val v2p  = mkFr(Pair(Some(tokenA), tokenB), 2000L * erg, 2000L * erg, 9)
+      val v3p  = mkFr(Pair(Some(tokenB), tokenC), 2000L * erg, 2000L * erg, 13)
+      val vDir = mkDir(tokenC)
+      val baseVenues = Vector[LD2SettlementBuilder.Venue](v0, v1, v2p, v3p, vDir)
+
+      val terms = LD2Chains.Terms(
+        path = Vector(
+          LD2Chains.Step(None, 15L * erg),
+          LD2Chains.Step(Some(litId), 20L * erg),
+          LD2Chains.Step(Some(tokenA), 10L * erg),
+          LD2Chains.Step(Some(tokenB), 10L * erg),
+          LD2Chains.Step(Some(tokenC), 10L * erg)
+        ),
+        maxDropBps = 500L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = height + 100,
+        venues = Vector(v0.pool.id, v1.pool.id, v2p.pool.id, v3p.pool.id, legacyDirectNft)
+      )
+
+      def runHop(label: String, state: LD2SettlementBuilder.ChainState, pair: (Array[Byte], Array[Byte]),
+                 orders: Seq[LD2Orders.Fill], funding: Seq[InputUTXO],
+                 surpluses: Seq[LD2Chains.Surplus] = Seq.empty,
+                 deliverPoolIds: Option[Set[String]] = None): (SignedTransaction, LD2SettlementBuilder.ChainState, Vector[InputUTXO]) = {
+        val built = LD2SettlementBuilder.buildBatch(
+          bctx, scripts, state, guard, pair, orders, funding, producer.getAddress, height,
+          preHeader = Some(child.preHeader), surpluses = surpluses, deliverPoolIds = deliverPoolIds
+        ).get
+        var signed: SignedTransaction = null
+        measure(label) { signed = accepts(producer, built.tx); signed }
+        val nextState = state.advance(signed, scripts, built.updatedEntries, built.directionsAfter).get
+        val nextFund  = signed.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == contractOf(producer)).toVector
+        (signed, nextState, nextFund)
+      }
+
+      println("[MEASURE] === 4-hop chain lifecycle across totalN = 5, 20, 40 ===")
+      Seq(5, 20, 40).foreach { totalN =>
+        val extras = (0 until (totalN - 5)).map(offEntry).toVector
+        val st0    = mkState(baseVenues, extras)
+        val prod0  = Vector(inputAt(UTXO(contractOf(producer), 20L * erg), bctx, 4, hexTxId(910 + totalN)))
+        val ch0    = LD2Chains.parse(inputAt(
+          LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms), bctx, 3, hexTxId(950 + totalN)), scripts).get
+
+        val (s0, st1, p1) = runHop(s"4-hop hop0 (ERG->LIT) N=$totalN", st0,
+          LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(ch0), prod0)
+        val ch1 = LD2Chains.parse(s0.getOutputsToSpend.asScala.map(InputUTXO(_)).find(_.contract == scripts.chainOrder).get, scripts).get
+        val (s1, st2, p2) = runHop(s"4-hop hop1 (LIT->A) N=$totalN", st1,
+          LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(ch1), p1)
+        val ch2 = LD2Chains.parse(s1.getOutputsToSpend.asScala.map(InputUTXO(_)).find(_.contract == scripts.chainOrder).get, scripts).get
+        val (s2, st3, p3) = runHop(s"4-hop hop2 (A->B) N=$totalN", st2,
+          LD2SettlementBuilder.canonicalPair(Some(tokenA), Some(tokenB)), Seq(ch2), p2)
+        val ch3 = LD2Chains.parse(s2.getOutputsToSpend.asScala.map(InputUTXO(_)).find(_.contract == scripts.chainOrder).get, scripts).get
+
+        // Last hop delivering all 3 earlier V2 pools directly via off-pair deposit-only legs:
+        runHop(s"4-hop hop3 (B->C, 3 off-pair deposit legs) N=$totalN", st3,
+          LD2SettlementBuilder.canonicalPair(Some(tokenB), Some(tokenC)), Seq(ch3), p3)
+
+        // Last hop creating LD2_ChainSurplus instead, then releasing that surplus in an ERG/LIT batch:
+        val (sSurp, st4, p4) = runHop(s"4-hop hop3 (B->C, create surplus box) N=$totalN", st3,
+          LD2SettlementBuilder.canonicalPair(Some(tokenB), Some(tokenC)), Seq(ch3), p3,
+          deliverPoolIds = Some(Set.empty))
+        val surpBox = LD2Chains.parseSurplus(
+          sSurp.getOutputsToSpend.asScala.map(InputUTXO(_)).find(_.contract == scripts.chainSurplus).get, scripts).get
+        runHop(s"4-hop surplus release (3 pools + tokenC auc) N=$totalN", st4,
+          LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq.empty, p4, surpluses = Seq(surpBox))
+      }
+
+      println("[MEASURE] === Multi-chain last-hop scaling (K=1..4 4-hop chains finishing in one batch, N=20) ===")
+      val extras15 = (0 until 15).map(offEntry).toVector
+      Seq(1, 2, 3, 4).foreach { k =>
+        val st0   = mkState(baseVenues, extras15)
+        val prod0 = Vector(inputAt(UTXO(contractOf(producer), 20L * erg), bctx, 4, hexTxId(1000 + k)))
+        val chs0  = (0 until k).map { i =>
+          LD2Chains.parse(inputAt(
+            LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms),
+            bctx, 3 + i, hexTxId(1100 + k * 10 + i)), scripts).get
+        }
+        val (s0, st1, p1) = runHop(s"Multi K=$k 4-hop hop0 N=20", st0,
+          LD2SettlementBuilder.canonicalPair(None, Some(litId)), chs0, prod0)
+        val chs1 = s0.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == scripts.chainOrder).map(LD2Chains.parse(_, scripts).get).toVector
+        val (s1, st2, p2) = runHop(s"Multi K=$k 4-hop hop1 N=20", st1,
+          LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), chs1, p1)
+        val chs2 = s1.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == scripts.chainOrder).map(LD2Chains.parse(_, scripts).get).toVector
+        val (s2, st3, p3) = runHop(s"Multi K=$k 4-hop hop2 N=20", st2,
+          LD2SettlementBuilder.canonicalPair(Some(tokenA), Some(tokenB)), chs2, p2)
+        val chs3 = s2.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == scripts.chainOrder).map(LD2Chains.parse(_, scripts).get).toVector
+        runHop(s"Multi K=$k 4-hop hop3 (direct 3 deposit legs) N=20", st3,
+          LD2SettlementBuilder.canonicalPair(Some(tokenB), Some(tokenC)), chs3, p3)
+        runHop(s"Multi K=$k 4-hop hop3 (create $k surplus boxes) N=20", st3,
+          LD2SettlementBuilder.canonicalPair(Some(tokenB), Some(tokenC)), chs3, p3,
+          deliverPoolIds = Some(Set.empty))
+      }
     }
   }
 }

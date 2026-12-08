@@ -3115,13 +3115,13 @@ paths:
 
   /dex/v2/orders/{orderId}/{operation}:
     post:
-      summary: Cancel, expire or publicly fill a V2 order or stream
+      summary: Cancel, expire or publicly fill a V2 order, stream or chain
       description: >
-        `cancel` returns a live order's or stream's ERG and tokens to this wallet. `expire` returns
-        an order or stream past its expiry height to its recipient. `fallback` fills an order past
-        its public fallback height against one of its named V2 pools outside a Lithos block, paying
-        `publicExecFeeErg` to the executor and refunding any LIT fee; a stream has no fallback. No
-        body.
+        `cancel` returns a live order's, stream's or chained order's ERG and tokens to this wallet.
+        `expire` returns an order, stream or chained order past its expiry height to its recipient.
+        `fallback` fills an order past its public fallback height against one of its named V2 pools
+        outside a Lithos block, paying `publicExecFeeErg` to the executor and refunding any LIT fee;
+        streams and chained orders have no public fallback. No body.
       operationId: finishLD2Order
       security:
         - ApiKeyAuth: []
@@ -3287,6 +3287,128 @@ paths:
           description: >
             Node or wallet unavailable, no live settlement singleton, or ERG/LIT venues too shallow to
             price a LIT fee. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /dex/v2/chains/check:
+    post:
+      summary: Plan a V2 chained order
+      description: >
+        Plan a multi-hop chained order (`LD2_ChainOrder`, 2 to 4 hops) without signing or
+        broadcasting. Searches listed venues for the highest-output simple path, simulates each
+        hop's batch fill and the whole-route 65/20/15 split, splits between a direct order and a
+        chain at equal marginal price when enabled and profitable, and computes intermediate step
+        minimums consistent with `minOutput`. Requires `lithosdex-v2.client.enabled`.
+      operationId: planLD2Chain
+      tags:
+        - lithosdex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LD2ChainRequest'
+      responses:
+        '200':
+          description: The planned route, optional direct split, step minimums, fees, and funding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LD2ChainPlan'
+        '400':
+          description: >
+            Malformed body, duplicate or invalid path assets, mismatched `stepMins`, unknown
+            `feeTier`, Lithos fee under its tier's minimum, or expiry not after the execution height.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: V2 routes disabled, or no V2 settlement deployment configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: No executable route found between `tokenIn` and `tokenOut`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Node unavailable, no live settlement singleton, or ERG/LIT venues too shallow to price a LIT fee. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /dex/v2/chains:
+    post:
+      summary: Place a V2 chained order
+      description: >
+        Fund the chained order `/dex/v2/chains/check` plans from this wallet. When `mode` is
+        `split`, signs and broadcasts the chained order and its companion protected direct order as
+        two separate transactions. Rejects `direct-only` plans with 422 unless `splitDirect` is set
+        to `false` or an explicit `path` is supplied. Cancel or expire under
+        `/dex/v2/orders/{orderId}/{operation}`. Requires `lithosdex-v2.client.enabled`.
+      operationId: placeLD2Chain
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - lithosdex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LD2ChainRequest'
+      responses:
+        '200':
+          description: The placement transaction(s) and planned route
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LD2ChainPlacementResult'
+        '400':
+          description: As for `/dex/v2/chains/check`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: V2 routes disabled, or no V2 settlement deployment configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: No executable route, direct pair beats all chains while `splitDirect` is true, or quote falls below `minOutput`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Node or wallet unavailable, no live settlement singleton, or ERG/LIT venues too shallow to price a LIT fee. Retry.
           content:
             application/json:
               schema:
@@ -14002,6 +14124,234 @@ components:
               description: Why the node refused or could not confirm the submission.
             streamBoxId:
               type: string
+    LD2ChainRequest:
+      description: A V2 chained order request (2 to 4 hops, with optional direct/chain split). Raw amounts are decimal strings.
+      type: object
+      x-tags: lithosdex
+      required:
+        - tokenIn
+        - amountIn
+        - minOutput
+      properties:
+        tokenIn:
+          type: string
+          description: Token sold, or `ERG`.
+          example: 'ERG'
+        tokenOut:
+          type: string
+          description: Token bought, or `ERG`. Defaults to LIT when selling ERG and omitted.
+        amountIn:
+          type: string
+          description: Total raw input amount to trade.
+          example: '20000000000'
+        minOutput:
+          type: string
+          description: Least total raw output accepted by the recipient.
+          example: '15000000000'
+        path:
+          type: array
+          items:
+            type: string
+          description: >
+            Optional explicit path of 3 to 5 distinct assets (`ERG` or 64-hex token IDs), starting
+            at `tokenIn` and ending at `tokenOut`. Disables automatic direct/chain splitting.
+        stepMins:
+          type: array
+          items:
+            type: string
+          description: >
+            Optional explicit minimum raw amount on arrival at each asset in `path` (same length,
+            starting at `amountIn` and ending at `minOutput`). Requires `path`. When omitted,
+            intermediate minimums are derived from `minOutput` at expected hop rates.
+        splitDirect:
+          type: boolean
+          description: >
+            When true (default) and no explicit `path` is given, split `amountIn` between a direct
+            protected order and a chained order at equal marginal price whenever the split beats
+            either alone.
+        expiryHeight:
+          type: integer
+          description: First height at which no hop fills and the chain can be expired. Default `executionHeight + 720`.
+        maxDropBps:
+          type: integer
+          format: int64
+          description: Largest drop from the previous block's quote on each hop and on the direct pair, in basis points. Default 200.
+        feeTier:
+          type: string
+          enum: [erg, lit]
+          description: Lithos execution fee tier per tier charged (funds `hops` tiers, returning unused tiers at the last hop). Default `erg`.
+        lithosExecFeeErg:
+          type: string
+          description: Lithos execution fee per tier in nanoERG. Defaults to the tier's minimum.
+        lithosExecFeeLit:
+          type: string
+          description: Raw LIT fee per tier, `lit` tier only. Defaults to a quote at the ERG/LIT midpoint plus 4%.
+        venues:
+          type: array
+          items:
+            type: string
+          description: >
+            Optional venue NFT IDs (`R5`) overriding the planner's defaults. Every named venue must
+            be listed in a block for the chain to fill there.
+    LD2ChainPlan:
+      description: A planned V2 chained order (and optional equal-marginal-price direct split)
+      type: object
+      x-tags: lithosdex
+      required:
+        - executionHeight
+        - mode
+        - tokenIn
+        - tokenOut
+        - amountIn
+        - minOutput
+        - totalExpectedOut
+        - directOnlyOut
+        - chainOnlyOut
+        - maxDropBps
+        - expiryHeight
+        - lithosExecFeeErg
+        - lithosExecFeeLit
+      properties:
+        executionHeight:
+          type: integer
+        mode:
+          type: string
+          enum: [chain-only, split, direct-only]
+        tokenIn:
+          type: string
+        tokenOut:
+          type: string
+        amountIn:
+          type: string
+        minOutput:
+          type: string
+        totalExpectedOut:
+          type: string
+        directOnlyOut:
+          type: string
+        chainOnlyOut:
+          type: string
+        maxDropBps:
+          type: integer
+          format: int64
+        expiryHeight:
+          type: integer
+        lithosExecFeeErg:
+          type: string
+        lithosExecFeeLit:
+          type: string
+        direct:
+          type: object
+          nullable: true
+          properties:
+            amountIn:
+              type: string
+            expectedOut:
+              type: string
+            minOutput:
+              type: string
+            orderValue:
+              type: string
+            venues:
+              type: array
+              items:
+                type: string
+        chain:
+          type: object
+          nullable: true
+          properties:
+            amountIn:
+              type: string
+            expectedFinalNet:
+              type: string
+            minOutput:
+              type: string
+            routeSaving:
+              type: string
+            estimatedFeeTiers:
+              type: integer
+              format: int64
+            fundedFeeTiers:
+              type: integer
+            requiredErg:
+              type: string
+            path:
+              type: array
+              items:
+                type: object
+                properties:
+                  asset:
+                    type: string
+                  minAmount:
+                    type: string
+            hops:
+              type: array
+              items:
+                type: object
+                properties:
+                  tokenIn:
+                    type: string
+                  tokenOut:
+                    type: string
+                  amountIn:
+                    type: string
+                  amountOut:
+                    type: string
+                  holdback:
+                    type: string
+                  forwardAmount:
+                    type: string
+                  legacy:
+                    type: boolean
+                  venuesUsed:
+                    type: array
+                    items:
+                      type: string
+            expectedExcess:
+              type: array
+              items:
+                type: object
+                properties:
+                  asset:
+                    type: string
+                  amount:
+                    type: string
+            venues:
+              type: array
+              items:
+                type: string
+    LD2ChainPlacementResult:
+      description: Result of placing a V2 chained order (and companion direct order when split)
+      allOf:
+        - $ref: '#/components/schemas/LD2ChainPlan'
+        - type: object
+          required:
+            - outcome
+            - txId
+            - chainBoxId
+          properties:
+            outcome:
+              type: string
+              enum: [accepted, rejected, uncertain]
+            txId:
+              type: string
+            reason:
+              type: string
+            chainBoxId:
+              type: string
+            directOrder:
+              type: object
+              nullable: true
+              properties:
+                txId:
+                  type: string
+                outcome:
+                  type: string
+                  enum: [accepted, rejected, uncertain, unsent]
+                reason:
+                  type: string
+                orderBoxId:
+                  type: string
     LD2TxResult:
       description: A submitted V2 transaction
       type: object

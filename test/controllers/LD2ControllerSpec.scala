@@ -45,8 +45,8 @@ class LD2ControllerSpec extends TestKit(ActorSystem("LD2ControllerSpec"))
     val c = controller(v2)
     val mutations = Seq(c.executeV2Swap(), c.executeV2PoolCreate(), c.executeV2Hub("flush"), c.executeV2Hub("refresh-vault"),
       c.fundV2Mint(), c.finishV2Mint("01" * 32), c.refundV2Mint("02" * 32), c.executeV2Position("03" * 32, "sweep"),
-      c.placeV2Order(), c.finishV2Order("04" * 32, "cancel"), c.finishV2Order("04" * 32, "expire"),
-      c.finishV2Order("04" * 32, "fallback"), c.executeV2Hub("refresh-provision"))
+      c.placeV2Order(), c.placeV2Stream(), c.placeV2Chain(), c.finishV2Order("04" * 32, "cancel"),
+      c.finishV2Order("04" * 32, "expire"), c.finishV2Order("04" * 32, "fallback"), c.executeV2Hub("refresh-provision"))
     mutations.foreach(action => status(action.apply(request)) shouldBe FORBIDDEN)
     verifyNoInteractions(v2)
     val body = request.body.asJson.get.as[play.api.libs.json.JsObject]
@@ -54,14 +54,20 @@ class LD2ControllerSpec extends TestKit(ActorSystem("LD2ControllerSpec"))
     when(v2.swap(body, send = true)).thenReturn(Json.obj("outcome" -> "accepted"))
     when(v2.createPool(body, send = false)).thenReturn(Json.obj("creationValueNanoErg" -> "1000"))
     when(v2.createPool(body, send = true)).thenReturn(Json.obj("outcome" -> "accepted"))
+    when(v2.placeChain(body, send = false)).thenReturn(Json.obj("mode" -> "chain-only"))
+    when(v2.placeChain(body, send = true)).thenReturn(Json.obj("outcome" -> "accepted"))
     status(c.quoteV2Swap().apply(request)) shouldBe OK
     status(c.executeV2Swap().apply(request.withHeaders("api_key" -> apiKey))) shouldBe OK
     status(c.quoteV2PoolCreate().apply(request)) shouldBe OK
     status(c.executeV2PoolCreate().apply(request.withHeaders("api_key" -> apiKey))) shouldBe OK
+    status(c.quoteV2Chain().apply(request)) shouldBe OK
+    status(c.placeV2Chain().apply(request.withHeaders("api_key" -> apiKey))) shouldBe OK
     verify(v2).swap(body, send = false)
     verify(v2).swap(body, send = true)
     verify(v2).createPool(body, send = false)
     verify(v2).createPool(body, send = true)
+    verify(v2).placeChain(body, send = false)
+    verify(v2).placeChain(body, send = true)
   }
 
   it should "mark every POST /dex/v2 route +nocsrf and pass Play CSRFFilter with the route modifier" in {

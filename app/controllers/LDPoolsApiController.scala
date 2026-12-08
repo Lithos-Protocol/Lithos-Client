@@ -100,7 +100,19 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     }
   }
 
-  /** Cancel, expire, or publicly execute a funded V2 order; cancel or expire a stream. */
+  /** POST /dex/v2/chains/check */
+  def quoteV2Chain(): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.placeChain(body[JsObject](request), send = false)))
+  }
+
+  /** POST /dex/v2/chains */
+  def placeV2Chain(): Action[AnyContent] = withApiKey {
+    Action.async { request =>
+      offPool(respond(v2.placeChain(body[JsObject](request), send = true)))
+    }
+  }
+
+  /** Cancel, expire, or publicly execute a funded V2 order; cancel or expire a stream or chained order. */
   def finishV2Order(orderId: String, operation: String): Action[AnyContent] = withApiKey {
     Action.async { _ =>
       offPool(respond(v2.finishOrder(orderId, operation)))
