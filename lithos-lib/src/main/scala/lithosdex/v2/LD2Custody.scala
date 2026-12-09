@@ -518,6 +518,15 @@ object LD2Custody {
     )
 
   /**
+   * Raw `(X, Y)` that changing a full-range pool's supply by `deltaShares` moves, as deposit, resize
+   * and redeem compute it: positive amounts enter the reserves, negative ones leave.
+   */
+  def shareAmounts(pool: LD2Swaps.Pool, deltaShares: Long): (Long, Long) = {
+    val (deltaX, deltaY, _) = adjustFullRangeShares(pool, deltaShares, provDelta = 0L)
+    (deltaX, deltaY)
+  }
+
+  /**
    * Compute proportional full-range reserve changes for `deltaShares` (ceiled on deposits, floored
    * on withdrawals) and return `(deltaX, deltaY, updatedPoolBox)`.
    */

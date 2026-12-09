@@ -17,10 +17,14 @@ object StatsCollector {
 }
 
 class StatsCollector(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], persistence: Option[StatsPersistence],
-                       mining: Option[MiningStatsRefresh], verifiedRefresh: Option[VerifiedPoolStatsRefresh]) extends Actor {
+                       mining: Option[MiningStatsRefresh], verifiedRefresh: Option[VerifiedPoolStatsRefresh],
+                       v2Refresh: Option[V2PoolStatsRefresh]) extends Actor {
   @Inject def this(cache: StatsCache, dexRefresh: DexStatsRefresh, persistence: StatsPersistence, mining: MiningStatsRefresh,
-                   verifiedRefresh: VerifiedPoolStatsRefresh) =
-    this(cache, Some(dexRefresh), Some(persistence), Some(mining), Some(verifiedRefresh))
+                   verifiedRefresh: VerifiedPoolStatsRefresh, v2Refresh: V2PoolStatsRefresh) =
+    this(cache, Some(dexRefresh), Some(persistence), Some(mining), Some(verifiedRefresh), Some(v2Refresh))
+  def this(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], persistence: Option[StatsPersistence],
+           mining: Option[MiningStatsRefresh], verifiedRefresh: Option[VerifiedPoolStatsRefresh]) =
+    this(cache, dexRefresh, persistence, mining, verifiedRefresh, None)
   def this(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], persistence: Option[StatsPersistence],
            mining: Option[MiningStatsRefresh]) = this(cache, dexRefresh, persistence, mining, None)
   def this(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], persistence: Option[StatsPersistence]) =
@@ -33,11 +37,13 @@ class StatsCollector(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], per
   private var refreshTicker: Option[Cancellable] = None
   private var nextDexRead = System.nanoTime()
   private var nextVerifiedRead = System.nanoTime()
+  private var nextV2Read = System.nanoTime()
 
   private var source: Option[(ActorRef, UUID, Long)] = None
 
   override def preStart(): Unit = if (cache.settings.enabled &&
-    (dexRefresh.isDefined || persistence.isDefined || mining.isDefined || verifiedRefresh.isDefined)) {
+    (dexRefresh.isDefined || persistence.isDefined || mining.isDefined || verifiedRefresh.isDefined ||
+      v2Refresh.isDefined)) {
     self ! RefreshStatistics
     refreshTicker = Some(context.system.scheduler.scheduleWithFixedDelay(1.second, 1.second,
       self, RefreshStatistics)(context.dispatcher))
@@ -102,6 +108,20 @@ class StatsCollector(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], per
         }
       }
       if (!refresh.busy && System.nanoTime() - nextVerifiedRead >= 0) refresh.start(incarnation)
+    }
+    v2Refresh.filter(_ => cache.settings.dex.enabled).foreach { refresh =>
+      refresh.takeCompleted().foreach { case (flight, result) =>
+        if (flight.owner == incarnation) {
+          result match {
+            case Success(pools) =>
+              pools.collect { case (id, Failure(ex)) => logger.warn(s"DEX statistics refresh of V2 pool $id failed: ${ex.getMessage}") }
+              cache.publishV2(pools, flight.startedNanos)
+            case Failure(ex) => logger.warn(s"DEX statistics refresh of V2 pools failed: ${ex.getMessage}")
+          }
+          nextV2Read = System.nanoTime() + cache.settings.dex.refreshIntervalMs.milliseconds.toNanos
+        }
+      }
+      if (!refresh.busy && System.nanoTime() - nextV2Read >= 0) refresh.start(incarnation)
     }
   }
 

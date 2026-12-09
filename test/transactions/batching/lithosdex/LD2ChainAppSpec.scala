@@ -183,6 +183,28 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       leastLeg.mode shouldBe "split"
       leastLeg.chainAmountIn should be >= 10000000000000000L
       leastLeg.directAmountIn should be >= 10000000000000000L
+
+      // 7. Routes compare by what the trader keeps: a direct order pays one tier, a chain one per hop,
+      //    a split both. Whatever a tier is worth, the plan is the one with the most output left.
+      val grossSplit = LD2ChainPlanner.plan(params, entries, venues, None, Some(tokenA), 100L * erg, 1L, splitDirect = true).get
+      grossSplit.mode shouldBe "split"
+      val (s, c, d) = (grossSplit.totalExpectedOut, grossSplit.chainOnlyOut, grossSplit.directOnlyOut)
+      val hops = grossSplit.chain.get.feeTiers.toLong
+      def best(t: Long): String = Seq(
+        "split"       -> (BigInt(s) - BigInt(1 + hops) * t),
+        "chain-only"  -> (BigInt(c) - BigInt(hops) * t),
+        "direct-only" -> (BigInt(d) - BigInt(t))).maxBy(_._2)._1
+      Seq(0L, (s - d) / (hops * 4), (s - d) / hops + 1, c).foreach { t =>
+        withClue(s"tier worth $t: ") {
+          LD2ChainPlanner.plan(params, entries, venues, None, Some(tokenA), 100L * erg, 1L, splitDirect = true,
+            tierValueOut = t).get.mode shouldBe best(t)
+        }
+      }
+      // A tier worth more than the gap between the routes takes the one paying fewest tiers
+      val gap = BigInt(s) - BigInt(d)
+      best((gap / hops + 1).toLong) should not be "split"
+      // A negative tier value is no quote at all
+      LD2ChainPlanner.plan(params, entries, venues, None, Some(tokenA), 100L * erg, 1L, tierValueOut = -1L) shouldBe None
     }
   }
 

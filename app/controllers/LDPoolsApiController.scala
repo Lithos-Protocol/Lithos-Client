@@ -7,7 +7,8 @@ import api.openapitools.OpenApiExceptions
 import api.{ApiHelper, LDPoolIndex, LDPoolsApi}
 import configs.NodeContext
 import lithosdex.LDHelpers
-import stats.{DexStatsData, DexStatsSnapshot, DexStatsView, StatsCache}
+import stats.{DexStatsData, DexStatsSnapshot, DexStatsView, NodeV2StatsSource, StatsCache, V2PoolHistory, V2PoolStats}
+import stats.V2PoolStats._
 import configs.Contexts
 import mutations.NotEnoughInputsException
 import org.bouncycastle.util.encoders.Hex
@@ -42,12 +43,65 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
 
   /** GET /dex/v2/pools */
   def listV2Pools(): Action[AnyContent] = Action.async { _ =>
-    offPool(respond(v2.pools()))
+    offPool(respond {
+      val listed = v2.pools()
+      listed ++ Json.obj("pools" -> (listed \ "pools").as[Vector[JsObject]].map(withV2Stats))
+    })
   }
 
   /** GET /dex/v2/pools/:poolId */
   def getV2Pool(poolId: String): Action[AnyContent] = Action.async { _ =>
-    offPool(respond(v2.pool(poolId)))
+    offPool(respond(withV2Stats(v2.pool(poolId))))
+  }
+
+  /** A pool's 24-hour volume and fees in raw X from the stats collector, null until it has read the pool. */
+  private def withV2Stats(pool: JsObject): JsObject =
+    statsCache.v2PoolStats((pool \ "poolId").as[String]) match {
+      case Right((s, status)) => pool ++ Json.obj(
+        "volume24hX" -> s.volume24hX.toString,
+        "fees24hX"   -> s.fees24hX.toString,
+        "swaps24h"   -> s.swaps24h,
+        "stats"      -> Json.obj("status" -> status, "sourceHeight" -> s.height, "partial" -> s.partial24h))
+      case Left(status) => pool ++ Json.obj(
+        "volume24hX" -> JsNull, "fees24hX" -> JsNull, "swaps24h" -> JsNull, "stats" -> Json.obj("status" -> status))
+    }
+
+  /** GET /dex/v2/pools/:poolId/price/history */
+  def getV2PoolPriceHistory(poolId: String, range: Option[String]): Action[AnyContent] = Action { _ =>
+    v2Graph(poolId) { s =>
+      val name = V2PoolHistory.rangeName(range).getOrElse(throw LithosBadRequest(
+        s"range must be one of ${V2PoolHistory.Ranges.keys.toVector.sorted.mkString(", ")}"))
+      Json.toJson(s.prices(name)).as[JsObject]
+    }
+  }
+
+  /** GET /dex/v2/pools/:poolId/activity/recent */
+  def getV2PoolRecentActivity(poolId: String, limit: Option[Int]): Action[AnyContent] = Action { _ =>
+    v2Graph(poolId) { s =>
+      val count = limit.getOrElse(25)
+      if (count <= 0) throw LithosBadRequest("'limit' must be positive")
+      Json.obj("poolId" -> s.poolId, "executionHeight" -> s.height,
+        "activity" -> s.activity.take(math.min(count, NodeV2StatsSource.ActivityLimit)))
+    }
+  }
+
+  /**
+   * V2 charts and activity come from the stats collector, which reads the hub and the deepest V2 pools
+   * in the background, in memory only. A pool it does not read has none: 404.
+   */
+  private def v2Graph(poolId: String)(select: V2PoolStats => JsObject): Result = {
+    val result =
+      if (!poolId.matches("[0-9a-fA-F]{64}")) BadRequest(ApiHelper.makeError(400, "Bad request", "poolId must be 64 hex characters"))
+      else statsCache.v2PoolStats(poolId) match {
+        case Right((s, status)) => respond(select(s) ++ Json.obj(
+          "stats" -> Json.obj("status" -> status, "sourceHeight" -> s.height, "complete" -> s.complete)))
+        case Left("not-collected") => NotFound(ApiHelper.makeError(404, "Not kept",
+          s"statistics are collected for the hub and the ${NodeV2StatsSource.MaxPools} deepest V2 pools, and $poolId is not one"))
+        case Left("disabled") => NotFound(ApiHelper.makeError(404, "Not kept", "DEX statistics are disabled on this client"))
+        case Left(status) => ServiceUnavailable(ApiHelper.makeError(503, "DEX statistics unavailable",
+          s"V2 pool statistics are $status")).withHeaders("Retry-After" -> "5")
+      }
+    result.withHeaders("Cache-Control" -> "no-store")
   }
 
   /** POST /dex/v2/pools/create/check */
@@ -86,11 +140,79 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     }
   }
 
-  /** POST /dex/v2/streams/check */
-  def quoteV2Stream(): Action[AnyContent] = withApiKey {
-    Action.async { request =>
-      offPool(respond(v2.placeStream(body[JsObject](request), send = false)))
+  /** POST /dex/v2/streams/check: open, since it signs nothing and reads only public chain state */
+  def quoteV2Stream(): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.placeStream(body[JsObject](request), send = false)))
+  }
+
+  /** GET /dex/v2/status */
+  def getV2Status(): Action[AnyContent] = Action.async { _ =>
+    offPool(respond(v2.status() ++ lithosBlockRate()))
+  }
+
+  /**
+   * How often a Lithos block comes, over the mining collector's recent window: the share of blocks
+   * and the mean gap between them. Null until that collector has a reading.
+   */
+  private def lithosBlockRate(): JsObject = {
+    val mining = statsCache.snapshot().mining
+    val reading = for {
+      to   <- mining.sourceHeight
+      from <- mining.recentFromHeight
+      if to >= from && (mining.status == "ready" || mining.status == "stale")
+    } yield (to - from + 1, mining.blocks.count(_.height >= from))
+    reading.fold(Json.obj("lithosBlockShare" -> JsNull, "avgLithosWaitBlocks" -> JsNull, "lithosBlockWindow" -> JsNull)) {
+      case (window, count) => Json.obj(
+        "lithosBlockShare"    -> (BigDecimal(count) / window).setScale(4, BigDecimal.RoundingMode.HALF_UP),
+        "avgLithosWaitBlocks" -> (if (count > 0) JsNumber((BigDecimal(window) / count).setScale(1, BigDecimal.RoundingMode.HALF_UP))
+                                  else JsNull),
+        "lithosBlockWindow"   -> window)
     }
+  }
+
+  /** POST /dex/v2/orders/check */
+  def quoteV2Order(): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.checkOrder(body[JsObject](request))))
+  }
+
+  /** GET /dex/v2/orders: this wallet's orders, streams and chained orders */
+  def listV2Orders(status: Option[String], limit: Option[Int]): Action[AnyContent] = withApiKey {
+    Action.async(_ => offPool(respond(v2.listOrders(status.getOrElse("all"), limit.getOrElse(50)))))
+  }
+
+  /** GET /dex/v2/hub/provisions: this wallet's full-range provisions */
+  def listV2Provisions(poolId: Option[String]): Action[AnyContent] = withApiKey {
+    Action.async(_ => offPool(respond(v2.hubProvisions(poolId))))
+  }
+
+  /** POST /dex/v2/hub/:operation/check */
+  def quoteV2Hub(operation: String): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.checkHubOperation(operation, body[JsObject](request))))
+  }
+
+  /** GET /dex/v2/positions: this wallet's CL positions and pending mints */
+  def listV2Positions(poolId: Option[String]): Action[AnyContent] = withApiKey {
+    Action.async(_ => offPool(respond(v2.positions(poolId))))
+  }
+
+  /** GET /dex/v2/positions/lookup/:id: open, since every figure it returns is public chain state */
+  def lookupV2Position(id: String): Action[AnyContent] = Action.async { _ =>
+    offPool(respond(v2.lookupPosition(id)))
+  }
+
+  /** GET /dex/v2/auctions */
+  def listV2Auctions(): Action[AnyContent] = Action.async { _ =>
+    offPool(respond(v2.auctions()))
+  }
+
+  /** POST /dex/v2/auctions/buy/check */
+  def quoteV2AuctionBuy(): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.buyAuctions(body[JsObject](request), send = false)))
+  }
+
+  /** POST /dex/v2/auctions/buy */
+  def buyV2Auctions(): Action[AnyContent] = withApiKey {
+    Action.async(request => offPool(respond(v2.buyAuctions(body[JsObject](request), send = true))))
   }
 
   /** POST /dex/v2/streams */

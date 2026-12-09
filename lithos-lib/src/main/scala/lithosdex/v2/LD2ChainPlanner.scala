@@ -149,6 +149,35 @@ object LD2ChainPlanner {
   }
 
   /**
+   * The same direct settlement order as [[quoteDirect]], with the legs its residual takes, legacy legs
+   * first as a batch orders them. None when no live venue on the pair can take it.
+   */
+  def directLegs(params: LD2Settlement.Params,
+                 entries: Seq[LD2Settlement.Entry],
+                 liveVenues: Seq[LD2SettlementBuilder.Venue],
+                 tokenIn: Option[ErgoId],
+                 tokenOut: Option[ErgoId],
+                 amountIn: Long): Option[(Long, Vector[LD2SettlementBuilder.PlannedLeg])] = {
+    if (amountIn <= 0L || tokenIn == tokenOut) return None
+    val (px, py) = LD2SettlementBuilder.canonicalPair(tokenIn, tokenOut)
+    val sellsX   = LD2Settlement.canon(tokenIn).sameElements(px)
+    val onPair   = entries.filter(_.onPair(px, py))
+    val live     = liveVenues.filter(_.entry.onPair(px, py))
+    if (onPair.isEmpty || live.isEmpty) return None
+    LD2SettlementBuilder.splitResidual(params, onPair, live, amountIn, sellsX).filter(_.nonEmpty).flatMap { legs =>
+      val ordered = legs.filterNot(_.venue.isV2) ++ legs.filter(_.venue.isV2)
+      val batch = LD2Settlement.batch(
+        params, onPair,
+        orderedX = if (sellsX) BigInt(amountIn) else BigInt(0),
+        orderedY = if (sellsX) BigInt(0) else BigInt(amountIn),
+        legs = ordered.map(_.toSettlementLeg)
+      )
+      val owed = batch.owedFor(BigInt(amountIn), sellsX)
+      if (owed <= 0 || !owed.isValidLong) None else Some((owed.toLong, ordered))
+    }
+  }
+
+  /**
    * Simulate a chained order along `pathAssets` for `amountIn`, including the default producer's
    * low-biased holdback estimate, whole-route 65/20/15 settlement (`LD2Settlement.settleRoute`),
    * per-step arrival minimums consistent with `minOut`, and default named venues.
@@ -250,10 +279,43 @@ object LD2ChainPlanner {
   }
 
   /**
+   * ERG per raw unit of every asset reachable from ERG over `entries`, at the current reserves of
+   * the deepest venue on each edge. Assets with no path from ERG are absent. Used to value fees and
+   * holdings, never to settle anything.
+   */
+  def ergValues(entries: Seq[LD2Settlement.Entry]): Map[Option[ErgoId], BigDecimal] = {
+    // Deepest venue per unordered pair, by the real reserve on each side.
+    val deepest = entries.filter(e => e.curX > 0L && e.curY > 0L && e.virtualX >= 0L && e.virtualY >= 0L)
+      .groupBy(e => (fromCanon(e.tokenX), fromCanon(e.tokenY)))
+      .map { case (pair, es) => pair -> es.maxBy(e => (BigInt(e.curX) * BigInt(e.curY), new ErgoId(e.id).toString)) }
+    val values = mutable.LinkedHashMap[Option[ErgoId], BigDecimal](None -> BigDecimal(1))
+    var frontier = Vector[Option[ErgoId]](None)
+    while (frontier.nonEmpty) {
+      val next = Vector.newBuilder[Option[ErgoId]]
+      frontier.foreach { asset =>
+        val known = values(asset)
+        deepest.toVector.sortBy { case ((x, y), _) => (assetSortKey(x), assetSortKey(y)) }.foreach { case ((x, y), e) =>
+          // Spot price on the shifted curve: Y per X is (realY + virtualY) / (realX + virtualX).
+          val sx = BigDecimal(e.curX) + BigDecimal(e.virtualX)
+          val sy = BigDecimal(e.curY) + BigDecimal(e.virtualY)
+          if (x == asset && !values.contains(y)) { values.put(y, known * sx / sy); next += y }
+          else if (y == asset && !values.contains(x)) { values.put(x, known * sy / sx); next += x }
+        }
+      }
+      frontier = next.result()
+    }
+    values.toMap
+  }
+
+  /**
    * Plan a trade from `tokenIn` to `tokenOut` of size `amountIn` with total minimum `minOutput`.
    *
    * When `splitDirect` is true and both a direct pair and a 2–4 hop route exist, solves the
    * equal-marginal-price split `(directAmount, chainAmount)` maximizing `directOut(d) + chainOut(amountIn - d)`.
+   *
+   * Routes are compared net of Lithos execution fees: a direct order pays one tier, a chain its
+   * `feeTiers`, and a split both. `tierValueOut` is one tier's value in raw `tokenOut`; at 0 the
+   * comparison is gross, as before fees were weighed.
    */
   def plan(params: LD2Settlement.Params,
            entries: Seq[LD2Settlement.Entry],
@@ -264,8 +326,10 @@ object LD2ChainPlanner {
            minOutput: Long,
            splitDirect: Boolean = true,
            explicitPath: Option[Vector[Option[ErgoId]]] = None,
-           explicitStepMins: Option[Vector[Long]] = None): Option[SplitPlan] = {
-    if (amountIn <= 0L || minOutput <= 0L || tokenIn == tokenOut) return None
+           explicitStepMins: Option[Vector[Long]] = None,
+           tierValueOut: Long = 0L): Option[SplitPlan] = {
+    if (amountIn <= 0L || minOutput <= 0L || tokenIn == tokenOut || tierValueOut < 0L) return None
+    def net(out: Long, tiers: Long): BigInt = BigInt(out) - BigInt(tiers) * tierValueOut
 
     val directOnlyOpt = quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, amountIn)
     val directOnlyOut = directOnlyOpt.map(_._1).getOrElse(0L)
@@ -278,7 +342,7 @@ object LD2ChainPlanner {
 
     val quotedFull: Vector[(Vector[Option[ErgoId]], ChainPlan)] = candidates.flatMap { path =>
       quoteChain(params, entries, liveVenues, path, amountIn, minOutput, explicitStepMins).map(path -> _)
-    }.sortBy { case (p, cp) => (-cp.expectedFinalNet, p.size, p.map(assetSortKey).mkString(",")) }
+    }.sortBy { case (p, cp) => (-net(cp.expectedFinalNet, cp.feeTiers), p.size, p.map(assetSortKey).mkString(",")) }
 
     if (quotedFull.isEmpty) {
       return directOnlyOpt.map { case (dOut, _) =>
@@ -361,9 +425,11 @@ object LD2ChainPlanner {
       }
     }
 
-    val bestSingle = math.max(directOnlyOut, chainOnlyOut)
+    val bestSingle = net(directOnlyOut, 1L).max(net(chainOnlyOut, bestFullChain.feeTiers))
+    val splitTiers = (path: Vector[Option[ErgoId]]) =>
+      1L + quotedFull.find(_._1 == path).map(_._2.feeTiers).getOrElse(bestFullChain.feeTiers)
     bestSplit match {
-      case Some((splitTot, d, dOut, splitPath)) if splitTot > bestSingle =>
+      case Some((splitTot, d, dOut, splitPath)) if net(splitTot, splitTiers(splitPath)) > bestSingle =>
         val cAmt = amountIn - d
         val dMin = math.max(1L, (BigInt(minOutput) * BigInt(dOut) / BigInt(splitTot)).toLong)
         val cMin = math.max(1L, minOutput - dMin)
@@ -385,10 +451,12 @@ object LD2ChainPlanner {
             directOnlyOut = directOnlyOut,
             chainOnlyOut = chainOnlyOut
           )
-        }.orElse(Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain)))
+        }.orElse(Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain,
+          chainWins = net(chainOnlyOut, bestFullChain.feeTiers) > net(directOnlyOut, 1L))))
 
       case _ =>
-        Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain))
+        Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain,
+          chainWins = net(chainOnlyOut, bestFullChain.feeTiers) > net(directOnlyOut, 1L)))
     }
   }
 
@@ -398,8 +466,9 @@ object LD2ChainPlanner {
                              minOutput: Long,
                              directOnlyOut: Long,
                              directVenues: Vector[ErgoId],
-                             bestChain: ChainPlan): SplitPlan =
-    if (bestChain.expectedFinalNet > directOnlyOut) {
+                             bestChain: ChainPlan,
+                             chainWins: Boolean): SplitPlan =
+    if (chainWins) {
       SplitPlan(
         mode = "chain-only",
         tokenIn = tokenIn,

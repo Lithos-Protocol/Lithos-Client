@@ -24,7 +24,7 @@ import scala.util.Try
  * batch or tokens unlisted on V2) and floor-auction burning. Fee boxes hold ERG only: the rollup's
  * tokens leave each settlement batch in fee auctions.
  */
-private[lithosdex] object LD2FeeCollection {
+private[transactions] object LD2FeeCollection {
   final val Kind = "lithosdex-v2-fees"
   final val ResaleKind = "lithosdex-v2-auction-resale"
   final val SweepKind = "lithosdex-v2-auction-sweep"

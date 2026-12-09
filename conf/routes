@@ -58,19 +58,28 @@ GET /stats/local               controllers.StatsApiController.getLocalMiningStat
 
 GET  /dex/pool                                  controllers.LithosDexApiController.getPool()
 # LithosDex V2 client routes
+GET  /dex/v2/status                             controllers.LDPoolsApiController.getV2Status()
 GET  /dex/v2/pools                              controllers.LDPoolsApiController.listV2Pools()
 GET  /dex/v2/pools/:poolId                      controllers.LDPoolsApiController.getV2Pool(poolId: String)
+GET  /dex/v2/pools/:poolId/price/history        controllers.LDPoolsApiController.getV2PoolPriceHistory(poolId: String, range: Option[String])
+GET  /dex/v2/pools/:poolId/activity/recent      controllers.LDPoolsApiController.getV2PoolRecentActivity(poolId: String, limit: Option[Int])
 + nocsrf
 POST /dex/v2/pools/create/check                 controllers.LDPoolsApiController.quoteV2PoolCreate()
 + nocsrf
 POST /dex/v2/pools/create                       controllers.LDPoolsApiController.executeV2PoolCreate()
+GET  /dex/v2/hub/provisions                     controllers.LDPoolsApiController.listV2Provisions(poolId: Option[String])
 GET  /dex/v2/hub/provisions/:boxId              controllers.LDPoolsApiController.getV2Provision(boxId: String)
 + nocsrf
 POST /dex/v2/swap/check                         controllers.LDPoolsApiController.quoteV2Swap()
 + nocsrf
 POST /dex/v2/swap                               controllers.LDPoolsApiController.executeV2Swap()
 + nocsrf
+POST /dex/v2/hub/:operation/check               controllers.LDPoolsApiController.quoteV2Hub(operation: String)
++ nocsrf
 POST /dex/v2/hub/:operation                     controllers.LDPoolsApiController.executeV2Hub(operation: String)
+GET  /dex/v2/orders                             controllers.LDPoolsApiController.listV2Orders(status: Option[String], limit: Option[Int])
++ nocsrf
+POST /dex/v2/orders/check                       controllers.LDPoolsApiController.quoteV2Order()
 + nocsrf
 POST /dex/v2/orders                             controllers.LDPoolsApiController.placeV2Order()
 + nocsrf
@@ -91,6 +100,13 @@ POST /dex/v2/positions/mint/:requestId/execute  controllers.LDPoolsApiController
 POST /dex/v2/positions/mint/:requestId/refund   controllers.LDPoolsApiController.refundV2Mint(requestId: String)
 + nocsrf
 POST /dex/v2/positions/:positionId/:operation   controllers.LDPoolsApiController.executeV2Position(positionId: String, operation: String)
+GET  /dex/v2/positions                          controllers.LDPoolsApiController.listV2Positions(poolId: Option[String])
+GET  /dex/v2/positions/lookup/:id               controllers.LDPoolsApiController.lookupV2Position(id: String)
+GET  /dex/v2/auctions                           controllers.LDPoolsApiController.listV2Auctions()
++ nocsrf
+POST /dex/v2/auctions/buy/check                 controllers.LDPoolsApiController.quoteV2AuctionBuy()
++ nocsrf
+POST /dex/v2/auctions/buy                       controllers.LDPoolsApiController.buyV2Auctions()
 
 GET  /dex/pools                                 controllers.LDPoolsApiController.listPools()
 GET  /dex/pools/:poolNft                        controllers.LDPoolsApiController.getPool(poolNft: String)

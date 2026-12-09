@@ -29,15 +29,56 @@ class LD2ControllerSpec extends TestKit(ActorSystem("LD2ControllerSpec"))
     super.afterAll()
   }
 
-  private def controller(v2: LD2Execution) = {
+  private def controller(v2: LD2Execution, cache: StatsCache = mock[StatsCache]) = {
     implicit val mat: akka.stream.Materializer = akka.stream.Materializer(system)
     val parsers = play.api.mvc.PlayBodyParsers()
     val cc = Helpers.stubControllerComponents(
       bodyParser = parsers.default,
       playBodyParsers = parsers
     )
-    new LDPoolsApiController(cc, mock[LDPoolsApi], config, system, mock[StatsCache],
+    new LDPoolsApiController(cc, mock[LDPoolsApi], config, system, cache,
       mock[LDPoolIndex], mock[NodeContext], v2)
+  }
+
+  "V2 wallet routes" should "keep wallet views and auction buys behind the key, and quotes, lookups and auctions open" in {
+    val v2 = mock[LD2Execution]
+    val c = controller(v2)
+    val read = FakeRequest(GET, "/dex/v2/orders")
+    Seq(c.listV2Orders(None, None), c.listV2Provisions(None), c.listV2Positions(None))
+      .foreach(action => status(action.apply(read)) shouldBe FORBIDDEN)
+    status(c.buyV2Auctions().apply(request)) shouldBe FORBIDDEN
+    verifyNoInteractions(v2)
+
+    val body = request.body.asJson.get.as[play.api.libs.json.JsObject]
+    when(v2.placeStream(body, send = false)).thenReturn(Json.obj("chunks" -> 24))
+    when(v2.checkOrder(body)).thenReturn(Json.obj("amountOut" -> "1"))
+    when(v2.checkHubOperation("deposit", body)).thenReturn(Json.obj("shares" -> "1"))
+    when(v2.buyAuctions(body, send = false)).thenReturn(Json.obj("totalPriceNanoErg" -> "1"))
+    when(v2.buyAuctions(body, send = true)).thenReturn(Json.obj("outcome" -> "accepted"))
+    when(v2.auctions()).thenReturn(Json.obj("auctions" -> Json.arr()))
+    when(v2.lookupPosition("05" * 32)).thenReturn(Json.obj("kind" -> "provision"))
+    when(v2.listOrders("all", 50)).thenReturn(Json.obj("orders" -> Json.arr()))
+    when(v2.hubProvisions(None)).thenReturn(Json.obj("provisions" -> Json.arr()))
+    when(v2.positions(None)).thenReturn(Json.obj("positions" -> Json.arr()))
+    Seq(c.quoteV2Stream(), c.quoteV2Order(), c.quoteV2Hub("deposit"), c.quoteV2AuctionBuy())
+      .foreach(action => status(action.apply(request)) shouldBe OK)
+    status(c.listV2Auctions().apply(read)) shouldBe OK
+    status(c.lookupV2Position("05" * 32).apply(read)) shouldBe OK
+    val keyed = read.withHeaders("api_key" -> apiKey)
+    Seq(c.listV2Orders(None, None), c.listV2Provisions(None), c.listV2Positions(None))
+      .foreach(action => status(action.apply(keyed)) shouldBe OK)
+    status(c.buyV2Auctions().apply(request.withHeaders("api_key" -> apiKey))) shouldBe OK
+    verify(v2).listOrders("all", 50)
+    verify(v2).buyAuctions(body, send = true)
+  }
+
+  it should "serve V2 charts from the stats collector, 503 until its first pass and 400 for a malformed id" in {
+    val c = controller(mock[LD2Execution], new StatsCache(configs.StatsConfig()))
+    status(c.getV2PoolPriceHistory("zz", None).apply(FakeRequest())) shouldBe BAD_REQUEST
+    val loading = c.getV2PoolPriceHistory("06" * 32, Some("1D")).apply(FakeRequest())
+    status(loading) shouldBe SERVICE_UNAVAILABLE
+    header("Retry-After", loading) shouldBe Some("5")
+    status(c.getV2PoolRecentActivity("06" * 32, None).apply(FakeRequest())) shouldBe SERVICE_UNAVAILABLE
   }
 
   "V2 routes" should "keep quotes public and require the API key for every wallet mutation" in {
@@ -81,6 +122,8 @@ class LD2ControllerSpec extends TestKit(ActorSystem("LD2ControllerSpec"))
     v2Posts.map(_._1) should not be empty
     v2Posts.exists(_._1.contains("/dex/v2/orders ")) shouldBe true
     v2Posts.exists(_._1.contains("/dex/v2/orders/:orderId/:operation")) shouldBe true
+    Seq("/dex/v2/orders/check", "/dex/v2/hub/:operation/check", "/dex/v2/auctions/buy/check", "/dex/v2/auctions/buy ")
+      .foreach(path => v2Posts.exists(_._1.contains(path)) shouldBe true)
 
     val modifiersByLine = v2Posts.map { case (line, idx) =>
       val prev = lines.lift(idx - 1).map(_.trim).getOrElse("")

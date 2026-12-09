@@ -103,6 +103,33 @@ class StatsCache(val settings: StatsConfig) {
     })
   }
 
+  /** V2 pools by pool or position ID, as the last pass read them, and whether a pass has finished. In memory only. */
+  private val v2 = new AtomicReference((Map.empty[String, (V2PoolStats, Long, Boolean)], false))
+
+  /** Publishes one V2 pass. A pool whose read failed keeps its last reading, marked stale; one no longer read is dropped. */
+  private[stats] def publishV2(results: Map[String, scala.util.Try[V2PoolStats]], observedNanos: Long): Unit = {
+    val (previous, _) = v2.get()
+    v2.set((results.flatMap { case (id, result) =>
+      result match {
+        case scala.util.Success(stats) => Some(id -> ((stats, observedNanos, false)))
+        case scala.util.Failure(_)     => previous.get(id).map { case (s, at, _) => id -> ((s, at, true)) }
+      }
+    }, true))
+  }
+
+  /**
+   * A V2 pool's reading and its status: `ready`, or `stale` when the last read of it failed or is
+   * older than the DEX stale bound. Left when there is none: `loading` before the first pass ends,
+   * `not-collected` after.
+   */
+  def v2PoolStats(poolId: String, nowNanos: Long = System.nanoTime()): Either[String, (V2PoolStats, String)] = {
+    val (pools, passed) = v2.get()
+    pools.get(poolId.toLowerCase).map { case (stats, at, failed) =>
+      val stale = failed || nowNanos - at > settings.dex.staleAfterMs.milliseconds.toNanos
+      stats -> (if (stale) "stale" else "ready")
+    }.toRight(if (passed) "not-collected" else if (settings.enabled && settings.dex.enabled) "loading" else "disabled")
+  }
+
   /** A verified pool's graphs, other than ERG:LIT's, or None when no pass has read it. */
   def verifiedDexSnapshot(poolNft: String, nowNanos: Long = System.nanoTime()): Option[DexStatsSnapshot] =
     verified.get().get(poolNft.toLowerCase).map(published => withStaleness(published, nowNanos))
