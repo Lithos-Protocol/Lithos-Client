@@ -1,50 +1,60 @@
 {
   // LD2_StreamOrder
-  // Value: per chunk left, the ERG it sells (selling ERG), its ERG execution fee and, buying a
-  // token, the payout's box value; plus one box value for the last chunk's refund
-  // Streamed TWAP order: equal chunks of tokenIn, each sold for tokenOut inside a Lithos block's
-  // settlement, one per fill and no sooner than minInterval blocks after the last. The settlement
-  // logic fills a chunk as an order of chunkIn, reading R6 indices 0 to 4 as on LD2_Order: the
-  // side's price, maxDropBps against the previous-block quote of the named venues and a full
-  // Lithos fee tier. This contract enforces the chunk's floor, the successor holding the rest and
-  // the last chunk's refund. A chunk that misses a Lithos block waits: there is no public fill.
+  // Value: per fill left, the ERG it sells (selling ERG), its ERG execution fee and, buying a
+  // token, the payout's box value; plus one box value for the last fill's refund
+  // Two kinds of order, told apart by the number of terms in R6.
+  // - Stream (9 terms): a TWAP order. Equal chunks of tokenIn, each sold for tokenOut inside a
+  //   Lithos block's settlement, one per fill and no sooner than minInterval blocks after the last.
+  // - Limit order (10 terms): each fill sells any amount up to what is left, at least minFill
+  //   unless it sells all of it, and buys at least limitOut per limitIn.
+  // The settlement logic fills either as an order of what the fill sells, reading R6 indices 2 to
+  // 4 as on LD2_Order: the side's price, maxDropBps against the previous-block quote of the named
+  // venues and a full Lithos fee tier. This contract enforces the fill's floor, the successor
+  // holding the rest and the last fill's refund. A fill that misses a Lithos block waits: there
+  // is no public fill.
 
   // TOKENS
-  // chunksLeft x chunkIn of tokenIn (none selling ERG) and chunksLeft x lithosExecFeeLit of LIT.
-  // Selling LIT, one LIT balance holds both.
+  // Stream: chunksLeft x chunkIn of tokenIn (none selling ERG) and chunksLeft x lithosExecFeeLit
+  // of LIT. Limit order: at least left of tokenIn and fillsMax x lithosExecFeeLit of LIT, where
+  // fillsMax = ceil(left / minFill). Selling LIT, one LIT balance holds both.
 
   // REGISTERS
   // R4: Coll[Byte] - recipient ErgoTree
-  // R5: Coll[Coll[Byte]] - venues each chunk may settle against: pool NFTs and position token IDs
-  // R6: Coll[Long] - [chunkIn, chunkMinOut, maxDropBps, lithosExecFeeErg, lithosExecFeeLit,
-  //     chunksLeft, nextFillHeight, minInterval, expiryHeight]. Fees are per chunk, amounts raw.
+  // R5: Coll[Coll[Byte]] - venues each fill may settle against: pool NFTs and position token IDs
+  // R6: Coll[Long] - stream: [chunkIn, chunkMinOut, maxDropBps, lithosExecFeeErg, lithosExecFeeLit,
+  //     chunksLeft, nextFillHeight, minInterval, expiryHeight]. Limit order: [left, limitOut,
+  //     maxDropBps, lithosExecFeeErg, lithosExecFeeLit, limitIn, nextFillHeight, minInterval,
+  //     expiryHeight, minFill]. Fees are per fill, amounts raw.
   // R7: (Coll[Byte], Coll[Byte]) - (tokenIn, tokenOut), an empty ID meaning ERG
   // R8: SigmaProp - cancellation authorization
-  // R9: Coll[Byte] - the first stream box's ID, absent on that box. Every payout and refund
+  // R9: Coll[Byte] - the first order box's ID, absent on that box. Every payout and refund
   //     carries it in R4.
 
   // CONSTANTS
   // CONST_SETTLEMENT_NFT: settlement singleton NFT
-  // CONST_LIT_ID: LIT token ID, the only token a stream holds besides tokenIn
+  // CONST_LIT_ID: LIT token ID, the only token an order holds besides tokenIn
 
   // CONTEXT VARS
   // CTX(0): Byte - 0 settlement fill, 1 cancel, 2 expiry refund
   // CTX(1): Int - fill: singleton input index
-  // CTX(2): Int - fill: the chunk's payout output; expiry: the refund output
-  // CTX(3): Int - fill: the successor output, or on the last chunk the refund output
+  // CTX(2): Int - fill: the payout output; expiry: the refund output
+  // CTX(3): Int - fill: the successor output, or on the last fill the refund output
+  // CTX(4): Long - limit order fill: the tokenIn it sells (read by the logic too)
 
   // ASSUMPTIONS
-  // - The settlement logic prices each chunk, charges its fee tier and holds it to maxDropBps. A
-  //   bad logic version can cost a chunk everything above chunkMinOut and its fees, never more,
-  //   and at most one chunk per minInterval blocks.
-  // - A payout buying a token takes 0.001 ERG of the stream's value; one buying ERG holds only
+  // - The settlement logic prices each fill, charges its fee tier and holds it to maxDropBps. A
+  //   bad logic version can cost a fill everything above its floor and its fees, never more, and
+  //   at most one fill per minInterval blocks.
+  // - A payout buying a token takes 0.001 ERG of the order's value; one buying ERG holds only
   //   what was bought, so the logic reads its whole value as bought.
-  // - A stream holding any token other than tokenIn and its LIT fees, or too little ERG for its
-  //   chunks, can only be cancelled or expire, which returns everything.
+  // - Each limit fill but the last sells at least minFill, so ceil(left / minFill) fills' ERG and
+  //   LIT fees always cover the fills left.
+  // - An order holding any token other than tokenIn and its LIT fees, or too little ERG for its
+  //   fills, can only be cancelled or expire, which returns everything.
 
   // A value used on more than one path is evaluated on every path. Each mode's boxes therefore
   // fall back to this box, index variables default to -1, and a cancel reads only R8: every other
-  // register read goes to index 10, which no box has, so a malformed stream can always be cancelled.
+  // register read goes to index 10, which no box has, so a malformed order can always be cancelled.
   val mode       = getVar[Byte](0).get
   val settleFill = mode == 0.toByte
   val expiring   = mode == 2.toByte
@@ -80,42 +90,67 @@
     SELF.R8[SigmaProp].get
   } else if (expiring) {
     sigmaProp(
-      terms.size == 9 &&
+      (terms.size == 9 || terms.size == 10) &&
       HEIGHT >= expiry &&
       attributed &&
       payout.value >= SELF.value &&
       payout.tokens == SELF.tokens
     )
-  } else if (settleFill && terms.size == 9 && HEIGHT < expiry) {
+  } else if (settleFill && (terms.size == 9 || terms.size == 10) && HEIGHT < expiry) {
+    val limitOrder = terms.size == 10
     val tokenIn    = pair._1
     val tokenOut   = pair._2
     val ergIn      = tokenIn.size == 0
     val ergOut     = tokenOut.size == 0
+    // A stream's chunk, or a limit order's tokenIn left.
     val chunkIn    = terms.getOrElse(0, 0L)
+    // A stream's chunkMinOut, or a limit order's limitOut.
     val chunkMin   = terms.getOrElse(1, 0L)
     val maxDrop    = terms.getOrElse(2, -1L)
     val feeErg     = terms.getOrElse(3, -1L)
     val feeLit     = terms.getOrElse(4, -1L)
+    // A stream's chunksLeft, or a limit order's limitIn.
     val chunksLeft = terms.getOrElse(5, 0L)
     val nextFill   = terms.getOrElse(6, 0L)
     val interval   = terms.getOrElse(7, 0L)
+    val minFill    = terms.getOrElse(9, 0L)
     val sellsLit   = tokenIn == CONST_LIT_ID
-    val lastChunk  = chunksLeft == 1L
 
-    // ERG one chunk spends: what it sells, its fee and, buying a token, the payout's box value.
-    val chunkErg = (if (ergIn) chunkIn else 0L) + feeErg + (if (ergOut) 0L else 1000000L)
+    // What this fill sells: one chunk, or the amount in a limit order's CTX(4).
+    val fill     = if (limitOrder) getVar[Long](4).getOrElse(0L) else chunkIn
+    val lastFill = if (limitOrder) fill == chunkIn else chunksLeft == 1L
+
+    // ERG one fill spends beside what it sells: its fee and, buying a token, the payout's box value.
+    val fillFeeErg = feeErg + (if (ergOut) 0L else 1000000L)
+    val fillErg    = (if (ergIn) fill else 0L) + fillFeeErg
+    // Fills a limit order can still take: every one but the last sells at least minFill.
+    val fillsMax   = if (limitOrder && minFill > 0L) (chunkIn.toBigInt + minFill - 1L) / minFill.toBigInt else 0L.toBigInt
+
+    val inHeld  = held((SELF, tokenIn)).toBigInt
+    val litHeld = held((SELF, CONST_LIT_ID)).toBigInt
+    def onlyOwnTokens(holder: Box): Boolean =
+      holder.tokens.forall { (heldEntry: (Coll[Byte], Long)) =>
+        heldEntry._1 == tokenIn || (heldEntry._1 == CONST_LIT_ID && feeLit > 0L)
+      }
 
     // Does a box hold exactly `count` chunks' tokenIn and LIT fees, and no other token?
     def holdsChunks(holding: (Box, Long)): Boolean = {
-      val count   = holding._2.toBigInt
-      val inHeld  = held((holding._1, tokenIn)).toBigInt
-      val litHeld = held((holding._1, CONST_LIT_ID)).toBigInt
-      holding._1.tokens.forall { (heldEntry: (Coll[Byte], Long)) =>
-        heldEntry._1 == tokenIn || (heldEntry._1 == CONST_LIT_ID && feeLit > 0L)
-      } &&
-      (if (sellsLit) inHeld == count * chunkIn + count * feeLit
-       else (ergIn || inHeld == count * chunkIn) && litHeld == count * feeLit)
+      val count     = holding._2.toBigInt
+      val chunkHeld = held((holding._1, tokenIn)).toBigInt
+      val feesHeld  = held((holding._1, CONST_LIT_ID)).toBigInt
+      onlyOwnTokens(holding._1) &&
+      (if (sellsLit) chunkHeld == count * chunkIn + count * feeLit
+       else (ergIn || chunkHeld == count * chunkIn) && feesHeld == count * feeLit)
     }
+
+    // Does this limit order hold what is left and every remaining fill's LIT fee and ERG?
+    val limitLitFees = fillsMax * feeLit
+    val limitErg     = fillsMax * fillFeeErg
+    val holdsLimit =
+      onlyOwnTokens(SELF) &&
+      (if (sellsLit) inHeld >= chunkIn.toBigInt + limitLitFees
+       else (ergIn || inHeld >= chunkIn.toBigInt) && litHeld >= limitLitFees) &&
+      SELF.value.toBigInt >= (if (ergIn) chunkIn else 0L).toBigInt + limitErg + 1000000L
 
     val validTerms =
       (ergIn || tokenIn.size == 32) &&
@@ -130,25 +165,43 @@
       chunksLeft >= 1L &&
       interval >= 1L &&
       HEIGHT >= nextFill &&
-      holdsChunks((SELF, chunksLeft)) &&
-      SELF.value.toBigInt >= chunksLeft.toBigInt * chunkErg + 1000000L
+      (if (limitOrder) {
+        minFill > 0L && fill > 0L && fill <= chunkIn && (fill >= minFill || lastFill) && holdsLimit
+      } else {
+        holdsChunks((SELF, chunksLeft)) &&
+        SELF.value.toBigInt >= chunksLeft.toBigInt * fillErg + 1000000L
+      })
 
-    // The chunk's payout: at least chunkMinOut bought, plus 0.001 ERG when buying a token.
+    // The payout: a stream's chunk buys at least chunkMinOut, a limit fill at least limitOut per
+    // limitIn, cross-multiplied so nothing rounds; plus 0.001 ERG when buying a token.
     val bought = if (ergOut) payout.value else held((payout, tokenOut))
+    val floorMet =
+      if (limitOrder) bought.toBigInt * chunksLeft.toBigInt >= fill.toBigInt * chunkMin.toBigInt
+      else bought >= chunkMin
     val paid =
       attributed &&
       payoutIdx != carryIdx &&
-      bought >= chunkMin &&
+      floorMet &&
       (ergOut || payout.value >= 1000000L)
 
-    // Every chunk but the last leaves a successor holding one chunk less, fillable minInterval
-    // blocks on; the last refunds what is left to the recipient.
-    val nextTerms = terms.slice(0, 5) ++ Coll(chunksLeft - 1L, HEIGHT.toLong + interval, interval, expiry)
+    // A limit order's next box keeps all it held less what the fill sells and its fees.
+    val spentIn = (if (sellsLit) fill + feeLit else fill).toBigInt
+    val keepsRest =
+      (ergIn || held((carryOut, tokenIn)).toBigInt >= inHeld - spentIn) &&
+      (sellsLit || held((carryOut, CONST_LIT_ID)).toBigInt >= litHeld - feeLit) &&
+      carryOut.value >= SELF.value - fillErg
+
+    // Every fill but the last leaves a successor holding the rest, fillable minInterval blocks on;
+    // the last refunds what is left to the recipient.
+    val nextTerms =
+      if (limitOrder) Coll(chunkIn - fill, chunkMin, maxDrop, feeErg, feeLit, chunksLeft,
+        HEIGHT.toLong + interval, interval, expiry, minFill)
+      else terms.slice(0, 5) ++ Coll(chunksLeft - 1L, HEIGHT.toLong + interval, interval, expiry)
     val carried =
-      if (lastChunk) {
+      if (lastFill) {
         carryOut.propositionBytes == recipient &&
         carryOut.getReg[Coll[Byte]](carryReg).getOrElse(Coll[Byte]()) == origin &&
-        carryOut.value >= SELF.value - chunkErg
+        (if (limitOrder) keepsRest else carryOut.value >= SELF.value - fillErg)
       } else {
         carryOut.propositionBytes == SELF.propositionBytes &&
         carryOut.getReg[Coll[Byte]](carryReg).getOrElse(Coll[Byte]()) == recipient &&
@@ -158,8 +211,8 @@
         carryOut.getReg[SigmaProp](if (settleFill) 8 else 10).getOrElse(sigmaProp(false)).propBytes ==
           SELF.getReg[SigmaProp](if (settleFill) 8 else 10).getOrElse(sigmaProp(true)).propBytes &&
         carryOut.getReg[Coll[Byte]](if (settleFill) 9 else 10).getOrElse(Coll[Byte]()) == origin &&
-        holdsChunks((carryOut, chunksLeft - 1L)) &&
-        carryOut.value >= SELF.value - chunkErg
+        (if (limitOrder) keepsRest
+         else holdsChunks((carryOut, chunksLeft - 1L)) && carryOut.value >= SELF.value - fillErg)
       }
 
     // The singleton is spent under its settlement op.

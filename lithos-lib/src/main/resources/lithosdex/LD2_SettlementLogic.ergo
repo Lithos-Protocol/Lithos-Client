@@ -55,7 +55,8 @@
   //      previous-block quote less parameter 15. Fee auctions may be bought beside a batch; their
   //      payout is never counted as the batch's rollup payment.
   //   9. An LD2_StreamOrder fills one chunk as an order of R6(0) under every rule above, a full fee
-  //      tier included. Its payout holds only what it bought.
+  //      tier included; a limit order (one with ten terms) fills as an order of its CTX(4). Either
+  //      payout holds only what it bought.
   //  10. An LD2_ChainOrder hop fills as an order of R6(0) on its pair, held to maxDropBps against
   //      the venues it names there, every one of its venues listed, paying no fee before its last
   //      hop. Every other hop checks the record its continuation appends: the chain's routed
@@ -79,7 +80,9 @@
   //              X on ERG pairs; on token pairs X has the lower signed byteArrayToBigInt.
   //   [128]      kind: index into the singleton's R6 venue types
   //              0 V2 full-range, 1 V2 CL position, 2 ErgoDEX ERG/token, 3 ErgoDEX token/token,
-  //              4 the V1 ERG/LIT hub
+  //              4 the V1 ERG/LIT hub, 5 MewFinance token/token
+  //              Kinds 2 to 4 each require OUTPUTS(0), so a transaction holds at most one of them.
+  //              A Mew pool finds its successor through its own CTX(0) and fits beside any other.
   //   [129, 137) fee numerator over 10,000: the protected fee on V2 venues; on the V1 hub its pool
   //              fee after the larger input fee, floor(dexFee * (10000 - inputFee) / 10000)
   //   [137, 153) previous-block real reserves X, Y
@@ -168,6 +171,9 @@
   //   them all and the plain batch refuses chained orders and surplus boxes; every op checks the rest.
   // - Each V2 pool checks its own curve, fee extraction and deposit proportionality on its Op 1 leg.
   //   Each legacy venue checks its own curve. This logic reads only their reserve deltas.
+  // - A Mew pool reads its successor's index from its own CTX(0), an Int, and checks the successor's
+  //   script, fee, tokens and creation height itself. A typed read of a variable holding another
+  //   type fails the spend, so this logic reads CTX(0) as a Byte only from V2 legs.
   // - Orders and streams check their own floor, payout tag and terms under mode 0; this logic
   //   adds the batch price, maxDropBps and the venue list. LP income is checked per currency; how
   //   much of it compounds is the builder's choice, and either way it belongs to the pool's LPs.
@@ -216,9 +222,9 @@
   }
 
   // A venue box read in its own orientation: (tokenA, tokenB) and [fee, realA, realB, vA, vB].
-  // Kinds 0 and 1 read R4, R5, R6 and R7; kinds 2 and 3 read R4 as an Int fee over 1,000; kind 4,
-  // the V1 hub (pool NFT, LIT, provision token), reads its fees in R5 and its pending in R6, and
-  // its real reserves are its balances less pending.
+  // Kinds 0 and 1 read R4, R5, R6 and R7; kinds 2 and 3 read R4 as an Int fee over 1,000, and kind
+  // 5 as one over 10,000; kind 4, the V1 hub (pool NFT, LIT, provision token), reads its fees in R5
+  // and its pending in R6, and its real reserves are its balances less pending.
   def venuePair(read: (Box, Int)): (Coll[Byte], Coll[Byte]) = {
     val venueBox  = read._1
     val v2Kind    = read._2 < 2
@@ -240,7 +246,8 @@
     val policy   = venueBox.getReg[Coll[Long]](if (v2Kind) 4 else 10).getOrElse(Coll(0L, 0L, 0L, 0L, 0L))
     val balances = venueBox.getReg[Coll[Long]](if (v2Kind || hubKind) 6 else 10).getOrElse(Coll(0L, 0L, 0L))
     val offsets  = venueBox.getReg[(BigInt, BigInt)](if (read._2 == 1) 5 else 10).getOrElse((big0, big0))
-    val legacyFee = venueBox.getReg[Int](if (read._2 == 2 || read._2 == 3) 4 else 10).getOrElse(0)
+    val mewKind  = read._2 == 5
+    val legacyFee = venueBox.getReg[Int](if (read._2 == 2 || read._2 == 3 || mewKind) 4 else 10).getOrElse(0)
     val hubFees  = venueBox.getReg[Coll[Long]](if (hubKind) 5 else 10).getOrElse(Coll(0L, 0L, 0L))
     val hubInFee = if (hubFees.getOrElse(1, 0L) > hubFees.getOrElse(2, 0L)) hubFees.getOrElse(1, 0L) else hubFees.getOrElse(2, 0L)
     val heldA    = if (pairIds._1 == CONST_ERG_ID) venueBox.value.toBigInt - balances.getOrElse(2, 0L) else amountOf((venueBox, pairIds._1))
@@ -248,6 +255,7 @@
     Coll(
       if (v2Kind) policy(1)
       else if (hubKind) hubFees.getOrElse(0, 0L) * (10000L - hubInFee) / 10000L
+      else if (mewKind) legacyFee.toLong
       else legacyFee.toLong * 10L,
       (heldA - balances(0)).toLong,
       (heldB - balances(1)).toLong,
@@ -299,7 +307,7 @@
     val shapeOffsets = shapeBox.getReg[(BigInt, BigInt)](if (shapeKind == 1) 5 else 10).getOrElse((big0, big0))
     val shapeAccs    = shapeBox.getReg[(BigInt, BigInt)](if (shapeKind == 0) 5 else 10).getOrElse((big0, big0))
     val shapeLocked  = shapeBox.getReg[Long](if (shapeKind == 0) 8 else 10).getOrElse(-1L)
-    val shapeFee     = shapeBox.getReg[Int](if (shapeKind == 2 || shapeKind == 3) 4 else 10).getOrElse(0)
+    val shapeFee     = shapeBox.getReg[Int](if (shapeKind == 2 || shapeKind == 3 || shapeKind == 5) 4 else 10).getOrElse(0)
     val shapeHubFees = shapeBox.getReg[Coll[Long]](if (shapeKind == 4) 5 else 10).getOrElse(Coll[Long]())
     val shapeX       = shapeIds.getOrElse(0, Coll[Byte]())
     val shapeY       = shapeIds.getOrElse(1, Coll[Byte]())
@@ -375,6 +383,8 @@
       shapeReal(1) >= 0L &&
       shapeReal(2) >= 0L
 
+    // ErgoDEX and Mew pools: pool NFT, LP token, then the pair. ErgoDEX fees are over 1,000, Mew's
+    // over 10,000.
     val lpToken = shapeTokens.getOrElse(1, (Coll[Byte](), 0L))._1
     val legacyShape =
       tokenCount == (if (shapeKind == 2) 3 else 4) &&
@@ -384,7 +394,7 @@
       firstToken._1 != shapePair._2 &&
       lpToken != shapePair._1 &&
       lpToken != shapePair._2 &&
-      shapeFee > 0 && shapeFee <= 1000 &&
+      shapeFee > 0 && shapeFee <= (if (shapeKind == 5) 10000 else 1000) &&
       shapePair._1 != shapePair._2 &&
       shapeReal(1) > 0L &&
       shapeReal(2) > 0L
@@ -428,7 +438,7 @@
     val listed    = entries(k)
     val listedBox = CONTEXT.dataInputs(boxIdx(k))
     val kind      = kindOf(listed)
-    kind >= 0 && kind < 5 && kind < types.size &&
+    kind >= 0 && kind < 6 && kind < types.size &&
     blake2b256(listedBox.propositionBytes) == types(kind) &&
     canonical((xOf(listed), yOf(listed))) &&
     venueValid((listedBox, kind)) &&
@@ -487,13 +497,16 @@
   val onPair   = entries.filter { (pairEntry: Coll[Byte]) => xOf(pairEntry) == tokenX && yOf(pairEntry) == tokenY }
   def isLeg(listedVenue: Coll[Byte]): Boolean =
     legs.exists { (legOf: (Int, (Int, Int))) => idOf(entries(legOf._1)) == idOf(listedVenue) }
+  // Kinds 2 to 4, each requiring OUTPUTS(0): a transaction holds at most one. Kinds 2 to 5 are all
+  // outside this settlement: they owe no LP shares and earn no CoW fee.
+  def onePerTx(singleKind: Int): Boolean = singleKind >= 2 && singleKind < 5
 
   // Legs: each matches its listed state, runs a listed venue type, and is the only input of
   // that venue type it stands for. V2 legs run Op 1 pointing at the leg's own successor output.
-  // ErgoDEX legs swap along their exact floor curve without minting LP tokens, with a sole output.
-  // V1 hub legs pay exactly the hub's two-stage output: the input fee into pending, then the curve
-  // at the pool fee on the rest, against reserves net of pending. The hub's own check is only an
-  // inequality, so without this a producer holding hub shares could leave value in it.
+  // ErgoDEX and Mew legs swap along their exact floor curve without minting LP tokens, with a sole
+  // output. V1 hub legs pay exactly the hub's two-stage output: the input fee into pending, then
+  // the curve at the pool fee on the rest, against reserves net of pending. Each of these venues
+  // checks only an inequality, so without this a producer holding its shares could leave value in it.
   val legEntries = legs.map { (leg: (Int, (Int, Int))) => entries(leg._1) }
   val validLegs = legs.indices.forall { (n: Int) =>
     val leg       = legs(n)
@@ -501,13 +514,14 @@
     val legKind   = kindOf(listed)
     val legIn     = INPUTS(leg._2._1)
     val legOut    = OUTPUTS(leg._2._2)
-    val legOp     = CONTEXT.getVarFromInput[Byte](leg._2._1.toShort, 0.toByte).getOrElse(-1.toByte)
+    // A Mew pool's CTX(0) is an Int, so only a V2 leg's is read; other legs read variable 127.
+    val legOp     = CONTEXT.getVarFromInput[Byte](leg._2._1.toShort, (if (legKind < 2) 0 else 127).toByte).getOrElse(-1.toByte)
     val legNext   = CONTEXT.getVarFromInput[Int](leg._2._1.toShort, 1.toByte).getOrElse(-1)
     // An ErgoDEX pool's LP token, the V1 hub's provision token: a swap keeps it.
     val lpSlot    = if (legKind == 4) 2 else 1
     val lpBefore  = legIn.tokens.getOrElse(lpSlot, (CONST_ERG_ID, 0L))
     val lpAfter   = legOut.tokens.getOrElse(lpSlot, (CONST_ERG_ID, 0L))
-    val dexKind   = legKind == 2 || legKind == 3
+    val dexKind   = legKind == 2 || legKind == 3 || legKind == 5
     val dexBefore = if (dexKind) venueNumbers((legIn, legKind)) else Coll(0L, 1L, 1L, 0L, 0L)
     val dexAfter  = if (dexKind) venueNumbers((legOut, legKind)) else Coll(0L, 1L, 1L, 0L, 0L)
     val dA        = dexAfter(1).toBigInt - dexBefore(1)
@@ -584,16 +598,24 @@
   val orderIdx = INPUTS.indices.filter { (oi: Int) => orderLike(blake2b256(INPUTS(oi).propositionBytes)) }
   val orders   = orderIdx.map { (om: Int) => INPUTS(om) }
   def sellsX(orderBox: Box): Boolean = canon(orderBox.R7[(Coll[Byte], Coll[Byte])].get._1) == tokenX
+  // What the order at an input sells: R6(0), or a limit order's fill, which its own CTX(4) holds and
+  // its script checks. Any other order reads absent variable 127.
+  def soldBy(soldIdx: Int): Long = {
+    val soldBox   = INPUTS(soldIdx)
+    val soldTerms = soldBox.R6[Coll[Long]].get
+    val limitFill = soldTerms.size == 10 && blake2b256(soldBox.propositionBytes) == CONST_STREAM_HASH
+    CONTEXT.getVarFromInput[Long](soldIdx.toShort, (if (limitFill) 4 else 127).toByte).getOrElse(soldTerms(0))
+  }
   val pairedOrders = orders.forall { (pairedIn: Box) =>
     val orderPair = pairedIn.R7[(Coll[Byte], Coll[Byte])].get
     (canon(orderPair._1) == tokenX && canon(orderPair._2) == tokenY) ||
     (canon(orderPair._1) == tokenY && canon(orderPair._2) == tokenX)
   }
-  val orderedX = orders.fold(big0, { (sumX: BigInt, xOrder: Box) =>
-    if (sellsX(xOrder)) sumX + xOrder.R6[Coll[Long]].get(0) else sumX
+  val orderedX = orderIdx.fold(big0, { (sumX: BigInt, xIdx: Int) =>
+    if (sellsX(INPUTS(xIdx))) sumX + soldBy(xIdx) else sumX
   })
-  val orderedY = orders.fold(big0, { (sumY: BigInt, yOrder: Box) =>
-    if (sellsX(yOrder)) sumY else sumY + yOrder.R6[Coll[Long]].get(0)
+  val orderedY = orderIdx.fold(big0, { (sumY: BigInt, yIdx: Int) =>
+    if (sellsX(INPUTS(yIdx))) sumY else sumY + soldBy(yIdx)
   })
 
   // LD2_BuyLit boxes sell their ERG less one minimum box value, which funds their payout. They
@@ -740,7 +762,7 @@
     val terms     = filled.R6[Coll[Long]].get
     val named     = filled.R5[Coll[Coll[Byte]]].get
     val xSide     = sellsX(filled)
-    val amountIn  = terms(0).toBigInt
+    val amountIn  = soldBy(filledIdx).toBigInt
     val owed      = owedFor((amountIn, xSide))
     val reference = bestQuote((named, (amountIn, xSide)))
     val payout    = OUTPUTS.getOrElse(CONTEXT.getVarFromInput[Int](filledIdx.toShort, 2.toByte).getOrElse(-1), SELF)
@@ -768,7 +790,8 @@
   val noRoll    = Coll[(Coll[Byte], BigInt)]()
   def isLegId(legId: Coll[Byte]): Boolean = legEntries.exists { (legEntry: Coll[Byte]) => idOf(legEntry) == legId }
   def movedOf(movedLeg: Int): BigInt = { val mx = flows(movedLeg)(0); if (mx < 0) big0 - mx else mx }
-  val anyLegacyLeg = legEntries.exists { (legacyEntry: Coll[Byte]) => kindOf(legacyEntry) >= 2 }
+  // Fee tiers count hops through a one-per-transaction venue: a Mew hop chains for anyone.
+  val anyLegacyLeg = legEntries.exists { (legacyEntry: Coll[Byte]) => onePerTx(kindOf(legacyEntry)) }
   // Does a box hold at least these shares, and 0.001 ERG beside them?
   def holdsShares(holding: (Box, Coll[(Coll[Byte], Long)])): Boolean =
     (holding._2.map { (share: (Coll[Byte], Long)) => share._1 } ++ Coll(CONST_ERG_ID)).forall { (asset: Coll[Byte]) =>
@@ -1264,13 +1287,13 @@
     val rateB = spotTerms(rated._2)
     rateA._1 * rateB._2 * (10000L + params(10)) >= rateB._1 * rateA._2 * 10000L
   }
-  val dexLegs = legEntries.filter { (dexLeg: Coll[Byte]) => kindOf(dexLeg) >= 2 }
-  // Only one ErgoDEX pool fits in a transaction, so an ErgoDEX leg must be the best-priced
-  // ErgoDEX venue at the start, and the other ErgoDEX venues then do not bind.
+  val dexLegs = legEntries.filter { (dexLeg: Coll[Byte]) => onePerTx(kindOf(dexLeg)) }
+  // Only one ErgoDEX pool or V1 hub fits in a transaction, so such a leg must be the best-priced
+  // of those venues at the start, and the others then do not bind. V2 and Mew venues always bind.
   val bestDexLeg = dexLegs.forall { (dexUsed: Coll[Byte]) =>
     onPair.forall { (dexRival: Coll[Byte]) =>
       val dexRivalLive = usable(dexRival)
-      kindOf(dexRival) < 2 || idOf(dexRival) == idOf(dexUsed) || !dexRivalLive || rateAtLeast((dexUsed, dexRival))
+      !(onePerTx(kindOf(dexRival))) || idOf(dexRival) == idOf(dexUsed) || !dexRivalLive || rateAtLeast((dexUsed, dexRival))
     }
   }
   val marginsEqual = legs.indices.forall { (bestLeg: Int) =>
@@ -1278,7 +1301,7 @@
     takenBy(bestLeg) <= 0 || updatedPair.forall { (rival: Coll[Byte]) =>
       val rivalLive  = usable(rival)
       val rivalIsLeg = legEntries.exists { (rivalLeg: Coll[Byte]) => idOf(rivalLeg) == idOf(rival) }
-      val rivalBinds = kindOf(rival) < 2 || dexLegs.size == 0 || rivalIsLeg
+      val rivalBinds = !(onePerTx(kindOf(rival))) || dexLegs.size == 0 || rivalIsLeg
       idOf(rival) == idOf(legAfter) || !rivalLive || !rivalBinds || rateAtLeast((legAfter, rival))
     }
   }

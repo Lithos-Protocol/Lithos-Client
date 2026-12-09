@@ -161,9 +161,19 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               loaded.toOption
             }
 
+            // Mew token/token pools with both tokens verified, when the singleton lists kind 5.
+            val mewPools = LD2MewPools.discover(nodeApi, parentCtx, singleton,
+              configs.VerifiedRegistry.forNetwork(parentCtx.getNetworkType)).recover { case ex =>
+              logger.warn(s"V2 Mew pool discovery skipped at $parent: ${ex.getMessage}")
+              Vector.empty
+            }.get
+            mewPools.foreach { case (_, box) => boxes += box.boxId -> box }
+
             // The ERG/LIT hubs and full-range pools come first, so neither positions nor ErgoDEX
             // pools can push them out of the venue cap: LIT fees and LD2_BuyLit boxes price on them.
-            val prioritized = (hubVenueOpt.toVector ++ v1Hub.toVector ++ fullRanges.map(_._1) ++ positions.map(_._1) ++ legacyList)
+            // Mew pools follow them, ahead of positions, since a Mew pool may be a token's deepest market.
+            val prioritized = (hubVenueOpt.toVector ++ v1Hub.toVector ++ fullRanges.map(_._1) ++ mewPools.map(_._1) ++
+              positions.map(_._1) ++ legacyList)
               .foldLeft(Vector.empty[LD2SettlementBuilder.Venue]) { (kept, v) => if (kept.exists(_.idHex == v.idHex)) kept else kept :+ v }
             val allVenues: Vector[LD2SettlementBuilder.Venue] =
               listable(singleton.params, prioritized).take(MaxPreparedVenues).sortBy(_.idHex)
@@ -436,7 +446,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         .filterNot(o => mempoolSpent(o.input.id.toString))
         .map(LD2OrderDiscovery.Prepared(_)).toVector
       val pendingIds = pendingOrders.iterator.map(_.order.input.id).toSet
-      val allOrders = (pendingOrders ++ confirmedOrders.filterNot(p => pendingIds(p.order.input.id)))
+      val gathered = (pendingOrders ++ confirmedOrders.filterNot(p => pendingIds(p.order.input.id)))
         .filter { item =>
           val o = item.order
           !spentInputIds(o.input.id.toString) &&
@@ -448,6 +458,16 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             case _                  => true
           })
         }
+      // A limit order resting away from the price is skipped on a quote check alone, unless an order
+      // on the other side of its pair could cross it at the midpoint.
+      val crossSides = gathered.iterator.filterNot(_.order.isInstanceOf[LD2Streams.LimitOrder])
+        .map(p => (pairKey(p.order.canonicalPair), p.order.sellsCanonicalX)).toSet
+      val allOrders = gathered.filter(_.order match {
+        case l: LD2Streams.LimitOrder =>
+          crossSides((pairKey(l.canonicalPair), !l.sellsCanonicalX)) ||
+            l.quotedAtLimit(initialEntries.filter(_.onPair(l.canonicalPair._1, l.canonicalPair._2)))
+        case _ => true
+      })
 
       val ordersByPair = allOrders.groupBy(p => pairKey(p.order.canonicalPair))
       val chainLaterPairKeys = allOrders.iterator.collect { case p if p.order.isInstanceOf[LD2Chains.Chain] =>
@@ -487,7 +507,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         (extCandidateKeys(key) && until.hasTimeLeft() && {
           val found = LD2ExternalOrders.best(child.context, scripts, probeState, pair,
             Vector.empty, Vector.empty, extSnapshot, initialClaims, height, producer,
-            minProfitNanoErg = minMinerReward, deadline = until)
+            minProfitNanoErg = 0L, deadline = until)
           found.foreach(probedExternal.put(key, _))
           found.isDefined
         })
@@ -707,6 +727,15 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             }
           }
 
+          // Limit orders sell as much as their limit allows beside the batch's other orders, each sized
+          // against those before it; one that cannot meet its limit even at its least fill is left out.
+          def sizedLimits(fills: Vector[LD2Orders.Fill], pair: (Array[Byte], Array[Byte])): Vector[LD2Orders.Fill] = {
+            val (limits, rest) = fills.partition(_.isInstanceOf[LD2Streams.LimitOrder])
+            limits.collect { case l: LD2Streams.LimitOrder => l }.foldLeft(rest) { (acc, l) =>
+              LD2SettlementBuilder.sizeLimitFill(chainState, pair, acc, l).fold(acc)(acc :+ _)
+            }
+          }
+
           // 2. Order/stream/chain batches on `pair`. Releasing actionable surplus boxes in every batch.
           def orderBatches(pair: (Array[Byte], Array[Byte]), offeredBuyLits: Vector[LD2BuyLits.BuyLitBox]): Boolean = {
             val key       = pairKey(pair)
@@ -727,7 +756,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 // Truncation by budget or caps may drop orders on the net side; trim the opposing
                 // side until the batch nets the block's way again.
                 val selectedOrders = grouping.direction.fold(fitting)(dir => trimToDirection(fitting, dir, grouping.refs))
-                val pairOrders     = selectedOrders.map(_.order)
+                val pairOrders     = sizedLimits(selectedOrders.map(_.order), pair)
                 val missingAnc     = selectedOrders.flatMap(_.ancestors).distinct.filterNot(tx => runCarried(tx.id))
                 val batchAllowance = runBudget.less(missingAnc.map(_.sizeBytes.toLong).sum, missingAnc.map(_.cost).sum)
 
@@ -737,7 +766,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                     if (extSnapshot.isEmpty || !until.hasTimeLeft()) None
                     else LD2ExternalOrders.best(child.context, scripts, chainState, pair, pairOrders, buyLits,
                       extSnapshot, runClaims ++ mempoolSpent, height, producer,
-                      requiredDirection = grouping.direction, minProfitNanoErg = 1L, deadline = until).map(_.order)
+                      requiredDirection = grouping.direction, minProfitNanoErg = 0L, deadline = until).map(_.order)
                   def buildWith(offered: Vector[LD2BuyLits.BuyLitBox]) =
                     extOpt.flatMap(ext => tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, runFunding,
                       wallet.p2pk, height, explicitArb = None, requiredDirection = grouping.direction,
@@ -793,7 +822,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               cached.orElse(
                 LD2ExternalOrders.best(child.context, scripts, chainState, pair, Vector.empty, buyLits,
                   extSnapshot, allClaims, height, producer,
-                  requiredDirection = None, minProfitNanoErg = minMinerReward, deadline = until)
+                  requiredDirection = None, minProfitNanoErg = 0L, deadline = until)
               ).foreach { candidate =>
                 tryBuildPairBatch(child, chainState, guardData, pair, Vector.empty, runFunding, wallet.p2pk, height,
                   explicitArb = None, requiredDirection = None, buyLits = buyLits, external = Some(candidate.order),
@@ -1169,7 +1198,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private def parseFill(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Fill] =
     Try(box.toInputUTXO(ctx)).filter(_.id.toString == box.boxId).toOption.flatMap { in =>
       val parsed: Try[LD2Orders.Fill] =
-        if (in.contract == scripts.streamOrder) LD2Streams.parse(in, scripts)
+        if (in.contract == scripts.streamOrder) LD2Streams.parseAny(in, scripts)
         else if (in.contract == scripts.chainOrder) LD2Chains.parse(in, scripts)
         else LD2Orders.parse(in, scripts)
       parsed.toOption.filter(f => f.terms.expiryHeight > ctx.getHeight + 1 && settledPayoutFits(ctx, f))
@@ -1549,16 +1578,19 @@ object LD2ArbSource {
     }
 
   /**
-   * ErgoDEX pools the settlement lists beside the V2 venues, from
-   * `lithosdex-v2.settlement.legacyVenues`: entries `"<pool NFT hex>:<kind>"`, kind 2 for an
-   * ERG/token pool and 3 for a token/token pool. Malformed entries are skipped.
+   * Pools outside LithosDex the settlement lists beside the V2 venues, from
+   * `lithosdex-v2.settlement.legacyVenues`: entries `"<pool NFT hex>:<kind>"`, kind 2 for an ErgoDEX
+   * ERG/token pool, 3 for an ErgoDEX token/token pool and 5 for a Mew token/token pool, which also lists
+   * one whose tokens are not verified. Malformed entries are skipped.
    */
   def configuredLegacyVenues(config: Configuration): Vector[(ErgoId, Byte)] =
     config.getOptional[Seq[String]]("lithosdex-v2.settlement.legacyVenues").getOrElse(Seq.empty).flatMap { raw =>
       raw.split(":") match {
         case Array(nft, kind) =>
           Try((ErgoId.create(nft.trim), kind.trim.toByte)).toOption
-            .filter { case (_, k) => k == LD2Settlement.KindErgoDexN2T || k == LD2Settlement.KindErgoDexT2T }
+            .filter { case (_, k) =>
+              k == LD2Settlement.KindErgoDexN2T || k == LD2Settlement.KindErgoDexT2T || k == LD2Settlement.KindMewT2T
+            }
         case _ => None
       }
     }.toVector

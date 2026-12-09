@@ -24,6 +24,7 @@ object LD2Settlement {
   final val KindErgoDexN2T: Byte = 2
   final val KindErgoDexT2T: Byte = 3
   final val KindV1Hub: Byte      = 4
+  final val KindMewT2T: Byte     = 5
 
   /** ERG an LD2_BuyLit box keeps out of what it sells, to fund its payout. */
   final val BuyLitKeepErg: Long = 1000000L
@@ -127,6 +128,8 @@ object LD2Settlement {
 
     def onPair(x: Array[Byte], y: Array[Byte]): Boolean = tokenX.sameElements(x) && tokenY.sameElements(y)
     def isV2: Boolean = kind < 2
+    /** An ErgoDEX pool or the V1 hub: each requires OUTPUTS(0), so a transaction holds one. */
+    def onePerTx: Boolean = isOnePerTx(kind)
     def inRange: Boolean = curX > 0L && curY > 0L
     def sameVenue(other: Entry): Boolean = id.sameElements(other.id)
 
@@ -165,6 +168,12 @@ object LD2Settlement {
         buffer.getLong, buffer.getLong, buffer.getLong, buffer.getLong, buffer.getLong, buffer.getLong, buffer.getLong)
     }
   }
+
+  /**
+   * Kinds 2 to 4 each require OUTPUTS(0), so a transaction holds at most one of them. A Mew pool
+   * (kind 5) is outside the settlement like them, but finds its successor through its own CTX(0).
+   */
+  def isOnePerTx(kind: Byte): Boolean = kind >= 2 && kind < 5
 
   /** Is a's spot rate, raised by `toleranceBps`, at least b's? As the contract compares them. */
   def rateAtLeast(a: Entry, b: Entry, sellsX: Boolean, toleranceBps: Long): Boolean = {
@@ -344,6 +353,21 @@ object LD2Settlement {
         cowShare(leg.entry, xSide = false) + arbY + (if (residualX > 0) routedShare else 0))
     }
 
+    /**
+     * Profit from outside the venues split as an arb's surplus: parameter 0 of it to the V2 legs that
+     * moved, by the X each moved, and the rest, rounding included, to the rollup. With no V2 leg
+     * moved, all of it to the rollup.
+     */
+    def profitShares(profit: BigInt): (Vector[(Entry, BigInt)], BigInt) = {
+      val moved = v2Moved
+      if (moved <= 0 || profit <= 0) (Vector.empty, profit.max(0))
+      else {
+        val lp = profit * params.rebateBps / 10000
+        val shares = legs.filter(l => l.entry.isV2 && l.movedX > 0).toVector.map(l => l.entry -> lp * l.movedX / moved)
+        (shares, profit - shares.map(_._2).sum)
+      }
+    }
+
     /** The rollup's income per currency before execution fees: (X, Y). */
     def rollup: (BigInt, BigInt) =
       (cowRollX + cowUnownedX + (if (residualY > 0) rollRouted else 0) + (surplusX - lpArbX) + (if (dust) residualX else 0),
@@ -363,7 +387,7 @@ object LD2Settlement {
       val routedHere = routed && sideRest > 0
       val routedBps  = if (routedHere && sideTotal > 0) sideRest * 10000 / sideTotal else BigInt(0)
       val hopRoll    = if (routedHere && sideTotal > 0) rollRouted * cIn / sideTotal else BigInt(0)
-      val anyLegacy  = legs.exists(!_.entry.isV2)
+      val anyLegacy  = legs.exists(_.entry.onePerTx)
       val moved      = v2Moved
       val poolLegs   = if (!routedHere) Vector.empty else legs.filter(l => l.entry.isV2 && l.movedX > 0).toVector
       val hopPools   = poolLegs.map { leg =>
@@ -376,19 +400,19 @@ object LD2Settlement {
 
     /**
      * Best execution, given every on-pair entry after the batch: each leg that took the residual's
-     * input is no worse at the margin than any other usable venue, and an ErgoDEX leg is the best
-     * ErgoDEX venue at the start, with the other ErgoDEX venues then left out. Off-pair
-     * deposit-only legs trade nothing and are skipped.
+     * input is no worse at the margin than any other usable venue, and a one-per-transaction leg
+     * (ErgoDEX or the V1 hub) is the best such venue at the start, with the others then left out.
+     * V2 and Mew venues always bind. Off-pair deposit-only legs trade nothing and are skipped.
      */
     def bestExecution(after: Seq[Entry]): Boolean = !routed || {
-      val dexLegs = legs.map(_.entry).filter(!_.isV2)
+      val dexLegs = legs.map(_.entry).filter(_.onePerTx)
       val bestDex = dexLegs.forall(used => onPair.forall(rival =>
-        rival.isV2 || rival.sameVenue(used) || !rival.usable(sellsX) ||
+        !rival.onePerTx || rival.sameVenue(used) || !rival.usable(sellsX) ||
           rateAtLeast(used, rival, sellsX, params.bestExecutionBps)))
       val margins = legs.filter(leg => isOnPair(leg.entry) && (if (sellsX) leg.flowX else leg.flowY) > 0).forall { leg =>
         val legAfter = after.find(_.sameVenue(leg.entry)).get
         after.forall(rival => rival.sameVenue(legAfter) || !rival.usable(sellsX) ||
-          !(rival.isV2 || dexLegs.isEmpty || isLeg(rival)) ||
+          !(!rival.onePerTx || dexLegs.isEmpty || isLeg(rival)) ||
           rateAtLeast(legAfter, rival, sellsX, params.bestExecutionBps))
       }
       bestDex && margins

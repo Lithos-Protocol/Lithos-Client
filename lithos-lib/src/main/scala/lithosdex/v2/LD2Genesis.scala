@@ -421,8 +421,9 @@ object LD2Genesis {
   /**
    * Create the initial `LD2_Settlement` singleton box from an existing 1-unit settlement NFT box.
    *
-   * `venueTypes` normally starts with `scripts.poolTypes` followed by the ErgoDEX N2T and T2T
-   * proposition hashes (`[frGuardHash, clGuardHash, ergoDexN2THash, ergoDexT2THash]`).
+   * `venueTypes` holds one proposition hash per venue kind, in kind order: `scripts.poolTypes`, the
+   * ErgoDEX N2T and T2T pools, the V1 ERG/LIT hub and the Mew token/token pool
+   * (`[frGuardHash, clGuardHash, ergoDexN2THash, ergoDexT2THash, v1HubHash, mewT2THash]`).
    */
   def singleton(ctx: BlockchainContext,
                 scripts: LD2Scripts.Compiled,

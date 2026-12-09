@@ -222,6 +222,18 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     }
   }
 
+  /** POST /dex/v2/limits/check: open, since it signs nothing and reads only public chain state */
+  def quoteV2Limit(): Action[AnyContent] = Action.async { request =>
+    offPool(respond(v2.placeLimit(body[JsObject](request), send = false)))
+  }
+
+  /** POST /dex/v2/limits */
+  def placeV2Limit(): Action[AnyContent] = withApiKey {
+    Action.async { request =>
+      offPool(respond(v2.placeLimit(body[JsObject](request), send = true)))
+    }
+  }
+
   /** POST /dex/v2/chains/check */
   def quoteV2Chain(): Action[AnyContent] = Action.async { request =>
     offPool(respond(v2.placeChain(body[JsObject](request), send = false)))

@@ -43,9 +43,11 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
   private def legacyTypes(ctx: BlockchainContext): Seq[Contract] =
     Seq(script(ctx, "{ sigmaProp(HEIGHT > 2) }"), script(ctx, "{ sigmaProp(HEIGHT > 3) }"))
 
-  /** Kinds 0 to 4: the two V2 types, the two ErgoDEX stand-ins and the real V1 ERG/LIT hub script. */
+  /** Kinds 0 to 5: the two V2 types, the two ErgoDEX stand-ins, the real V1 ERG/LIT hub script and
+   *  the real Mew token/token pool tree. */
   private def venueTypes(ctx: BlockchainContext): Seq[Array[Byte]] =
-    v2(ctx).poolTypes ++ legacyTypes(ctx).map(_.hashedPropBytes) :+ LithosDexSpecBase.compiled(ctx).liquidityPool.hashedPropBytes
+    v2(ctx).poolTypes ++ legacyTypes(ctx).map(_.hashedPropBytes) :+
+      LithosDexSpecBase.compiled(ctx).liquidityPool.hashedPropBytes :+ LD2Scripts.mewT2TPool.hashedPropBytes
 
   private def readResource(path: String): String = {
     val resource = Source.fromResource("mockwebserver/node_responses/" + path)
@@ -2217,6 +2219,89 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
         Seq(v1Box(ctx, v1Next).setCreationHeight(b.height),
           b.successor(spent, stateHash(Seq(moved(v2E, ctx, v2NextBox, v2Next.reserves)), dirsAfter(plan))), v2NextBox) ++
           rollupOuts(b, Seq(v2E), rollFee + rollX, litId -> rollY) ++ buyLitOut(b, 1)))
+    }
+  }
+
+  // ─── Mew venues ────────────────────────────────────────────────────────────────────────
+
+  /** A Mew LIT/tokenA pool under the real Mew tree: tokens [NFT, LP, LIT, tokenA], R4 the fee over 10,000. */
+  private case class Mew(nft: ErgoId, lp: ErgoId, litReserve: Long, aReserve: Long, fee: Int = 9970) {
+    def box: UTXO = UTXO(LD2Scripts.mewT2TPool, Parameters.MinFee,
+      Seq(Token(nft, 1L), Token(lp, Long.MaxValue - 1000L), Token(litId, litReserve), Token(tokenA, aReserve)),
+      Seq(ErgoValue.of(fee)))
+    def entryAt(box: InputUTXO): Entry = Entry(nft.getBytes, LD2Settlement.stateOf(box), lit, tokenABytes,
+      LD2Settlement.KindMewT2T, fee.toLong, litReserve, aReserve, 0L, 0L, litReserve, aReserve)
+    /** Listed but untraded, so its state field is never checked. */
+    def listed: Entry = Entry(nft.getBytes, Array.fill[Byte](32)(5), lit, tokenABytes, LD2Settlement.KindMewT2T,
+      fee.toLong, litReserve, aReserve, 0L, 0L, litReserve, aReserve)
+    /** Mew's exact-input tokenA output for `litIn`, floored. */
+    def out(litIn: Long): Long = (BigInt(aReserve) * litIn * fee / (BigInt(litReserve) * 10000 + BigInt(litIn) * fee)).toLong
+  }
+
+  private val mewA = Mew(ErgoId.create("6e" * 32), ErgoId.create("6f" * 32), 100L * erg, 300L * erg)
+  private val mewB = Mew(ErgoId.create("7e" * 32), ErgoId.create("7f" * 32), 100L * erg, 300L * erg)
+  private val litA: (Array[Byte], Array[Byte]) = (lit, tokenABytes)
+
+  /**
+   * One order selling `amount` LIT for tokenA, all through the Mew pool `via` at input 1, which
+   * names its successor through its own CTX(0); `unused` Mew pools are listed beside it. The pool
+   * pays `under` tokenA less than its curve allows.
+   */
+  private def mewRoute(b: Block, via: Mew, amount: Long, unused: Seq[Mew] = Seq.empty, under: Long = 0L): Routed = {
+    val ctx = b.ctx
+    val mewIn = inputAt(via.box, ctx, 1, "63" * 32).withCtxVar(0.toByte, ErgoValue.of(1))
+    val mewE = via.entryAt(mewIn)
+    val listed = mewE +: unused.map(_.listed)
+    val paidOut = via.out(amount) - under
+    val plan = LD2Settlement.batch(params, listed, BigInt(amount), 0, Seq(Leg(mewE, amount, -paidOut)))
+    val nextMew = via.copy(litReserve = via.litReserve + amount, aReserve = via.aReserve - paidOut).box
+      .setCreationHeight(b.height)
+    val after = mewE.copy(state = LD2Settlement.stateOf(inputAt(nextMew, ctx, 0)), curX = via.litReserve + amount,
+      curY = via.aReserve - paidOut) +: unused.map(_.listed)
+    val o = order(b, amount, Some(litId), Some(tokenA), 1000L, 2, Seq(via.nft))
+    val spent = b.spend(b.singleton(b.height, stateHash(listed)), 0, batchVars(listed, Seq((0, (1, 1))), litA): _*)
+    val (rollX, rollY) = plan.rollup
+    val tx = b.mined(Seq(spent, mewIn, filled(o, 2), b.producerInput(5L * erg)),
+      Seq(b.successor(spent, stateHash(after, dirsAfter(plan, litA))), nextMew,
+        paid(b, o, Some(tokenA), plan.owedFor(BigInt(amount), sellsX = true))) ++
+        rollupOuts(b, listed, rollFee, litId -> rollX, tokenA -> rollY) ++ buyLitOut(b, 1))
+    Routed(tx, after, plan)
+  }
+
+  property("Initialization lists a Mew pool by the Mew tree and refuses a fee over 10,000") {
+    val dearMew = mewB.copy(fee = 10001)
+    initialized(_ => Seq(mewA.box, dearMew.box)) { init =>
+      val Seq(mewIn, dearIn) = init.venues
+      accepts(init.b.producer, init.tx(Seq(mewA.entryAt(mewIn)), Seq(mewIn)))
+      rejectsAtSigning(init.b.producer, init.tx(Seq(mewA.entryAt(mewIn), dearMew.entryAt(dearIn)), Seq(mewIn, dearIn)))
+      // Listed under ErgoDEX's token/token kind, the same box matches neither its type nor its fee scale.
+      rejectsAtSigning(init.b.producer,
+        init.tx(Seq(mewA.entryAt(mewIn).copy(kind = LD2Settlement.KindErgoDexT2T, feeNum = 99700L)), Seq(mewIn)))
+    }
+  }
+
+  property("A Mew pool can be a leg away from input 0: it names its own successor, and the logic holds it to the exact floor") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val routed = mewRoute(b, mewA, 2L * erg)
+      assert(routed.plan.routed && routed.plan.lpRouted == 0, "a Mew leg is outside the settlement: no LP part")
+      accepts(b.producer, routed.tx)
+      // One tokenA left in the pool: Mew's own curve accepts the gift, the settlement's exact floor does not.
+      rejectsAtSigning(b.producer, mewRoute(b, mewA, 2L * erg, under = 1L).tx)
+    }
+  }
+
+  property("Best execution binds between two Mew venues: the residual takes the better one at the margin") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val small = erg / 10
+      val dearA = mewA.copy(fee = 9900)
+      val better = mewRoute(b, mewB, small, unused = Seq(dearA))
+      assert(better.plan.bestExecution(better.after))
+      accepts(b.producer, better.tx)
+      val worse = mewRoute(b, dearA, small, unused = Seq(mewB))
+      assert(!worse.plan.bestExecution(worse.after))
+      rejectsAtSigning(b.producer, worse.tx)
     }
   }
 }

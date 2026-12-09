@@ -396,11 +396,13 @@ object LD2Chains {
         val fromX  = LD2Settlement.canonical(fromId, toId)
         val (px, py) = if (fromX) (fromId, toId) else (toId, fromId)
         val onHop  = entries.filter(_.onPair(px, py))
-        val bestQ  = onHop.map(_.quoteNow(cur, fromX)).foldLeft(BigInt(0))(_ max _)
+        val quoted = onHop.map(e => e -> e.quoteNow(cur, fromX))
+        val bestQ  = quoted.map(_._2).foldLeft(BigInt(0))(_ max _)
         if (bestQ <= 0 || !bestQ.isValidLong || !cur.isValidLong) return None
         val hasV2  = onHop.exists(_.isV2)
         val pools  = if (hasV2) Vector(LD2Settlement.HopPool(SyntheticPoolId, 0L, FullRoutedWeight)) else Vector.empty
-        val hasLeg = !hasV2 && onHop.nonEmpty
+        // A fee tier per hop through an ErgoDEX pool or the V1 hub; a Mew hop chains for anyone.
+        val hasLeg = !hasV2 && quoted.exists { case (e, q) => q == bestQ && e.onePerTx }
         restBuilder += LD2Settlement.HopRecord(10000L, hasLeg, cur.toLong, bestQ.toLong, 0L, 0L, pools)
         cur = bestQ
         m += 1

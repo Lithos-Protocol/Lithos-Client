@@ -129,8 +129,10 @@ object LD2SettlementBuilder {
    * (so SigmaUSD's oracle sits at `dataInputs(0)`); `appendDataInputs` follow `guardData` (so
    * ErgoDEX CL's config sits at `dataInputs(4)` and its index is passed to `placeWithData`).
    *
-   * What the external order is owed, and anything its inputs hold beyond what they sell, goes to
-   * the producer's change.
+   * Of what the external order is owed, its sources and the producer's fee take `keep`; the rest is
+   * profit. So is `surplusIn`: what its inputs bring of the currency it sells beyond what they sell
+   * and the producer's fee. The batch shares both as an arb's surplus: parameter 0 to the V2 legs that
+   * moved, by the X each moved, as extra dues, and the rest to the rollup.
    */
   final case class ExternalOrder(extX: Long,
                                  extY: Long,
@@ -138,9 +140,12 @@ object LD2SettlementBuilder {
                                  headInputs: Boolean = false,
                                  prependDataInputs: Seq[InputUTXO] = Seq.empty,
                                  appendDataInputs: Seq[InputUTXO] = Seq.empty,
-                                 placeWithData: Option[(Int, Int, Int) => (Seq[InputUTXO], Seq[UTXO])] = None) {
+                                 placeWithData: Option[(Int, Int, Int) => (Seq[InputUTXO], Seq[UTXO])] = None,
+                                 keep: Long,
+                                 surplusIn: Long = 0L) {
     require(extX >= 0L && extY >= 0L && (extX == 0L || extY == 0L) && (extX > 0L || extY > 0L),
       "An external order sells one side only")
+    require(keep >= 0L && surplusIn >= 0L, "An external order keeps and brings no negative amount")
 
     def build(firstIn: Int, firstOut: Int, firstAppendedDataIn: Int): (Seq[InputUTXO], Seq[UTXO]) =
       placeWithData.fold(place(firstIn, firstOut))(_(firstIn, firstOut, firstAppendedDataIn))
@@ -151,6 +156,8 @@ object LD2SettlementBuilder {
     def entry: LD2Settlement.Entry
     def input: InputUTXO
     def isV2: Boolean
+    /** An ErgoDEX pool or the V1 hub, which need input and output 0: a batch holds at most one. */
+    def onePerTx: Boolean = entry.onePerTx
     def flipped: Boolean
     def idHex: String = new ErgoId(entry.id).toString
     def pair: (Array[Byte], Array[Byte]) = (entry.tokenX, entry.tokenY)
@@ -256,7 +263,12 @@ object LD2SettlementBuilder {
     }
   }
 
-  /** A live ErgoDEX N2T (`kind = 2`) or T2T (`kind = 3`) venue. */
+  /**
+   * A live ErgoDEX N2T (`kind = 2`) or T2T (`kind = 3`) pool, or a MewFinance token/token pool
+   * (`kind = 5`). All three swap at a fee on the input along the floored constant-product curve;
+   * a Mew pool reads its successor's index from its own CTX(0), so a batch places it beside the V2
+   * legs instead of at index 0.
+   */
   final case class LegacyVenue(input: InputUTXO,
                                kind: Byte,
                                feeInt: Int,
@@ -314,20 +326,26 @@ object LD2SettlementBuilder {
         }
       (nextBox, out)
     }
+
+    /** The leg's input as a batch spends it: a Mew pool names its successor at `successorIdx`. */
+    def spentAs(successorIdx: Int): InputUTXO =
+      if (kind == LD2Settlement.KindMewT2T) input.withCtxVar(0.toByte, ErgoValue.of(successorIdx)) else input
   }
 
   object LegacyVenue {
-    /** Parse an ErgoDEX N2T (`kind = 2`) or T2T (`kind = 3`) pool box into a [[LegacyVenue]]. */
+    /** Parse an ErgoDEX N2T (`kind = 2`), ErgoDEX T2T (`kind = 3`) or Mew T2T (`kind = 5`) pool box. */
     def parse(input: InputUTXO, kind: Byte): Try[LegacyVenue] = Try {
-      require(kind == LD2Settlement.KindErgoDexN2T || kind == LD2Settlement.KindErgoDexT2T,
-        s"Unsupported legacy venue kind $kind")
+      require(kind == LD2Settlement.KindErgoDexN2T || kind == LD2Settlement.KindErgoDexT2T ||
+        kind == LD2Settlement.KindMewT2T, s"Unsupported legacy venue kind $kind")
+      val mew = kind == LD2Settlement.KindMewT2T
       val expectedTokens = if (kind == LD2Settlement.KindErgoDexN2T) 3 else 4
       require(input.tokens.size == expectedTokens && input.tokens.head.amount == 1L,
-        "Invalid ErgoDEX pool token layout")
-      // The settlement reads R4 only; a box with other registers is not a pool ErgoDEX made.
-      require(input.registers.size == 1, "ErgoDEX pool must carry only its fee register")
+        "Invalid pool token layout")
+      // The settlement reads R4 only; a box with other registers is not a pool either protocol made.
+      require(input.registers.size == 1, "Pool must carry only its fee register")
       val feeInt = input.parseReg[Int](0)
-      require(feeInt > 0 && feeInt <= 1000, "Invalid ErgoDEX pool fee numerator")
+      // ErgoDEX fees are over 1,000 and Mew's over 10,000, as the settlement bounds them.
+      require(feeInt > 0 && feeInt <= (if (mew) 10000 else 1000), "Invalid pool fee numerator")
 
       val nft     = input.tokens(0).id
       val lpToken = input.tokens(1).id
@@ -357,7 +375,7 @@ object LD2SettlementBuilder {
         tokenX = cx,
         tokenY = cy,
         kind = kind,
-        feeNum = feeInt.toLong * 10L,
+        feeNum = if (mew) feeInt.toLong else feeInt.toLong * 10L,
         prevX = rx,
         prevY = ry,
         virtualX = 0L,
@@ -493,7 +511,7 @@ object LD2SettlementBuilder {
     require(distinctVenues.size == venues.size, "Venue IDs in initialization must be distinct")
     distinctVenues.foreach { v =>
       val kind = v.entry.kind.toInt
-      require(kind >= 0 && kind < 5 && kind < singleton.venueTypes.size, s"Unsupported venue kind $kind")
+      require(kind >= 0 && kind <= LD2Settlement.KindMewT2T && kind < singleton.venueTypes.size, s"Unsupported venue kind $kind")
       require(v.input.contract.hashedPropBytes.sameElements(singleton.venueTypes(kind)),
         s"Venue ${v.idHex} proposition does not match singleton R6($kind)")
       require(LD2Settlement.canonical(v.entry.tokenX, v.entry.tokenY),
@@ -527,15 +545,76 @@ object LD2SettlementBuilder {
     (tx, entries)
   }
 
+  // ── Limit order sizing ─────────────────────────────────────────────────────────────────────────
+
+  /** Most bisection steps [[sizeLimitFill]] takes: enough for any 63-bit amount. */
+  final val MaxLimitSizingSteps: Int = 64
+
+  /**
+   * The most `limit` can sell in a batch on `pair` beside `others`: the largest fill, at least its
+   * least fill, whose share at its side's uniform rate meets its limit rate and its maxDropBps
+   * against the previous-block quotes of its venues. None when even its least fill cannot.
+   *
+   * A larger fill only lowers its side's rate, so the largest is found by bisection. Each step plans
+   * the batch as [[buildBatch]] does, without building it; [[buildBatch]] then checks it in full. A
+   * partial fill leaves at least the minimum fill behind, so no fill is ever smaller than the
+   * minimum unless the order was.
+   */
+  def sizeLimitFill(state: ChainState,
+                    pair: (Array[Byte], Array[Byte]),
+                    others: Seq[LD2Orders.Fill],
+                    limit: LD2Streams.LimitOrder): Option[LD2Streams.LimitOrder] = {
+    val params = state.singleton.params
+    val onPair = state.entriesOnPair(pair._1, pair._2)
+    val live   = state.liveOnPair(pair._1, pair._2)
+    val sellsX = limit.sellsCanonicalX
+    val terms  = limit.limit
+    val baseX  = others.filter(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum
+    val baseY  = others.filterNot(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum
+    val named  = terms.venues.map(_.toString).toSet
+
+    def meets(fill: Long): Boolean = Try {
+      val ox    = if (sellsX) baseX + fill else baseX
+      val oy    = if (sellsX) baseY else baseY + fill
+      val probe = LD2Settlement.batch(params, onPair, ox, oy, Seq.empty)
+      val legs =
+        if (probe.dust) Vector.empty
+        else if (probe.residualX > 0) splitResidual(params, onPair, live, probe.residualX.toLong, sellsX = true).get
+        else if (probe.residualY > 0) splitResidual(params, onPair, live, probe.residualY.toLong, sellsX = false).get
+        else Vector.empty
+      val owed = LD2Settlement.batch(params, onPair, ox, oy, legs.map(_.toSettlementLeg)).owedFor(BigInt(fill), sellsX)
+      val ref = onPair.foldLeft(BigInt(0)) { (best, e) =>
+        if (named(new ErgoId(e.id).toString)) best.max(e.quote(BigInt(fill), sellsX)) else best
+      }
+      owed >= terms.minOutFor(fill) && owed * 10000L >= ref * (10000L - terms.maxDropBps)
+    }.getOrElse(false)
+
+    if (meets(terms.left)) Some(limit.withFill(terms.left))
+    else if (!meets(limit.leastFill)) None
+    else {
+      var lo    = limit.leastFill
+      var hi    = terms.left
+      var steps = 0
+      while (hi - lo > 1L && steps < MaxLimitSizingSteps) {
+        val mid = lo + (hi - lo) / 2
+        if (meets(mid)) lo = mid else hi = mid
+        steps += 1
+      }
+      val fill = math.min(lo, terms.left - terms.minFill)
+      if (fill >= limit.leastFill) Some(limit.withFill(fill)) else None
+    }
+  }
+
   // ── Equal-marginal-rate residual splitting ─────────────────────────────────────────────────────
 
   /**
    * Split `residualIn` across live venues on a pair at equal post-swap marginal rates, respecting
-   * CL real-reserve edges, at most one ErgoDEX leg, and `LD2Settlement.Batch.bestExecution`.
+   * CL real-reserve edges, at most one one-per-transaction leg (ErgoDEX or the V1 hub), and
+   * `LD2Settlement.Batch.bestExecution`.
    *
-   * Uses scale-invariant water-filling over the post-swap shifted spot rate, comparing V2-only
-   * against V2 + best live ErgoDEX venue and verifying `bestExecution` against every entry in
-   * `onPair`.
+   * Uses scale-invariant water-filling over the post-swap shifted spot rate, comparing the V2 and
+   * Mew venues alone against them plus the best live one-per-transaction venue, and verifying
+   * `bestExecution` against every entry in `onPair`.
    */
   def splitResidual(params: LD2Settlement.Params,
                     onPair: Seq[LD2Settlement.Entry],
@@ -544,15 +623,15 @@ object LD2SettlementBuilder {
                     sellsX: Boolean): Option[Vector[PlannedLeg]] = {
     if (residualIn <= 0L) return Some(Vector.empty)
 
-    val liveV2 = liveVenues.filter(v => v.isV2 && v.entry.usable(sellsX) && v.maxInput(sellsX) > 0L)
+    val liveV2 = liveVenues.filter(v => !v.onePerTx && v.entry.usable(sellsX) && v.maxInput(sellsX) > 0L)
       .sortBy(_.idHex).toVector
-    val liveDex = liveVenues.filter(v => !v.isV2 && v.entry.usable(sellsX) && v.maxInput(sellsX) > 0L)
+    val liveDex = liveVenues.filter(v => v.onePerTx && v.entry.usable(sellsX) && v.maxInput(sellsX) > 0L)
       .sortBy(v => (-spotRatio(v.entry, sellsX), v.idHex)).toVector
 
-    // At most one ErgoDEX leg fits per batch, and if used it must satisfy bestDexLeg.
+    // At most one ErgoDEX or V1 hub leg fits per batch, and if used it must satisfy bestDexLeg.
     val bestDexOpt = liveDex.headOption.filter { dex =>
       onPair.forall { rival =>
-        rival.isV2 || rival.sameVenue(dex.entry) || !rival.usable(sellsX) ||
+        !rival.onePerTx || rival.sameVenue(dex.entry) || !rival.usable(sellsX) ||
           LD2Settlement.rateAtLeast(dex.entry, rival, sellsX, params.bestExecutionBps)
       }
     }
@@ -688,21 +767,13 @@ object LD2SettlementBuilder {
   // ── Pure arbitrage planning & noGap validation ─────────────────────────────────────────────────
 
   /**
-   * Find the highest-surplus two-venue arbitrage on one pair when two live venues sit outside
-   * their combined fee band ([[LD2Settlement.bandAbove]]). At least one venue must be V2 so the batch obeys
-   * the single-ErgoDEX-per-tx constraint.
-   *
-   * Returns planned legs yielding positive canonical X surplus (`netX < 0`, `netY == 0`) or Y
-   * surplus (`netY < 0`, `netX == 0`) that also satisfy `noGap` against `onPair`.
-   */
-  /**
    * Plan a pure cross-venue arbitrage batch (zero customer orders) on one canonical pair across
-   * two or more live venues when prices sit outside the no-arb band, respecting the
-   * single-legacy-venue-per-tx constraint.
+   * two or more live venues when prices sit outside the no-arb band, with at most one
+   * one-per-transaction venue (ErgoDEX or the V1 hub).
    *
    * Evaluates every profitable 2-venue pair and, when 3+ venues exist on the pair, multi-venue
-   * equilibrium water-filling across all V2 venues (alone or paired with one legacy venue),
-   * returning the highest-surplus plan that satisfies `noGap` against `onPair`.
+   * equilibrium water-filling across all V2 and Mew venues (alone or with one one-per-transaction
+   * venue), returning the highest-surplus plan that satisfies `noGap` against `onPair`.
    */
   def planArbitrage(params: LD2Settlement.Params,
                     onPair: Seq[LD2Settlement.Entry],
@@ -713,8 +784,8 @@ object LD2SettlementBuilder {
       if (liveVenues.count(_.entry.inRange) < 3) Seq.empty
       else {
         val inRange = liveVenues.filter(_.entry.inRange)
-        val v2Only  = inRange.filter(_.isV2)
-        val legacies = inRange.filterNot(_.isV2)
+        val v2Only  = inRange.filterNot(_.onePerTx)
+        val legacies = inRange.filter(_.onePerTx)
         val subsets =
           (if (v2Only.size >= 3) Seq(v2Only) else Seq.empty) ++
           legacies.collect { case leg if v2Only.size >= 2 => v2Only :+ leg }
@@ -724,13 +795,18 @@ object LD2SettlementBuilder {
     (pairPlans ++ multiPlans).sortBy { case (surplus, legs) => (-surplus, legs.size) }.headOption.map(_._2)
   }
 
+  /**
+   * The profitable two-venue arbitrages on one pair: two live venues outside their combined fee
+   * band ([[LD2Settlement.bandAbove]]), not both one-per-transaction, each plan yielding positive
+   * canonical X surplus and satisfying `noGap` against `onPair`.
+   */
   private def planTwoVenueArbitrage(params: LD2Settlement.Params,
                                     onPair: Seq[LD2Settlement.Entry],
                                     liveVenues: Seq[Venue],
                                     minSurplusX: Long): Seq[(Long, Vector[PlannedLeg])] = {
     val candidates = for {
       a <- liveVenues if a.entry.inRange
-      b <- liveVenues if b.entry.inRange && a.idHex != b.idHex && (a.isV2 || b.isV2)
+      b <- liveVenues if b.entry.inRange && a.idHex != b.idHex && !(a.onePerTx && b.onePerTx)
       if LD2Settlement.bandAbove(a.entry, b.entry)
     } yield (a, b)
 
@@ -773,7 +849,8 @@ object LD2SettlementBuilder {
   }
 
   /**
-   * Water-filling multi-venue arbitrage across `poolSet` (all in-range, at most one legacy venue).
+   * Water-filling multi-venue arbitrage across `poolSet` (all in-range, at most one
+   * one-per-transaction venue).
    * Bisects the common Y-per-X equilibrium price `p` where total Y bought from high-priced venues
    * equals total Y sold into low-priced venues, then balances Y to the exact single raw unit.
    */
@@ -942,7 +1019,7 @@ object LD2SettlementBuilder {
           else {
             val legs = buyLegs.map { case (v, dx, outY) => PlannedLeg(v, sellsX = true, dx, outY) } ++
               sellLegs.map { case (v, dy, outX, _) => PlannedLeg(v, sellsX = false, dy, outX) }
-            if (legs.size >= 3 && legs.exists(_.venue.isV2) && legs.count(!_.venue.isV2) <= 1 &&
+            if (legs.size >= 3 && legs.count(_.venue.onePerTx) <= 1 &&
               noGap(params, onPair, legs)) Some((surplus.toLong, legs))
             else None
           }
@@ -988,9 +1065,10 @@ object LD2SettlementBuilder {
    *    and makes the producer's LD2_BuyLit box for ERG-only orders, last-hop ERG-only chain fee
    *    tiers, and the external order
    *
-   * A legacy leg (ErgoDEX or the V1 hub) needs input and output 0, so with one the singleton moves
-   * to index 1. Inputs: `[legacy?, singleton, V2 legs, orders, surpluses, LD2_BuyLit boxes,
-   * external, funding]`. Outputs: `[legacy?, singleton, V2 legs, order/stream/last-hop-chain
+   * A one-per-transaction leg (ErgoDEX or the V1 hub) needs input and output 0, so with one the
+   * singleton moves to index 1. Mew legs sit among the V2 legs, each naming its successor in its
+   * own CTX(0). Inputs: `[legacy?, singleton, V2 and Mew legs, orders, surpluses, LD2_BuyLit boxes,
+   * external, funding]`. Outputs: `[legacy?, singleton, V2 and Mew legs, order/stream/last-hop-chain
    * payouts, carry outputs (stream successors/refunds, chain continuations, created/kept surplus
    * boxes), rollup boxes, LD2_BuyLit box, LD2_BuyLit payouts, external]`.
    */
@@ -1056,7 +1134,7 @@ object LD2SettlementBuilder {
     require(LD2Settlement.validRef(params, onPair, orderedX, orderedY), "Crossing orders need a priced venue on the pair")
 
     val extAtHead = external.exists(_.headInputs)
-    val routableVenues = if (extAtHead) liveVenues.filter(_.isV2) else liveVenues
+    val routableVenues = if (extAtHead) liveVenues.filterNot(_.onePerTx) else liveVenues
     val tradingLegs: Vector[PlannedLeg] = explicitLegs.getOrElse {
       if (crossProbe.dust) Vector.empty
       else if (crossProbe.residualX > 0) {
@@ -1082,12 +1160,12 @@ object LD2SettlementBuilder {
         PlannedLeg(majorVenue, sellsX = true, amountIn = 0L, amountOut = 0L)
       }
 
-    // Order base legs with any legacy leg first so hopRecord's V2 pool list matches CTX(9) order.
+    // Order base legs with any one-per-transaction leg first so hopRecord's V2 pool list matches CTX(9) order.
     val baseLegs        = tradingLegs ++ majorExtras
-    val legacyLegs      = baseLegs.filterNot(_.venue.isV2)
-    require(legacyLegs.size <= 1, "At most one legacy venue fits in a transaction")
-    require(!extAtHead || legacyLegs.isEmpty, "A slot-0 external order cannot share a batch with a legacy leg")
-    val orderedBaseLegs = legacyLegs ++ baseLegs.filter(_.venue.isV2)
+    val legacyLegs      = baseLegs.filter(_.venue.onePerTx)
+    require(legacyLegs.size <= 1, "At most one ErgoDEX pool or V1 hub fits in a transaction")
+    require(!extAtHead || legacyLegs.isEmpty, "A slot-0 external order cannot share a batch with an ErgoDEX or V1 hub leg")
+    val orderedBaseLegs = legacyLegs ++ baseLegs.filterNot(_.venue.onePerTx)
     val basePlan        = LD2Settlement.batch(params, onPair, orderedX, orderedY, orderedBaseLegs.map(_.toSettlementLeg))
     // A batch with a residual carries no arb, so an out-of-band pair takes its order-less arb batch first.
     require(basePlan.oneWay, "A batch with a residual cannot carry arb legs")
@@ -1165,6 +1243,13 @@ object LD2SettlementBuilder {
     // Recompute plan with all legs so any newly-added on-pair surplus deposit leg gets its CoW share.
     val plan           = LD2Settlement.batch(params, onPair, orderedX, orderedY, settlementLegs)
 
+    // What the external order sells and is owed, per currency, as part of the batch's flows; its
+    // sources take `keep` of what it is owed.
+    val extOwedX = if (extY > 0L) plan.owedFor(BigInt(extY), sellsX = false) else BigInt(0)
+    val extOwedY = if (extX > 0L) plan.owedFor(BigInt(extX), sellsX = true) else BigInt(0)
+    val extKeep  = external.fold(BigInt(0))(e => BigInt(e.keep))
+    require(extKeep <= extOwedX + extOwedY, "An external order keeps more than it is owed")
+
     // Resolve finishing chains' surplus boxes/payouts and released surplus boxes' dues/successors.
     val chainSurplusByIdx = scala.collection.mutable.HashMap.empty[Int, UTXO]
     val extraDuesBuf      = Vector.newBuilder[(Array[Byte], Array[Byte], BigInt)]
@@ -1206,6 +1291,19 @@ object LD2SettlementBuilder {
       extraDuesBuf ++= rel.deliveredDues
       extraRollBuf ++= rel.rollupOut
     }
+
+    // The external order's profit, in what it is owed and in what it sells, shared as an arb's surplus.
+    external.foreach { e =>
+      val owedAsset = if (extY > 0L) tokenX else tokenY
+      val soldAsset = if (extY > 0L) tokenY else tokenX
+      Seq(owedAsset -> (extOwedX + extOwedY - extKeep), soldAsset -> BigInt(e.surplusIn)).foreach { case (asset, profit) =>
+        if (profit > 0) {
+          val (lpShares, roll) = plan.profitShares(profit)
+          extraDuesBuf ++= lpShares.collect { case (entry, amt) if amt > 0 => (entry.id, asset, amt) }
+          if (roll > 0) extraRollBuf += (asset -> roll)
+        }
+      }
+    }
     val extraDues = extraDuesBuf.result()
     val extraRoll = extraRollBuf.result()
     def extraDueIn(poolId: Array[Byte], asset: Array[Byte]): BigInt =
@@ -1233,8 +1331,8 @@ object LD2SettlementBuilder {
     val entryIndexById = state.entries.zipWithIndex.map { case (e, idx) => new ErgoId(e.id).toString -> idx }.toMap
     val legBuilt = orderedLegs.zipWithIndex.map { case (planned, legIdx) =>
       val sLeg    = settlementOf(planned)
-      val inSlot  = if (planned.venue.isV2) singletonInIdx + 1 + (legIdx - legacyLegs.size) else 0
-      val outSlot = if (planned.venue.isV2) singletonOutIdx + 1 + (legIdx - legacyLegs.size) else 0
+      val inSlot  = if (!planned.venue.onePerTx) singletonInIdx + 1 + (legIdx - legacyLegs.size) else 0
+      val outSlot = if (!planned.venue.onePerTx) singletonOutIdx + 1 + (legIdx - legacyLegs.size) else 0
       val entryId = planned.venue.idHex
       val entryIx = entryIndexById(entryId)
       planned.venue match {
@@ -1267,7 +1365,7 @@ object LD2SettlementBuilder {
           (entryIx, inSlot, outSlot, legPlan.input, nextBox, nextEntry)
 
         case leg: LegacyVenue =>
-          require(planned.amountIn > 0L, "ErgoDEX legs must carry a positive swap")
+          require(planned.amountIn > 0L, "ErgoDEX and Mew legs must carry a positive swap")
           val (nextBoxRaw, _) = leg.swapSuccessor(planned.amountIn, planned.sellsX).get
           val nextBox = nextBoxRaw.setCreationHeight(height)
           val (_, nx, ny) = leg.previewSwap(planned.amountIn, planned.sellsX).get
@@ -1276,7 +1374,7 @@ object LD2SettlementBuilder {
             curX = nx,
             curY = ny
           )
-          (entryIx, inSlot, outSlot, leg.input, nextBox, nextEntry)
+          (entryIx, inSlot, outSlot, leg.spentAs(outSlot), nextBox, nextEntry)
 
         case hub: V1HubVenue =>
           require(planned.amountIn > 0L, "V1 hub legs must carry a positive swap")
@@ -1370,14 +1468,10 @@ object LD2SettlementBuilder {
       owed.toLong
     }
 
-    // What the external order sells and is owed, per currency, as part of the batch's flows.
-    val extOwedX = if (extY > 0L) plan.owedFor(BigInt(extY), sellsX = false) else BigInt(0)
-    val extOwedY = if (extX > 0L) plan.owedFor(BigInt(extX), sellsX = true) else BigInt(0)
-
     // Every rollup token (on-pair tokens plus off-pair surplus tokens) left in the batch beyond
     // non-funding outputs, rounding included, goes into its fee auction. The external order's sold
-    // amount counts as an input and what it is owed as an output; order and last-hop chain LIT
-    // fees are the producer's.
+    // amount and surplus count as inputs and what its sources keep as an output; order and last-hop
+    // chain LIT fees are the producer's.
     val litFees        = nonChainOrders.map(o => BigInt(o.terms.lithosExecFeeLit)).sum + chainLitFees
     val nonFundingIns  = (singleton.input +: legBuilt.map(_._4)) ++ orderInputs ++ surplusInputs
     val nonFundingOuts = legBuilt.map(_._5) ++ payoutBoxes ++ carryOuts
@@ -1387,10 +1481,11 @@ object LD2SettlementBuilder {
     def leftOver(tid: ErgoId): Long = {
       val isX = tid.getBytes.sameElements(tokenX)
       val isY = tid.getBytes.sameElements(tokenY)
+      val extSurplus = BigInt(external.fold(0L)(_.surplusIn))
       val in  = nonFundingIns.flatMap(_.tokens).filter(_.id == tid).map(t => BigInt(t.amount)).sum +
-        (if (isX) BigInt(extX) else if (isY) BigInt(extY) else BigInt(0))
+        (if (isX && extX > 0L) BigInt(extX) + extSurplus else if (isY && extY > 0L) BigInt(extY) + extSurplus else BigInt(0))
       val out = nonFundingOuts.flatMap(_.tokens).filter(_.id == tid).map(t => BigInt(t.amount)).sum +
-        (if (isX) extOwedX else if (isY) extOwedY else BigInt(0)) +
+        (if ((isX && extY > 0L) || (isY && extX > 0L)) extKeep else BigInt(0)) +
         (if (tid == scripts.protocol.litId) litFees + BigInt(groupOwed.sum) else BigInt(0))
       require(in >= out, s"Batch outputs exceed non-funding inputs for token $tid by ${out - in}")
       (in - out).toLong

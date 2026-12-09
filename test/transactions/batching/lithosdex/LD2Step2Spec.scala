@@ -42,7 +42,7 @@ import transactions.candidate.BlockTxMessages._
 import transactions.candidate.{CandidateBudget, CandidateBundle, CapitalOrigin}
 import transactions.engine.execution.LD2Execution
 import transactions.engine.wallet.EngineWalletMessages._
-import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
+import work.lithos.mutations.{Contract, InputUTXO, Mutator, Token, TxBuilder, UTXO}
 
 import java.math.BigInteger
 import scala.collection.JavaConverters._
@@ -127,7 +127,8 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
                                 producer: mutations.NodeWallet,
                                 venues: Vector[LD2SettlementBuilder.Venue],
                                 height: Int,
-                                singTag: String): (LD2SettlementBuilder.GuardData, LD2SettlementBuilder.ChainState, LD2CandidateContext.Child) = {
+                                singTag: String,
+                                poolTypes: Option[Vector[Array[Byte]]] = None): (LD2SettlementBuilder.GuardData, LD2SettlementBuilder.ChainState, LD2CandidateContext.Child) = {
     val lenderKey = lender(ctx)
     val rawChild = LD2CandidateContext.child(ctx, height, lenderKey.getAddress.getPublicKeyGE)
     val cctx =
@@ -152,7 +153,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       Seq(longs(height, height, 0L), bytes(producer.contract.hashedPropBytes))).setCreationHeight(height - 1), cctx, 2, "e2" * 32)
     val entries = venues.map(_.entry)
     val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(scripts.protocol.settlementNft, 1L)), Seq(
-      longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
+      longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(poolTypes.getOrElse(scripts.poolTypes)),
       bytes(scripts.settlementOpHashes),
       ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
       bytes(Array.fill[Byte](32)(0)))), cctx, 0, singTag * 32)
@@ -417,6 +418,398 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       val signed = producer.sign(built.tx)
       signed.getSignedInputs.get(0).getId.toString shouldBe t2tNodeBox.boxId
       signed.getSignedInputs.asScala.map(_.getId.toString) should contain(ord.input.id.toString)
+    }
+  }
+
+  // ── 1b. External order profit to LPs and the rollup ───────────────────────────────────────────
+
+  private val extFee = LD2Settlement.Params().minLithosFeeErg
+
+  private def stand(ctx: BlockchainContext, body: String): Contract =
+    Contract.fromErgoScript(ctx.getNetworkType, ConstantsBuilder.empty(), body, Seq.empty[Mutator])
+
+  /** Kinds 0 to 5, with stand-ins for ErgoDEX, the V1 hub and Mew, so a legacy venue can be listed. */
+  private def allVenueTypes(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Vector[Array[Byte]] =
+    scripts.poolTypes ++ Seq(2, 3, 4, 5).map(h => stand(ctx, s"{ sigmaProp(HEIGHT > $h) }").hashedPropBytes)
+
+  private def dexN2T(ctx: BlockchainContext, token: ErgoId, ergRes: Long, tokRes: Long, nft: ErgoId,
+                     tag: String): LD2SettlementBuilder.LegacyVenue = {
+    val box = UTXO(stand(ctx, "{ sigmaProp(HEIGHT > 2) }"), ergRes,
+      Seq(Token(nft, 1L), Token(ErgoId.create("89" * 32), 1000L), Token(token, tokRes)), Seq(ErgoValue.of(997)))
+    LD2SettlementBuilder.LegacyVenue.parse(inputAt(box, ctx, 0, tag * 32), LD2Settlement.KindErgoDexN2T).get
+  }
+
+  /** A fee auction selling `amount` of `token` for exactly `price` at `height`: one halving into a one-block halving period. */
+  private def flatAuction(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, token: ErgoId, amount: Long,
+                          price: Long, height: Int, tag: String): LD2FeeAuctions.Auction = {
+    val auction = LD2FeeAuctions.parse(inputAt(LD2FeeAuctions.output(scripts, Token(token, amount),
+      Seq(2L * price, height - 1L, 1L, 4L), Parameters.MinFee), ctx, 0, tag * 32), scripts).get
+    auction.priceAt(height) shouldBe Some(BigInt(price))
+    auction
+  }
+
+  /** A SigmaFi lot selling `amount` of `token` for a flat `price`: its box ID, book and seller scripts. */
+  private def flatLot(ctx: BlockchainContext, seller: ErgoProver, token: ErgoId, amount: Long, price: Long,
+                      height: Int, tag: String): (String, ZcBook, Map[String, Contract]) = {
+    val sellerContract = contractOf(seller)
+    val lotUtxo = ZcUserTransactions.lotBox(ZcMarket.Erg, Seq(Token(token, amount)), ZcBoxes.MinBox,
+      Seq(price, price, height - 20L, height - 5L, height + 100L, Parameters.MinFee),
+      Hex.toHexString(sellerContract.hashedPropBytes))
+    val nodeBox = LDNodeFixtures.nodeBox(ctx, lotUtxo, 0, tag * 32)
+    val book = ZcBook.seeded(height - 1, "00" * 32, Seq(ZcEntry(ZcBoxes.read(nodeBox).get, height - 20)), Seq.empty, cut = false)
+    (nodeBox.boxId, book, Map(nodeBox.boxId -> sellerContract))
+  }
+
+  private def valueHolding(tx: UnsignedTransaction, nft: ErgoId): Long =
+    tx.getOutputs.asScala.find(_.getTokens.asScala.exists(_.getId == nft)).get.getValue
+
+  private def valueUnder(tx: UnsignedTransaction, contract: Contract): Long =
+    tx.getOutputs.asScala.filter(_.getErgoTree.bytes.sameElements(contract.ergoTree.bytes)).map(_.getValue).sum
+
+  private def tokensUnder(tx: UnsignedTransaction, contract: Contract, token: ErgoId): Long =
+    tx.getOutputs.asScala.filter(_.getErgoTree.bytes.sameElements(contract.ergoTree.bytes))
+      .flatMap(_.getTokens.asScala).filter(_.getId == token).map(_.getValue).sum
+
+  /** The settlement op the singleton input ran under. */
+  private def opOf(signed: SignedTransaction): Byte =
+    signed.getSignedInputs.asScala.map(_.getContextVars.asScala)
+      .find(vars => vars.contains(63.toByte) && vars.contains(64.toByte)).get(63.toByte).getValue.asInstanceOf[Byte]
+
+  /**
+   * Build `ext` and the same order keeping all it is owed: the second pays no profit, so the gap between
+   * them is the profit's split. Returns the built batch, the plain-built twin, the profit and its LP share.
+   */
+  private def withAndWithoutProfit(build: LD2SettlementBuilder.ExternalOrder => LD2SettlementBuilder.BuiltBatch,
+                                   ext: LD2SettlementBuilder.ExternalOrder)
+  : (LD2SettlementBuilder.BuiltBatch, LD2SettlementBuilder.BuiltBatch, BigInt, BigInt) = {
+    val built = build(ext)
+    val owed = if (ext.extY > 0L) built.plan.owedFor(BigInt(ext.extY), sellsX = false)
+               else built.plan.owedFor(BigInt(ext.extX), sellsX = true)
+    val kept = build(ext.copy(keep = owed.toLong))
+    val profit = owed - ext.keep
+    (built, kept, profit, profit * LD2Settlement.Params().rebateBps / 10000)
+  }
+
+  "An external order's profit" should "pay the V2 leg that moved its LP share and the rollup the rest" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a1" * 32)))
+    val litId = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("b1" * 32), ErgoId.create("b2" * 32), ErgoId.create("b3" * 32), None, litId)
+      val hub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "b4"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(hub), height, "b5")
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val auction = flatAuction(child.context, scripts, litId, 4L * erg, erg / 2L, height, "b6")
+
+      val cand = LD2ExternalOrders.best(child.context, scripts, state, pair, Seq.empty, Seq.empty,
+        LD2ExternalOrders.Snapshot(feeAuctions = Vector(auction)), Set.empty, height, producer.contract).get
+      cand.source shouldBe "fee-auction"
+      cand.order.keep shouldBe erg / 2L + extFee
+
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "b7" * 32)
+      def build(ext: LD2SettlementBuilder.ExternalOrder) = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard,
+        pair, Seq.empty, Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(ext)).get
+      val (built, kept, profit, lpShare) = withAndWithoutProfit(build, cand.order)
+      profit shouldBe BigInt(cand.netProfitNanoErg)
+      lpShare should be > BigInt(0)
+      BigInt(valueHolding(built.tx, hubIds.poolNft) - valueHolding(kept.tx, hubIds.poolNft)) shouldBe lpShare
+      BigInt(valueUnder(built.tx, scripts.rollupFeeBox) - valueUnder(kept.tx, scripts.rollupFeeBox)) shouldBe profit - lpShare
+      BigInt(valueUnder(kept.tx, producer.contract) - valueUnder(built.tx, producer.contract)) shouldBe profit
+
+      val signed = producer.sign(built.tx)
+      opOf(signed) shouldBe LD2Scripts.SubOpPlain
+      signed.getSignedInputs.asScala.map(_.getId.toString) should contain(auction.input.id.toString)
+    }
+  }
+
+  it should "go to the rollup in full when only an ErgoDEX leg moved" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a2" * 32)))
+    val litId = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val dexNft = ErgoId.create("c1" * 32)
+      val dex = dexN2T(ctx, litId, 500L * erg, 1000L * erg, dexNft, "c2")
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(dex), height, "c3",
+        poolTypes = Some(allVenueTypes(ctx, scripts)))
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val auction = flatAuction(child.context, scripts, litId, 4L * erg, erg / 2L, height, "c4")
+
+      val cand = LD2ExternalOrders.best(child.context, scripts, state, pair, Seq.empty, Seq.empty,
+        LD2ExternalOrders.Snapshot(feeAuctions = Vector(auction)), Set.empty, height, producer.contract).get
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "c5" * 32)
+      def build(ext: LD2SettlementBuilder.ExternalOrder) = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard,
+        pair, Seq.empty, Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(ext)).get
+      val (built, kept, profit, _) = withAndWithoutProfit(build, cand.order)
+      built.plan.legs.map(_.entry.kind) shouldBe Seq(LD2Settlement.KindErgoDexN2T)
+      profit should be > BigInt(0)
+      valueHolding(built.tx, dexNft) shouldBe valueHolding(kept.tx, dexNft)
+      BigInt(valueUnder(built.tx, scripts.rollupFeeBox) - valueUnder(kept.tx, scripts.rollupFeeBox)) shouldBe profit
+
+      val signed = producer.sign(built.tx)
+      opOf(signed) shouldBe LD2Scripts.SubOpPlain
+    }
+  }
+
+  it should "split by X moved over routed V2 legs beside customer orders, whose routed split still applies" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a3" * 32)))
+    val litId = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val idsA = LD2Scripts.FullRangeIds(ErgoId.create("d1" * 32), ErgoId.create("d2" * 32), ErgoId.create("d3" * 32), None, litId)
+      val idsB = LD2Scripts.FullRangeIds(ErgoId.create("d4" * 32), ErgoId.create("d5" * 32), ErgoId.create("d6" * 32), None, litId)
+      val poolA = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, idsA, 500L * erg, 1000L * erg, "d7"))
+      val poolB = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, idsB, 300L * erg, 600L * erg, "d8", idx = 1))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(poolA, poolB).sortBy(_.idHex), height, "d9")
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val trader = lender(ctx)
+      val ord = customerOrder(child.context, scripts, trader, Some(litId), None, 40L * erg, height, Vector(idsA.poolNft), "da")
+      val auction = flatAuction(child.context, scripts, litId, 4L * erg, erg / 2L, height, "db")
+
+      val cand = LD2ExternalOrders.best(child.context, scripts, state, pair, Seq(ord), Seq.empty,
+        LD2ExternalOrders.Snapshot(feeAuctions = Vector(auction)), Set.empty, height, producer.contract).get
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "dc" * 32)
+      def build(ext: LD2SettlementBuilder.ExternalOrder) = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard,
+        pair, Seq(ord), Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(ext)).get
+      val (built, kept, profit, lpShare) = withAndWithoutProfit(build, cand.order)
+
+      // The customer's routed split is untouched: same plan, same payout.
+      built.plan.lpRouted should be > BigInt(0)
+      built.plan.legs.count(_.entry.isV2) shouldBe 2
+      Seq(built.plan, kept.plan).map(p => (p.lpRouted, p.rollRouted, p.traderRouted, p.owedToYSellers)).distinct should have size 1
+      valueUnder(built.tx, contractOf(trader)) shouldBe valueUnder(kept.tx, contractOf(trader))
+
+      val moved = built.plan.legs.map(_.movedX).sum
+      val shares = built.plan.legs.map(l => new ErgoId(l.entry.id) -> lpShare * l.movedX / moved).toMap
+      shares.values.foreach(_ should be > BigInt(0))
+      Seq(idsA.poolNft, idsB.poolNft).foreach { nft =>
+        BigInt(valueHolding(built.tx, nft) - valueHolding(kept.tx, nft)) shouldBe shares(nft)
+      }
+      BigInt(valueUnder(built.tx, scripts.rollupFeeBox) - valueUnder(kept.tx, scripts.rollupFeeBox)) shouldBe
+        profit - shares.values.sum
+
+      val signed = producer.sign(built.tx)
+      opOf(signed) shouldBe LD2Scripts.SubOpPlain
+      signed.getSignedInputs.asScala.map(_.getId.toString) should contain allOf (auction.input.id.toString, ord.input.id.toString)
+    }
+  }
+
+  it should "leave the producer's ERG whole with a V1 LIT/X source, paying the fee in LIT" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a4" * 32)))
+    val litId = scripts.protocol.litId
+    val tokenX = ErgoId.create("99" * 32)
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("e1" * 32), ErgoId.create("e2" * 32), ErgoId.create("e3" * 32), None, litId)
+      val hub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "e4"))
+      val (cX, cY) = LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenX))
+      val litIsCanonX = cX.sameElements(litId.getBytes)
+      val v2Ids = LD2Scripts.FullRangeIds(ErgoId.create("e5" * 32), ErgoId.create("e6" * 32), ErgoId.create("e7" * 32),
+        Some(new ErgoId(cX)), new ErgoId(cY))
+      val (v2RealX, v2RealY) = if (litIsCanonX) (100L * erg, 200L * erg) else (200L * erg, 100L * erg)
+      val v2LitX = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, v2Ids, v2RealX, v2RealY, "e8"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(hub, v2LitX).sortBy(_.idHex), height, "e9")
+
+      val t2tContracts = LDT2TContracts(ErgoId.create("61" * 32), ErgoId.create("62" * 32), ErgoId.create("63" * 32))
+      val t2tNodeBox = LDNodeFixtures.nodeBox(child.context,
+        LDGenesisBuilder.t2tPool(t2tContracts, T2TSeed(litId, tokenX, 50L * erg, 200L * erg)), 0, "ea" * 32)
+      val t2tPool = LithosDexT2TArbPool(t2tNodeBox.toInputUTXO(child.context), t2tContracts)
+      val cand = LD2ExternalOrders.best(child.context, scripts, state, (cX, cY), Seq.empty, Seq.empty,
+        LD2ExternalOrders.Snapshot(v1T2T = Vector(t2tPool -> t2tNodeBox)), Set.empty, height, producer.contract).get
+      cand.source shouldBe "v1-lit-t2t"
+
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "eb" * 32)
+      val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, (cX, cY), Seq.empty,
+        Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(cand.order)).get
+      val signed = producer.sign(built.tx)
+      opOf(signed) shouldBe LD2Scripts.SubOpPlain
+      signed.getSignedInputs.get(0).getId.toString shouldBe t2tNodeBox.boxId
+
+      // The producer pays the 0.022 ERG fee (0.012 to the rollup, 0.010 to its LD2_BuyLit box) and keeps LIT worth it.
+      val (refY, refX) = LD2Settlement.litPrice(state.singleton.params, state.entries, litId.getBytes).get
+      val ergSpent = prodIn.value - valueUnder(built.tx, producer.contract)
+      ergSpent shouldBe extFee
+      val litKept = tokensUnder(built.tx, producer.contract, litId)
+      litKept shouldBe ((BigInt(extFee) * refY + refX - 1) / refX).toLong
+      (BigInt(litKept) * refX / refY) should be >= BigInt(ergSpent - 1L)
+      // The rest of the LIT profit goes half to the V2 LIT/X leg, half to a LIT fee auction.
+      tokensUnder(built.tx, scripts.feeAuction, litId) should be > 0L
+    }
+  }
+
+  "External order admission" should "refuse a source whose profit does not cover the fee and bundle two that together do" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a5" * 32)))
+    val litId = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("f1" * 32), ErgoId.create("f2" * 32), ErgoId.create("f3" * 32), None, litId)
+      val hub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "f4"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(hub), height, "f5")
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+
+      // Each source alone earns 0.6 of the fee before it; together about 1.2.
+      val unit = erg
+      val owedAlone = hub.previewSwap(unit, sellsX = false).get._1
+      val price = owedAlone - extFee * 6L / 10L
+      val auction = flatAuction(child.context, scripts, litId, unit, price, height, "f6")
+      val (lotId, book, sellers) = flatLot(child.context, lender(ctx), litId, unit, price, height, "f7")
+      def best(snap: LD2ExternalOrders.Snapshot) =
+        LD2ExternalOrders.best(child.context, scripts, state, pair, Seq.empty, Seq.empty, snap, Set.empty, height, producer.contract)
+
+      best(LD2ExternalOrders.Snapshot(feeAuctions = Vector(auction))) shouldBe None
+      best(LD2ExternalOrders.Snapshot(zcBook = Some(book), zcScripts = sellers)) shouldBe None
+      val dearer = flatAuction(child.context, scripts, litId, unit, owedAlone - extFee * 12L / 10L, height, "f8")
+      best(LD2ExternalOrders.Snapshot(feeAuctions = Vector(dearer))) shouldBe defined
+
+      val cand = best(LD2ExternalOrders.Snapshot(feeAuctions = Vector(auction), zcBook = Some(book), zcScripts = sellers)).get
+      cand.source shouldBe "fee-auction+sigmafi-lot"
+      cand.spentBoxIds shouldBe Set(auction.input.id.toString, lotId)
+      cand.order.extY shouldBe 2L * unit
+      cand.order.keep shouldBe 2L * price + extFee
+
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "f9" * 32)
+      val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, pair, Seq.empty,
+        Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(cand.order)).get
+      val profit = built.plan.owedFor(BigInt(2L * unit), sellsX = false) - cand.order.keep
+      profit shouldBe BigInt(cand.netProfitNanoErg)
+      profit should (be > BigInt(0) and be < BigInt(extFee * 6L / 10L))
+      val signed = producer.sign(built.tx)
+      opOf(signed) shouldBe LD2Scripts.SubOpPlain
+      signed.getSignedInputs.asScala.map(_.getId.toString) should contain allOf (auction.input.id.toString, lotId)
+    }
+  }
+
+  it should "bundle a slot-0 SigmaUSD mint with a fee auction, the bank leading" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a6" * 32)))
+    val doc = {
+      val s = Source.fromResource("arb/sigmausd-bank.json")
+      try new JsonParser().parse(s.mkString).getAsJsonObject finally s.close()
+    }
+    val bankBox = NodeCodecs.box(doc.getAsJsonObject("bank"))
+    val oracleBox = NodeCodecs.box(doc.getAsJsonObject("oracle"))
+    val side = SigmaUsdArbPool.read(bankBox, oracleBox).find(_.marginal(xIn = true) > 0.0).get
+    val coinId = ErgoId.create(side.y.tokenId.get)
+
+    withHeight(node, 1949999) { ctx =>
+      val height = ctx.getHeight + 1
+      // A V2 pool paying twice the bank's mint price for the coin.
+      val poolCoins = math.max(1000L, (500.0 * erg.toDouble * side.marginal(xIn = true) / 2.0).toLong)
+      val poolIds = LD2Scripts.FullRangeIds(ErgoId.create("b1" * 32), ErgoId.create("b2" * 32),
+        ErgoId.create("b3" * 32), None, coinId)
+      val v2Pool = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, poolIds, 500L * erg, poolCoins, "aa"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(v2Pool), height, "ab")
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(coinId))
+      val coins = math.max(1L, poolCoins / 1000L)
+      val owedAlone = v2Pool.previewSwap(coins, sellsX = false).get._1
+      val auction = flatAuction(child.context, scripts, coinId, coins, owedAlone / 4L, height, "ac")
+
+      val snap = LD2ExternalOrders.Snapshot(feeAuctions = Vector(auction), sigmaUsd = Vector(side -> bankBox))
+      val cand = LD2ExternalOrders.best(child.context, scripts, state, pair, Seq.empty, Seq.empty,
+        snap, Set.empty, height, producer.contract).get
+      cand.source shouldBe "sigmausd-mint+fee-auction"
+      cand.spentBoxIds shouldBe Set(bankBox.boxId, auction.input.id.toString)
+      cand.order.headInputs shouldBe true
+      cand.order.prependDataInputs should have size 1
+
+      val prodIn = inputAt(UTXO(producer.contract, 20L * erg), child.context, 0, "ad" * 32)
+      val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, pair, Seq.empty,
+        Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(cand.order)).get
+      val signed = producer.sign(built.tx)
+      opOf(signed) shouldBe LD2Scripts.SubOpPlain
+      signed.getSignedInputs.get(0).getId.toString shouldBe bankBox.boxId
+      signed.getSignedInputs.asScala.map(_.getId.toString) should contain(auction.input.id.toString)
+    }
+  }
+
+  it should "cap a bundle at MaxSourcesPerOrder, measuring bytes and cost per source" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a8" * 32)))
+    val litId = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("c9" * 32), ErgoId.create("ca" * 32), ErgoId.create("cb" * 32), None, litId)
+      val hub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "cc"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(hub), height, "cd")
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+
+      // Five SigmaFi lots of 1 LIT, each clearing twice the fee alone, the first the cheapest.
+      val owedAlone = hub.previewSwap(erg, sellsX = false).get._1
+      val lots = (0 until 5).map(i => flatLot(child.context, lender(ctx), litId, erg,
+        owedAlone - 2L * extFee - i * Parameters.MinFee, height, f"d$i%x"))
+      def snapOf(n: Int) = {
+        val take = lots.take(n)
+        val book = ZcBook.seeded(height - 1, "00" * 32, take.flatMap(_._2.boxes.values.toSeq), Seq.empty, cut = false)
+        LD2ExternalOrders.Snapshot(zcBook = Some(book), zcScripts = take.map(_._3).reduce(_ ++ _))
+      }
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "ce" * 32)
+      val measured = (1 to 5).map { n =>
+        val cand = LD2ExternalOrders.best(child.context, scripts, state, pair, Seq.empty, Seq.empty,
+          snapOf(n), Set.empty, height, producer.contract).get
+        val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, pair, Seq.empty,
+          Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(cand.order)).get
+        val signed = producer.sign(built.tx)
+        val bytes = CandidateTx.signedSize(signed).toLong
+        val cost = signed.getCost.toLong
+        println(f"[MEASURE] external order, $n%d lots offered: sources=${cand.spentBoxIds.size}%d | bytes=$bytes%6d | cost=$cost%7d")
+        (cand.spentBoxIds.size, bytes, cost)
+      }
+      measured.map(_._1) shouldBe Seq(1, 2, 3, 4, 4)
+      measured.map(_._1).max shouldBe LD2ExternalOrders.MaxSourcesPerOrder
+      // Each further lot adds about 120 bytes and 2,900 cost to a ~15 KB, ~53,000-cost batch, and four stay
+      // inside a tenth of the block on both dimensions.
+      val (_, bytes1, cost1) = measured.head
+      val (_, bytes4, cost4) = measured(3)
+      (bytes4 - bytes1) / 3L should be < 200L
+      (cost4 - cost1) / 3L should be < 4000L
+      val limits = child.context.getDataSource.getParameters
+      bytes4 should be < limits.getMaxBlockSize.toLong / 10L
+      cost4 should be < limits.getMaxBlockCost.toLong / 10L
+    }
+  }
+
+  it should "leave a second slot-0 source out of the bundle" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a7" * 32)))
+    val litId = scripts.protocol.litId
+    val tokenX = ErgoId.create("99" * 32)
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("b8" * 32), ErgoId.create("b9" * 32), ErgoId.create("ba" * 32), None, litId)
+      val hub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "bb"))
+      val (cX, cY) = LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenX))
+      val litIsCanonX = cX.sameElements(litId.getBytes)
+      val v2Ids = LD2Scripts.FullRangeIds(ErgoId.create("bc" * 32), ErgoId.create("bd" * 32), ErgoId.create("be" * 32),
+        Some(new ErgoId(cX)), new ErgoId(cY))
+      val (v2RealX, v2RealY) = if (litIsCanonX) (100L * erg, 200L * erg) else (200L * erg, 100L * erg)
+      val v2LitX = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, v2Ids, v2RealX, v2RealY, "bf"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(hub, v2LitX).sortBy(_.idHex), height, "c0")
+
+      def v1(ids: Seq[String], lit: Long, x: Long, tag: String) = {
+        val contracts = LDT2TContracts(ErgoId.create(ids(0) * 32), ErgoId.create(ids(1) * 32), ErgoId.create(ids(2) * 32))
+        val box = LDNodeFixtures.nodeBox(child.context, LDGenesisBuilder.t2tPool(contracts, T2TSeed(litId, tokenX, lit, x)), 0, tag * 32)
+        LithosDexT2TArbPool(box.toInputUTXO(child.context), contracts) -> box
+      }
+      val first = v1(Seq("64", "65", "66"), 50L * erg, 200L * erg, "c6")
+      val second = v1(Seq("67", "68", "69"), 60L * erg, 220L * erg, "c7")
+      def best(pools: Vector[(LithosDexT2TArbPool, NodeBox)]) = LD2ExternalOrders.best(child.context, scripts, state, (cX, cY),
+        Seq.empty, Seq.empty, LD2ExternalOrders.Snapshot(v1T2T = pools), Set.empty, height, producer.contract)
+      best(Vector(first)) shouldBe defined
+      best(Vector(second)) shouldBe defined
+
+      val cand = best(Vector(first, second)).get
+      cand.source shouldBe "v1-lit-t2t"
+      cand.spentBoxIds should have size 1
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "c8" * 32)
+      val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, (cX, cY), Seq.empty,
+        Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(cand.order)).get
+      val signed = producer.sign(built.tx)
+      opOf(signed) shouldBe LD2Scripts.SubOpPlain
+      signed.getSignedInputs.get(0).getId.toString shouldBe cand.spentBoxIds.head
     }
   }
 

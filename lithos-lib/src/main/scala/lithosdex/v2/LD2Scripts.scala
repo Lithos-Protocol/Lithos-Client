@@ -32,6 +32,28 @@ object LD2Scripts {
   final val OpAdmin: Byte      = 2
   final val OpRefresh: Byte    = 3
 
+  /**
+   * MewFinance's token/token pool tree, as every live Mew pool carries it: tokens [pool NFT, LP minted
+   * at Long.MaxValue, X, Y], R4 an Int fee over 10,000, the successor at OUTPUTS(CTX(0)). It holds no
+   * per-pool constants and no network bytes, so one tree serves every pool on both networks. Listed
+   * as venue kind 5.
+   */
+  final val MewT2TPoolTreeHex: String =
+    "19fa0316040004020402040404040406040605feffffffffffffffff0105feffffffffffffffff0106022710040004080500" +
+    "040004a09c0105000500050004a00b040004000402d81ad601b2a5e4e3000400d602e4c6a70404d603db63087201d604db63" +
+    "08a7d605b27204730000d606b27203730100d607b27204730200d608b27203730300d609b27204730400d60ab27203730500" +
+    "d60bb27204730600d60c9973078c720702d60d999973088c720602720cd60e8c720902d60f998c720802720ed6108c720b02" +
+    "d6117e721006d6127e720f06d613998c720a027210d6147e721306d6157e720e06d6167309d6177e720d06d6187e720c06d6" +
+    "199c72127218d61a9c72147218d1edededededededededed93c27201c2a793e4c672010404720293b27203730a007205938c" +
+    "7206018c720701938c7208018c720901938c720a018c720b0193b17203730b9593720d730ceded917202730d907202730ed8" +
+    "01d61b7e7202069591720f730f929c9c72117212721b9cf072149a9c721572169c7212721b929c9c72157214721b9cf07212" +
+    "9a9c721172169c7214721b95ed91720f73109172137311907217a19d721972159d721a7211ed9272199c7217721592721a9c" +
+    "7217721192c17201c1a7928cc772010199a3731293b1b5a4d9011b63d801d61ddb6308721bed91b1721d7313938cb2721d73" +
+    "1400018c7205017315"
+
+  /** The Mew token/token pool contract, from [[MewT2TPoolTreeHex]]. */
+  lazy val mewT2TPool: Contract = Contract(ErgoTree.fromHex(MewT2TPoolTreeHex))
+
   /** Settlement ops, by the guard's CTX(63) and their slot in the singleton's R7. */
   final val SubOpInit: Byte  = 0
   final val SubOpPlain: Byte = 1

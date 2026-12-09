@@ -1,4 +1,4 @@
-import lithosdex.v2.LD2Scripts
+import lithosdex.v2.{LD2Scripts, LD2Settlement}
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit.NetworkType
 import org.ergoplatform.sdk.ErgoId
@@ -86,6 +86,7 @@ object LD2ContractPins {
           row(sharedPrefix, "ChainOrder", scripts.chainOrder),
           row(sharedPrefix, "ChainSurplus", scripts.chainSurplus),
           row(sharedPrefix, "BuyLit", scripts.buyLit),
+          row(sharedPrefix, "MewT2TPool", LD2Scripts.mewT2TPool, LD2Settlement.KindMewT2T.toString),
           row(sharedPrefix, "FullRangeCreate", scripts.fullRangeCreate,
             pins = Hex.toHexString(scripts.fullRangeCreateLogic.hashedValueBytes)),
           row(sharedPrefix, "FullRangeCreateLogic", scripts.fullRangeCreateLogic),

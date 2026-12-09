@@ -149,8 +149,8 @@ object LD2ChainPlanner {
   }
 
   /**
-   * The same direct settlement order as [[quoteDirect]], with the legs its residual takes, legacy legs
-   * first as a batch orders them. None when no live venue on the pair can take it.
+   * The same direct settlement order as [[quoteDirect]], with the legs its residual takes, any
+   * one-per-transaction leg first as a batch orders them. None when no live venue on the pair can take it.
    */
   def directLegs(params: LD2Settlement.Params,
                  entries: Seq[LD2Settlement.Entry],
@@ -165,7 +165,7 @@ object LD2ChainPlanner {
     val live     = liveVenues.filter(_.entry.onPair(px, py))
     if (onPair.isEmpty || live.isEmpty) return None
     LD2SettlementBuilder.splitResidual(params, onPair, live, amountIn, sellsX).filter(_.nonEmpty).flatMap { legs =>
-      val ordered = legs.filterNot(_.venue.isV2) ++ legs.filter(_.venue.isV2)
+      val ordered = legs.filter(_.venue.onePerTx) ++ legs.filterNot(_.venue.onePerTx)
       val batch = LD2Settlement.batch(
         params, onPair,
         orderedX = if (sellsX) BigInt(amountIn) else BigInt(0),
@@ -518,8 +518,8 @@ object LD2ChainPlanner {
 
     plannedOpt match {
       case Some(legs) if legs.nonEmpty =>
-        val legacyLegs = legs.filterNot(_.venue.isV2)
-        val ordered    = legacyLegs ++ legs.filter(_.venue.isV2)
+        val legacyLegs = legs.filter(_.venue.onePerTx)
+        val ordered    = legacyLegs ++ legs.filterNot(_.venue.onePerTx)
         val plan = LD2Settlement.batch(
           params, onPair,
           orderedX = if (sellsX) BigInt(amountIn) else BigInt(0),
@@ -548,7 +548,7 @@ object LD2ChainPlanner {
             else Vector.empty
           val rec = LD2Settlement.HopRecord(
             routedBps = 10000L,
-            legacy = !best.isV2,
+            legacy = best.onePerTx,
             amountIn = amountIn,
             amountOut = out.toLong,
             rollupAdvance = 0L,
