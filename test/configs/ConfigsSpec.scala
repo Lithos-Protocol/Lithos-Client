@@ -192,6 +192,37 @@ class ConfigsSpec extends AnyFlatSpec with Matchers {
     an[ConfigValidationException] should be thrownBy StatsConfig(configured)
   }
 
+  it should "read V1 and V2 DEX graphs on their own switches and save V1 only when asked" in {
+    def dex(text: String): DexStatsConfig = {
+      val configured = Configuration(ConfigFactory.parseString(text).withFallback(shipped.underlying).resolve())
+      noException should be thrownBy Configs.validateAll(configured)
+      StatsConfig(configured).dex
+    }
+    val asShipped = StatsConfig(shipped)
+    (asShipped.dex.v1, asShipped.dex.v1Saved, asShipped.dex.v2) shouldBe ((true, false, true))
+    stats.StatsPersistence.storage(asShipped).enabled shouldBe false
+    val noV1 = dex("stats.dex.v1.enabled = false")
+    (noV1.v1, noV1.v1Saved, noV1.v2) shouldBe ((false, false, true))
+    val noV2 = dex("stats.dex.v2.enabled = false")
+    (noV2.v1, noV2.v2) shouldBe ((true, false))
+    dex("stats.dex.v1.storage = true").v1Saved shouldBe true
+    val saving = Configuration(ConfigFactory.parseString("stats.dex.v1.storage = true")
+      .withFallback(shipped.underlying).resolve())
+    stats.StatsPersistence.storage(StatsConfig(saving)).enabled shouldBe true
+    val noDisk = Configuration(ConfigFactory.parseString("stats.dex.v1.storage = true\nstats.storage.enabled = false")
+      .withFallback(shipped.underlying).resolve())
+    stats.StatsPersistence.storage(StatsConfig(noDisk)).enabled shouldBe false
+    // The DEX switch still turns every graph off
+    val off = dex("stats.dex.enabled = false\nstats.dex.v1.storage = true")
+    (off.v1, off.v1Saved, off.v2) shouldBe ((false, false, false))
+    val wrong = Configuration(ConfigFactory.parseString(
+      "stats.dex.v1.enabled = never\nstats.dex.v1.storage = sometimes\nstats.dex.v2.enabled = maybe")
+      .withFallback(shipped.underlying).resolve())
+    val thrown = the[ConfigValidationException] thrownBy Configs.validateAll(wrong)
+    Seq("stats.dex.v1.enabled", "stats.dex.v1.storage", "stats.dex.v2.enabled")
+      .foreach(key => thrown.getMessage should include(key))
+  }
+
   it should "validate stats storage bounds while allowing pruning to be disabled" in {
     val configured = Configuration(ConfigFactory.parseString(
       """stats.storage.backend = "unknown"

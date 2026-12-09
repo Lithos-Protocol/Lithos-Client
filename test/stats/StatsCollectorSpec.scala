@@ -3,7 +3,7 @@ package stats
 import akka.actor.{Actor, ActorIdentity, ActorSystem, Identify, Props}
 import akka.testkit.{TestKit, TestProbe}
 import com.typesafe.config.ConfigFactory
-import configs.StatsConfig
+import configs.{DexStatsConfig, StatsConfig}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
@@ -12,6 +12,8 @@ import stats.StatsCollector.StratumObserved
 
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration._
 
 class StatsCollectorSpec extends TestKit(ActorSystem("stats-collector-spec",
@@ -78,6 +80,39 @@ class StatsCollectorSpec extends TestKit(ActorSystem("stats-collector-spec",
     cache.snapshot().enabled shouldBe false
     cache.snapshot().local.stratum.status shouldBe "disabled"
     system.stop(actor)
+  }
+
+  it should "read V1 and V2 DEX pools only while their own switches are on" in {
+    def run(dex: DexStatsConfig): (Int, Int, StatsCache) = {
+      val v1Reads = new AtomicInteger()
+      val v2Reads = new AtomicInteger()
+      val v1 = new DexStatsRefresh(new DexStatsSource {
+        override def read(): DexStatsData = { v1Reads.incrementAndGet(); throw new IllegalStateException("no node") }
+      }, ExecutionContext.global)
+      val v2 = new V2PoolStatsRefresh(new V2StatsSource {
+        override def readAll(): Map[String, scala.util.Try[V2PoolStats]] = { v2Reads.incrementAndGet(); Map.empty }
+      }, ExecutionContext.global)
+      val cache = new StatsCache(StatsConfig(dex = dex))
+      val actor = system.actorOf(Props(new StatsCollector(cache, Some(v1), None, None, None, Some(v2))))
+      // Both reads start on the collector's first tick when they are on
+      awaitAssert((v1Reads.get + v2Reads.get) should be > 0, 3.seconds)
+      // A V2 pass is published on the tick after its read; give a switched-off read the same time to show up
+      if (dex.v2) awaitAssert(cache.v2PoolStats("ab" * 32) shouldBe Left("not-collected"), 3.seconds)
+      else Thread.sleep(1500)
+      system.stop(actor)
+      (v1Reads.get, v2Reads.get, cache)
+    }
+    val (v1Only, noV2, onlyV1Cache) = run(DexStatsConfig(v2Enabled = false))
+    (v1Only > 0, noV2) shouldBe ((true, 0))
+    onlyV1Cache.v2PoolStats("ab" * 32) shouldBe Left("disabled")
+    val (noV1, v2Only, onlyV2Cache) = run(DexStatsConfig(v1Enabled = false))
+    (noV1, v2Only > 0) shouldBe ((0, true))
+    onlyV2Cache.dexSnapshot().view.status shouldBe "disabled"
+    onlyV2Cache.snapshot().storage.status shouldBe "disabled"
+    onlyV2Cache.v2PoolStats("ab" * 32) shouldBe Left("not-collected")
+    // V1 graphs stay in memory; nothing is saved unless stats.dex.v1.storage is on
+    new StatsCache(StatsConfig.Default).snapshot().storage.status shouldBe "disabled"
+    new StatsCache(StatsConfig(dex = DexStatsConfig(v1Storage = true))).snapshot().storage.status shouldBe "loading"
   }
 
   "Stats mailbox" should "let a producer finish while the consumer is blocked and overflowing" in {

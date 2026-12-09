@@ -78,7 +78,7 @@ class StatsCollector(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], per
       storage.tick()
       cache.publishStorage(storage.view)
     }
-    dexRefresh.filter(_ => cache.settings.dex.enabled).foreach { refresh =>
+    dexRefresh.filter(_ => cache.settings.dex.v1).foreach { refresh =>
       refresh.takeCompleted().foreach { case (flight, result) =>
         if (flight.owner == incarnation) {
           result match {
@@ -95,7 +95,7 @@ class StatsCollector(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], per
       if (!refresh.busy && System.nanoTime() - nextDexRead >= 0) refresh.start(incarnation)
       cache.refreshingDex(refresh.busy)
     }
-    verifiedRefresh.filter(_ => cache.settings.dex.enabled).foreach { refresh =>
+    verifiedRefresh.filter(_ => cache.settings.dex.v1).foreach { refresh =>
       refresh.takeCompleted().foreach { case (flight, result) =>
         if (flight.owner == incarnation) {
           result match {
@@ -109,7 +109,7 @@ class StatsCollector(cache: StatsCache, dexRefresh: Option[DexStatsRefresh], per
       }
       if (!refresh.busy && System.nanoTime() - nextVerifiedRead >= 0) refresh.start(incarnation)
     }
-    v2Refresh.filter(_ => cache.settings.dex.enabled).foreach { refresh =>
+    v2Refresh.filter(_ => cache.settings.dex.v2).foreach { refresh =>
       refresh.takeCompleted().foreach { case (flight, result) =>
         if (flight.owner == incarnation) {
           result match {

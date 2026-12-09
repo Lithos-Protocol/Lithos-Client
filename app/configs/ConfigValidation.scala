@@ -50,6 +50,9 @@ object Configs {
     if (statsStale <= statsRefresh)
       v.problem("stats.staleAfterMs", "must exceed stats.refreshIntervalMs")
     v.bool("stats.dex.enabled")
+    v.bool("stats.dex.v1.enabled")
+    v.bool("stats.dex.v1.storage")
+    v.bool("stats.dex.v2.enabled")
     val dexRefresh = v.range("stats.dex.refreshIntervalMs", v.int("stats.dex.refreshIntervalMs"),
       1000, 3600000, "milliseconds").getOrElse(StatsConfig.Default.dex.refreshIntervalMs)
     val dexStale = v.range("stats.dex.staleAfterMs", v.int("stats.dex.staleAfterMs"),

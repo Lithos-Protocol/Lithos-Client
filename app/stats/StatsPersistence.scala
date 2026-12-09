@@ -20,12 +20,17 @@ object StatsStorageView {
   implicit val writes: OWrites[StatsStorageView] = Json.writes[StatsStorageView]
 }
 
+object StatsPersistence {
+  /** Saving ERG:LIT's V1 graphs needs `stats.dex.v1.storage` as well as stats storage itself. */
+  def storage(settings: configs.StatsConfig): StatsStorageConfig =
+    settings.storage.copy(enabled = settings.enabled && settings.dex.v1Saved && settings.storage.enabled)
+}
+
 /** One storage worker and one replaceable pending snapshot. Disk stalls cannot queue every refresh. */
 @Singleton
 class StatsPersistence(settings: StatsStorageConfig, openStore: () => StatsStore, worker: ExecutionContext) {
   @Inject def this(cache: StatsCache, node: NodeContext, system: ActorSystem) = {
-    this(cache.settings.storage.copy(enabled = cache.settings.enabled && cache.settings.dex.enabled &&
-      cache.settings.storage.enabled), () => StatsStore.open(cache.settings.storage, node),
+    this(StatsPersistence.storage(cache.settings), () => StatsStore.open(cache.settings.storage, node),
       system.dispatchers.lookup(Contexts.key(Contexts.StatsStore)))
     CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "close-stats-store") {
       () => shutdown()

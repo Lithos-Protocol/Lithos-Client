@@ -10372,7 +10372,9 @@ components:
     StatsStorageView:
       type: object
       required: [status, busy, pending, coalescedSnapshots]
-      description: Whether DEX snapshots are being saved. Mining history reports its own storage failures through `mining.status`.
+      description: >
+        Whether ERG:LIT V1 DEX snapshots are being saved. `disabled` unless `stats.dex.v1.storage` is on; the graphs
+        are held in memory either way. Mining history reports its own storage failures through `mining.status`.
       properties:
         status:
           type: string

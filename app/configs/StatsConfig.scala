@@ -10,10 +10,22 @@ final case class StatsConfig(enabled: Boolean = true,
                              storage: StatsStorageConfig = StatsStorageConfig(),
                              mining: MiningStatsConfig = MiningStatsConfig())
 
+/**
+ * `enabled` switches every DEX graph off; V1 and V2 pools also have their own switches. Both are held in
+ * memory. Only V1's ERG:LIT can be saved to the stats database, and only with `v1Storage`.
+ */
 final case class DexStatsConfig(enabled: Boolean = true, refreshIntervalMs: Int = 30000,
                                 staleAfterMs: Int = 120000, readTimeoutMs: Int = 3000,
                                 refreshBudgetMs: Int = 20000, historyPages: Int = 10,
-                                timestampLookups: Int = 128)
+                                timestampLookups: Int = 128, v1Enabled: Boolean = true,
+                                v1Storage: Boolean = false, v2Enabled: Boolean = true) {
+  /** V1 pools are read: ERG:LIT and every other verified pool. */
+  def v1: Boolean = enabled && v1Enabled
+  /** ERG:LIT's V1 graphs are also saved, so a restart shows them before its first read. */
+  def v1Saved: Boolean = v1 && v1Storage
+  /** V2 pools are read. */
+  def v2: Boolean = enabled && v2Enabled
+}
 
 final case class StatsStorageConfig(enabled: Boolean = true,
                                     backend: String = "leveldb", path: String = ".lithos/stats",
@@ -73,7 +85,10 @@ object StatsConfig {
         config.getOptional[Int]("stats.dex.readTimeoutMs").getOrElse(Default.dex.readTimeoutMs),
         config.getOptional[Int]("stats.dex.refreshBudgetMs").getOrElse(Default.dex.refreshBudgetMs),
         config.getOptional[Int]("stats.dex.historyPages").getOrElse(Default.dex.historyPages),
-        config.getOptional[Int]("stats.dex.timestampLookups").getOrElse(Default.dex.timestampLookups)),
+        config.getOptional[Int]("stats.dex.timestampLookups").getOrElse(Default.dex.timestampLookups),
+        config.getOptional[Boolean]("stats.dex.v1.enabled").getOrElse(Default.dex.v1Enabled),
+        config.getOptional[Boolean]("stats.dex.v1.storage").getOrElse(Default.dex.v1Storage),
+        config.getOptional[Boolean]("stats.dex.v2.enabled").getOrElse(Default.dex.v2Enabled)),
       StatsStorageConfig(config), MiningStatsConfig(config))
     if (result.refreshIntervalMs < 100 || result.refreshIntervalMs > 60000)
       Configs.fail("stats.refreshIntervalMs", "must be between 100 and 60000 milliseconds")

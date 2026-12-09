@@ -27,11 +27,11 @@ class StatsCache(val settings: StatsConfig) {
   private val initial = StratumStatsView(status = if (settings.enabled) "waiting" else "disabled")
   private val current = new AtomicReference(Published(StatsView(settings.enabled, LocalStatsView(initial)), 0L))
   private val dex = new AtomicReference(DexPublished(DexStatsSnapshot(
-    DexStatsView(status = if (settings.enabled && settings.dex.enabled) "loading" else "disabled"), None), 0L))
+    DexStatsView(status = if (settings.enabled && settings.dex.v1) "loading" else "disabled"), None), 0L))
   /** Verified pools other than ERG:LIT, by pool NFT, as the last pass over them read them. In memory only. */
   private val verified = new AtomicReference(Map.empty[String, DexPublished])
   private val storage = new AtomicReference(StatsStorageView(
-    status = if (settings.enabled && settings.dex.enabled && settings.storage.enabled) "loading" else "disabled"))
+    status = if (settings.enabled && settings.dex.v1Saved && settings.storage.enabled) "loading" else "disabled"))
   private val mining = new AtomicReference(MiningStatsView(
     status = if (settings.enabled && settings.mining.enabled) "loading" else "disabled",
     persistent = settings.storage.enabled) -> 0L)
@@ -127,7 +127,7 @@ class StatsCache(val settings: StatsConfig) {
     pools.get(poolId.toLowerCase).map { case (stats, at, failed) =>
       val stale = failed || nowNanos - at > settings.dex.staleAfterMs.milliseconds.toNanos
       stats -> (if (stale) "stale" else "ready")
-    }.toRight(if (passed) "not-collected" else if (settings.enabled && settings.dex.enabled) "loading" else "disabled")
+    }.toRight(if (passed) "not-collected" else if (settings.enabled && settings.dex.v2) "loading" else "disabled")
   }
 
   /** A verified pool's graphs, other than ERG:LIT's, or None when no pass has read it. */
@@ -136,7 +136,7 @@ class StatsCache(val settings: StatsConfig) {
 
   /** Restored chain data is display-only until a new node read succeeds. Never replace a live read. */
   private[stats] def restoreDex(snapshot: StoredDexStats): Unit = {
-    if (settings.enabled && settings.dex.enabled && dex.get().snapshot.data.isEmpty) {
+    if (settings.enabled && settings.dex.v1 && dex.get().snapshot.data.isEmpty) {
       publishDex(snapshot.data, snapshot.observedAt, System.nanoTime())
       val previous = dex.get()
       dex.set(previous.copy(snapshot = previous.snapshot.copy(view = previous.snapshot.view.copy(
