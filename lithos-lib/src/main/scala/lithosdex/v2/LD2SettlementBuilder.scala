@@ -435,11 +435,17 @@ object LD2SettlementBuilder {
     }
   }
 
-  /** Prepared unsigned batch transaction together with its plan and post-batch state fields. */
+  /**
+   * Prepared unsigned batch transaction together with its plan and post-batch state fields.
+   *
+   * @param chainLinks each chain input filled at a hop before its last, with the output index of
+   *                   the continuation that carries it on
+   */
   final case class BuiltBatch(tx: UnsignedTransaction,
                               plan: LD2Settlement.Batch,
                               updatedEntries: Vector[LD2Settlement.Entry],
-                              directionsAfter: Vector[Array[Byte]])
+                              directionsAfter: Vector[Array[Byte]],
+                              chainLinks: Vector[(ErgoId, Int)] = Vector.empty)
 
   // ── Canonical pair ordering ────────────────────────────────────────────────────────────────────
 
@@ -1462,7 +1468,10 @@ object LD2SettlementBuilder {
     val withPreHeader = preHeader.fold(builder)(builder.setPreHeader)
     val tx = withPreHeader.buildTx(fee, producerChange)
 
-    BuiltBatch(tx, plan, updatedEntries, directionsAfter)
+    val chainLinks = resolvedFills.zipWithIndex.collect {
+      case ((ChainHopFill(c, _), _, _), i) => c.input.id -> fillCarryIdx(i)
+    }
+    BuiltBatch(tx, plan, updatedEntries, directionsAfter, chainLinks)
   }
 
   // ── Singleton governance votes (Op 1) ──────────────────────────────────────────────────────────

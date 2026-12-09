@@ -1,7 +1,6 @@
 package api
 
 import akka.actor.ActorSystem
-import com.github.benmanes.caffeine.cache.Caffeine
 import configs.{Contexts, NodeContext, VerifiedPool, VerifiedRegistry}
 import lithosdex.contracts.{LDContracts, LDT2TContracts}
 import lithosdex.v2.{LD2Custody, LD2Scripts, LD2SettlementBuilder, LD2Swaps}
@@ -18,7 +17,6 @@ import utils.PagedScan
 import work.lithos.mutations.InputUTXO
 
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ExecutionException}
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.{Inject, Singleton}
 import scala.collection.JavaConverters._
@@ -111,10 +109,9 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
 
   private val logger: Logger = LoggerFactory.getLogger("LDPoolIndex")
   private lazy val io = ioContext
-  private val positionMints = Caffeine.newBuilder()
-    .maximumSize(MaxCacheEntries.toLong)
-    .expireAfterWrite(5L, TimeUnit.MINUTES)
-    .build[(String, String), java.lang.Boolean]()
+  // Final verdicts on which pools and positions a creation or mint contract made. A box made to
+  // look like one costs a single check, and a refuted one never spends the read budget again.
+  private val provenance = new LDDeployments.ProvenanceCache()
 
   // ── LithosDex V2 authenticated discovery ───────────────────────────────────
 
@@ -179,8 +176,9 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
         for {
           pool <- Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.fullRange(_, scripts)).toOption
           ids  <- pool.fullRangeIds if !found.contains(pool.id.toString)
+          if !provenance.known(fullRangeKey(ids)).contains(false)
         } {
-          // Each check reads the vault, and the genesis unless its verdict is cached.
+          // Each check reads the vault, and the genesis unless its verdict is known.
           if (provenanceReads < MaxV2ProvenanceReads) {
             provenanceReads += 1
             Try(fullRangeStands(node, scripts, box, ids)) match {
@@ -208,9 +206,11 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
                               box: NodeBox,
                               ids: LD2Scripts.FullRangeIds): Boolean =
     LDDeployments.verifyV2FullRange(box, scripts, ids) &&
-      positionMints.get(scripts.fullRange.guard.ergoTreeHex -> ids.poolNft.toString,
-        _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2FullRangeCreation(node, ids, scripts).get)).booleanValue() &&
+      provenance.decide(fullRangeKey(ids))(LDDeployments.classifyV2FullRangeCreation(node, ids.poolNft, scripts)).get ==
+        LDDeployments.Provenance.Proven &&
       LDDeployments.checkVault(node, ids.vaultNft.toString, scripts.fullRangePool(ids).vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing
+
+  private def fullRangeKey(ids: LD2Scripts.FullRangeIds): String = "full-range:" + ids.poolNft
 
   /** Load a single mint-proven V2 CL position box by its 32-byte position token ID. */
   def v2Position(ctx: BlockchainContext,
@@ -243,10 +243,9 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
       pool.balances(2) - pool.minRent >= Parameters.MinFee
     ).map(_._1)
 
-  private def verifiedPositionMint(node: NodeApi, positionId: String, scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
-    positionMints.get(scripts.positionMint.ergoTreeHex -> positionId,
-      _ => java.lang.Boolean.valueOf(LDDeployments.verifyV2PositionMint(node, positionId, scripts).get)).booleanValue()
-  }
+  private def verifiedPositionMint(node: NodeApi, positionId: String, scripts: LD2Scripts.Compiled): Try[Boolean] =
+    provenance.decide(positionId.toLowerCase(java.util.Locale.ROOT))(
+      LDDeployments.classifyV2PositionMint(node, positionId, scripts)).map(_ == LDDeployments.Provenance.Proven)
 
   private def scanV2Positions(ctx: BlockchainContext,
                               scripts: LD2Scripts.Compiled,
@@ -266,10 +265,9 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
           pool <- Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, scripts, ErgoId.create(id))).toOption
           if eligible(pool)
         } {
-          val key = scripts.positionMint.ergoTreeHex -> id
-          val cached = positionMints.getIfPresent(key)
-          if (cached != null) {
-            if (cached.booleanValue()) found.put(id, pool)
+          val cached = provenance.known(id)
+          if (cached.isDefined) {
+            if (cached.contains(true)) found.put(id, pool)
           } else if (provenanceReads < MaxV2ProvenanceReads) {
             provenanceReads += 1
             verifiedPositionMint(node, id, scripts) match {
@@ -303,14 +301,25 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
    */
   def v2PendingCreations(ctx: BlockchainContext,
                          scripts: LD2Scripts.Compiled,
-                         limit: Int = 32): Try[Vector[InputUTXO]] = Try {
-    val api = nodeContext.getNodeApi
-    api.unspentBoxesByErgoTree(scripts.fullRangeCreate.ergoTreeHex, Paging(0, math.min(limit, 32)),
-      SortDirection.Asc, MempoolOptions(excludeMempoolSpent = true)).get
-      .take(math.min(limit, 32))
-      .flatMap(indexed => Try(indexed.box.toInputUTXO(ctx)).toOption.filter(in =>
-        in.id.toString == indexed.boxId && in.contract == scripts.fullRangeCreate))
-      .toVector
+                         limit: Int = 32,
+                         skip: String => Boolean = _ => false): Try[Vector[InputUTXO]] = Try {
+    // Anyone can make a box under the creation script that never advances, so boxes `skip` names
+    // are read past, up to the batchers' ceiling, rather than filling a fixed window for good.
+    val api  = nodeContext.getNodeApi
+    val want = math.min(limit, 32)
+    val kept = Vector.newBuilder[InputUTXO]
+    var count = 0
+    PagedScan(transactions.batching.Batcher.MaxScannedPerTemplate)(PagedScan.byTree(api,
+      scripts.fullRangeCreate.ergoTreeHex, SortDirection.Asc, MempoolOptions(excludeMempoolSpent = true))) { indexed =>
+      if (count < want && !skip(indexed.boxId)) {
+        Try(indexed.box.toInputUTXO(ctx)).toOption.filter(in =>
+          in.id.toString == indexed.boxId && in.contract == scripts.fullRangeCreate).foreach { in =>
+          kept += in
+          count += 1
+        }
+      }
+    }
+    kept.result()
   }
 
   /** Look up a singleton V2 box by token ID (mempool-aware) and return it only if uniquely authenticated. */
@@ -823,7 +832,8 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
 object LDPoolIndex {
 
   private val MaxV2Positions = 16
-  private val MaxV2PositionScan = 2 * PagedScan.PageSize
+  // The whole guard to the batchers' ceiling: anyone can make boxes under it to push others out.
+  private val MaxV2PositionScan = transactions.batching.Batcher.MaxScannedPerTemplate
   private val MaxV2ProvenanceReads = 24
 
   /** Most pool boxes indexed per template. Each new one costs a vault read and, unverified, a genesis check. */

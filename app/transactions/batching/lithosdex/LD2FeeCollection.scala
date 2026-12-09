@@ -1,6 +1,6 @@
 package transactions.batching.lithosdex
 
-import lithosdex.v2.{LD2CandidateContext, LD2FeeAuctions, LD2RollupFees, LD2Scripts}
+import lithosdex.v2.{LD2CandidateContext, LD2FeeAuctions, LD2RollupFees, LD2Scripts, LD2Settlement}
 import mutations.NodeWallet
 import node.MutationConversions._
 import node.NodeApi
@@ -33,20 +33,54 @@ private[lithosdex] object LD2FeeCollection {
   private val ScanPerDirection = 32
   private val MaxInputs = 16
 
-  /** Read from both ends of the index so old fee boxes are collected under ongoing order flow. */
-  def confirmed(api: NodeApi, ctx: BlockchainContext, guard: Contract): Vector[InputUTXO] =
+  /**
+   * Read from both ends of the index so old fee boxes are collected under ongoing order flow, keeping
+   * [[ScanPerDirection]] boxes `keep` accepts from each end. Anyone can make boxes under either script,
+   * and some of them can never be spent, so the read passes over those rather than stopping at a
+   * fixed window of them, up to the batcher's ceiling.
+   */
+  def confirmed(api: NodeApi, ctx: BlockchainContext, guard: Contract,
+                keep: InputUTXO => Boolean = _ => true): Vector[InputUTXO] =
     Vector(SortDirection.Asc, SortDirection.Desc).flatMap { direction =>
-      Try(api.unspentBoxesByErgoTree(guard.ergoTreeHex, Paging(0, ScanPerDirection), direction,
-        MempoolOptions(excludeMempoolSpent = true)).get).toOption.toVector.flatten.take(ScanPerDirection)
-        .flatMap { indexed =>
-          Try(indexed.box.toInputUTXO(ctx)).toOption.filter(box =>
-            box.id.toString == indexed.boxId &&
-            box.contract == guard &&
-            box.input.getCreationHeight <= ctx.getHeight
-          )
+      val read = utils.PagedScan.byTree(api, guard.ergoTreeHex, direction, MempoolOptions(excludeMempoolSpent = true))
+      val kept = Vector.newBuilder[InputUTXO]
+      var count = 0
+      var offset = 0
+      var exhausted = false
+      Try {
+        while (!exhausted && count < ScanPerDirection && offset < Batcher.MaxScannedPerTemplate) {
+          val page = read(Paging(offset, utils.PagedScan.PageSize)).get
+          page.iterator.takeWhile(_ => count < ScanPerDirection).foreach { indexed =>
+            Try(indexed.box.toInputUTXO(ctx)).toOption.filter(box =>
+              box.id.toString == indexed.boxId &&
+              box.contract == guard &&
+              box.input.getCreationHeight <= ctx.getHeight &&
+              keep(box)
+            ).foreach { box => kept += box; count += 1 }
+          }
+          exhausted = page.size < utils.PagedScan.PageSize
+          offset += page.size
         }
+      }
+      kept.result()
     }.groupBy(_.id).values.map(_.head).toVector
       .sortBy(box => (box.input.getCreationHeight, box.id.toString))
+
+  /** ERG-only rollup fee boxes: one holding a token can never be spent. */
+  def confirmedFeeBoxes(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Vector[InputUTXO] =
+    confirmed(api, ctx, scripts.rollupFeeBox, _.tokens.isEmpty)
+
+  /**
+   * Fee auctions on one of the two schedules a settlement pins. Anyone can make an auction box with
+   * other terms, which may never reach a price anyone pays; one on a pinned schedule reaches its floor
+   * within 250 blocks and is swept.
+   */
+  def confirmedAuctions(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Vector[InputUTXO] =
+    confirmed(api, ctx, scripts.feeAuction, box => LD2FeeAuctions.parse(box, scripts).toOption.exists { a =>
+      val schedule = (a.terms(2), a.terms(3))
+      schedule == ((LD2Settlement.FastHalvingBlocks, LD2Settlement.FastMaxHalvings)) ||
+        schedule == ((LD2Settlement.SlowHalvingBlocks, LD2Settlement.SlowMaxHalvings))
+    })
 
   /**
    * Merge two or more unspent confirmed ERG-only fee boxes into one ERG-only successor so

@@ -938,7 +938,10 @@
         val offered = if (namedDirect.exists { (nd: Coll[Byte]) => nd == idOf(de) }) quote((de, (original, directX))) else big0
         if (offered > best) offered else best
       })
+      // Records on a chain box are whatever its creator wrote, and a negative rate in one turns a
+      // short holdback's gap negative, which would lower what the batch owes the rollup.
       val routeValid =
+        rollOwed >= 0 &&
         feeTier(cTerms) &&
         surplusOk &&
         paidBack &&
@@ -980,7 +983,10 @@
       val sDues = sIds.indices.filter { (sj: Int) => isLegId(sIds(sj)) }.map { (sj: Int) => (sIds(sj), (sOwed(sj)._1, sOwed(sj)._2.toBigInt)) }
       val sRollOut = sIds.indices.filter { (sj: Int) => isLegId(sIds(sj)) == false && timedOut }.map { (sj: Int) => (sOwed(sj)._1, sOwed(sj)._2.toBigInt) } ++
         (if (keptAt.size == 0) Coll((sRoll._1, sRoll._2.toBigInt)) else noRoll)
-      (succOk, (succIdx, (sDues, (sRollOut, (big0, 0L)))))
+      // Anyone can create a box under this script. Its shares only add to what a batch owes, so
+      // none may be negative.
+      val sSigned = sRoll._2 >= 0L && sOwed.forall { (signedShare: (Coll[Byte], Long)) => signedShare._2 >= 0L }
+      (succOk && sSigned, (succIdx, (sDues, (sRollOut, (big0, 0L)))))
     }
 
     // Surplus boxes made or kept here are distinct outputs.

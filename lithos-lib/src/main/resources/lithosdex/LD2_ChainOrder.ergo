@@ -10,6 +10,9 @@
   // paid at the last hop: one tier, plus one per legacy hop after the first.
   // This contract enforces what the trader signed, whatever the logic: the path, the least of each
   // asset carried on arrival, every holdback kept until the last hop, and minOut to the recipient.
+  // A chain that leaves after a hop has traded without paying a fee, so cancelling or expiring a
+  // box past hop 0 pays CONST_EXIT_FEE into a rollup fee box tagged with its ID. A fresh box
+  // leaves free.
 
   // TOKENS
   // The path assets the chain holds: what it sells at this hop and earlier hops' holdbacks. LIT,
@@ -35,6 +38,8 @@
   // CONSTANTS
   // CONST_SETTLEMENT_NFT: settlement singleton NFT
   // CONST_LIT_ID: LIT token ID
+  // CONST_FEE_BOX_HASH: blake2b256 of the LD2_RollupFeeBox proposition
+  // CONST_EXIT_FEE: nanoERG a box past hop 0 pays the rollup to leave: one ERG-only fee tier
 
   // CONTEXT VARS
   // CTX(0): Byte - 0 settlement fill, 1 cancel, 2 expiry refund
@@ -42,6 +47,7 @@
   // CTX(2): Int - last hop: the payout output; expiry: the refund output
   // CTX(3): Int - other hops: the continuation output
   // CTX(4): Int - last hop: the surplus box output, -1 for none (read by the logic)
+  // The exit fee box needs no index: any ERG-only fee box output tagged with this box's ID.
 
   // ASSUMPTIONS
   // - The settlement logic prices each hop, checks its record and pays the route's shares. A bad
@@ -52,8 +58,10 @@
   // - A chain holding any token off its path or LIT fees can only be cancelled or expire.
 
   // A value used on more than one path is evaluated on every path. Each mode's boxes therefore
-  // fall back to this box, index variables default to -1, and a cancel reads only R8: every other
-  // register read goes to index 10, which no box has, so a malformed chain can always be cancelled.
+  // fall back to this box, index variables default to -1, and a cancel reads only R8 until it must
+  // tell a fresh box from a later one: every other register read goes to index 10, which no box
+  // has. A cancel that pays the exit fee reads nothing more, so a malformed chain can always be
+  // cancelled.
   val mode       = getVar[Byte](0).get
   val settleFill = mode == 0.toByte
   val expiring   = mode == 2.toByte
@@ -95,15 +103,31 @@
     if (of._2.size == 0) of._1.value
     else of._1.tokens.fold(0L, { (sum: Long, entry: (Coll[Byte], Long)) => if (entry._1 == of._2) sum + entry._2 else sum })
 
+  // The exit fee: an ERG-only fee box output tagged with this box's ID, so two exits cannot share
+  // one. Only cancel and expiry read outputs here; the script is checked before R4 is read.
+  val exitFeePaid =
+    (cancelling || expiring) &&
+    OUTPUTS.exists { (feeOut: Box) =>
+      blake2b256(feeOut.propositionBytes) == CONST_FEE_BOX_HASH &&
+      feeOut.tokens.size == 0 &&
+      feeOut.value >= CONST_EXIT_FEE &&
+      feeOut.R4[Coll[Byte]].getOrElse(Coll[Byte]()) == SELF.id
+    }
+
   if (cancelling) {
-    SELF.R8[SigmaProp].get
+    // Checked before the hop is read, so paying the fee cancels any box. An absent R6 reads as
+    // hop 0: a box without terms never traded.
+    SELF.R8[SigmaProp].get &&
+    sigmaProp(exitFeePaid || SELF.R6[Coll[Long]].getOrElse(Coll[Long]()).getOrElse(6, 0L) == 0L)
   } else if (expiring) {
+    val exitFee = if (hop == 0) 0L else CONST_EXIT_FEE
     sigmaProp(
       terms.size == 8 &&
       HEIGHT >= expiry &&
       attributed &&
-      payout.value >= SELF.value &&
-      payout.tokens == SELF.tokens
+      payout.value >= SELF.value - exitFee &&
+      payout.tokens == SELF.tokens &&
+      (hop == 0 || exitFeePaid)
     )
   } else if (settleFill && terms.size == 8 && HEIGHT < expiry) {
     val amountIn = terms.getOrElse(0, 0L)

@@ -250,7 +250,7 @@ class LD2AuctionBuyer @Inject()(node: NodeContext,
 
     node.getClient.execute { ctx =>
       val height = ctx.getHeight + 1
-      val rawAuctions = LD2FeeCollection.confirmed(api, ctx, scripts.feeAuction)
+      val rawAuctions = LD2FeeCollection.confirmedAuctions(api, ctx, scripts)
       val parsed = rawAuctions.flatMap(LD2FeeAuctions.parse(_, scripts).toOption)
         .filter(a => !skip(a.input.id.toString) && a.priceAt(height).isDefined)
       if (parsed.isEmpty) return 0

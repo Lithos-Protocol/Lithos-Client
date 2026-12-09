@@ -19,6 +19,8 @@ object LD2ChainPlanner {
   private final val MaxCandidatePaths: Int   = 64
   private final val MaxSplitPaths: Int       = 4
   private final val MinSplitLegBps: Long     = 100L // at least 1% of amountIn on each leg of a split
+  // Ternary steps the direct/chain split may take: enough to narrow any Long range to 5 points.
+  private final val MaxSplitSteps: Int       = 110
   private final val FullRoutedWeight: Long   = 100000000L
   private final val FallbackPoolId: Array[Byte] = Array.fill[Byte](32)(0)
 
@@ -321,7 +323,7 @@ object LD2ChainPlanner {
     }
 
     // Optimize directAmount `d in [minLeg, amountIn - minLeg]` at equal marginal price over the top paths.
-    val minLeg = math.max(1L, amountIn * MinSplitLegBps / 10000L)
+    val minLeg = math.max(1L, (BigInt(amountIn) * MinSplitLegBps / 10000L).toLong)
     var bestSplit: Option[(Long, Long, Long, Vector[Option[ErgoId]])] = None // (totalOut, d, dOut, path)
 
     if (amountIn >= 2L * minLeg) {
@@ -333,20 +335,23 @@ object LD2ChainPlanner {
           (dOut + cOut, dOut)
         }
 
+        // Each step keeps two thirds of the range, so any Long range is down to 5 points within 105
+        // steps; only those few are then evaluated one by one. The amount comes from the caller, and
+        // the check endpoint takes it without an API key.
         var lo = minLeg
         var hi = amountIn - minLeg
-        var guard = 0
-        while (hi - lo > 4L && guard < 64) {
+        var steps = 0
+        while (hi - lo > 4L && steps < MaxSplitSteps) {
           val third = (hi - lo) / 3L
           val m1 = lo + third
           val m2 = hi - third
           val (s1, _) = evalSplit(m1)
           val (s2, _) = evalSplit(m2)
           if (s1 < s2) lo = m1 + 1L else hi = m2
-          guard += 1
+          steps += 1
         }
         var d = lo
-        while (d <= hi) {
+        while (d <= hi && d <= lo + 4L) {
           val (tot, dOut) = evalSplit(d)
           if (dOut > 0L && tot > dOut && bestSplit.forall(_._1 < tot)) {
             bestSplit = Some((tot, d, dOut, path))

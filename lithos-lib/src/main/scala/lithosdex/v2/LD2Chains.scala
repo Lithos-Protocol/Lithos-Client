@@ -93,9 +93,17 @@ object LD2Chains {
       Math.addExact(Math.addExact(totalFeeErg, payoutBoxErg), SurplusBoxErg)
     }
 
+    /**
+     * Reserve a fresh chain is funded with: [[requiredReserveErg]], and at least enough that a box
+     * past hop 0 can pay the exit fee from its own ERG and still return the payout box on expiry.
+     */
+    def fundedReserveErg(payoutBoxErg: Long = PayoutBoxErg): Long =
+      math.max(requiredReserveErg(payoutBoxErg),
+        Math.addExact(Math.addExact(LD2Settlement.ChainExitFeeErg, payoutBoxErg), SurplusBoxErg))
+
     /** Total ERG required to fund a fresh chain box. */
     def requiredErg(payoutBoxErg: Long = PayoutBoxErg): Long =
-      Math.addExact(if (tokenIn.isEmpty) originalAmountIn else 0L, requiredReserveErg(payoutBoxErg))
+      Math.addExact(if (tokenIn.isEmpty) originalAmountIn else 0L, fundedReserveErg(payoutBoxErg))
 
     /** R6 register array at `hop` when selling `amountIn`. */
     def r6Fields(amountIn: Long, hop: Int): Array[Long] =
@@ -322,7 +330,9 @@ object LD2Chains {
                            rollupAmount: Long,
                            origin: Array[Byte],
                            lastHopHeight: Int) {
-    def isTimedOut(height: Int): Boolean = height >= lastHopHeight + LD2Settlement.SurplusTimeoutBlocks
+    // In Long: a box anyone made can hold a height near Int.MaxValue, where the Int sum would wrap
+    // and read as timed out, while the contract's exact arithmetic throws on the same sum.
+    def isTimedOut(height: Int): Boolean = height.toLong >= lastHopHeight.toLong + LD2Settlement.SurplusTimeoutBlocks
 
     /** True when spending this box in a batch with `legPoolIds` at `height` releases at least one share or completes it. */
     def actionable(legPoolIds: Set[String], height: Int): Boolean =
@@ -609,10 +619,29 @@ object LD2Chains {
   }
 
   /**
+   * True when leaving `chainInput` is free, as the contract reads it: no R6, or an R6 of longs whose
+   * hop is 0. Every other box, one with a mistyped R6 included, pays [[LD2Settlement.ChainExitFeeErg]].
+   */
+  def exitsFree(chainInput: InputUTXO): Boolean =
+    chainInput.registers.lift(2) match {
+      case None => true
+      case Some(r6) =>
+        r6.getType == ErgoType.collType(ErgoType.longType()) &&
+          r6.getValue.asInstanceOf[Coll[Long]].toArray.lift(6).getOrElse(0L) == 0L
+    }
+
+  /** The rollup fee box a box past hop 0 pays to leave, tagged with its ID. */
+  def exitFeeBox(scripts: LD2Scripts.Compiled, chainInput: InputUTXO): UTXO =
+    LD2RollupFees.output(scripts.rollupFeeBox, LD2Settlement.ChainExitFeeErg, Some(chainInput.id))
+
+  /**
    * Owner cancellation (mode 1): returns every unit to `recipient`, tagged with the chain's origin.
-   * Works on any `LD2_ChainOrder` box (fresh or mid-route, even malformed) whose R8 this wallet signs.
+   * Works on any `LD2_ChainOrder` box (fresh or mid-route, even malformed) whose R8 this wallet
+   * signs. A box past hop 0 also pays the exit fee, from its own ERG where it can and from
+   * `funding` otherwise.
    */
   def cancel(ctx: BlockchainContext,
+             scripts: LD2Scripts.Compiled,
              chainInput: InputUTXO,
              recipient: Contract,
              funding: Seq[InputUTXO],
@@ -623,12 +652,19 @@ object LD2Chains {
       val arr = r9._2._1.toArray
       if (arr.length == 32) arr else chainInput.id.getBytes
     }.getOrElse(chainInput.id.getBytes)
-    val payout = UTXO(recipient, chainInput.value, chainInput.tokens, Seq(bytes(origin)))
-    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout, UTXO.feeBox(Parameters.MinFee)).buildTx(0L, change)
+    val fee = if (exitsFree(chainInput)) Seq.empty else Seq(exitFeeBox(scripts, chainInput))
+    val fromBox = fee.headOption.fold(0L)(f => math.min(f.value, math.max(0L, chainInput.value - Parameters.MinFee)))
+    val payout = UTXO(recipient, chainInput.value - fromBox, chainInput.tokens, Seq(bytes(origin)))
+    TxBuilder(ctx).setInputs((spent +: funding): _*)
+      .setOutputs((payout +: fee :+ UTXO.feeBox(Parameters.MinFee)): _*).buildTx(0L, change)
   }
 
-  /** Permissionless full refund after `expiryHeight` (mode 2), fresh or mid-route. Caller funds miner fee. */
+  /**
+   * Permissionless full refund after `expiryHeight` (mode 2), fresh or mid-route. Caller funds miner
+   * fee. A box past hop 0 pays the exit fee out of its own ERG.
+   */
   def expire(ctx: BlockchainContext,
+             scripts: LD2Scripts.Compiled,
              chain: Chain,
              funding: Seq[InputUTXO],
              change: Address): UnsignedTransaction = {
@@ -636,8 +672,12 @@ object LD2Chains {
     val spent = chain.input
       .withCtxVar(0.toByte, ErgoValue.of(ModeExpire))
       .withCtxVar(2.toByte, ErgoValue.of(0))
-    val payout = UTXO(chain.recipient, chain.input.value, chain.input.tokens, Seq(bytes(chain.origin)))
-    TxBuilder(ctx).setInputs((spent +: funding): _*).setOutputs(payout, UTXO.feeBox(Parameters.MinFee)).buildTx(0L, change)
+    val fee = if (chain.hop == 0) Seq.empty else Seq(exitFeeBox(scripts, chain.input))
+    val payoutErg = Math.subtractExact(chain.input.value, fee.headOption.fold(0L)(_.value))
+    require(payoutErg >= Parameters.MinFee, s"Chain ${chain.input.id} cannot pay the exit fee from its own ERG")
+    val payout = UTXO(chain.recipient, payoutErg, chain.input.tokens, Seq(bytes(chain.origin)))
+    TxBuilder(ctx).setInputs((spent +: funding): _*)
+      .setOutputs((payout +: fee :+ UTXO.feeBox(Parameters.MinFee)): _*).buildTx(0L, change)
   }
 
   private def chainBox(contract: Contract,

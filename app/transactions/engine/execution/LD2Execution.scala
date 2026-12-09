@@ -50,6 +50,9 @@ class LD2Execution @Inject()(node: NodeContext,
   private val MaxStreamChunks: Int                = 720
   private val MaxProvisionRenewalReads: Int       = 32
   private val MaxAdvancedCreationsPerPass: Int    = 4
+  // Creation boxes that could not be signed through their stages, read past on later passes.
+  private val MaxUnadvanceable: Int               = 1024
+  private val unadvanceable = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
   private val CreationStepNames: Vector[String]   = Vector(
     "request", "stage-0-pool-nft", "stage-1-vault-nft", "stage-2-provision-token", "stage-3-create"
   )
@@ -718,12 +721,15 @@ class LD2Execution @Inject()(node: NodeContext,
 
     if (input.contract == scripts.chainOrder) operation match {
       case "cancel" =>
-        val plan = LD2Custody.Plan(minerFee, Seq.empty,
-          inputs => LD2Chains.cancel(ctx, input, wallet.contract, inputs, wallet.p2pk))
+        // A chain past hop 0 pays the exit fee; the plan reserves it in case the box cannot.
+        val exitFee = if (LD2Chains.exitsFree(input)) 0L else LD2Settlement.ChainExitFeeErg
+        val plan = LD2Custody.Plan(Math.addExact(minerFee, exitFee), Seq.empty,
+          inputs => LD2Chains.cancel(ctx, scripts, input, wallet.contract, inputs, wallet.p2pk))
         reserveSignAndBroadcast(plan, "chain-cancel", Vector("payoutBoxId"))
       case "expire" =>
         val chain = LD2Chains.parse(input, scripts).get
-        val plan = LD2Custody.Plan(minerFee, Seq.empty, inputs => LD2Chains.expire(ctx, chain, inputs, wallet.p2pk))
+        val plan = LD2Custody.Plan(minerFee, Seq.empty,
+          inputs => LD2Chains.expire(ctx, scripts, chain, inputs, wallet.p2pk))
         reserveSignAndBroadcast(plan, "chain-expire", Vector("payoutBoxId"))
       case "fallback" => throw LithosBadRequest("A chained order has no public fallback")
       case _ => throw LithosNotFound(s"Unknown V2 order operation $operation")
@@ -1187,26 +1193,34 @@ class LD2Execution @Inject()(node: NodeContext,
    */
   def advanceCreations(): Option[JsObject] = withMutationLock("advance creations") { ctx =>
     val scripts = requireScripts
-    val pending = index.v2PendingCreations(ctx, scripts, MaxAdvancedCreationsPerPass).get
+    val pending = index.v2PendingCreations(ctx, scripts, MaxAdvancedCreationsPerPass, unadvanceable.contains).get
     if (pending.isEmpty) None
     else {
       val broadcaster = new EngineBroadcast(engine, nodeApi)
       val results = pending.flatMap { box =>
-        Try {
-          val startStage = box.parseCollReg[Long](3).headOption.map(_.toInt).getOrElse(-1)
-          require(startStage >= 0 && startStage <= 3, s"Creation box ${box.id} has invalid stage $startStage")
+        // Set once only the box itself can be at fault: a box whose provenance is refuted, or whose
+        // stages cannot be signed, never advances, since nothing about it changes. A provenance read
+        // that fails or is pending is retried on a later pass.
+        var boxAtFault = false
+        val advanced = Try {
+          val startStage = Try(box.parseCollReg[Long](3).headOption.map(_.toInt).getOrElse(-1)).getOrElse(-1)
           if (startStage >= 1) {
             val poolNft = box.tokens.headOption.map(_.id)
-              .getOrElse(throw new IllegalArgumentException(s"Creation box ${box.id} missing pool NFT"))
-            require(LDDeployments.verifyV2FullRangeCreation(nodeApi, poolNft, scripts).get,
-              s"Creation box ${box.id} failed stage-0 creation provenance for pool NFT $poolNft")
+              .getOrElse { boxAtFault = true; throw new IllegalArgumentException(s"Creation box ${box.id} missing pool NFT") }
+            val provenance = LDDeployments.classifyV2FullRangeCreation(nodeApi, poolNft, scripts).get
+            boxAtFault = provenance == LDDeployments.Provenance.Refuted
+            require(provenance == LDDeployments.Provenance.Proven,
+              s"Creation box ${box.id} has no confirmed stage-0 creation for pool NFT $poolNft")
           }
+          boxAtFault = true
+          require(startStage >= 0 && startStage <= 3, s"Creation box ${box.id} has invalid stage $startStage")
           val stages = (startStage until 4).foldLeft((Vector.empty[org.ergoplatform.appkit.SignedTransaction], box)) {
             case ((built, current), _) =>
               val signed = wallet.sign(LD2Genesis.creationStage(ctx, scripts, current, wallet.p2pk))
               val next = InputUTXO(signed.getOutputsToSpend.get(0))
               (built :+ signed, next)
           }._1
+          boxAtFault = false
           var stopped = false
           val outcomes = stages.map { tx =>
             val txId = transactions.candidate.BlockTxMessages.CandidateTx.txId(tx)
@@ -1218,7 +1232,15 @@ class LD2Execution @Inject()(node: NodeContext,
             }
           }
           Json.obj("boxId" -> box.id.toString, "stages" -> outcomes)
-        }.toOption
+        }
+        advanced.failed.foreach { ex =>
+          if (boxAtFault) {
+            if (unadvanceable.size >= MaxUnadvanceable) unadvanceable.clear()
+            unadvanceable.add(box.id.toString)
+          }
+          logger.debug(s"Creation box ${box.id} cannot advance: ${ex.getMessage}")
+        }
+        advanced.toOption
       }
       if (results.isEmpty) None else Some(Json.obj("advanced" -> results))
     }

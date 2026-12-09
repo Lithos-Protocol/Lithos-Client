@@ -129,26 +129,25 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
       val upcoming = LD2CandidateContext.upcoming(ctx, node.getNodeWallet.p2pk.getPublicKeyGE)
       val executionHeight = upcoming.getHeight
 
-      val rawOrders = api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex,
-        Paging(0, LD2OrderDiscovery.MaxScannedOrders), SortDirection.Desc,
-        MempoolOptions(excludeMempoolSpent = true)) match {
-        case Success(boxes) => boxes
+      // Every order box to the batchers' ceiling, not a newest-first window a page of cheap
+      // well-formed boxes could fill; only fillable ones are kept.
+      val candidates = Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(utils.PagedScan.byTree(api,
+        scripts.order.ergoTreeHex, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))) { b =>
+        if (activeSkipped(b.boxId)) None
+        else Try(b.box.toInputUTXO(upcoming)).filter(_.id.toString == b.boxId)
+          .flatMap(LD2Orders.parse(_, scripts)).toOption
+          .filter(o => o.terms.fallbackHeight > 0 && executionHeight >= o.terms.fallbackHeight &&
+            executionHeight < o.terms.expiryHeight &&
+            o.terms.publicExecFeeErg - Parameters.MinFee >= settings.minRevenueNanoErg &&
+            LD2ArbSource.payoutMeetsMinimum(upcoming, o, publicFill = true))
+      }) match {
+        case Success((found, exhausted)) =>
+          if (!exhausted) log.warn(s"V2 fallback order scan stopped after ${Batcher.MaxScannedPerTemplate} boxes")
+          found.sortBy(o => (-o.terms.publicExecFeeErg, o.input.id.toString))
         case Failure(ex) =>
           log.warn(s"V2 fallback order scan failed: ${ex.getMessage}")
-          Seq.empty
+          Vector.empty
       }
-
-      val candidates = rawOrders.iterator
-        .take(LD2OrderDiscovery.MaxScannedOrders)
-        .filterNot(b => activeSkipped(b.boxId))
-        .flatMap(b => Try(b.box.toInputUTXO(upcoming)).filter(_.id.toString == b.boxId)
-          .flatMap(LD2Orders.parse(_, scripts)).toOption)
-        .filter(o => o.terms.fallbackHeight > 0 && executionHeight >= o.terms.fallbackHeight &&
-          executionHeight < o.terms.expiryHeight &&
-          o.terms.publicExecFeeErg - Parameters.MinFee >= settings.minRevenueNanoErg &&
-          LD2ArbSource.payoutMeetsMinimum(upcoming, o, publicFill = true))
-        .toVector
-        .sortBy(o => (-o.terms.publicExecFeeErg, o.input.id.toString))
 
       if (candidates.isEmpty) return 0
 

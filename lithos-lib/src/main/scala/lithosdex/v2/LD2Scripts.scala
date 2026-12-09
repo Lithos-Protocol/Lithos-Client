@@ -260,6 +260,8 @@ object LD2Scripts {
       compile("LD2_ChainOrder", ConstantsBuilder.create()
         .item("CONST_SETTLEMENT_NFT", bytes(protocol.settlementNft))
         .item("CONST_LIT_ID", bytes(protocol.litId))
+        .item("CONST_FEE_BOX_HASH", hash(rollupFeeBox))
+        .item("CONST_EXIT_FEE", LD2Settlement.ChainExitFeeErg)
         .build())
 
     /** What a chain's last hop still owes pools and the rollup, released in later batches. */

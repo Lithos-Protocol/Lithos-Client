@@ -704,7 +704,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
     when(api.indexedBoxById(reqNodeBox.boxId)).thenReturn(Success(Some(reqIndexed)))
     when(api.indexedTransactionById(stage0TxId)).thenReturn(Success(Some(stage0IndexedTx)))
 
-    when(index.v2PendingCreations(any[BlockchainContext], any[LD2Scripts.Compiled], any[Int]))
+    when(index.v2PendingCreations(any[BlockchainContext], any[LD2Scripts.Compiled], any[Int], any[Function1[String, Boolean]]()))
       .thenReturn(Success(Vector(strandedStage1)))
     val beforeAdv = sentTxs.size
     val adv = exec.advanceCreations()
@@ -724,7 +724,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       inputAt(forged, ctx, 0, "be" * 32)
     }
     when(api.indexedBoxById(forgedPoolNft.toString)).thenReturn(Success(None))
-    when(index.v2PendingCreations(any[BlockchainContext], any[LD2Scripts.Compiled], any[Int]))
+    when(index.v2PendingCreations(any[BlockchainContext], any[LD2Scripts.Compiled], any[Int], any[Function1[String, Boolean]]()))
       .thenReturn(Success(Vector(forgedStage3)))
     val cacheBeforeForged = scripts.cachedFullRangePoolCount
     exec.advanceCreations() shouldBe None

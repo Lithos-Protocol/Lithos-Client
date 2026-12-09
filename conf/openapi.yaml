@@ -3119,6 +3119,8 @@ paths:
       description: >
         `cancel` returns a live order's, stream's or chained order's ERG and tokens to this wallet.
         `expire` returns an order, stream or chained order past its expiry height to its recipient.
+        A chained order that has filled a hop pays 0.022 ERG to the rollup to leave either way: on
+        expiry from its own ERG, on cancel from its own ERG, or from this wallet when it holds too little.
         `fallback` fills an order past its public fallback height against one of its named V2 pools
         outside a Lithos block, paying `publicExecFeeErg` to the executor and refunding any LIT fee;
         streams and chained orders have no public fallback. No body.

@@ -1,14 +1,13 @@
 package transactions.batching.lithosdex
 
 import akka.actor.ActorRef
-import com.github.benmanes.caffeine.cache.Caffeine
 import configs.NodeContext
 import lithosdex.LDHelpers
 import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Chains, LD2FeeAuctions, LD2Orders, LD2PublicGate, LD2Routes, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Streams, LD2Swaps}
 import node.MutationConversions._
 import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
 import org.bouncycastle.util.encoders.Hex
-import org.ergoplatform.appkit.{Address, BlockchainContext, NetworkType, Parameters}
+import org.ergoplatform.appkit.{Address, BlockchainContext, NetworkType, Parameters, SignedTransaction, UnsignedTransaction}
 import org.ergoplatform.sdk.ErgoId
 import org.slf4j.LoggerFactory
 import play.api.Configuration
@@ -25,7 +24,6 @@ import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapita
 import transactions.engine.wallet.EngineFunding
 import work.lithos.mutations.{Contract, InputUTXO, UTXO}
 
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.JavaConverters._
 import scala.concurrent.duration._
@@ -62,13 +60,18 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private val logger       = LoggerFactory.getLogger(getClass)
   private val parentProofs = new LD2ParentProofs(node.getNodeApi)
   private val isPreparing  = new AtomicBoolean(false)
-  private val positionMints = Caffeine.newBuilder().maximumSize(1024L)
-    .expireAfterWrite(5L, TimeUnit.MINUTES).build[String, java.lang.Boolean]()
+  // Final verdicts on which pools and positions a creation or mint contract made.
+  private val verdicts     = new LDDeployments.ProvenanceCache()
   private val cachedArbIndex = new AtomicReference[Option[ArbIndex]](None)
 
   @volatile private var preparedSnapshot: Option[PreparedSnapshot] = None
   private var cachedBundle: Option[(String, String, Option[Long], CandidateBundle)] = None
   private var heldFunding: Option[(String, String, Seq[InputUTXO])] = None
+  // The last batch attempt that signed, kept so committing it does not sign it again.
+  private var lastSigned: Option[(UnsignedTransaction, SignedTransaction)] = None
+  // Surplus and LD2_BuyLit boxes no batch could settle on their own, by box ID, with when. Each is
+  // passed over for RefusedTtlMs, so a box anyone made to fail cannot hold back the boxes behind it.
+  private val refusedBoxes = new AtomicReference(Map.empty[String, Long])
 
   /**
    * Prepare confirmed singleton, emission boxes, authenticated venues, combined parent-UTXO proof,
@@ -121,9 +124,11 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               }.toOption.filter(_ != null)
             }
 
-            val fullRanges = discoverFullRanges(parentCtx, hubIds.map(_.poolNft), MaxPreparedVenues - hubVenueOpt.size, deadline)
+            val (fullRanges, ergPrices) = discoverFullRanges(parentCtx, hubIds.map(_.poolNft),
+              hubVenueOpt.map(_.pool), MaxPreparedVenues - hubVenueOpt.size, deadline)
             fullRanges.foreach { case (_, box) => boxes += box.boxId -> box }
-            val positions = discoverPositions(parentCtx, MaxPreparedVenues - hubVenueOpt.size - fullRanges.size, deadline)
+            val positions = discoverPositions(parentCtx, MaxPreparedVenues - hubVenueOpt.size - fullRanges.size,
+              ergPrices, deadline)
             positions.foreach { case (v, box) => boxes += box.boxId -> box }
 
             val legacyList = legacyVenues.flatMap { case (nft, kind) =>
@@ -177,13 +182,19 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 fetched.toOption
               }
 
-            // Orders, streams, and chains, each capped on its own so none crowds out the others.
+            // Orders, streams, and chains, each scanned on its own so none crowds out the others. The
+            // whole script is read up to the batcher's ceiling: a newest-first window would let anyone
+            // hide every older order behind a page of cheap well-formed boxes.
             def confirmedFills(tree: String, kind: String): Vector[LD2Orders.Fill] =
               if (!customerOrdersEnabled) Vector.empty
-              else Try(nodeApi.unspentBoxesByErgoTree(tree,
-                Paging(0, LD2OrderDiscovery.MaxScannedOrders), SortDirection.Desc,
-                MempoolOptions(excludeMempoolSpent = true)).get)
-                .map(_.take(LD2OrderDiscovery.MaxScannedOrders).flatMap(b => parseFill(b.box, parentCtx)).toVector)
+              else Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
+                utils.PagedScan.byTree(nodeApi, tree, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)))(
+                indexed => parseFill(indexed.box, parentCtx)))
+                .map { case (found, exhausted) =>
+                  if (!exhausted) logger.warn(s"V2 $kind scan stopped after ${Batcher.MaxScannedPerTemplate} boxes; " +
+                    "older ones were not read this block")
+                  found
+                }
                 .recover { case ex =>
                   logger.warn(s"V2 $kind discovery skipped: ${ex.getMessage}")
                   Vector.empty
@@ -192,29 +203,29 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               confirmedFills(scripts.streamOrder.ergoTreeHex, "stream") ++
               confirmedFills(scripts.chainOrder.ergoTreeHex, "chain")
 
-            // Confirmed chain surplus boxes, oldest first so shares near the 720-block timeout release first.
-            val confirmedSurpluses = Try(nodeApi.unspentBoxesByErgoTree(scripts.chainSurplus.ergoTreeHex,
-              Paging(0, MaxScannedSurpluses), SortDirection.Asc,
-              MempoolOptions(excludeMempoolSpent = true)).get)
-              .map(_.take(MaxScannedSurpluses)
-                .flatMap(b => Try(b.box.toInputUTXO(parentCtx)).flatMap(LD2Chains.parseSurplus(_, scripts)).toOption)
-                .toVector)
-              .recover { case ex =>
-                logger.warn(s"V2 chain surplus discovery skipped: ${ex.getMessage}")
-                Vector.empty
-              }.get
+            // Surplus and LD2_BuyLit boxes, oldest first: surplus shares near the 720-block timeout
+            // and buy-LIT boxes that missed a block go first. Anyone can make boxes under either
+            // script, so the whole script is read to the batcher's ceiling, not a window a few
+            // boxes that never settle could fill for good.
+            def oldestFirst[A](tree: String, kind: String)(parse: InputUTXO => Try[A]): Vector[A] =
+              Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
+                utils.PagedScan.byTree(nodeApi, tree, SortDirection.Asc, MempoolOptions(excludeMempoolSpent = true)))(
+                indexed => Try(indexed.box.toInputUTXO(parentCtx)).flatMap(parse).toOption))
+                .map { case (found, exhausted) =>
+                  if (!exhausted) logger.warn(s"V2 $kind scan stopped after ${Batcher.MaxScannedPerTemplate} boxes; " +
+                    "newer ones were not read this block")
+                  found
+                }
+                .recover { case ex =>
+                  logger.warn(s"V2 $kind discovery skipped: ${ex.getMessage}")
+                  Vector.empty
+                }.get
+            val confirmedSurpluses = oldestFirst(scripts.chainSurplus.ergoTreeHex, "chain surplus")(
+              LD2Chains.parseSurplus(_, scripts))
+            val buyLits = oldestFirst(scripts.buyLit.ergoTreeHex, "LD2_BuyLit")(LD2BuyLits.parse(_, scripts))
 
-            // Oldest first, so boxes that missed a block settle before newer ones.
-            val buyLits = Try(nodeApi.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, MaxScannedBuyLits),
-              SortDirection.Asc, MempoolOptions(excludeMempoolSpent = true)).get)
-              .map(_.flatMap(b => Try(b.box.toInputUTXO(parentCtx)).flatMap(LD2BuyLits.parse(_, scripts)).toOption).toVector)
-              .recover { case ex =>
-                logger.warn(s"V2 LD2_BuyLit discovery skipped: ${ex.getMessage}")
-                Vector.empty
-              }.get
-
-            val feeBoxes = LD2FeeCollection.confirmed(nodeApi, parentCtx, scripts.rollupFeeBox)
-            val auctions = LD2FeeCollection.confirmed(nodeApi, parentCtx, scripts.feeAuction)
+            val feeBoxes = LD2FeeCollection.confirmedFeeBoxes(nodeApi, parentCtx, scripts)
+            val auctions = LD2FeeCollection.confirmedAuctions(nodeApi, parentCtx, scripts)
             val (externalBase, resalePools) = prepareExternalSources(parentCtx, auctions)
             require(nodeApi.info().get.bestFullHeaderId.contains(parent), "Candidate parent changed during preparation")
 
@@ -234,7 +245,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               auctions = auctions,
               boxes = boxes.toMap,
               externalBase = externalBase,
-              resalePools = resalePools
+              resalePools = resalePools,
+              ergPrices = ergPrices
             )
           }) match {
             case Success(snapshot) => preparedSnapshot = Some(snapshot)
@@ -363,7 +375,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         .sortBy(_._1)
         .flatMap { case (key, onPair) =>
           val cap = math.max(1, LD2Routes.MaxPools - hubsByPair.getOrElse(key, 0))
-          onPair.sortBy(p => (-positionDepth(p), p.input.id.toString)).take(cap)
+          onPair.sortBy(p => (-ergDepth(p, state.ergPrices), p.input.id.toString)).take(cap)
         }
       state.publicGate.toVector.flatMap(gate => (hubs ++ deepest).flatMap(pool => state.boxes.get(pool.input.id.toString).map { box =>
         ArbPoolEntry(LithosDexV2ArbPool(pool, gate, height), box)
@@ -410,7 +422,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         (c.hop until c.chain.hops).forall { h =>
           listedPairKeys(pairKey(LD2SettlementBuilder.canonicalPair(c.chain.path(h).asset, c.chain.path(h + 1).asset)))
         } &&
-        (c.hop > 0 || c.chain.hops <= batchCap)
+        c.chain.hops - c.hop <= batchCap
 
       // Gather pending + confirmed orders, streams, and chains due at this height whose named venues
       // are all listed; skip chains missing a direct-pair limit or whose hops cannot fit this block.
@@ -451,10 +463,12 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 
       val ergLitKey = pairKey((LD2Settlement.ErgId, scripts.protocol.litId.getBytes))
       val confirmedBuyLits = snapshot.buyLits.filterNot { b =>
-        spentInputIds(b.input.id.toString) || mempoolSpent(b.input.id.toString)
+        val id = b.input.id.toString
+        spentInputIds(id) || mempoolSpent(id) || isRefused(id)
       }
       val confirmedSurpluses = snapshot.surpluses.filterNot { s =>
-        spentInputIds(s.input.id.toString) || mempoolSpent(s.input.id.toString)
+        val id = s.input.id.toString
+        spentInputIds(id) || mempoolSpent(id) || isRefused(id)
       }
       val initialLiveV2Ids = listedVenues.collect { case v: LD2SettlementBuilder.V2Venue => v.idHex }.toSet
       val hasActionableSurplus = confirmedSurpluses.exists(_.actionable(initialLiveV2Ids, height))
@@ -547,14 +561,18 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         val initBudget         = remainingBudget
         val initFunding        = funding
 
+        // strandedRoots: the chain boxes this block took from the mempool or the UTXO set whose
+        // chain it moved past a hop but did not finish.
         final case class BatchRunResult(accepted: Vector[CandidateTx],
                                         receipts: Vector[CapitalEntry],
                                         packageParents: Set[String],
                                         claims: Set[String],
                                         batchesBuilt: Int,
-                                        strandedFreshOrigins: Set[String])
+                                        strandedRoots: Set[String])
 
-        def runBatches(excludedFreshOrigins: Set[String]): BatchRunResult = {
+        // A chain is tracked by the box this block first spent, not by its origin, which a box made
+        // directly at a later hop can copy from another chain.
+        def runBatches(excludedRoots: Set[String]): BatchRunResult = {
           var runBudget      = initBudget
           var runAccepted    = initAccepted
           var runReceipts    = initReceipts
@@ -568,14 +586,16 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           var activeSurpluses = confirmedSurpluses
           val touchedPairs   = scala.collection.mutable.HashSet.empty[String]
           val handledPairs   = scala.collection.mutable.HashSet.empty[String]
-          val startedFresh   = scala.collection.mutable.HashSet.empty[String]
-          val finishedChains = scala.collection.mutable.HashSet.empty[String]
+          // Continuations made this block, by box ID, to the root box their chain started from, and
+          // the roots whose chain has moved past a hop and not yet finished.
+          val rootOf         = scala.collection.mutable.HashMap.empty[String, String]
+          val openRoots      = scala.collection.mutable.HashSet.empty[String]
 
           val waitingByPair = scala.collection.mutable.HashMap.empty[String, Vector[LD2OrderDiscovery.Prepared]]
           allOrders.foreach { item =>
             val skip = item.order match {
-              case c: LD2Chains.Chain if c.hop == 0 => excludedFreshOrigins(Hex.toHexString(c.origin))
-              case _                                => false
+              case c: LD2Chains.Chain => excludedRoots(c.input.id.toString)
+              case _                  => false
             }
             if (!skip) {
               val k = pairKey(item.order.canonicalPair)
@@ -596,7 +616,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               .filter(id => chainState.liveV2(id).isDefined)
               .toSet
             activeSurpluses
-              .filter(s => !runClaims(s.input.id.toString) && s.actionable(liveV2Ids, height))
+              .filter(s => !runClaims(s.input.id.toString) && !isRefused(s.input.id.toString) &&
+                s.actionable(liveV2Ids, height))
               .take(MaxSurplusesPerBatch)
           }
 
@@ -607,7 +628,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                      selected: Vector[LD2OrderDiscovery.Prepared],
                      key: String): Boolean =
             Try {
-              val signed = Batcher.withNodeMinimums(child.context, wallet.sign(built.tx))
+              val signed = signedFor(child, built.tx)
               val member = CandidateTx.signed(signed, SettlementKind)
               val usedAnc = selected.filter(p => usedOrders.exists(_.input.id == p.order.input.id))
                 .flatMap(_.ancestors).distinct
@@ -629,11 +650,18 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               runBudget = runBudget.less(totalBytes, totalCost)
               chainState = chainState.advance(signed, scripts, built.updatedEntries, built.directionsAfter).get
               runFunding = producerChangeOutputs(signed, producer)
+              val signedOuts = signed.getOutputsToSpend
               usedOrders.foreach {
                 case c: LD2Chains.Chain =>
-                  val originHex = Hex.toHexString(c.origin)
-                  if (c.hop == 0) startedFresh += originHex
-                  if (c.lastHop) finishedChains += originHex
+                  val inputId = c.input.id.toString
+                  val root    = rootOf.remove(inputId).getOrElse(inputId)
+                  if (c.lastHop) openRoots -= root
+                  else {
+                    openRoots += root
+                    built.chainLinks.find(_._1 == c.input.id).foreach { case (_, outIdx) =>
+                      rootOf.put(signedOuts.get(outIdx).getId.toString, root)
+                    }
+                  }
                 case _ => ()
               }
               signed.getOutputsToSpend.asScala.iterator.map(InputUTXO(_)).foreach { out =>
@@ -685,8 +713,10 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val onPairNow = chainState.entriesOnPair(pair._1, pair._2)
             val grouping  = netDirectionGroups(waitingOn(key), params, onPairNow)
             val priced    = LD2Settlement.litPrice(params, chainState.entries, scripts.protocol.litId.getBytes).isDefined
-            var buyLits   = if (priced) offeredBuyLits.filterNot(b => runClaims(b.input.id.toString)).take(MaxBuyLitsPerBatch)
-                            else Vector.empty
+            var buyLits   =
+              if (priced) offeredBuyLits.filterNot(b => runClaims(b.input.id.toString) || isRefused(b.input.id.toString))
+                .take(MaxBuyLitsPerBatch)
+              else Vector.empty
             var pairHandled = false
             Seq(grouping.first, grouping.second).foreach { group =>
               if (roomForBatch && (group.nonEmpty || buyLits.nonEmpty)) {
@@ -708,12 +738,33 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                     else LD2ExternalOrders.best(child.context, scripts, chainState, pair, pairOrders, buyLits,
                       extSnapshot, runClaims ++ mempoolSpent, height, producer,
                       requiredDirection = grouping.direction, minProfitNanoErg = 1L, deadline = until).map(_.order)
-                  val builtOpt =
+                  def buildWith(offered: Vector[LD2BuyLits.BuyLitBox]) =
                     extOpt.flatMap(ext => tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, runFunding,
                       wallet.p2pk, height, explicitArb = None, requiredDirection = grouping.direction,
-                      buyLits = buyLits, external = Some(ext), surpluses = surps))
+                      buyLits = offered, external = Some(ext), surpluses = surps))
                       .orElse(tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, runFunding, wallet.p2pk,
-                        height, explicitArb = None, requiredDirection = grouping.direction, buyLits = buyLits, surpluses = surps))
+                        height, explicitArb = None, requiredDirection = grouping.direction, buyLits = offered, surpluses = surps))
+                  val firstTry = buildWith(buyLits)
+                  // A batch that could not take the offered LD2_BuyLit boxes ran without them. Each
+                  // producer's group is then tried alone: a group no batch can settle is passed over,
+                  // so the boxes behind it are offered from now on, and the batch is built again with
+                  // the groups that settle. Not while the pair is locked to a residual in LIT, which
+                  // refuses every group alike.
+                  val lockedToY = chainState.directions.exists(_.sameElements(pair._1 ++ pair._2 :+ LD2Settlement.DirY))
+                  val builtOpt =
+                    if (buyLits.isEmpty || firstTry.exists(_._3.nonEmpty) || lockedToY) firstTry
+                    else {
+                      val tried = LD2BuyLits.groups(buyLits).iterator.takeWhile(_ => until.hasTimeLeft()).map { producerGroup =>
+                        producerGroup -> tryBuildPairBatch(child, chainState, guardData, pair, Vector.empty, runFunding,
+                          wallet.p2pk, height, explicitArb = None, requiredDirection = None, buyLits = producerGroup).isDefined
+                      }.toVector
+                      val refusedGroups = tried.collect { case (g, false) => g }
+                      refuse("LD2_BuyLit box", refusedGroups.flatten.map(_.input.id.toString))
+                      val settling = tried.collect { case (g, true) => g }.flatten
+                      if (refusedGroups.isEmpty || settling.isEmpty) firstTry
+                      else buildWith(settling).filter(_._3.nonEmpty).map { rebuilt => buyLits = settling; rebuilt }
+                        .orElse(firstTry)
+                    }
                   val committed = builtOpt.exists { case (built, usedOrders, _) =>
                     commit(built, usedOrders, selectedOrders, key) || {
                       // If direct off-pair deposit legs exceeded remaining budget on a finishing chain,
@@ -816,38 +867,53 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           }
 
           // 2c. Standalone surplus-release batch if actionable LD2_ChainSurplus boxes remain.
+          //     When the boxes cannot release together, each is tried alone and a box no batch can
+          //     release is passed over, so the boxes behind it come forward.
           if (roomForBatch) {
             val remainingSurpluses = actionableSurpluses()
             if (remainingSurpluses.nonEmpty) {
               val releasePair = distinctPairs.find(pairKey(_) == ergLitKey).getOrElse(distinctPairs.head)
               val key = pairKey(releasePair)
-              tryBuildPairBatch(child, chainState, guardData, releasePair, Vector.empty, runFunding,
-                wallet.p2pk, height, explicitArb = None, requiredDirection = None, surpluses = remainingSurpluses)
-                .foreach { case (built, _, _) => commit(built, Vector.empty, Vector.empty, key) }
+              def release(surps: Vector[LD2Chains.Surplus]): Option[LD2SettlementBuilder.BuiltBatch] =
+                tryBuildPairBatch(child, chainState, guardData, releasePair, Vector.empty, runFunding,
+                  wallet.p2pk, height, explicitArb = None, requiredDirection = None, surpluses = surps,
+                  trySurplusesAlone = false).map(_._1)
+              release(remainingSurpluses) match {
+                case Some(built) => commit(built, Vector.empty, Vector.empty, key)
+                case None =>
+                  val alone = remainingSurpluses.iterator.takeWhile(_ => until.hasTimeLeft())
+                    .map(s => s -> release(Vector(s))).toVector
+                  refuse("chain surplus box", alone.collect { case (s, None) => s.input.id.toString })
+                  alone.collectFirst { case (_, Some(built)) => built }.foreach { built =>
+                    if (roomForBatch) commit(built, Vector.empty, Vector.empty, key)
+                  }
+              }
             }
           }
 
-          BatchRunResult(runAccepted, runReceipts, runPkgParents, runClaims, batchesBuilt,
-            startedFresh.diff(finishedChains).toSet)
+          BatchRunResult(runAccepted, runReceipts, runPkgParents, runClaims, batchesBuilt, openRoots.toSet)
         }
 
-        var excludedFresh = Set.empty[String]
-        var finalPass     = runBatches(excludedFresh)
+        // A chain moved past a hop and left there has traded with no fee and holds an intermediate
+        // asset, so every chain a block starts must finish in it: drop the stranded ones and rebuild,
+        // and in the last pass fill only chains at their last hop.
+        var excludedRoots = Set.empty[String]
+        var finalPass     = runBatches(excludedRoots)
         var rollbackTries = 0
-        while (finalPass.strandedFreshOrigins.nonEmpty && rollbackTries < 2 && until.hasTimeLeft()) {
-          excludedFresh ++= finalPass.strandedFreshOrigins
-          finalPass = runBatches(excludedFresh)
+        while (finalPass.strandedRoots.nonEmpty && rollbackTries < 2 && until.hasTimeLeft()) {
+          excludedRoots ++= finalPass.strandedRoots
+          finalPass = runBatches(excludedRoots)
           rollbackTries += 1
         }
-        if (finalPass.strandedFreshOrigins.nonEmpty && until.hasTimeLeft()) {
-          val allFreshOrigins = allOrders.iterator.collect {
-            case p if p.order.isInstanceOf[LD2Chains.Chain] && p.order.asInstanceOf[LD2Chains.Chain].hop == 0 =>
-              Hex.toHexString(p.order.asInstanceOf[LD2Chains.Chain].origin)
+        if (finalPass.strandedRoots.nonEmpty && until.hasTimeLeft()) {
+          val everyUnfinished = allOrders.iterator.collect {
+            case p if p.order.isInstanceOf[LD2Chains.Chain] && !p.order.asInstanceOf[LD2Chains.Chain].lastHop =>
+              p.order.input.id.toString
           }.toSet
-          finalPass = runBatches(allFreshOrigins)
+          finalPass = runBatches(everyUnfinished)
         }
 
-        if (finalPass.batchesBuilt == 0 || finalPass.strandedFreshOrigins.nonEmpty || !until.hasTimeLeft()) {
+        if (finalPass.batchesBuilt == 0 || finalPass.strandedRoots.nonEmpty || !until.hasTimeLeft()) {
           None
         } else {
           allocation.foreach { alloc =>
@@ -887,7 +953,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                 buyLits: Vector[LD2BuyLits.BuyLitBox] = Vector.empty,
                                 external: Option[LD2SettlementBuilder.ExternalOrder] = None,
                                 surpluses: Vector[LD2Chains.Surplus] = Vector.empty,
-                                deliverPoolIds: Option[Set[String]] = None)
+                                deliverPoolIds: Option[Set[String]] = None,
+                                trySurplusesAlone: Boolean = true)
   : Option[(LD2SettlementBuilder.BuiltBatch, Vector[LD2Orders.Fill], Vector[LD2BuyLits.BuyLitBox])] = {
     def attemptRaw(currentOrders: Vector[LD2Orders.Fill],
                    currentBuyLits: Vector[LD2BuyLits.BuyLitBox],
@@ -909,7 +976,9 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         external = external,
         surpluses = currentSurpluses,
         deliverPoolIds = deliverPoolIds
-      ).toOption.filter(built => requiredDirection.forall(dir => !built.plan.routed || built.plan.sellsX == dir))
+      ).toOption
+        .filter(built => requiredDirection.forall(dir => !built.plan.routed || built.plan.sellsX == dir))
+        .filter(signs(child, _))
 
     // Try with actionable surplus boxes first; drop them on failure so they never block another batch.
     def attempt(currentOrders: Vector[LD2Orders.Fill],
@@ -918,6 +987,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       if (surpluses.isEmpty) attemptRaw(currentOrders, currentBuyLits, Vector.empty)
       else attemptRaw(currentOrders, currentBuyLits, surpluses).orElse {
         if (hasNonSurplusWork) attemptRaw(currentOrders, currentBuyLits, Vector.empty)
+        else if (!trySurplusesAlone) None
         else surpluses.iterator.flatMap(single => attemptRaw(Vector.empty, Vector.empty, Vector(single))).take(1).toVector.headOption
       }
     }
@@ -934,6 +1004,38 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       orders.iterator.flatMap(single => withOrders(Vector(single))).take(1).toVector.headOption
     }
   }
+
+  /** Is box `id` passed over, refused on its own within the last [[RefusedTtlMs]]? */
+  private def isRefused(id: String): Boolean =
+    refusedBoxes.get.get(id).exists(at => System.currentTimeMillis() - at < RefusedTtlMs)
+
+  /** Pass over `ids` for [[RefusedTtlMs]], keeping at most [[MaxRefused]] of the newest refusals. */
+  private def refuse(kind: String, ids: Seq[String]): Unit = if (ids.nonEmpty) {
+    val now  = System.currentTimeMillis()
+    val live = (refusedBoxes.get ++ ids.map(_ -> now)).filter { case (_, at) => now - at < RefusedTtlMs }
+    refusedBoxes.set(if (live.size <= MaxRefused) live else live.toVector.sortBy(-_._2).take(MaxRefused).toMap)
+    logger.warn(s"V2 $kind ${ids.mkString(", ")} refused on its own; passed over for ${RefusedTtlMs / 60000L} minutes")
+  }
+
+  /**
+   * Signs `built` and keeps the result for [[signedFor]]. A batch the scripts refuse fails here, inside
+   * the attempts, so they retry without surplus boxes and then order by order. Otherwise an input the
+   * off-chain mirror accepts and a script refuses would be offered again in every later batch.
+   */
+  private def signs(child: LD2CandidateContext.Child, built: LD2SettlementBuilder.BuiltBatch): Boolean =
+    Try(Batcher.withNodeMinimums(child.context, node.getNodeWallet.sign(built.tx))) match {
+      case Success(signed) =>
+        lastSigned = Some((built.tx, signed))
+        true
+      case Failure(ex) =>
+        logger.debug(s"V2 batch attempt refused at signing: ${ex.getMessage}")
+        false
+    }
+
+  /** The signature [[signs]] made for exactly this transaction, or a new one. */
+  private def signedFor(child: LD2CandidateContext.Child, tx: UnsignedTransaction): SignedTransaction =
+    lastSigned.collect { case (unsigned, signed) if unsigned eq tx => signed }
+      .getOrElse(Batcher.withNodeMinimums(child.context, node.getNodeWallet.sign(tx)))
 
   /**
    * The arb a pair can take as a batch of its own, if it is worth one. Ahead of orders any surplus
@@ -1075,38 +1177,88 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 
   /**
    * Authenticate genesis-proven full-range pools other than the hub, such as LIT/X, with standing
-   * vaults, before listing them in settlement initialization.
+   * vaults, before listing them in settlement initialization, deepest in ERG first. Also returns
+   * each token's ERG price from the deepest ERG pool for it among the hub and these pools.
+   *
+   * Anyone can make a box under the full-range guard, so the whole guard is read, to the
+   * batcher's ceiling or the deadline, and a box whose genesis was refuted once is never checked
+   * again: newer boxes cannot push a pool out of reach, and each costs its maker one check.
    */
   private def discoverFullRanges(ctx: BlockchainContext,
                                  hubNft: Option[ErgoId],
+                                 hub: Option[LD2Swaps.Pool],
                                  limit: Int,
-                                 deadline: Deadline): Vector[(LD2SettlementBuilder.V2Venue, NodeBox)] = {
-    if (limit <= 0) return Vector.empty
+                                 deadline: Deadline): (Vector[(LD2SettlementBuilder.V2Venue, NodeBox)], ErgPrices) = {
     val api  = node.getNodeApi
     val seen = scala.collection.mutable.HashSet.empty[String]
-    api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, MaxScannedPositions),
-      SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)).toOption.toVector.flatten.iterator
-      .take(MaxScannedPositions)
-      .takeWhile(_ => deadline.hasTimeLeft())
-      .flatMap { indexed =>
-        val box = indexed.box
-        Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.fullRange(_, scripts)).toOption
-          .filterNot(pool => hubNft.contains(pool.id))
-          .flatMap(pool => pool.fullRangeIds.map(ids => (pool, ids, box)))
-      }
-      .filter { case (pool, _, _) => seen.add(pool.id.toString) }
-      .take(MaxProvenanceChecks)
-      .filter { case (_, ids, box) =>
-        deadline.hasTimeLeft() && Try {
-          LDDeployments.verifyV2FullRange(box, scripts, ids) &&
-          positionMints.get(FullRangeKey + ids.poolNft, _ =>
-            java.lang.Boolean.valueOf(LDDeployments.verifyV2FullRangeCreation(api, ids, scripts).get)).booleanValue() &&
-          LDDeployments.checkVault(api, ids.vaultNft.toString, scripts.fullRangePool(ids).vault.ergoTreeHex) ==
-            LDDeployments.VaultCheck.Standing
-        }.getOrElse(false)
+    val candidates = scanTree(api, scripts.fullRange.guard.ergoTreeHex, "full-range pool", deadline) { box =>
+      Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.fullRange(_, scripts)).toOption
+        .filterNot(pool => hubNft.contains(pool.id))
+        .filter(pool => seen.add(pool.id.toString))
+        .flatMap(pool => pool.fullRangeIds.map(ids => (pool, ids, box)))
+        .filter { case (_, ids, b) => LDDeployments.verifyV2FullRange(b, scripts, ids) }
+    }
+    // Undecided pools are checked deepest first, valued at prices from the hub and pools already
+    // proven, so a pile of thin boxes cannot spend the checks ahead of a real pool.
+    val knownPrices = ergPricesOf(hub.toVector ++ candidates.collect {
+      case (pool, ids, _) if verdicts.known(FullRangeKey + ids.poolNft).contains(true) => pool
+    })
+    val ranked = candidates.sortBy { case (pool, _, _) => (-ergDepth(pool, knownPrices), pool.id.toString) }
+    val proven = provenOnly(ranked, deadline)(c => FullRangeKey + c._2.poolNft)(c =>
+      LDDeployments.classifyV2FullRangeCreation(api, c._2.poolNft, scripts))
+    val prices = ergPricesOf(hub.toVector ++ proven.map(_._1))
+    if (limit <= 0) return (Vector.empty, prices)
+
+    val listed = proven.sortBy { case (pool, _, _) => (-ergDepth(pool, prices), pool.id.toString) }.iterator
+      .filter { case (_, ids, _) =>
+        deadline.hasTimeLeft() && Try(LDDeployments.checkVault(api, ids.vaultNft.toString,
+          scripts.fullRangePool(ids).vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing).getOrElse(false)
       }
       .map { case (pool, _, box) => LD2SettlementBuilder.V2Venue(pool) -> box }
       .take(limit).toVector
+    (listed, prices)
+  }
+
+  /**
+   * The parsed boxes under `tree`, newest first, read a page at a time to the batcher's ceiling or
+   * `deadline`. A short read is logged and what was read is kept.
+   */
+  private def scanTree[A](api: _root_.node.NodeApi, tree: String, what: String, deadline: Deadline)
+                         (parse: NodeBox => Option[A]): Vector[A] = {
+    val read  = utils.PagedScan.byTree(api, tree, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))
+    val found = Vector.newBuilder[A]
+    var offset = 0
+    var exhausted = false
+    val failure = Try {
+      while (!exhausted && offset < Batcher.MaxScannedPerTemplate && deadline.hasTimeLeft()) {
+        val page = read(Paging(offset, utils.PagedScan.PageSize)).get
+        page.foreach(indexed => parse(indexed.box).foreach(found += _))
+        exhausted = page.size < utils.PagedScan.PageSize
+        offset += page.size
+      }
+    }.failed.toOption
+    failure.foreach(ex => logger.warn(s"V2 $what scan failed after $offset boxes: ${ex.getMessage}"))
+    if (failure.isEmpty && !exhausted)
+      logger.warn(s"V2 $what scan stopped after $offset boxes; older ones were not read this block")
+    found.result()
+  }
+
+  /**
+   * The candidates whose provenance is proven: known verdicts cost nothing, and at most
+   * [[MaxProvenanceChecks]] undecided ones are checked, in the order given, before `deadline`.
+   */
+  private def provenOnly[A](candidates: Vector[A], deadline: Deadline)
+                           (key: A => String)(check: A => Try[LDDeployments.Provenance]): Vector[A] = {
+    var checks = 0
+    candidates.filter { candidate =>
+      verdicts.known(key(candidate)) match {
+        case Some(proven) => proven
+        case None if checks < MaxProvenanceChecks && deadline.hasTimeLeft() =>
+          checks += 1
+          verdicts.decide(key(candidate))(check(candidate)).toOption.contains(LDDeployments.Provenance.Proven)
+        case None => false
+      }
+    }
   }
 
   /**
@@ -1133,45 +1285,32 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   }
 
   /**
-   * Authenticate standing CL positions before listing them in settlement initialization. Every
-   * position shares one guard, so the scan covers all pairs; at most [[MaxPositionsPerPair]] of
-   * each pair are kept, the deepest first, so no pair's positions crowd out another's.
+   * Authenticate mint-proven CL positions before listing them in settlement initialization. Every
+   * position shares one guard, so the scan covers all pairs, read as full-range pools are. Positions
+   * rank by their real reserves valued in ERG, never at their own shifted price, which a position's
+   * offsets can set anywhere; at most [[MaxPositionsPerPair]] of each pair are kept, so no pair's
+   * positions crowd out another's.
    */
   private def discoverPositions(ctx: BlockchainContext,
                                 limit: Int,
+                                prices: ErgPrices,
                                 deadline: Deadline): Vector[(LD2SettlementBuilder.V2Venue, NodeBox)] = {
     if (limit <= 0) return Vector.empty
-    val api       = node.getNodeApi
-    val confirmed = MempoolOptions(excludeMempoolSpent = true)
-    val seen      = scala.collection.mutable.HashSet.empty[String]
-    val scanned = api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, MaxScannedPositions),
-      SortDirection.Desc, confirmed).toOption.toVector.flatten.iterator
-      .take(MaxScannedPositions)
-      .takeWhile(_ => deadline.hasTimeLeft())
-      .flatMap { indexed =>
-        val box = indexed.box
-        LDDeployments.v2PositionIdentity(box, scripts).flatMap { id =>
-          Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, scripts, ErgoId.create(id)))
-            .toOption.map(pool => LD2SettlementBuilder.V2Venue(pool) -> box)
-        }
-      }.filter { case (v, _) => seen.add(v.idHex) }.toVector
-    val perPair = scanned.groupBy { case (v, _) => pairKey(v.pair) }.values.toVector.flatMap { onPair =>
-      onPair.sortBy { case (v, _) => (-positionDepth(v.pool), v.idHex) }.take(MaxPositionsPerPair)
+    val api  = node.getNodeApi
+    val seen = scala.collection.mutable.HashSet.empty[String]
+    val scanned = scanTree(api, scripts.cl.guard.ergoTreeHex, "CL position", deadline) { box =>
+      LDDeployments.v2PositionIdentity(box, scripts).filter(seen.add).flatMap { id =>
+        Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, scripts, ErgoId.create(id)))
+          .toOption.map(pool => LD2SettlementBuilder.V2Venue(pool) -> box)
+      }
     }
-    perPair.sortBy { case (v, _) => (-positionDepth(v.pool), v.idHex) }.iterator
-      .take(MaxProvenanceChecks)
-      .filter { case (v, _) =>
-        deadline.hasTimeLeft() && Try {
-          positionMints.get(v.idHex, key =>
-            java.lang.Boolean.valueOf(LDDeployments.verifyV2PositionMint(api, key, scripts).get)).booleanValue()
-        }.getOrElse(false)
-      }.take(limit).toVector
-  }
-
-  /** A position's real X plus its real Y at its own shifted price, in X. */
-  private def positionDepth(pool: LD2Swaps.Pool): BigInt = {
-    val at = pool.reserves
-    BigInt(at.realX) + (at.virtualX + at.realX) * at.realY / (at.virtualY + at.realY).max(BigInt(1))
+    def depthOrder(found: (LD2SettlementBuilder.V2Venue, NodeBox)): (BigInt, String) =
+      (-ergDepth(found._1.pool, prices), found._1.idHex)
+    val proven = provenOnly(scanned.sortBy(depthOrder), deadline)(_._1.idHex)(found =>
+      LDDeployments.classifyV2PositionMint(api, found._1.idHex, scripts))
+    proven.groupBy { case (v, _) => pairKey(v.pair) }.values.toVector
+      .flatMap(_.sortBy(depthOrder).take(MaxPositionsPerPair))
+      .sortBy(depthOrder).take(limit)
   }
 
   private def pairKey(pair: (Array[Byte], Array[Byte])): String = LD2ArbSource.pairKey(pair)
@@ -1210,24 +1349,46 @@ object LD2ArbSource {
   }
   private val MaxOrdersPerBatch   = 12
   private[lithosdex] val MaxFinishingChainsPerBatch = 4
-  private val MaxScannedSurpluses = 32
   private val MaxSurplusesPerBatch = 4
   // A batch's rollup outputs: one ERG-only fee box and an auction for each of the pair's tokens.
   private val ProducerReservePerBatch = 3L
   private[lithosdex] val LargeOrderImpactBps = 100L
   private[lithosdex] val ImpactProbeDivisor  = 100
-  // Genesis verdicts share the CL mint cache under this prefix.
+  // Genesis verdicts share the CL mint verdict cache under this prefix.
   private val FullRangeKey        = "full-range:"
-  private val MaxScannedPositions = 128
   private val MaxPositionsPerPair = 8
   private val MaxProvenanceChecks = 24
   private val MaxPreparedVenues   = 32
-  // LD2_BuyLit boxes scanned per block and settled in one batch, each one input and part of a payout.
-  private val MaxScannedBuyLits   = 64
+  // LD2_BuyLit boxes settled in one batch, each one input and part of a payout.
   private val MaxBuyLitsPerBatch  = 8
+  // How long a surplus or LD2_BuyLit box refused on its own is passed over, and how many such
+  // refusals are remembered, the newest kept.
+  private val RefusedTtlMs = 60L * 60L * 1000L
+  private val MaxRefused   = 512
 
   private[lithosdex] def pairKey(pair: (Array[Byte], Array[Byte])): String =
     Hex.toHexString(pair._1) + ":" + Hex.toHexString(pair._2)
+
+  /** Each token's ERG price as the (ERG, token) real reserves of the deepest ERG pool for it, by token ID. */
+  type ErgPrices = Map[String, (BigInt, BigInt)]
+
+  /** Prices from full-range ERG pools only, whose price their real reserves set. */
+  private[lithosdex] def ergPricesOf(pools: Seq[LD2Swaps.Pool]): ErgPrices =
+    pools.filter(p => p.isFullRange && p.xIsErg && p.reserves.realX > 0L && p.reserves.realY > 0L)
+      .groupBy(_.tokenY.toString)
+      .map { case (token, onToken) =>
+        val deepest = onToken.maxBy(p => (p.reserves.realX, p.id.toString))
+        token -> (BigInt(deepest.reserves.realX), BigInt(deepest.reserves.realY))
+      }
+
+  /** A pool's real reserves in ERG: ERG as itself, a token at its price, a token with no price as 0. */
+  private[lithosdex] def ergDepth(pool: LD2Swaps.Pool, prices: ErgPrices): BigInt = {
+    def value(token: Option[ErgoId], amount: Long): BigInt = token match {
+      case None     => BigInt(amount)
+      case Some(id) => prices.get(id.toString).fold(BigInt(0)) { case (erg, held) => BigInt(amount) * erg / held }
+    }
+    value(pool.tokenX, pool.reserves.realX) + value(Some(pool.tokenY), pool.reserves.realY)
+  }
 
   /**
    * A pair's waiting orders split into at most two batches that both net the block's direction, or
@@ -1358,7 +1519,8 @@ object LD2ArbSource {
                                             auctions: Vector[InputUTXO],
                                             boxes: Map[String, NodeBox],
                                             externalBase: LD2ExternalOrders.Snapshot = LD2ExternalOrders.Snapshot(),
-                                            resalePools: Vector[(ArbPool, NodeBox)] = Vector.empty)
+                                            resalePools: Vector[(ArbPool, NodeBox)] = Vector.empty,
+                                            ergPrices: ErgPrices = Map.empty)
 
   /** Instantiate the settlement candidate source when `batching.arb.lithosdexV2.settlementNft` is set. */
   def configured(config: Configuration,

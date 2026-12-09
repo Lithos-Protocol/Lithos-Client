@@ -165,6 +165,24 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       deepPlan.mode shouldBe "direct-only"
       val forcedChain = LD2ChainPlanner.plan(params, deepVenues.map(_.entry), deepVenues, None, Some(tokenA), 5L * erg, 1L, splitDirect = false).get
       forcedChain.mode shouldBe "chain-only"
+
+      // 5. The amount comes from the caller. A split search over 10^18 nanoERG still evaluates only a
+      //    bounded number of splits, where an uncapped one would evaluate millions.
+      val started = System.nanoTime()
+      val huge = LD2ChainPlanner.plan(params, entries, venues, None, Some(tokenA), 1000000000000000000L, 1L, splitDirect = true).get
+      val tookMs = (System.nanoTime() - started) / 1000000L
+      huge.directAmountIn + huge.chainAmountIn shouldBe 1000000000000000000L
+      withClue(s"planning took $tookMs ms: ")(tookMs should be < 20000L)
+
+      // 6. Each leg of a split takes at least 1% of the amount. Against a direct pool 500 times deeper
+      //    than the chain, the best split gives the chain about 0.1%; it still gets 1%, which needs the
+      //    amount times 100 without wrapping.
+      val vDirHuge = makeLegacyN2t(ctx, legacyContract, tokenA, 1000000L * erg, 1000000L * erg, ErgoId.create("83" * 32), feeInt = 997, txTag = "a6")
+      val hugeVenues = Vector[LD2SettlementBuilder.Venue](vHub, vLitA, vDirHuge)
+      val leastLeg = LD2ChainPlanner.plan(params, hugeVenues.map(_.entry), hugeVenues, None, Some(tokenA), 1000000000000000000L, 1L, splitDirect = true).get
+      leastLeg.mode shouldBe "split"
+      leastLeg.chainAmountIn should be >= 10000000000000000L
+      leastLeg.directAmountIn should be >= 10000000000000000L
     }
   }
 
@@ -267,9 +285,9 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       stubSingleton(litAIds.vaultNft, litAVault)
       stubSingleton(dirNft, dirVenue.input)
 
-      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubPool.input), toIndexed(litAPool.input))))
-      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       when(api.indexedBoxById(litAIds.poolNft.toString)).thenReturn(Success(Some(litACreateReq)))
       when(api.indexedTransactionById("c0" * 32)).thenReturn(Success(Some(litACreateTx)))
@@ -287,17 +305,17 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
 
       // Empty defaults for standard order/stream/chain/surplus/fee/auction/buyLit scans.
       Seq(scripts.order, scripts.streamOrder, scripts.chainOrder).foreach { sc =>
-        when(api.unspentBoxesByErgoTree(sc.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
+        when(api.unspentBoxesByErgoTree(sc.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
           SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       }
-      when(api.unspentBoxesByErgoTree(scripts.chainSurplus.ergoTreeHex, Paging(0, 32), SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.chainSurplus.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
-      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, 64), SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       Seq(SortDirection.Asc, SortDirection.Desc).foreach { d =>
-        when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), d,
+        when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), d,
           MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
-        when(api.unspentBoxesByErgoTree(scripts.feeAuction.ergoTreeHex, Paging(0, 32), d,
+        when(api.unspentBoxesByErgoTree(scripts.feeAuction.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), d,
           MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       }
 
@@ -365,7 +383,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       val impossibleChainBox = inputAt(
         LD2Chains.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean, impossibleTerms),
         ctx, 5, "d1" * 32)
-      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
+      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(impossibleChainBox))))
       val rollbackSource = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(rollbackSource.prepare(parent), 10.seconds)
@@ -376,19 +394,19 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       val noDirectBox = inputAt(
         LD2Chains.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean, noDirectTerms),
         ctx, 5, "d2" * 32)
-      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
+      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(noDirectBox))))
       val skipSource = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(skipSource.prepare(parent), 10.seconds)
       skipSource.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8) shouldBe empty
 
       // 5. Confirmed LD2_ChainSurplus box is discovered and released in a standalone batch even with zero orders!
-      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
+      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       val surplusBox = inputAt(LD2Chains.surplusBox(scripts,
         Vector(LD2Chains.SurplusShare(hubIds.poolNft, litId.getBytes, 100000L)),
         tokenA.getBytes, 50000L, Array.fill[Byte](32)(9), height - 1), ctx, 2, "d3" * 32)
-      when(api.unspentBoxesByErgoTree(scripts.chainSurplus.ergoTreeHex, Paging(0, 32), SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.chainSurplus.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(surplusBox))))
       val surpSource = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(surpSource.prepare(parent), 10.seconds)
@@ -396,6 +414,287 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       surpBundles should have size 1
       surpBundles.head.members should have size 2 // [init, standalone surplus release batch]
       surpBundles.head.members(1).inputIds should contain(surplusBox.id.toString)
+
+      // ── Second audit regressions ──
+      def noChains(): Unit = when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
+      def surplusesAre(boxes: Seq[InputUTXO]): Unit =
+        when(api.unspentBoxesByErgoTree(scripts.chainSurplus.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
+          MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(boxes.map(toIndexed)))
+      def built(): Vector[transactions.candidate.CandidateBundle] = {
+        val fresh = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+        Await.result(fresh.prepare(parent), 10.seconds)
+        fresh.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8)
+      }
+
+      // 6. A chain box made directly at hop 1 of 3 (tokenB -> ERG -> LIT -> tokenA), whose final minimum
+      //    no route reaches. Hop 1 would fill with no fee and its continuation strand, so the trader
+      //    could cancel a fee-free trade; a chain must finish in the block that moves it, so it never
+      //    fills. Control: the same box with a reachable minimum fills both its hops.
+      surplusesAre(Seq.empty)
+      val tokenB = ErgoId.create("59" * 32)
+      def laterHopChain(finalMin: Long, tag: String): InputUTXO = {
+        val forward = 5L * erg
+        val terms = LD2Chains.Terms(
+          path = Vector(LD2Chains.Step(Some(tokenB), 10L * erg), LD2Chains.Step(None, 1L), LD2Chains.Step(Some(litId), 1L),
+            LD2Chains.Step(Some(tokenA), finalMin)),
+          maxDropBps = 10000L, lithosExecFeeErg = LD2Settlement.Params().minLithosFeeErg, lithosExecFeeLit = 0L,
+          expiryHeight = height + 100, venues = Vector(hubIds.poolNft, litAIds.poolNft))
+        val record = LD2Settlement.HopRecord(10000L, legacy = false, 10L * erg, forward, 0L, 0L, Vector.empty)
+        val pathVal = ErgoValue.of(Colls.fromArray(terms.path.map(s => (Colls.fromArray(s.assetBytes), s.minAmount)).toArray),
+          ErgoType.pairType(ErgoType.collType(scalaByteType), scalaLongType))
+        val r9 = ErgoValue.pairOf(pathVal, ErgoValue.pairOf(bytes(Array.fill[Byte](32)(0x66)), ErgoValue.pairOf(
+          ErgoValue.of(Colls.fromArray(Array(Colls.fromArray(record.longs.toArray))), ErgoType.collType(scalaLongType)),
+          ErgoValue.of(Colls.fromArray(Array(Colls.fromArray(Array.empty[sigma.Coll[Byte]]))),
+            ErgoType.collType(ErgoType.collType(scalaByteType))))))
+        inputAt(UTXO(scripts.chainOrder, forward + terms.fundedReserveErg(), Seq.empty, Seq(
+          bytes(contractOf(lenderKey).propBytes),
+          byteColls(terms.venues.map(_.getBytes)),
+          longs(terms.r6Fields(forward, 1): _*),
+          ErgoValue.pairOf(bytes(Array.emptyByteArray), bytes(litId.getBytes)),
+          ErgoValue.of(lenderKey.getAddress.getSigmaBoolean),
+          r9)), ctx, 5, tag * 32)
+      }
+      val reachable = laterHopChain(1L, "d4")
+      LD2Chains.parse(reachable, scripts).get.hop shouldBe 1
+      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(reachable))))
+      val finishing = built()
+      withClue("control: a later-hop chain that can finish fills both hops: ") {
+        finishing should have size 1
+        finishing.head.members.count(_.inputIds.contains(reachable.id.toString)) shouldBe 1
+      }
+      val stranding = laterHopChain(1000000000000000L, "d5")
+      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(stranding))))
+      withClue("a later-hop chain that would strand never fills: ") { built() shouldBe empty }
+
+      // 6b. Beside scenario 3's fresh chain, which would strand at hop 1, a box made directly at the
+      //     last hop of the same path, carrying the fresh chain's box ID as its origin, which can finish.
+      //     A chain is tracked by the box this block first spent, so the forged finish does not count
+      //     for the fresh chain: the fresh chain never starts, and the forged box still fills.
+      val forgedForward = 40L * erg
+      val forgedTerms = chainTerms.copy(path = chainTerms.path.updated(2, LD2Chains.Step(Some(tokenA), 1L)), maxDropBps = 10000L)
+      val forgedRecord = LD2Settlement.HopRecord(10000L, legacy = false, 20L * erg, forgedForward, 0L, 0L, Vector.empty)
+      val forgedPath = ErgoValue.of(Colls.fromArray(forgedTerms.path.map(s => (Colls.fromArray(s.assetBytes), s.minAmount)).toArray),
+        ErgoType.pairType(ErgoType.collType(scalaByteType), scalaLongType))
+      val forgedR9 = ErgoValue.pairOf(forgedPath, ErgoValue.pairOf(bytes(impossibleChainBox.id.getBytes), ErgoValue.pairOf(
+        ErgoValue.of(Colls.fromArray(Array(Colls.fromArray(forgedRecord.longs.toArray))), ErgoType.collType(scalaLongType)),
+        ErgoValue.of(Colls.fromArray(Array(Colls.fromArray(Array.empty[sigma.Coll[Byte]]))),
+          ErgoType.collType(ErgoType.collType(scalaByteType))))))
+      val forgedLastHop = inputAt(UTXO(scripts.chainOrder, forgedTerms.fundedReserveErg(), Seq(Token(litId, forgedForward)), Seq(
+        bytes(contractOf(lenderKey).propBytes),
+        byteColls(forgedTerms.venues.map(_.getBytes)),
+        longs(forgedTerms.r6Fields(forgedForward, 1): _*),
+        ErgoValue.pairOf(bytes(litId.getBytes), bytes(tokenA.getBytes)),
+        ErgoValue.of(lenderKey.getAddress.getSigmaBoolean),
+        forgedR9)), ctx, 6, "d9" * 32)
+      val forgedChain = LD2Chains.parse(forgedLastHop, scripts).get
+      forgedChain.lastHop shouldBe true
+      forgedChain.origin shouldBe impossibleChainBox.id.getBytes
+      when(api.unspentBoxesByErgoTree(scripts.chainOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)))
+        .thenReturn(Success(Seq(toIndexed(impossibleChainBox), toIndexed(forgedLastHop))))
+      val copiedOrigin = built()
+      withClue("a forged finish under a copied origin does not let a fresh chain strand: ") {
+        copiedOrigin should have size 1
+        copiedOrigin.head.members.exists(_.inputIds.contains(forgedLastHop.id.toString)) shouldBe true
+        copiedOrigin.head.members.exists(_.inputIds.contains(impossibleChainBox.id.toString)) shouldBe false
+      }
+      noChains()
+
+      // 7. Forty surplus boxes anyone made, older than a real one, that never become actionable: shares
+      //    for an unlisted pool, and one last-hop height near Int.MaxValue, which an Int sum read as timed
+      //    out. The real box still releases; no window of junk holds it back.
+      val junkSurpluses = (0 until 40).map { i =>
+        inputAt(LD2Chains.surplusBox(scripts, Vector(LD2Chains.SurplusShare(ErgoId.create(f"$i%04x" + "44" * 30), litId.getBytes, 0L)),
+          tokenA.getBytes, 0L, Array.fill[Byte](32)(7), height - 1), ctx, 2, f"$i%04x" + "55" * 30)
+      }
+      val overflowJunk = inputAt(LD2Chains.surplusBox(scripts, Vector.empty, litId.getBytes, 0L,
+        Array.fill[Byte](32)(8), Int.MaxValue - 100), ctx, 2, "d6" * 32)
+      LD2Chains.parseSurplus(overflowJunk, scripts).get.isTimedOut(height) shouldBe false
+      surplusesAre(junkSurpluses ++ Seq(overflowJunk, surplusBox))
+      val behindJunk = built()
+      behindJunk should have size 1
+      behindJunk.head.members.exists(_.inputIds.contains(surplusBox.id.toString)) shouldBe true
+      behindJunk.head.members.flatMap(_.inputIds).toSet.intersect((junkSurpluses :+ overflowJunk).map(_.id.toString).toSet) shouldBe empty
+      surplusesAre(Seq.empty)
+
+      // 8. A surplus box the scripts refuse, beside an ordinary order on its pair: the order still settles
+      //    without it, and the box is set aside. The wallet stands in for the scripts here, refusing any
+      //    transaction that spends the box.
+      val order = inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
+        LD2Orders.Terms(None, Some(litId), erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, height + 50,
+          Vector(hubIds.poolNft))), ctx, 3, "d7" * 32)
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(order))))
+      surplusesAre(Seq(surplusBox))
+      val refusing = org.mockito.Mockito.spy(producer)
+      org.mockito.Mockito.doAnswer(new org.mockito.stubbing.Answer[SignedTransaction] {
+        override def answer(call: org.mockito.invocation.InvocationOnMock): SignedTransaction = {
+          val tx = call.getArgument[UnsignedTransaction](0)
+          if (tx.getInputs.asScala.exists(_.getId.toString == surplusBox.id.toString))
+            throw new IllegalStateException("the scripts refuse this surplus box")
+          call.callRealMethod().asInstanceOf[SignedTransaction]
+        }
+      }).when(refusing).sign(any[UnsignedTransaction])
+      when(rootedNode.getNodeWallet).thenReturn(refusing)
+      val besideOrder = built()
+      when(rootedNode.getNodeWallet).thenReturn(producer)
+      besideOrder should have size 1
+      besideOrder.head.members.exists(_.inputIds.contains(order.id.toString)) shouldBe true
+      besideOrder.head.members.exists(_.inputIds.contains(surplusBox.id.toString)) shouldBe false
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
+
+      // 8b. Four actionable surplus boxes the scripts refuse, older than a real one, and nothing else to
+      //     settle. A release takes four boxes: the first build tries them together and each alone, and
+      //     passes each over, so the next build of the same source releases the real one.
+      val refusedSurpluses = (0 until 4).map { i =>
+        inputAt(LD2Chains.surplusBox(scripts, Vector(LD2Chains.SurplusShare(hubIds.poolNft, litId.getBytes, 100000L)),
+          tokenA.getBytes, 50000L, Array.fill[Byte](32)(9), height - 1), ctx, 2, f"$i%02x" + "5a" * 31)
+      }
+      val refusedIds = refusedSurpluses.map(_.id.toString).toSet
+      surplusesAre(refusedSurpluses :+ surplusBox)
+      val refusingFour = org.mockito.Mockito.spy(producer)
+      org.mockito.Mockito.doAnswer(new org.mockito.stubbing.Answer[SignedTransaction] {
+        override def answer(call: org.mockito.invocation.InvocationOnMock): SignedTransaction = {
+          val tx = call.getArgument[UnsignedTransaction](0)
+          if (tx.getInputs.asScala.exists(in => refusedIds(in.getId.toString)))
+            throw new IllegalStateException("the scripts refuse this surplus box")
+          call.callRealMethod().asInstanceOf[SignedTransaction]
+        }
+      }).when(refusingFour).sign(any[UnsignedTransaction])
+      when(rootedNode.getNodeWallet).thenReturn(refusingFour)
+      val releasing = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+      Await.result(releasing.prepare(parent), 10.seconds)
+      val firstRelease = releasing.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8)
+      val nextRelease  = releasing.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8)
+      when(rootedNode.getNodeWallet).thenReturn(producer)
+      firstRelease shouldBe empty
+      withClue("the real surplus box releases once the refused ones are passed over: ") {
+        nextRelease should have size 1
+        nextRelease.head.members.exists(_.inputIds.contains(surplusBox.id.toString)) shouldBe true
+        nextRelease.head.members.flatMap(_.inputIds).toSet.intersect(refusedIds) shouldBe empty
+      }
+      surplusesAre(Seq.empty)
+
+      // 9. Thirty pools made under the full-range guard, newer and thinner than litA, whose genesis is
+      //    refuted: litA is still listed, though they come first in the newest-first scan.
+      val fakePools = (0 until 30).map { i =>
+        val ids = LD2Scripts.FullRangeIds(ErgoId.create(f"$i%04x" + "11" * 30), ErgoId.create(f"$i%04x" + "22" * 30),
+          ErgoId.create(f"$i%04x" + "33" * 30), Some(litId), tokenA)
+        val pool = makeFullRange(ctx, scripts, ids, 1000L, 1000L, f"${0xe0 + i}%02x")
+        val notACreation = toIndexed(pool.input).copy(box = toIndexed(pool.input).box.copy(boxId = ids.poolNft.toString,
+          ergoTree = scripts.order.ergoTreeHex))
+        when(api.indexedBoxById(ids.poolNft.toString)).thenReturn(Success(Some(notACreation)))
+        pool
+      }
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
+        MempoolOptions(excludeMempoolSpent = true)))
+        .thenReturn(Success((fakePools.map(_.input) ++ Seq(hubPool.input, litAPool.input)).map(toIndexed)))
+      val listing = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+      Await.result(listing.prepare(parent), 10.seconds)
+      listing.settledPoolIds(parent) should contain(litAIds.poolNft.toString)
+      listing.settledPoolIds(parent).intersect(fakePools.map(_.id.toString).toSet) shouldBe empty
+
+      // 9b. Thirty refuted pools deeper in LIT than litA, so they rank ahead of it. One prepare spends
+      //     its 24 checks on them and cannot reach litA. Their verdicts are then known and cost no check,
+      //     so the next prepare of the same source lists litA.
+      val deepFakes = (0 until 30).map { i =>
+        val ids = LD2Scripts.FullRangeIds(ErgoId.create(f"$i%04x" + "77" * 30), ErgoId.create(f"$i%04x" + "78" * 30),
+          ErgoId.create(f"$i%04x" + "79" * 30), Some(litId), tokenA)
+        val pool = makeFullRange(ctx, scripts, ids, 5000L * erg, 1000L, f"${0x10 + i}%02x")
+        val notACreation = toIndexed(pool.input).copy(box = toIndexed(pool.input).box.copy(boxId = ids.poolNft.toString,
+          ergoTree = scripts.order.ergoTreeHex))
+        when(api.indexedBoxById(ids.poolNft.toString)).thenReturn(Success(Some(notACreation)))
+        pool
+      }
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
+        MempoolOptions(excludeMempoolSpent = true)))
+        .thenReturn(Success((deepFakes.map(_.input) ++ Seq(hubPool.input, litAPool.input)).map(toIndexed)))
+      val relisting = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+      Await.result(relisting.prepare(parent), 10.seconds)
+      withClue("the first prepare's checks all go to deeper refuted pools: ") {
+        relisting.settledPoolIds(parent) should not contain litAIds.poolNft.toString
+      }
+      // A new parent prepares again; the fixture has one parent, so the snapshot is dropped instead.
+      val prepared = classOf[LD2ArbSource].getDeclaredFields.find(_.getName.endsWith("preparedSnapshot")).get
+      prepared.setAccessible(true)
+      prepared.set(relisting, None)
+      Await.result(relisting.prepare(parent), 10.seconds)
+      withClue("known refuted verdicts cost no check: ") {
+        relisting.settledPoolIds(parent) should contain(litAIds.poolNft.toString)
+        relisting.settledPoolIds(parent).intersect(deepFakes.map(_.id.toString).toSet) shouldBe empty
+      }
+    }
+  }
+
+  "LD2OrderDiscovery" should "take a real mempool order behind one transaction of 64 junk order outputs" in {
+    val (node, _, _) = FakeNodeContext()
+    val settlementNft = ErgoId.create("71" * 32)
+    val settings = Configuration.from(Map("batching.arb.lithosdexV2.settlementNft" -> settlementNft.toString))
+    val scripts = LD2ArbSource.configuredScripts(settings, node.getNetwork).get
+    node.getClient.execute { ctx =>
+      val key   = lender(ctx)
+      val litId = LDHelpers.getTokenY(node.getNetwork)
+      val junkFund = inputAt(UTXO(contractOf(key), 100L * erg), ctx, 0, "e1" * 32)
+      val realFund = inputAt(UTXO(contractOf(key), 10L * erg), ctx, 1, "e2" * 32)
+      // One transaction of 64 outputs under the order script, none of which parses as an order.
+      val junkTx = key.sign(TxBuilder(ctx).setInputs(junkFund)
+        .setOutputs(Seq.fill(64)(UTXO(scripts.order, Parameters.MinFee)): _*).buildTx(Parameters.MinFee, key.getAddress))
+      val realTx = key.sign(TxBuilder(ctx).setInputs(realFund)
+        .setOutputs(LD2Orders.fund(scripts, contractOf(key), key.getAddress.getSigmaBoolean,
+          LD2Orders.Terms(None, Some(litId), erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0,
+            ctx.getHeight + 50, Vector(ErgoId.create("41" * 32)))))
+        .buildTx(Parameters.MinFee, key.getAddress))
+      def nodeTx(signed: SignedTransaction) = NodeCodecs.transaction(new JsonParser().parse(signed.toJson(false)).getAsJsonObject)
+      val (junkNode, realNode) = (nodeTx(junkTx), nodeTx(realTx))
+      val snapshot = CompleteMempool.Snapshot(
+        anchor = "00" * 32, ids = Set(junkNode.id, realNode.id), spent = Set(junkFund.id.toString, realFund.id.toString),
+        observedAt = System.nanoTime(),
+        transactions = Vector(CompleteMempool.MempoolTx(junkNode.id, junkNode, 90000), CompleteMempool.MempoolTx(realNode.id, realNode, 512)))
+      val realOrderId = realTx.getOutputsToSpend.get(0).getId.toString
+      val taken = LD2OrderDiscovery.pending(snapshot, Set(scripts.order.ergoTreeHex), 10.seconds.fromNow) { box =>
+        scala.util.Try(box.toInputUTXO(ctx)).flatMap(LD2Orders.parse(_, scripts)).toOption
+      }
+      taken.map(_.order.input.id.toString) shouldBe Vector(realOrderId)
+    }
+  }
+
+  "LD2FeeCollection" should "read past a page of fee boxes holding a token, and of auctions on other schedules, to the real ones" in {
+    val (fake, api, _) = FakeNodeContext()
+    val settings = Configuration.from(Map("batching.arb.lithosdexV2.settlementNft" -> ("71" * 32)))
+    val scripts = LD2ArbSource.configuredScripts(settings, fake.getNetwork).get
+    fake.getClient.execute { ctx =>
+      val junkToken = ErgoId.create("5b" * 32)
+      // Each end of the index starts with a full page of boxes that never leave, then the real one.
+      def pages(tree: String, junk: Seq[InputUTXO], real: InputUTXO): Unit =
+        Seq(SortDirection.Asc, SortDirection.Desc).foreach { d =>
+          when(api.unspentBoxesByErgoTree(tree, Paging(0, utils.PagedScan.PageSize), d,
+            MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(junk.map(toIndexed)))
+          when(api.unspentBoxesByErgoTree(tree, Paging(utils.PagedScan.PageSize, utils.PagedScan.PageSize), d,
+            MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(real))))
+        }
+
+      // A fee box holding a token can never be spent.
+      val stuckFees = (0 until utils.PagedScan.PageSize).map { i =>
+        inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg).copy(tokens = Seq(Token(junkToken, 1L))), ctx, 0,
+          f"$i%04x" + "5c" * 30)
+      }
+      val feeBox = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, erg), ctx, 0, "5d" * 32)
+      pages(scripts.rollupFeeBox.ergoTreeHex, stuckFees, feeBox)
+      LD2FeeCollection.confirmedFeeBoxes(api, ctx, scripts).map(_.id.toString) shouldBe Vector(feeBox.id.toString)
+
+      // An auction on a schedule no settlement makes may never reach a price anyone pays.
+      val slowest = Seq(erg, 0L, LD2FeeAuctions.MaxHalvingBlocks, 25L)
+      val offSchedule = (0 until utils.PagedScan.PageSize).map { i =>
+        inputAt(LD2FeeAuctions.output(scripts, Token(junkToken, 1L), slowest, erg), ctx, 0, f"$i%04x" + "5e" * 30)
+      }
+      val auction = inputAt(LD2FeeAuctions.output(scripts, Token(junkToken, 1L),
+        Seq(erg, 0L, LD2Settlement.FastHalvingBlocks, LD2Settlement.FastMaxHalvings), erg), ctx, 0, "5f" * 32)
+      pages(scripts.feeAuction.ergoTreeHex, offSchedule, auction)
+      LD2FeeCollection.confirmedAuctions(api, ctx, scripts).map(_.id.toString) shouldBe Vector(auction.id.toString)
     }
   }
 

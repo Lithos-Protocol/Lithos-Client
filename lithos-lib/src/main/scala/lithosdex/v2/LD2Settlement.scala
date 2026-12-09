@@ -55,6 +55,13 @@ object LD2Settlement {
   final val SurplusBoxErg: Long = 1000000L
 
   /**
+   * What a chained order past hop 0 pays the rollup to cancel or expire, compiled into
+   * `LD2_ChainOrder`: one ERG-only execution fee tier at the launch parameters. Hops before the
+   * last pay no fee, so without it a chain could trade one hop and leave free.
+   */
+  final val ChainExitFeeErg: Long = 22000000L
+
+  /**
    * Settlement parameters as the singleton's R4 holds them. The last three are set from measured
    * batches:
    *  - `minLegacyDepthBps = 1000` (10% of the traded V2 pool's real X) filters thin ErgoDEX pools
@@ -550,7 +557,13 @@ object LD2Settlement {
     def fromRaw(nums: Seq[Long], ids: Seq[Array[Byte]]): HopRecord = {
       require(nums.size == 6 + 2 * ids.size, s"Hop record length ${nums.size} disagrees with ${ids.size} pools")
       require(nums(1) == 0L || nums(1) == 1L, s"Hop record legacy flag must be 0 or 1, got ${nums(1)}")
+      // A chain box's records are written by whoever created it. Every field the settlement writes
+      // is in range, so a record that is not came from elsewhere and is refused.
+      require(nums(0) >= 0L && nums(0) <= 10000L, s"Hop record routedBps out of range: ${nums(0)}")
+      require(nums(2) > 0L && nums(3) >= 0L && nums(4) >= 0L,
+        s"Hop record amounts must be nonnegative: in ${nums(2)}, out ${nums(3)}, rollup ${nums(4)}")
       require(nums(5) >= 0L, s"Hop record holdback must be nonnegative, got ${nums(5)}")
+      require(nums.drop(6).forall(_ >= 0L), "Hop record pool advances and weights must be nonnegative")
       val hopPools = ids.indices.map { i =>
         require(ids(i).length == 32, "Hop pool ID must be 32 bytes")
         HopPool(ids(i), nums(6 + 2 * i), nums(7 + 2 * i))

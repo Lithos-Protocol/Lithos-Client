@@ -157,34 +157,34 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       stubConfirmedSingleton(hubIds.poolNft, hubBox)
       stubConfirmedSingleton(hubIds.vaultNft, vaultIn)
 
-      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(clBox))))
       // The full-range scan finds only the configured hub, which keeps its own path.
-      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubBox))))
       when(api.indexedBoxById(clId.toString)).thenReturn(Success(Some(clReqBox)))
       when(api.indexedTransactionById(mintTxId)).thenReturn(Success(Some(mintTx)))
 
-      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)))
         .thenReturn(Success(Seq(toIndexed(confirmedOrderBox))))
 
       val feeList = Seq(toIndexed(feeTokenBox), toIndexed(feeErg1), toIndexed(feeErg2))
-      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(feeList))
-      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(feeList))
       // A fee auction of a token no one bought, at its floor: the candidate sweeps it and burns the token.
       val floorAuction = inputAt(LD2FeeAuctions.output(scripts, Token(ErgoId.create("d1" * 32), 5L),
         Seq(erg, height - 100L, 15L, 4L), Parameters.MinFee), ctx, 0, "ab" * 32)
       Seq(SortDirection.Asc, SortDirection.Desc).foreach { direction =>
-        when(api.unspentBoxesByErgoTree(scripts.feeAuction.ergoTreeHex, Paging(0, 32), direction,
+        when(api.unspentBoxesByErgoTree(scripts.feeAuction.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), direction,
           MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(floorAuction))))
       }
 
       // Another producer's LD2_BuyLit box from an earlier block: the ERG/LIT batch settles it too.
       val otherBuyLit = inputAt(LD2BuyLits.made(scripts, contractOf(lender(ctx)), 1L, LD2Settlement.Params()), ctx, 0, "ac" * 32)
-      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, 64), SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(otherBuyLit))))
 
       val orderedVenues = Vector(hubBox, clBox).sortBy(_.tokens.head.id.toString)
@@ -256,14 +256,42 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       topUp shouldBe defined
       topUp.get.kind shouldBe CandidateTopUp.Kind
 
+      // A box anyone made under LD2_BuyLit, ahead of the real one, for a producer of its own, whose group
+      // no batch can pay: on mainnet, for one, a producer script of about 3 KB, whose payout needs more
+      // than the 0.001 ERG its one member funds. The wallet stands in for that here, refusing any
+      // transaction that spends the box. The batch still settles the real box in the same block, and
+      // the junk box is set aside.
+      val junkBuyLit = inputAt(LD2BuyLits.made(scripts, contractOf(proverWith(ctx, java.math.BigInteger.valueOf(5151L))), 1L,
+        LD2Settlement.Params()), ctx, 0, "ad" * 32)
+      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
+        MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(junkBuyLit), toIndexed(otherBuyLit))))
+      val refusing = org.mockito.Mockito.spy(producer)
+      org.mockito.Mockito.doAnswer(new org.mockito.stubbing.Answer[SignedTransaction] {
+        override def answer(call: org.mockito.invocation.InvocationOnMock): SignedTransaction = {
+          val tx = call.getArgument[UnsignedTransaction](0)
+          if (tx.getInputs.asScala.exists(_.getId.toString == junkBuyLit.id.toString))
+            throw new IllegalStateException("this LD2_BuyLit group cannot be paid")
+          call.callRealMethod().asInstanceOf[SignedTransaction]
+        }
+      }).when(refusing).sign(org.mockito.ArgumentMatchers.any[UnsignedTransaction])
+      when(rootedNode.getNodeWallet).thenReturn(refusing)
+      val junkFirst = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+      Await.result(junkFirst.prepare(parent), 10.seconds)
+      val withJunk = junkFirst.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow,
+        maxTransactions = 8, observation = Some(observation))
+      when(rootedNode.getNodeWallet).thenReturn(producer)
+      withJunk should have size 1
+      withJunk.head.members.exists(_.inputIds.contains(otherBuyLit.id.toString)) shouldBe true
+      withJunk.head.members.exists(_.inputIds.contains(junkBuyLit.id.toString)) shouldBe false
+
       // Idle check: if no orders, no token fees and no arb exist, build returns empty
-      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
-      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
-      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
-      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, 64), SortDirection.Asc,
+      when(api.unspentBoxesByErgoTree(scripts.buyLit.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Asc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       val idleSource = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(idleSource.prepare(parent), 10.seconds)
@@ -360,17 +388,17 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       stubConfirmedSingleton(scripts.protocol.configNft, cfgBox)
       stubConfirmedSingleton(hubIds.poolNft, hubBox)
       stubConfirmedSingleton(hubIds.vaultNft, vaultIn)
-      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(clBox))))
       // The full-range scan finds only the configured hub, which keeps its own path.
-      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, 128), SortDirection.Desc,
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubBox))))
       when(api.indexedBoxById(clId.toString)).thenReturn(Success(Some(clReqBox)))
       when(api.indexedTransactionById(mintTxId)).thenReturn(Success(Some(mintTx)))
-      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, LD2OrderDiscovery.MaxScannedOrders),
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(orderBox))))
       Seq(SortDirection.Asc, SortDirection.Desc).foreach { direction =>
-        when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, 32), direction,
+        when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), direction,
           MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       }
       val orderedVenues = Vector(hubBox, clBox).sortBy(_.tokens.head.id.toString)

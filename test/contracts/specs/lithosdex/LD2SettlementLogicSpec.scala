@@ -3,7 +3,7 @@ package contracts.specs.lithosdex
 import com.google.gson.JsonParser
 import lithosdex.v2.LD2Scripts.{OpRefresh, OpSettle}
 import lithosdex.{LDHelpers, LDLiquidityPool}
-import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2FeeAuctions, LD2RollupFees, LD2Settlement, LD2SettlementBuilder, LD2Streams}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Chains, LD2FeeAuctions, LD2RollupFees, LD2Settlement, LD2SettlementBuilder, LD2Streams}
 import lithosdex.v2.LD2Settlement.{Entry, ErgId, Leg, Params}
 import lithosdex.v2.LD2SwapMath.Reserves
 import org.bouncycastle.util.encoders.Hex
@@ -385,6 +385,42 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
         extraOutputs = Seq(stream.settledPayout(10L), stream.carryOutputs(b.height).head)))
     }
   }
+
+  property("Initialization spends no chain at its last hop and no surplus box, though each script alone allows it") {
+    initialized(ctx => Seq(hub.box(ctx))) { init =>
+      val b = init.b
+      val scripts = v2(b.ctx)
+      val hubE = hubEntry(init.venues.head, hub)
+      accepts(b.producer, init.tx(Seq(hubE), init.venues))
+
+      // A chain box made directly at the last hop of ERG -> LIT -> tokenA, holding 5 LIT. Its own
+      // script lets the singleton's op 0 spend it once the recipient gets minOut of tokenA, which
+      // the producer pays from its own box; the producer keeps the LIT.
+      val terms = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(None, 10L * erg), LD2Chains.Step(Some(litId), 1L), LD2Chains.Step(Some(tokenA), 100L)),
+        maxDropBps = 1000L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = b.height + 100, venues = Vector(poolNft))
+      val fresh = LD2Chains.parse(inputAt(LD2Chains.fund(scripts, contractOf(b.trader), b.trader.getAddress.getSigmaBoolean,
+        terms), b.ctx, 7, "9a" * 32), scripts).get
+      val record = LD2Settlement.HopRecord(10000L, legacy = false, 10L * erg, 5L * erg, 0L, 0L, Vector.empty)
+      val lastHop = LD2Chains.parse(inputAt(fresh.continuation(5L * erg, 0L, record, b.height - 1), b.ctx, 7, "9b" * 32),
+        scripts).get
+      require(lastHop.lastHop)
+      val tokenAIn = inputAt(UTXO(contractOf(b.producer), erg, Seq(Token(tokenA, 100L))), b.ctx, 8, "9c" * 32)
+      val payout = UTXO(contractOf(b.trader), erg, Seq(Token(tokenA, 100L)), Seq(bytes(lastHop.origin)))
+      refused("Initialization: chain at its last hop", b.producer, init.tx(Seq(hubE), init.venues,
+        extraInputs = Seq(lastHop.settleLastHop(0, 1, -1), tokenAIn), extraOutputs = Seq(payout)))
+
+      // A surplus box holding 2 ERG of shares. Its script needs only the singleton under op 0.
+      val surplus = inputAt(LD2Chains.surplusBox(scripts, Vector(LD2Chains.SurplusShare(poolNft, ErgId, 2L * erg)),
+        ErgId, 0L, Array.fill[Byte](32)(0x44), b.height - 1), b.ctx, 9, "9d" * 32).withCtxVar(1.toByte, ErgoValue.of(0))
+      refused("Initialization: surplus box", b.producer, init.tx(Seq(hubE), init.venues, extraInputs = Seq(surplus)))
+    }
+  }
+
+  /** [[rejectsAtSigning]], naming the negative in its failure, so a mutation run can tell which one was accepted. */
+  private def refused(tag: String, prover: ErgoProver, tx: => UnsignedTransaction): Throwable =
+    withClue(s"$tag: ")(rejectsAtSigning(prover, tx))
 
   // ─── one venue ─────────────────────────────────────────────────────────────────────────
 
@@ -1796,6 +1832,20 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       // Inputs: singleton, hub, order, then the first producer's two boxes and the second's at 5.
       rejectsAtSigning(b.producer, litFlow(b, Seq((2L * erg, feeErg, 0L)), boxes, boxTweak = (i, in) =>
         if (i == 1) in.setCtxVars(ContextVar.of(1.toByte, ErgoValue.of(0)), ContextVar.of(2.toByte, ErgoValue.of(5))) else in).tx)
+    }
+  }
+
+  // Records an accepted risk (first audit C2), so a change that closes or widens it shows up here.
+  property("Accepted C2: a producer's own LD2_BuyLit box sells ERG for LIT in its ERG/LIT batch with no execution fee") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      val own = litFlow(b, boxes = Seq((contractOf(b.producer), erg)))
+      val settled = accepts(b.producer, own.tx)
+      val outs = settled.getOutputsToSpend.asScala.map(InputUTXO(_))
+      // No order and no external order: the rollup gets no execution fee and no LD2_BuyLit box is made.
+      // Declared as an external order instead, the same ERG would pay parameter 6.
+      assert(outs.forall(o => o.contract != v2(ctx).rollupFeeBox || o.value < params.minLithosFeeErg - params.buyLitErg))
+      assert(outs.forall(_.contract != v2(ctx).buyLit))
     }
   }
 

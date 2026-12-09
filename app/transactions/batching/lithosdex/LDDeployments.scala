@@ -148,21 +148,67 @@ object LDDeployments {
     } yield identity.tokenId.toLowerCase(java.util.Locale.ROOT)
 
   /** Verify the confirmed issuance transaction for a position ID that passed the local checks. */
-  def verifyV2PositionMint(node: NodeApi, positionTokenId: String, scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
-    node.indexedBoxById(positionTokenId).get.exists { mintRequestBox =>
-      mintRequestBox.boxId.equalsIgnoreCase(positionTokenId) &&
-      mintRequestBox.ergoTree.equalsIgnoreCase(scripts.positionMint.ergoTreeHex) &&
-      mintRequestBox.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists { mintTx =>
-        mintTx.numConfirmations > 0 &&
-        mintTx.inputs.headOption.exists(_.boxId.equalsIgnoreCase(positionTokenId)) &&
-        mintTx.outputs.headOption.exists(_.assets.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 1L)) &&
-        mintTx.outputs.lift(1).exists { positionOutput =>
-          positionOutput.ergoTree.equalsIgnoreCase(scripts.cl.guard.ergoTreeHex) &&
-          positionOutput.assets.headOption.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 2L)
-        } &&
-        !mintTx.outputs.drop(2).exists(_.assets.exists(_.tokenId.equalsIgnoreCase(positionTokenId)))
-      }
+  def verifyV2PositionMint(node: NodeApi, positionTokenId: String, scripts: LD2Scripts.Compiled): Try[Boolean] =
+    classifyV2PositionMint(node, positionTokenId, scripts).map(_ == Provenance.Proven)
+
+  /**
+   * What the chain says about a V2 venue's origin. Proven and refuted are facts about confirmed
+   * history; pending means the deciding box or transaction is not confirmed or not indexed yet.
+   */
+  sealed trait Provenance
+  object Provenance {
+    case object Proven  extends Provenance
+    case object Refuted extends Provenance
+    case object Pending extends Provenance
+  }
+
+  /** Whether a position token was issued by a confirmed spend of an `LD2_PositionMint` request. */
+  def classifyV2PositionMint(node: NodeApi, positionTokenId: String, scripts: LD2Scripts.Compiled): Try[Provenance] = Try {
+    node.indexedBoxById(positionTokenId).get match {
+      case None => Provenance.Pending
+      case Some(mintRequestBox) =>
+        if (!mintRequestBox.boxId.equalsIgnoreCase(positionTokenId) ||
+            !mintRequestBox.ergoTree.equalsIgnoreCase(scripts.positionMint.ergoTreeHex)) Provenance.Refuted
+        else mintRequestBox.spentTransactionId.flatMap(node.indexedTransactionById(_).get) match {
+          case Some(mintTx) if mintTx.numConfirmations > 0 =>
+            val issued =
+              mintTx.inputs.headOption.exists(_.boxId.equalsIgnoreCase(positionTokenId)) &&
+              mintTx.outputs.headOption.exists(_.assets.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 1L)) &&
+              mintTx.outputs.lift(1).exists { positionOutput =>
+                positionOutput.ergoTree.equalsIgnoreCase(scripts.cl.guard.ergoTreeHex) &&
+                positionOutput.assets.headOption.exists(a => a.tokenId.equalsIgnoreCase(positionTokenId) && a.amount == 2L)
+              } &&
+              !mintTx.outputs.drop(2).exists(_.assets.exists(_.tokenId.equalsIgnoreCase(positionTokenId)))
+            if (issued) Provenance.Proven else Provenance.Refuted
+          case _ => Provenance.Pending
+        }
     }
+  }
+
+  /**
+   * Provenance verdicts that cannot change, by key: proven and refuted ones, kept a day as a guard
+   * against a reorganization; pending ones are never kept. A box someone made to look like a venue
+   * therefore costs one check, once, and a venue already proven costs none.
+   */
+  final class ProvenanceCache(maxEntries: Long = 16384L) {
+    private val verdicts = com.github.benmanes.caffeine.cache.Caffeine.newBuilder().maximumSize(maxEntries)
+      .expireAfterWrite(1L, java.util.concurrent.TimeUnit.DAYS).build[String, java.lang.Boolean]()
+
+    /** True when proven, false when refuted, none when never decided. */
+    def known(key: String): Option[Boolean] = Option(verdicts.getIfPresent(key)).map(_.booleanValue)
+
+    /** Decide `key` from the cache or with `check`, keeping the verdict when it is final. */
+    def decide(key: String)(check: => Try[Provenance]): Try[Provenance] =
+      known(key) match {
+        case Some(true)  => scala.util.Success(Provenance.Proven)
+        case Some(false) => scala.util.Success(Provenance.Refuted)
+        case None =>
+          check.map { verdict =>
+            if (verdict == Provenance.Proven) verdicts.put(key, java.lang.Boolean.TRUE)
+            else if (verdict == Provenance.Refuted) verdicts.put(key, java.lang.Boolean.FALSE)
+            verdict
+          }
+      }
   }
 
   /**
@@ -179,17 +225,27 @@ object LDDeployments {
   /** Verify a pool NFT originated from a confirmed stage-0 spend of `LD2_FullRangeCreate`. */
   def verifyV2FullRangeCreation(node: NodeApi,
                                 poolNft: ErgoId,
-                                scripts: LD2Scripts.Compiled): Try[Boolean] = Try {
+                                scripts: LD2Scripts.Compiled): Try[Boolean] =
+    classifyV2FullRangeCreation(node, poolNft, scripts).map(_ == Provenance.Proven)
+
+  /** Whether a pool NFT came from a confirmed stage-0 spend of `LD2_FullRangeCreate`. */
+  def classifyV2FullRangeCreation(node: NodeApi,
+                                  poolNft: ErgoId,
+                                  scripts: LD2Scripts.Compiled): Try[Provenance] = Try {
     def stageOf(request: IndexedBox): Option[Long] =
       request.box.additionalRegisters.get(7).flatMap(hex => Try(ErgoValue.fromHex(hex).getValue).toOption).collect {
         case terms: sigma.Coll[_] if terms.length > 0 => terms(0)
       }.collect { case stage: java.lang.Long => stage.longValue; case stage: Long => stage }
 
-    node.indexedBoxById(poolNft.toString).get.exists { request =>
-      request.boxId.equalsIgnoreCase(poolNft.toString) &&
-      request.ergoTree.equalsIgnoreCase(scripts.fullRangeCreate.ergoTreeHex) &&
-      stageOf(request).contains(0L) &&
-      request.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists(_.numConfirmations > 0)
+    node.indexedBoxById(poolNft.toString).get match {
+      case None => Provenance.Pending
+      case Some(request) =>
+        if (!request.boxId.equalsIgnoreCase(poolNft.toString) ||
+            !request.ergoTree.equalsIgnoreCase(scripts.fullRangeCreate.ergoTreeHex) ||
+            !stageOf(request).contains(0L)) Provenance.Refuted
+        else if (request.spentTransactionId.flatMap(node.indexedTransactionById(_).get).exists(_.numConfirmations > 0))
+          Provenance.Proven
+        else Provenance.Pending
     }
   }
 
