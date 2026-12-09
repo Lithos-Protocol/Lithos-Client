@@ -15,6 +15,8 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
   private val params = LD2Settlement.Params().toSeq
   private val venueHash = Array.fill[Byte](32)(9)
 
+  private def hashesOf(ops: Seq[Contract]): Array[Byte] = ops.flatMap(_.hashedValueBytes).toArray
+
   private def script(ctx: BlockchainContext, body: String): Contract =
     Contract.fromErgoScript(ctx.getNetworkType, ConstantsBuilder.empty(), body, Seq.empty[Mutator])
 
@@ -23,7 +25,10 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
     val lender: ErgoProver = miner(ctx)
     val outsider: ErgoProver = proverWith(ctx, otherSecret)
     val producer: ErgoProver = proverWith(ctx, funderSecret)
-    val logic: Contract = script(ctx, "{ sigmaProp(HEIGHT > 0) }")
+    /** Three stand-in ops, one per sub-op, each accepting any spend. */
+    val ops: Seq[Contract] = Seq(0, 1, 2).map(n => script(ctx, s"{ sigmaProp(HEIGHT > -$n) }"))
+    val logic: Contract = ops.head
+    val opHashes: Array[Byte] = hashesOf(ops)
     val gate: Contract = v2(ctx).protocol.gate
 
     private val holdingScript = contractOf(proverWith(ctx, BigInteger.valueOf(4004L)))
@@ -37,19 +42,20 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
         Seq(longs(height, height, 0L), bytes(producerHash))).setCreationHeight(height - 1), ctx, 6)
     def data: Seq[InputUTXO] = Seq(emission, beacon(), config, holding())
 
-    def box(excluded: Seq[Array[Byte]] = Seq.empty, logicHash: Array[Byte] = logic.hashedValueBytes,
+    def box(excluded: Seq[Array[Byte]] = Seq.empty, r7: Array[Byte] = opHashes,
             lastHeight: Int = height - 3, venues: Array[Byte] = venueHash,
             previous: Array[Byte] = Array.fill[Byte](32)(7), parameters: Seq[Long] = params,
             value: Long = erg): UTXO =
       UTXO(v2(ctx).settlement, value, Seq(Token(settlementNft, 1L)), Seq(
-        longs(parameters: _*), byteColls(excluded), byteColls(v2(ctx).poolTypes), bytes(logicHash),
+        longs(parameters: _*), byteColls(excluded), byteColls(v2(ctx).poolTypes), bytes(r7),
         ErgoValue.pairOf(ErgoValue.of(lastHeight), bytes(venues)), bytes(previous)))
 
-    def settling(spent: UTXO, run: Contract = logic): InputUTXO =
+    def settling(spent: UTXO, run: Contract = logic, subOp: Int = 0): InputUTXO =
       inputAt(spent, ctx, 0, "71" * 32)
         .withCtxVar(0.toByte, ErgoValue.of(0.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
         .withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(3.toByte, ErgoValue.of(1))
         .withCtxVar(4.toByte, ErgoValue.of(2)).withCtxVar(5.toByte, ErgoValue.of(3))
+        .withCtxVar(63.toByte, ErgoValue.of(subOp.toByte))
         .withCtxVar(64.toByte, bytes(run.valueBytes))
 
     def producerInput: InputUTXO = inputAt(UTXO(contractOf(producer), erg), ctx, 1, "73" * 32)
@@ -128,9 +134,41 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
       rejectsAtSigning(b.producer, b.settle(spent, b.next(spent)))
 
       val refusing = script(ctx, "{ sigmaProp(HEIGHT < 0) }")
-      val strict = b.settling(b.box(logicHash = refusing.hashedValueBytes), refusing)
-      val strictNext = b.box(logicHash = refusing.hashedValueBytes, lastHeight = b.height, previous = strict.id.getBytes)
+      val refusingHashes = hashesOf(Seq(refusing, refusing, refusing))
+      val strict = b.settling(b.box(r7 = refusingHashes), refusing)
+      val strictNext = b.box(r7 = refusingHashes, lastHeight = b.height, previous = strict.id.getBytes)
       rejectsAtSigning(b.producer, b.settle(strict, strictNext))
+    }
+  }
+
+  property("Each op runs only at its own slot of R7, named by CTX(63)") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      Seq(0, 1, 2).foreach { subOp =>
+        val spent = b.settling(b.box(), b.ops(subOp), subOp)
+        accepts(b.producer, b.settle(spent, b.next(spent)))
+      }
+      Seq((0, 1), (1, 2), (2, 0), (1, 0)).foreach { case (op, named) =>
+        val spent = b.settling(b.box(), b.ops(op), named)
+        rejectsAtSigning(b.producer, b.settle(spent, b.next(spent)))
+      }
+    }
+  }
+
+  property("A pending change's hash never runs as an op, nor does an op past the three") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      // A script whose hash sits where a pending change's would: R7 bytes 96 to 128, slot 3.
+      val smuggled = script(ctx, "{ sigmaProp(HEIGHT > 2) }")
+      val r7 = LD2Settlement.pendingR7(b.opHashes, smuggled.hashedValueBytes, b.height - 10)
+      Seq(3, -1, 127).foreach { subOp =>
+        val spent = b.settling(b.box(r7 = r7), smuggled, subOp)
+        val next = b.next(spent)
+        rejectsAtSigning(b.producer, b.settle(spent, next.copy(registers = next.registers.updated(3, bytes(r7)))))
+      }
+      val valid = b.settling(b.box(r7 = r7), b.ops(2), 2)
+      val validNext = b.next(valid)
+      accepts(b.producer, b.settle(valid, validNext.copy(registers = validNext.registers.updated(3, bytes(r7)))))
     }
   }
 
@@ -139,11 +177,11 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
   private case class Vote(b: Block) {
     val ctx: BlockchainContext = b.ctx
     val changed: Seq[Long] = params.updated(0, 4000L)
-    val nextLogic: Contract = script(ctx, "{ sigmaProp(HEIGHT > 4) }")
+    val nextOps: Array[Byte] = hashesOf(Seq(4, 5, 6).map(n => script(ctx, s"{ sigmaProp(HEIGHT > $n) }")))
 
-    /** The hash a vote records for the change to parameter 0 and the next logic. */
+    /** The hash a vote records for the change to parameter 0 and the next three ops. */
     val change: Array[Byte] =
-      LD2Settlement.voteChange(v2(ctx).settlement.propBytes, changed, v2(ctx).poolTypes, nextLogic.hashedValueBytes)
+      LD2Settlement.voteChange(v2(ctx).settlement.propBytes, changed, v2(ctx).poolTypes, nextOps)
 
     def votes(count: Long): InputUTXO =
       inputAt(UTXO(contractOf(b.producer), 2L * erg, Seq(Token(voteToken, count))), ctx, 1, "78" * 32)
@@ -160,7 +198,7 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
 
     /** The vote successor of `spent`: state kept, linked back, with the fields given. */
     def successor(spent: InputUTXO, excluded: Seq[Array[Byte]] = Seq.empty, parameters: Seq[Long] = params,
-                  r7: Array[Byte] = b.logic.hashedValueBytes, value: Long = erg): UTXO = {
+                  r7: Array[Byte] = b.opHashes, value: Long = erg): UTXO = {
       val kept = spent.toUTXO
       kept.copy(value = value, registers = kept.registers
         .updated(0, longs(parameters: _*)).updated(1, byteColls(excluded)).updated(3, bytes(r7))
@@ -207,7 +245,7 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
       rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, parameters = v.changed), v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(spent,
         Seq(good.copy(registers = good.registers.updated(2, byteColls(Seq(v2(ctx).poolTypes.head)))), v.keepVotes)))
-      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, r7 = v.nextLogic.hashedValueBytes), v.keepVotes)))
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, r7 = v.nextOps), v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(spent, Seq(good.copy(contract = contractOf(v.b.producer)), v.keepVotes)))
     }
   }
@@ -216,15 +254,18 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
     withCtx { ctx =>
       val v = Vote(Block(ctx))
       val spent = v.voting(v.b.box())
-      val logicHash = v.b.logic.hashedValueBytes
-      accepts(v.b.producer, v.tx(spent, Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(logicHash, v.change, v.b.height)),
+      val opHashes = v.b.opHashes
+      accepts(v.b.producer, v.tx(spent, Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(opHashes, v.change, v.b.height)),
         v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(spent,
-        Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(logicHash, v.change, v.b.height - 1)), v.keepVotes)))
+        Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(opHashes, v.change, v.b.height - 1)), v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(spent,
-        Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(v.nextLogic.hashedValueBytes, v.change, v.b.height)), v.keepVotes)))
+        Seq(v.successor(spent, r7 = LD2Settlement.pendingR7(v.nextOps, v.change, v.b.height)), v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, parameters = v.changed,
-        r7 = LD2Settlement.pendingR7(logicHash, v.change, v.b.height)), v.keepVotes)))
+        r7 = LD2Settlement.pendingR7(opHashes, v.change, v.b.height)), v.keepVotes)))
+      // Recording keeps all three op hashes: only one of them, in the old 72-byte layout, is refused.
+      val oneOp = opHashes.take(32) ++ v.change ++ java.nio.ByteBuffer.allocate(8).putLong(v.b.height.toLong).array()
+      rejectsAtSigning(v.b.producer, v.tx(spent, Seq(v.successor(spent, r7 = oneOp), v.keepVotes)))
     }
   }
 
@@ -232,12 +273,17 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
     withCtx { ctx =>
       val v = Vote(Block(ctx))
       val recordedAt = v.b.height - LD2Settlement.VoteDelay
-      val pending = v.voting(v.holding(LD2Settlement.pendingR7(v.b.logic.hashedValueBytes, v.change, recordedAt)))
-      val enacted = v.successor(pending, parameters = v.changed, r7 = v.nextLogic.hashedValueBytes)
+      val pending = v.voting(v.holding(LD2Settlement.pendingR7(v.b.opHashes, v.change, recordedAt)))
+      val enacted = v.successor(pending, parameters = v.changed, r7 = v.nextOps)
       accepts(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes), at = v.b.height - 1))
       rejectsAtSigning(v.b.producer, v.tx(pending,
-        Seq(v.successor(pending, parameters = params.updated(0, 3000L), r7 = v.nextLogic.hashedValueBytes), v.keepVotes)))
+        Seq(v.successor(pending, parameters = params.updated(0, 3000L), r7 = v.nextOps), v.keepVotes)))
+      // One op upgraded alone: the vote names all three hashes, two of them unchanged.
+      val oneUpgraded = v.b.opHashes.take(64) ++ v.nextOps.drop(64)
+      val oneChange = LD2Settlement.voteChange(v2(ctx).settlement.propBytes, v.changed, v2(ctx).poolTypes, oneUpgraded)
+      val pendingOne = v.voting(v.holding(LD2Settlement.pendingR7(v.b.opHashes, oneChange, recordedAt)))
+      accepts(v.b.producer, v.tx(pendingOne, Seq(v.successor(pendingOne, parameters = v.changed, r7 = oneUpgraded), v.keepVotes)))
       rejectsAtSigning(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes.copy(tokens = Seq(Token(voteToken, 2L)))), count = 2L))
     }
   }
@@ -246,8 +292,8 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
     withCtx { ctx =>
       val v = Vote(Block(ctx))
       val recordedAt = v.b.height - LD2Settlement.VoteDelay
-      val pending = v.voting(v.holding(LD2Settlement.pendingR7(v.b.logic.hashedValueBytes, v.change, recordedAt)))
-      val enacted = v.successor(pending, parameters = v.changed, r7 = v.nextLogic.hashedValueBytes)
+      val pending = v.voting(v.holding(LD2Settlement.pendingR7(v.b.opHashes, v.change, recordedAt)))
+      val enacted = v.successor(pending, parameters = v.changed, r7 = v.nextOps)
       accepts(v.b.producer, v.tx(pending, Seq(enacted, v.keepVotes)))
       // Every pool's public swap reads R5 as a list of hashes, so either successor would stop them all.
       val asLongs = enacted.copy(registers = enacted.registers.updated(1, longs(1L)))
@@ -261,7 +307,7 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
     withCtx { ctx =>
       val b = Block(ctx)
       val v = Vote(b)
-      val r7 = LD2Settlement.pendingR7(b.logic.hashedValueBytes, v.change, b.height - 10)
+      val r7 = LD2Settlement.pendingR7(b.opHashes, v.change, b.height - 10)
       val spent = b.settling(v.holding(r7))
       val next = b.next(spent)
       accepts(b.producer, b.settle(spent, next.copy(registers = next.registers.updated(3, bytes(r7)))))

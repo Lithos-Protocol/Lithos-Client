@@ -4,9 +4,10 @@
   // Settlement singleton. Every V2 pool pins its NFT: in a Lithos block a pool trades only in a
   // transaction that spends this box under its settlement op. Settlement spends form one chain
   // through the block. This guard checks the block and the producer once per transaction, keeps
-  // the voted fields, links each successor to the box it spent, and runs the settlement logic whose
-  // hash R7 holds. A vote of 3 of the 5 emission-config vote tokens changes the exclusion list at
-  // once. Any other change waits 2,160 blocks (72 hours) between being recorded and taking effect.
+  // the voted fields, links each successor to the box it spent, and runs the settlement op that
+  // CTX(63) names, whose hash R7 holds. A vote of 3 of the 5 emission-config vote tokens changes the
+  // exclusion list at once. Any other change waits 2,160 blocks (72 hours) between being recorded
+  // and taking effect.
 
   // TOKENS
   // 0: settlement NFT (1)
@@ -16,8 +17,9 @@
   // R5: Coll[Coll[Byte]] - detection exclusion list: blake2b256 of each excluded coinbase
   //     proposition (proveDlog of the mining pool's key). Pools read it as a data input.
   // R6: Coll[Coll[Byte]] - venue types: proposition hashes a venue may carry, read by the logic
-  // R7: Coll[Byte] - [0, 32) blake2b256 of the settlement logic's value bytes; then, while a change
-  //     is pending, [32, 64) the change's hash and [64, 72) the height it was recorded at
+  // R7: Coll[Byte] - [0, 96) blake2b256 of each settlement op's value bytes, 32 bytes per sub-op:
+  //     0 initialization, 1 plain batch, 2 chain batch; then, while a change is pending, [96, 128)
+  //     the change's hash and [128, 136) the height it was recorded at
   // R8: (Int, Coll[Byte]) - (height of the last settlement spend, the logic's state hash for that block)
   // R9: Coll[Byte] - ID of the singleton box this one spent; chained orders link through it
 
@@ -32,13 +34,17 @@
   // CTX(0): Byte - 0 settlement, 1 vote
   // Settlement: CTX(1): Int successor output index; CTX(2): Int emission data input index;
   //             CTX(3): Int beacon data input index; CTX(4): Int config data input index;
-  //             CTX(5): Int Holding data input index; CTX(64): Coll[Byte] logic value bytes
+  //             CTX(5): Int Holding data input index; CTX(63): Byte sub-op, 0 to 2;
+  //             CTX(64): Coll[Byte] the sub-op's value bytes
   // Vote: the successor is OUTPUTS(0)
 
   // ASSUMPTIONS
   // - A Lithos block's miner key is always a live lender: a collateral box spends only when the
   //   block's miner key is its lender's, and the emission box keeps the entry through that block.
-  // - The logic owns R8's state hash and every output other than the successor.
+  // - The logic owns R8's state hash and every output other than the successor. Each op checks
+  //   which spend of the block it may be: initialization only the first, the batches only later.
+  //   Every op also checks every box spent beside it that trusts this NFT and CTX(0) alone (pools,
+  //   orders, streams, chains, surplus boxes and LD2_BuyLit boxes), or refuses it.
   // - Votes sit in verifier boxes that state one exact change. A change takes effect only as it was
   //   recorded: the successor's script, R4, R6 and R7 hash to the recorded change. It may move the
   //   NFT to any script that keeps these register types; pools and orders find this box by its NFT.
@@ -56,6 +62,7 @@
   val configBox     = if (settling) CONTEXT.dataInputs(getVar[Int](4).get) else SELF
   val holdingBox    = if (settling) CONTEXT.dataInputs(getVar[Int](5).get) else SELF
   val logic         = if (settling) getVar[Coll[Byte]](64).get else Coll[Byte]()
+  val subOp         = if (settling) getVar[Byte](63).get.toInt else 0
   val producerHash  = if (settling) holdingBox.R8[Coll[Byte]].get else Coll[Byte]()
   val holdingState  = if (settling) holdingBox.R7[Coll[Long]].get else Coll[Long]()
   val logicAndVote  = SELF.R7[Coll[Byte]].get
@@ -100,11 +107,15 @@
       nextState._2.size == 32 &&
       nextSingleton.R9[Coll[Byte]].get == SELF.id
 
+    // 4. The op is one of the three, at its own slot of R7: never the pending change's hash.
+    val opKnown = subOp >= 0 && subOp < 3
+
     sigmaProp(
       lithosBlock &&
       authorized &&
       successorKept &&
-      blake2b256(logic) == logicAndVote.slice(0, 32)
+      opKnown &&
+      blake2b256(logic) == logicAndVote.slice(subOp * 32, subOp * 32 + 32)
     ) && executeFromVar[SigmaProp](64)
   } else if (voting) {
     // Vote: 3 of the 5 vote tokens spent in this transaction. The successor leads OUTPUTS(0) with
@@ -134,17 +145,17 @@
     // 1. The exclusion list changes at once, so a mining pool's key rotation needs no wait.
     val exclusionsOnly = fieldsKept && votedR7 == logicAndVote
 
-    // 2. Record a change: its hash and this height follow the logic hash. Recording again replaces it.
+    // 2. Record a change: its hash and this height follow the op hashes. Recording again replaces it.
     val recorded =
       fieldsKept &&
       voted.R5[Coll[Coll[Byte]]].get == SELF.R5[Coll[Coll[Byte]]].get &&
-      votedR7.size == 72 &&
-      votedR7.slice(0, 32) == logicAndVote.slice(0, 32) &&
-      votedR7.slice(64, 72) == longToByteArray(HEIGHT.toLong)
+      votedR7.size == 136 &&
+      votedR7.slice(0, 96) == logicAndVote.slice(0, 96) &&
+      votedR7.slice(128, 136) == longToByteArray(HEIGHT.toLong)
 
     // 3. Enact the recorded change 2,160 blocks later. It covers the successor's script, R4, R6 and
     //    R7, each hashed so no two changes share bytes. R5 may change, as on every vote.
-    val pendingSince = if (logicAndVote.size == 72) byteArrayToLong(logicAndVote.slice(64, 72)) else HEIGHT.toLong
+    val pendingSince = if (logicAndVote.size == 136) byteArrayToLong(logicAndVote.slice(128, 136)) else HEIGHT.toLong
     val paramBytes = voted.R4[Coll[Long]].get.fold(Coll[Byte](), { (paramSoFar: Coll[Byte], param: Long) =>
       paramSoFar ++ longToByteArray(param)
     })
@@ -155,9 +166,9 @@
       blake2b256(voted.propositionBytes) ++ blake2b256(paramBytes) ++ blake2b256(typeBytes) ++ blake2b256(votedR7)
     )
     val enacted =
-      logicAndVote.size == 72 &&
+      logicAndVote.size == 136 &&
       HEIGHT.toLong >= pendingSince + 2160L &&
-      logicAndVote.slice(32, 64) == change
+      logicAndVote.slice(96, 128) == change
 
     sigmaProp(votes >= 3L && stateKept && (exclusionsOnly || recorded || enacted))
   } else {

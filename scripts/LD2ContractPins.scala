@@ -75,8 +75,10 @@ object LD2ContractPins {
         Seq(
           row(sharedPrefix, "PositionMint", scripts.positionMint, pins = scripts.cl.guard.hashedPropBytesHex),
           row(sharedPrefix, "Settlement", scripts.settlement,
-            pins = Hex.toHexString(scripts.settlementLogic.hashedValueBytes)),
-          row(sharedPrefix, "SettlementLogic", scripts.settlementLogic),
+            pins = Hex.toHexString(scripts.settlementOpHashes)),
+          row(sharedPrefix, "SettlementInit", scripts.settlementInit, LD2Scripts.SubOpInit.toString),
+          row(sharedPrefix, "SettlementPlain", scripts.settlementPlain, LD2Scripts.SubOpPlain.toString),
+          row(sharedPrefix, "SettlementChain", scripts.settlementChain, LD2Scripts.SubOpChain.toString),
           row(sharedPrefix, "RollupFeeBox", scripts.rollupFeeBox),
           row(sharedPrefix, "FeeAuction", scripts.feeAuction),
           row(sharedPrefix, "Order", scripts.order),

@@ -32,6 +32,36 @@ object LD2Scripts {
   final val OpAdmin: Byte      = 2
   final val OpRefresh: Byte    = 3
 
+  /** Settlement ops, by the guard's CTX(63) and their slot in the singleton's R7. */
+  final val SubOpInit: Byte  = 0
+  final val SubOpPlain: Byte = 1
+  final val SubOpChain: Byte = 2
+
+  /** The section names LD2_SettlementLogic gives each settlement op, in sub-op order. */
+  final val SubOpNames: Vector[String] = Vector("init", "plain", "chain")
+
+  private final val OpsDirective = "//#ops"
+
+  /**
+   * One settlement op's source: the lines of LD2_SettlementLogic in force for `op`. A line starting
+   * `//#ops` names the ops that compile the lines after it, up to the next such line. Directive lines
+   * and other ops' lines are blanked, so compiler line numbers match the file.
+   */
+  def opSource(source: String, op: String): String = {
+    require(SubOpNames.contains(op), s"Unknown settlement op $op")
+    var active = SubOpNames.toSet
+    source.split("\n", -1).map { line =>
+      val trimmed = line.trim
+      if (trimmed.startsWith(OpsDirective)) {
+        val named = trimmed.stripPrefix(OpsDirective).trim.split("\\s+").filter(_.nonEmpty).toSet
+        require(named.nonEmpty && named.subsetOf(SubOpNames.toSet), s"Bad settlement op section: $trimmed")
+        active = named
+        ""
+      } else if (active(op)) line
+      else ""
+    }.mkString("\n")
+  }
+
   /**
    * Protocol identities compiled into the pool, singleton, fee box and order scripts.
    *
@@ -277,9 +307,22 @@ object LD2Scripts {
         .item("CONST_LIT_ID", bytes(protocol.litId))
         .build())
 
-    /** The first settlement logic: initialization and one-pair batches. Its value-bytes hash is the singleton's R7. */
-    lazy val settlementLogic: Contract =
-      compile("LD2_SettlementLogic", ConstantsBuilder.create()
+    /** The settlement ops in sub-op order: initialization, plain batch, chain batch. */
+    lazy val settlementOps: Vector[Contract] = SubOpNames.map(settlementOp)
+
+    def settlementInit: Contract  = settlementOps(SubOpInit)
+    def settlementPlain: Contract = settlementOps(SubOpPlain)
+    def settlementChain: Contract = settlementOps(SubOpChain)
+
+    /** The singleton's R7 while no change is pending: each op's value-bytes hash, in sub-op order. */
+    def settlementOpHashes: Array[Byte] = settlementOps.flatMap(_.hashedValueBytes).toArray
+
+    private def settlementOp(op: String): Contract =
+      Contract.fromErgoScript(network, settlementConstants,
+        opSource(ScriptGenerator.mkLithosDexScript("LD2_SettlementLogic"), op), Seq.empty[Mutator])
+
+    private def settlementConstants: Constants =
+      ConstantsBuilder.create()
         .item("CONST_ERG_ID", Colls.fromArray(Array.fill[Byte](32)(0)))
         .item("CONST_ORDER_HASH", hash(order))
         .item("CONST_STREAM_HASH", hash(streamOrder))
@@ -290,7 +333,7 @@ object LD2Scripts {
         .item("CONST_BUYLIT_HASH", hash(buyLit))
         .item("CONST_LIT_ID", bytes(protocol.litId))
         .item("CONST_MIN_RENT", LDHelpers.MIN_RENT)
-        .build())
+        .build()
 
     /** Proposition hashes of the V2 pool kinds, for the singleton's venue type list. */
     def poolTypes: Vector[Array[Byte]] = Vector(fullRange.guard.hashedPropBytes, cl.guard.hashedPropBytes)

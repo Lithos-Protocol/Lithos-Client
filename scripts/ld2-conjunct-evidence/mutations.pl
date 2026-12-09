@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# Revert named conjuncts of LD2_SettlementLogic.ergo and LD2_ChainOrder.ergo in place.
+# Revert named conjuncts of LD2_SettlementLogic.ergo, LD2_ChainOrder.ergo and LD2_Settlement.ergo in place.
 #
 # Usage: perl mutations.pl <contractDir> <id>[+<id>...]
 #
@@ -10,27 +10,27 @@ use strict; use warnings;
 my ($dir, $ids) = @ARGV;
 die "usage: mutations.pl <contractDir> <id>[+<id>...]\n" unless $dir && $ids;
 
-my %files = (logic => "$dir/LD2_SettlementLogic.ergo", chain => "$dir/LD2_ChainOrder.ergo");
+my %files = (logic => "$dir/LD2_SettlementLogic.ergo", chain => "$dir/LD2_ChainOrder.ergo", guard => "$dir/LD2_Settlement.ergo");
 
 # id => [contract, exact text, replacement, what it reverts]
 my %mutations = (
-  'L-succOk' => ['logic', "val succOk  =\n        keptAt.size == 0 || (", "val succOk  = true || (",
+  'L-succOk' => ['logic', "val succOk  =\n      keptAt.size == 0 || (", "val succOk  = true || (",
     'a surplus box that keeps shares has its successor'],
   'L-offPairAuction' => ['logic', "(onPairSale || rollIn(onSale._1) > 0) &&", "true &&",
     'an off-pair auction only for a token the rollup is owed'],
-  'L-paidBack' => ['logic', "        paidBack &&\n", "        true &&\n",
+  'L-paidBack' => ['logic', "      paidBack &&\n", "      true &&\n",
     'the chain is paid back its excess in kind'],
   'L-named' => ['logic', "named.forall { (namedVenue: Coll[Byte]) => namedIn.exists { (listedVenue: Coll[Byte]) => idOf(listedVenue) == namedVenue } } &&", "true &&",
     'every venue a chain names is listed'],
-  'L-surplusIds' => ['logic', "surplusOut.getReg[Coll[Coll[Byte]]](if (surplusMade) 4 else 10).getOrElse(Coll[Coll[Byte]]()) ==\n            undelivered.map { (due: (Coll[Byte], (Coll[Byte], BigInt))) => due._1 } &&", "true &&",
+  'L-surplusIds' => ['logic', "surplusOut.getReg[Coll[Coll[Byte]]](if (surplusMade) 4 else 10).getOrElse(Coll[Coll[Byte]]()) ==\n          undelivered.map { (due: (Coll[Byte], (Coll[Byte], BigInt))) => due._1 } &&", "true &&",
     'a new surplus box lists the pools still owed'],
   'L-ergPaid' => ['logic', "ergPaid >= rollupExecErg + (if (tokenX == CONST_ERG_ID) rollX else big0) + rollIn(CONST_ERG_ID) &&", "true &&",
     'the rollup fee box holds at least the ERG it is owed'],
-  'L-rollOwed' => ['logic', "rollOwed >= 0 &&\n        feeTier(cTerms)", "feeTier(cTerms)",
+  'L-rollOwed' => ['logic', "rollOwed >= 0 &&\n      feeTier(cTerms)", "feeTier(cTerms)",
     'a chain never owes the rollup less than nothing'],
-  'L-auctions' => ['logic', "(tokenX == CONST_ERG_ID || auctioned(tokenX) >= rollX + rollIn(tokenX)) &&\n      auctioned(tokenY) >= rollY + rollIn(tokenY) &&", "true &&",
+  'L-auctions' => ['logic', "(tokenX == CONST_ERG_ID || auctioned(tokenX) >= rollX + rollIn(tokenX)) &&\n    auctioned(tokenY) >= rollY + rollIn(tokenY) &&", "true &&",
     'the rollup auctions hold every token it is owed'],
-  'L-maxDrop' => ['logic', "paidBack &&\n        finalNet * 10000L >= directRef * (10000L - cTerms(2))", "paidBack",
+  'L-maxDrop' => ['logic', "paidBack &&\n      finalNet * 10000L >= directRef * (10000L - cTerms(2))", "paidBack",
     'the last hop meets maxDropBps against the direct quote'],
   'L-holdsShares' => ['logic', "holdsShares((surplusOut, undeliveredShares ++ Coll((lastId, rollOwed.toLong))))", "true",
     'a new surplus box holds every share it lists'],
@@ -38,12 +38,23 @@ my %mutations = (
     'a spent surplus box carries no negative share'],
   'L-distinctSurplus' => ['logic', "made.indices.forall { (ma: Int) => made.indices.forall { (mb: Int) => ma == mb || made(ma) != made(mb) } }", "true",
     'surplus boxes made in one batch are distinct outputs'],
-  'L-hopRecord' => ['logic', "        hopOut >= cOwed &&\n        nextState._2._2._1 == records ++ Coll(recordHead ++ Coll(hopOut.toLong, hopRoll.toLong, hopOut.toLong - nextFwd) ++ poolNums) &&\n", "",
+  'L-hopRecord' => ['logic', "      hopOut >= cOwed &&\n      nextState._2._2._1 == records ++ Coll(recordHead ++ Coll(hopOut.toLong, hopRoll.toLong, hopOut.toLong - nextFwd) ++ poolNums) &&\n", "",
     "a hop's continuation records what it bought and held back"],
   'L-initChain' => ['logic', "inputHash != CONST_STREAM_HASH && inputHash != CONST_CHAIN_HASH &&", "inputHash != CONST_STREAM_HASH &&",
     'initialization spends no chain'],
   'L-initSurplus' => ['logic', "inputHash != CONST_SURPLUS_HASH && inputHash != CONST_FEE_BOX_HASH", "inputHash != CONST_FEE_BOX_HASH",
     'initialization spends no surplus box'],
+  'L-initHeight' => ['logic', "    lastState._1 != HEIGHT &&\n", "",
+    "initialization runs only as the block's first spend"],
+  'L-batchHeight' => ['logic', "    lastState._1 == HEIGHT &&\n", "",
+    "a batch runs only after the block's first spend"],
+  'L-plainRefuses' => ['logic', "    spentHash != CONST_CHAIN_HASH && spentHash != CONST_SURPLUS_HASH\n", "    true\n",
+    'the plain op refuses chained orders and surplus boxes'],
+  'L-plainDeposit' => ['logic', "    val depositOnly = false\n",
+    "    val legTerms  = CONTEXT.getVarFromInput[Coll[Long]](leg._2._1.toShort, 4.toByte).getOrElse(Coll(0L, -1L, -1L))\n    val depositOnly = legKind < 2 && legTerms.getOrElse(1, -1L) == 0L && legTerms.getOrElse(2, -1L) == 0L\n",
+    'the plain op lists no deposit-only leg off its pair'],
+  'G-opKnown' => ['guard', "      opKnown &&\n", "",
+    'the guard runs only ops 0 to 2, never the pending change hash'],
   'C-distinctPath' => ['chain', "hops >= 2 && hops <= 4 &&\n      distinct &&", "hops >= 2 && hops <= 4 &&",
     'a path lists distinct assets'],
   'C-exactHoldings' => ['chain', "if (exact) box.value - ergHeld else -1L", "box.value - ergHeld",

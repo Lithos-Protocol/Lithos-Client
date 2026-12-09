@@ -3,7 +3,7 @@ package contracts.specs.lithosdex
 import com.google.gson.JsonParser
 import lithosdex.v2.LD2Scripts.{OpRefresh, OpSettle}
 import lithosdex.{LDHelpers, LDLiquidityPool}
-import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Chains, LD2FeeAuctions, LD2RollupFees, LD2Settlement, LD2SettlementBuilder, LD2Streams}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Chains, LD2FeeAuctions, LD2RollupFees, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Streams}
 import lithosdex.v2.LD2Settlement.{Entry, ErgId, Leg, Params}
 import lithosdex.v2.LD2SwapMath.Reserves
 import org.bouncycastle.util.encoders.Hex
@@ -83,20 +83,26 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     def singleton(last: Int, state: Array[Byte], p: Params = params): UTXO =
       UTXO(v2(ctx).settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(p.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
-        bytes(v2(ctx).settlementLogic.hashedValueBytes),
+        bytes(v2(ctx).settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(last), bytes(state)), bytes(Array.fill[Byte](32)(7))))
 
     def successor(spent: InputUTXO, state: Array[Byte]): UTXO =
       spent.toUTXO.copy(registers = spent.registers.updated(4, ErgoValue.pairOf(ErgoValue.of(height), bytes(state)))
         .updated(5, bytes(spent.id.getBytes))).setCreationHeight(height)
 
-    /** The singleton input with the guard's variables, the logic and `extra` logic variables. */
+    /** The singleton input with the guard's variables and `extra` logic variables: initialization when
+     *  they carry a venue proof (CTX 7), otherwise the plain batch. */
     def spend(box: UTXO, successorIdx: Int, extra: (Byte, ErgoValue[_])*): InputUTXO =
+      spendAs(if (extra.exists(_._1 == 7.toByte)) LD2Scripts.SubOpInit else LD2Scripts.SubOpPlain, box, successorIdx, extra: _*)
+
+    /** The singleton input run under settlement op `subOp`. */
+    def spendAs(subOp: Byte, box: UTXO, successorIdx: Int, extra: (Byte, ErgoValue[_])*): InputUTXO =
       extra.foldLeft(inputAt(box, ctx, 0, "71" * 32)
         .withCtxVar(0.toByte, ErgoValue.of(0.toByte)).withCtxVar(1.toByte, ErgoValue.of(successorIdx))
         .withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(3.toByte, ErgoValue.of(1))
         .withCtxVar(4.toByte, ErgoValue.of(2)).withCtxVar(5.toByte, ErgoValue.of(3))
-        .withCtxVar(64.toByte, bytes(v2(ctx).settlementLogic.valueBytes))) { case (in, (key, value)) => in.withCtxVar(key, value) }
+        .withCtxVar(63.toByte, ErgoValue.of(subOp))
+        .withCtxVar(64.toByte, bytes(v2(ctx).settlementOps(subOp).valueBytes))) { case (in, (key, value)) => in.withCtxVar(key, value) }
 
     def mined(inputs: Seq[InputUTXO], outputs: Seq[UTXO], burn: Seq[Token] = Seq.empty): UnsignedTransaction =
       buildMined(ctx, lender, inputs, outputs, producer.getAddress, guardData, height = height, burn = burn)
@@ -279,8 +285,9 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
     /** Initialize with `entries` read from `inputs`, one each, as data inputs 4 onwards. */
     def tx(entries: Seq[Entry], inputs: Seq[InputUTXO], next: Option[Array[Byte]] = None, proof: Option[Array[Byte]] = None,
-           extraInputs: Seq[InputUTXO] = Seq.empty, extraOutputs: Seq[UTXO] = Seq.empty): UnsignedTransaction = {
-      val spent = b.spend(b.singleton(b.height - 3, Array.fill[Byte](32)(1)), 0,
+           extraInputs: Seq[InputUTXO] = Seq.empty, extraOutputs: Seq[UTXO] = Seq.empty,
+           lastHeight: Int = b.height - 3): UnsignedTransaction = {
+      val spent = b.spend(b.singleton(lastHeight, Array.fill[Byte](32)(1)), 0,
         6.toByte -> entryColl(entries), 7.toByte -> bytes(proof.getOrElse(proofFor(inputs))),
         8.toByte -> ErgoValue.of(Colls.fromArray(inputs.indices.map(_ + 4).toArray), scalaIntType))
       val child = LD2CandidateContext.child(b.ctx, b.height, b.lender.getAddress.getPublicKeyGE)
@@ -437,7 +444,8 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
                        rollupShort: Boolean = false, staleHash: Boolean = false, cancelled: Int = -1,
                        pair: (Array[Byte], Array[Byte]) = (ErgId, lit), offPair: Boolean = false,
                        offPairNamed: Boolean = false, rollupTweak: Seq[UTXO] => Seq[UTXO] = identity,
-                       withAuction: Boolean = false): UnsignedTransaction = {
+                       withAuction: Boolean = false, lastHeight: Int = -1,
+                       subOp: Byte = LD2Scripts.SubOpPlain): UnsignedTransaction = {
     val ctx = b.ctx
     val pool = hub
     val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
@@ -461,8 +469,8 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     val nextEntry = moved(entry, ctx, nextBox, nextPool.reserves)
     val listed = stateHash(entry +: others)
 
-    val spent = b.spend(b.singleton(b.height, if (staleHash) Array.fill[Byte](32)(2) else listed), 0,
-      batchVars(entry +: others, Seq((0, (1, 1))), pair): _*)
+    val spent = b.spendAs(subOp, b.singleton(if (lastHeight < 0) b.height else lastHeight,
+      if (staleHash) Array.fill[Byte](32)(2) else listed), 0, batchVars(entry +: others, Seq((0, (1, 1))), pair): _*)
     val payouts = orders.zipWithIndex.map { case (o, i) =>
       val sellsErg = i < 2
       val owed = plan.owedFor(BigInt(amounts(i)), sellsErg) - (if (payShort == i) 1 else 0)
@@ -483,6 +491,31 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     withCtx { ctx =>
       val b = Block(ctx)
       accepts(b.producer, hubBatch(b))
+    }
+  }
+
+  property("A batch runs under either batch op, never initialization, and only after the block's first spend") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      // The chain op checks everything the plain op does, so a plain batch passes under it too.
+      accepts(b.producer, hubBatch(b, subOp = LD2Scripts.SubOpChain))
+      refused("batch under the initialization op", b.producer, hubBatch(b, subOp = LD2Scripts.SubOpInit))
+      // The venue list the last spend left, at an earlier height: the block has not initialized, so
+      // its state is last block's list, never proven against this block's parent.
+      refused("plain batch at a fresh height", b.producer, hubBatch(b, lastHeight = b.height - 1))
+      refused("chain batch at a fresh height", b.producer,
+        hubBatch(b, lastHeight = b.height - 1, subOp = LD2Scripts.SubOpChain))
+    }
+  }
+
+  property("Initialization runs only as the block's first spend") {
+    initialized(ctx => Seq(hub.box(ctx), legacyPool(ctx, 50L * erg, 100L * erg))) { init =>
+      val Seq(hubIn, legacyIn) = init.venues
+      val good = Seq(hubEntry(hubIn, hub), legacyEntry(legacyIn, 50L * erg, 100L * erg))
+      accepts(init.b.producer, init.tx(good, init.venues))
+      // A second initialization would replace the block's venue list and direction list after a batch.
+      refused("initialization after the block's first spend", init.b.producer,
+        init.tx(good, init.venues, lastHeight = init.b.height))
     }
   }
 

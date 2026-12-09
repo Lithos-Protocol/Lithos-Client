@@ -248,7 +248,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
 
       val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(vTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(ctx.getHeight - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0))
       )), ctx, 0, "b4" * 32)
@@ -751,7 +751,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       val d = makeLegacyN2t(ctx, legN2t, tokenA, 50L * erg, 50L * erg, dirNft, feeInt = 997, txTag = "f3")
       val s = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(vTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(ctx.getHeight), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0))
       )), ctx, 0, "f4" * 32)

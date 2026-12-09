@@ -33,6 +33,12 @@ object LD2Settlement {
   /** Blocks a recorded singleton change waits before it can be enacted: 72 hours at two minutes. */
   final val VoteDelay: Int = 2160
 
+  /** Bytes of the singleton's op hashes in R7: one 32-byte hash per settlement op. */
+  final val OpHashesSize: Int = 96
+
+  /** Bytes of R7 while a change is pending: the op hashes, the change's hash and its 8-byte height. */
+  final val PendingR7Size: Int = OpHashesSize + 40
+
   /** Least ERG a fee auction holds: the minimum box value. A settlement's auction holds under twice it. */
   final val AuctionMinErg: Long = 1000000L
 
@@ -762,7 +768,9 @@ object LD2Settlement {
     Blake2b256.hash(Blake2b256.hash(script) ++ Blake2b256.hash(paramBytes) ++ Blake2b256.hash(typeBytes) ++ Blake2b256.hash(r7))
   }
 
-  /** R7 while a change is pending: the logic hash, the change's hash and the height it was recorded at. */
-  def pendingR7(logicHash: Array[Byte], change: Array[Byte], recordedAt: Int): Array[Byte] =
-    logicHash ++ change ++ ByteBuffer.allocate(8).putLong(recordedAt.toLong).array()
+  /** R7 while a change is pending: the three op hashes, the change's hash and the height it was recorded at. */
+  def pendingR7(opHashes: Array[Byte], change: Array[Byte], recordedAt: Int): Array[Byte] = {
+    require(opHashes.length == OpHashesSize, s"Settlement op hashes must be $OpHashesSize bytes")
+    opHashes ++ change ++ ByteBuffer.allocate(8).putLong(recordedAt.toLong).array()
+  }
 }

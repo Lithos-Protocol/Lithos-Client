@@ -101,19 +101,26 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
     def singleton(last: Int, state: Array[Byte]): UTXO =
       UTXO(v2(ctx).settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
-        bytes(v2(ctx).settlementLogic.hashedValueBytes),
+        bytes(v2(ctx).settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(last), bytes(state)), bytes(Array.fill[Byte](32)(7))))
 
     def successor(spent: InputUTXO, state: Array[Byte]): UTXO =
       spent.toUTXO.copy(registers = spent.registers.updated(4, ErgoValue.pairOf(ErgoValue.of(height), bytes(state)))
         .updated(5, bytes(spent.id.getBytes))).setCreationHeight(height)
 
+    /** The singleton input with the guard's variables and `extra` logic variables: initialization when
+     *  they carry a venue proof (CTX 7), otherwise the plain batch. */
     def spend(box: UTXO, successorIdx: Int, extra: (Byte, ErgoValue[_])*): InputUTXO =
+      spendAs(if (extra.exists(_._1 == 7.toByte)) LD2Scripts.SubOpInit else LD2Scripts.SubOpPlain, box, successorIdx, extra: _*)
+
+    /** The singleton input run under settlement op `subOp`. */
+    def spendAs(subOp: Byte, box: UTXO, successorIdx: Int, extra: (Byte, ErgoValue[_])*): InputUTXO =
       extra.foldLeft(inputAt(box, ctx, 0, "71" * 32)
         .withCtxVar(0.toByte, ErgoValue.of(0.toByte)).withCtxVar(1.toByte, ErgoValue.of(successorIdx))
         .withCtxVar(2.toByte, ErgoValue.of(0)).withCtxVar(3.toByte, ErgoValue.of(1))
         .withCtxVar(4.toByte, ErgoValue.of(2)).withCtxVar(5.toByte, ErgoValue.of(3))
-        .withCtxVar(64.toByte, bytes(v2(ctx).settlementLogic.valueBytes))) { case (in, (key, value)) => in.withCtxVar(key, value) }
+        .withCtxVar(63.toByte, ErgoValue.of(subOp))
+        .withCtxVar(64.toByte, bytes(v2(ctx).settlementOps(subOp).valueBytes))) { case (in, (key, value)) => in.withCtxVar(key, value) }
 
     def mined(inputs: Seq[InputUTXO], outputs: Seq[UTXO]): UnsignedTransaction =
       buildMined(ctx, lender, inputs, outputs, producer.getAddress, guardData, height = height)
@@ -154,7 +161,9 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         "chainSurplus" -> s.chainSurplus,
         "buyLit" -> s.buyLit,
         "feeAuction" -> s.feeAuction,
-        "settlementLogic" -> s.settlementLogic,
+        "settlementInit" -> s.settlementInit,
+        "settlementPlain" -> s.settlementPlain,
+        "settlementChain" -> s.settlementChain,
         "fullRangeCreate" -> s.fullRangeCreate,
         "fullRangeCreateLogic" -> s.fullRangeCreateLogic,
         "vault (ERG/LIT)" -> frScripts.vault,
@@ -166,7 +175,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         println(f"[MEASURE] $name%-32s | propBytes=${c.propBytes.length}%5d | template=${c.ergoTree.template.length}%5d | valueBytes=${c.valueBytes.length}%5d")
       }
       // Every box-carried proposition must stay well below Ergo's 4096-byte MaxPropositionBytes limit.
-      val logicModules = Set("settlementLogic", "fullRangeCreateLogic")
+      val logicModules = Set("settlementInit", "settlementPlain", "settlementChain", "fullRangeCreateLogic")
       items.filterNot(i => logicModules(i._1)).foreach { case (name, c) =>
         assert(c.propBytes.length <= 4096, s"$name exceeds 4096 propBytes")
       }
@@ -642,7 +651,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         val entries = (sorted.map(_.entry) ++ extraEntries).sortBy(e => new ErgoId(e.id).toString)
         val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
           longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(vTypes),
-          bytes(scripts.settlementLogic.hashedValueBytes),
+          bytes(scripts.settlementOpHashes),
           ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
           bytes(Array.fill[Byte](32)(0))
         )), bctx, 0, "70" * 32)

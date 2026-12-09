@@ -153,7 +153,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
     val entries = venues.map(_.entry)
     val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(scripts.protocol.settlementNft, 1L)), Seq(
       longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
-      bytes(scripts.settlementLogic.hashedValueBytes),
+      bytes(scripts.settlementOpHashes),
       ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
       bytes(Array.fill[Byte](32)(0)))), cctx, 0, singTag * 32)
     val sing = LD2SettlementBuilder.Singleton.parse(singIn, scripts).get
@@ -489,7 +489,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       val v2HubFresh = LD2Swaps.fullRange(v2NodeBox.toInputUTXO(ctx), scripts).get
       val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(scripts.protocol.settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "dc" * 32)
       val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg,
@@ -535,7 +535,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
 
       val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(scripts.protocol.settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "eb" * 32)
       val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg,
@@ -578,7 +578,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       val h = makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "f7")
       val s = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(ctx.getHeight), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "f8" * 32)
       val f = inputAt(UTXO(wallet.contract, 200L * erg, Seq(Token(litId, 500L * erg))), ctx, 0, "f9" * 32)
@@ -1068,7 +1068,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       val c = LD2Swaps.position(inputAt(clUtxo, ctx, 0, "cd" * 32), scripts, clId).get
       val s = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "ce" * 32)
       val em = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg,

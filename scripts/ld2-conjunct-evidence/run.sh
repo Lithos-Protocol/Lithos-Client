@@ -16,12 +16,13 @@ shift
 mkdir -p "$OUT"
 DIR="$ROOT/lithos-lib/src/main/resources/lithosdex"
 KEEP=$(mktemp -d)
-cp "$DIR/LD2_SettlementLogic.ergo" "$DIR/LD2_ChainOrder.ergo" "$KEEP/"
-restore() { cp "$KEEP/LD2_SettlementLogic.ergo" "$KEEP/LD2_ChainOrder.ergo" "$DIR/"; }
+cp "$DIR/LD2_SettlementLogic.ergo" "$DIR/LD2_ChainOrder.ergo" "$DIR/LD2_Settlement.ergo" "$KEEP/"
+restore() { cp "$KEEP/LD2_SettlementLogic.ergo" "$KEEP/LD2_ChainOrder.ergo" "$KEEP/LD2_Settlement.ergo" "$DIR/"; }
 trap restore EXIT
 
 CHAIN=contracts.specs.lithosdex.LD2ChainSpec
 LOGIC=contracts.specs.lithosdex.LD2SettlementLogicSpec
+SINGLETON=contracts.specs.lithosdex.LD2SettlementSingletonSpec
 
 # run id | mutations | spec
 RUNS="
@@ -49,6 +50,12 @@ exitTokens|C-exitTokens|$CHAIN
 exitExpiry|C-exitExpiry|$CHAIN
 initChain|L-initChain|$LOGIC
 initSurplus|L-initSurplus|$LOGIC
+initHeight|L-initHeight|$LOGIC
+batchHeight|L-batchHeight|$LOGIC
+plainRefuses|L-plainRefuses|$CHAIN
+plainDeposit|L-plainDeposit|$CHAIN
+plainRefuses+plainDeposit|L-plainRefuses+L-plainDeposit|$CHAIN
+opKnown|G-opKnown|$SINGLETON
 "
 
 SUMMARY="$OUT/summary.txt"
@@ -72,7 +79,8 @@ echo "$RUNS" | while IFS='|' read -r id muts spec; do
 done
 restore
 cmp -s "$KEEP/LD2_SettlementLogic.ergo" "$DIR/LD2_SettlementLogic.ergo" &&
-  cmp -s "$KEEP/LD2_ChainOrder.ergo" "$DIR/LD2_ChainOrder.ergo" && echo "contracts restored" >> "$SUMMARY"
+  cmp -s "$KEEP/LD2_ChainOrder.ergo" "$DIR/LD2_ChainOrder.ergo" &&
+  cmp -s "$KEEP/LD2_Settlement.ergo" "$DIR/LD2_Settlement.ergo" && echo "contracts restored" >> "$SUMMARY"
 trap - EXIT
 rm -rf "$KEEP"
 cat "$SUMMARY"

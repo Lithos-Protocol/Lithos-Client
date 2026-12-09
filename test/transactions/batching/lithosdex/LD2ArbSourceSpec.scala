@@ -106,7 +106,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       )
       val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(ctx.getHeight - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "a2" * 32)
       val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg, Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
@@ -345,7 +345,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         )
         val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
           longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
-          bytes(scripts.settlementLogic.hashedValueBytes),
+          bytes(scripts.settlementOpHashes),
           ErgoValue.pairOf(ErgoValue.of(ctx.getHeight - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
           bytes(Array.fill[Byte](32)(0)))), ctx, 0, "b2" * 32)
         val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg, Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),

@@ -31,7 +31,7 @@ object LD2SettlementBuilder {
                              params: LD2Settlement.Params,
                              exclusions: Vector[Array[Byte]],
                              venueTypes: Vector[Array[Byte]],
-                             logicHash: Array[Byte],
+                             opHashes: Array[Byte],
                              pendingVote: Option[(Array[Byte], Long)],
                              lastHeight: Int,
                              stateHash: Array[Byte],
@@ -40,12 +40,15 @@ object LD2SettlementBuilder {
     /** True when the singleton has not yet been initialized for `height`. */
     def needsInit(height: Int): Boolean = lastHeight < height
 
-    /** Raw R7 bytes (32-byte logic hash, plus 40-byte pending change record if active). */
+    /** Raw R7 bytes: the three 32-byte op hashes, plus the 40-byte pending change record if active. */
     def r7Bytes: Array[Byte] = pendingVote match {
-      case None => logicHash
+      case None => opHashes
       case Some((changeHash, recordedAt)) =>
-        LD2Settlement.pendingR7(logicHash, changeHash, Math.toIntExact(recordedAt))
+        LD2Settlement.pendingR7(opHashes, changeHash, Math.toIntExact(recordedAt))
     }
+
+    /** The hash R7 holds for one settlement op. */
+    def opHash(subOp: Byte): Array[Byte] = opHashes.slice(subOp * 32, subOp * 32 + 32)
   }
 
   object Singleton {
@@ -80,10 +83,12 @@ object LD2SettlementBuilder {
       val exclusions = input.parseCollReg[Coll[Byte]](1).toVector.map(_.toArray)
       val venueTypes = input.parseCollReg[Coll[Byte]](2).toVector.map(_.toArray)
       val r7         = input.parseCollReg[Byte](3)
-      require(r7.length == 32 || r7.length == 72, "Singleton R7 must be 32 or 72 bytes")
-      val logicHash = r7.slice(0, 32)
+      val opSize = LD2Settlement.OpHashesSize
+      require(r7.length == opSize || r7.length == LD2Settlement.PendingR7Size,
+        s"Singleton R7 must be $opSize or ${LD2Settlement.PendingR7Size} bytes")
+      val opHashes = r7.slice(0, opSize)
       val pendingVote =
-        if (r7.length == 72) Some((r7.slice(32, 64), ByteBuffer.wrap(r7, 64, 8).getLong))
+        if (r7.length == LD2Settlement.PendingR7Size) Some((r7.slice(opSize, opSize + 32), ByteBuffer.wrap(r7, opSize + 32, 8).getLong))
         else None
       val (lastHeight, rawState) = input.parseReg[(Int, Coll[Byte])](4)
       val stateHash = rawState.toArray
@@ -91,7 +96,7 @@ object LD2SettlementBuilder {
       val prevId = input.parseCollReg[Byte](5)
       require(prevId.length == 32, "Singleton R9 previous box ID must be 32 bytes")
 
-      Singleton(input, params, exclusions, venueTypes, logicHash, pendingVote, lastHeight, stateHash, prevId)
+      Singleton(input, params, exclusions, venueTypes, opHashes, pendingVote, lastHeight, stateHash, prevId)
     }
   }
 
@@ -509,7 +514,8 @@ object LD2SettlementBuilder {
       .withCtxVar(6.toByte, byteColls(entries.map(_.bytes)))
       .withCtxVar(7.toByte, bytes(parentProof))
       .withCtxVar(8.toByte, ErgoValue.of(Colls.fromArray(boxIndices), scalaIntType))
-      .withCtxVar(64.toByte, bytes(scripts.settlementLogic.valueBytes))
+      .withCtxVar(63.toByte, ErgoValue.of(LD2Scripts.SubOpInit))
+      .withCtxVar(64.toByte, bytes(scripts.settlementInit.valueBytes))
 
     val nextSingleton = singletonSuccessor(singleton.input, height, nextHash)
     val builder = TxBuilder(ctx)
@@ -1426,6 +1432,12 @@ object LD2SettlementBuilder {
       if (extAtHead) (Seq.empty[InputUTXO], Seq.empty[UTXO])
       else external.fold((Seq.empty[InputUTXO], Seq.empty[UTXO]))(_.build(firstExtIn, firstExtOut, appDataIdx))
 
+    // Chained orders, surplus boxes and the deposit legs they pay settle only under the chain op.
+    val subOp =
+      if (orders.exists(_.isInstanceOf[LD2Chains.Chain]) || surpluses.nonEmpty) LD2Scripts.SubOpChain
+      else LD2Scripts.SubOpPlain
+    require(subOp == LD2Scripts.SubOpChain || extraDepositLegs.isEmpty, "Only the chain op pays deposits on other pairs")
+
     val legTuples = legBuilt.map { case (entryIx, inSlot, outSlot, _, _, _) => (entryIx, (inSlot, outSlot)) }.toArray
     val legsVar = ErgoValue.of(
       Colls.fromArray(legTuples),
@@ -1441,7 +1453,8 @@ object LD2SettlementBuilder {
       .withCtxVar(6.toByte, byteColls(state.entries.map(_.bytes)))
       .withCtxVar(9.toByte, legsVar)
       .withCtxVar(10.toByte, ErgoValue.pairOf(bytes(tokenX), bytes(tokenY)))
-      .withCtxVar(64.toByte, bytes(scripts.settlementLogic.valueBytes))
+      .withCtxVar(63.toByte, ErgoValue.of(subOp))
+      .withCtxVar(64.toByte, bytes(scripts.settlementOps(subOp).valueBytes))
     val withDirections =
       if (state.directions.nonEmpty) baseSingletonIn.withCtxVar(12.toByte, byteColls(state.directions))
       else baseSingletonIn
@@ -1518,7 +1531,7 @@ object LD2SettlementBuilder {
                  change: Address): UnsignedTransaction = {
     requireVoteQuorum(voteInputs, scripts.protocol.voteToken)
     val changeHash = LD2Settlement.voteChange(targetScript.propBytes, targetParams, targetVenueTypes, targetR7)
-    val pendingR7  = LD2Settlement.pendingR7(singleton.logicHash, changeHash, ctx.getHeight)
+    val pendingR7  = LD2Settlement.pendingR7(singleton.opHashes, changeHash, ctx.getHeight)
 
     val nextSingleton = singleton.input.toUTXO
       .withRegNum(7, bytes(pendingR7))

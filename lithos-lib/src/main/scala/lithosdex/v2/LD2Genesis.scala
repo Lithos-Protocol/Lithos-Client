@@ -445,7 +445,7 @@ object LD2Genesis {
         encodeLongColl(params.toSeq),
         encodeByteColls(exclusions),
         encodeByteColls(venueTypes),
-        encodeByteColl(scripts.settlementLogic.hashedValueBytes),
+        encodeByteColl(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(0), encodeByteColl(LD2Settlement.stateHash(Seq.empty))),
         encodeByteColl(Array.fill[Byte](32)(0))
       )

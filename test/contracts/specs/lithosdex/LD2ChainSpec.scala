@@ -91,7 +91,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
     val entries = sorted.map(_.entry)
     val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
       longs(p.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
-      bytes(scripts.settlementLogic.hashedValueBytes),
+      bytes(scripts.settlementOpHashes),
       ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries, dirs))),
       bytes(Array.fill[Byte](32)(0))
     )), ctx, 0, "70" * 32)
@@ -274,6 +274,65 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(boughtA >= terms.minOut)
       // Unused 1 fee tier (2 funded - 1 used) + unused 0.001 surplus ERG returned in payout!
       assert(payout.value == terms.requiredReserveErg() - params.minLithosFeeErg)
+    }
+  }
+
+  /** `in` run under settlement op `subOp` with `code`'s value bytes in CTX(64). */
+  private def underOp(in: InputUTXO, subOp: Byte, code: Contract): InputUTXO =
+    in.setCtxVars(in.ctxVars.filterNot(v => v.getId == 63.toByte || v.getId == 64.toByte): _*)
+      .withCtxVar(63.toByte, ErgoValue.of(subOp))
+      .withCtxVar(64.toByte, bytes(code.valueBytes))
+
+  property("Cross-op: the plain op refuses chain hops and their off-pair deposit legs, and an op runs only at its own slot") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      val vHub  = makeFrVenue(bctx, ErgLit, 2000L * erg, 4000L * erg, 0x10)
+      val vLitA = makeFrVenue(bctx, LitA, 4000L * erg, 2000L * erg, 0x14)
+      val vDir  = makeLegacyN2t(bctx, tokenA, 50L * erg, 50L * erg, legacyDirectNft, feeInt = 970, txTag = "91")
+      val state0 = initialState(bctx, height, Vector(vHub, vLitA, vDir))
+      val prod0  = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 4, "a0" * 32))
+      val amountIn = 20L * erg
+      val terms = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(None, amountIn), LD2Chains.Step(Some(litId), 30L * erg), LD2Chains.Step(Some(tokenA), 15L * erg)),
+        maxDropBps = 500L,
+        lithosExecFeeErg = params.minLithosFeeErg,
+        lithosExecFeeLit = 0L,
+        expiryHeight = height + 100,
+        venues = Vector(vHub.pool.id, vLitA.pool.id, legacyDirectNft)
+      )
+      val freshBox = LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms)
+      val chain0   = LD2Chains.parse(inputAt(freshBox, bctx, 3, "c0" * 32), scripts).get
+
+      def asOp(tx: UnsignedTransaction, subOp: Byte, code: Contract): UnsignedTransaction =
+        resignWith(child, tx, producer, mapInputs = _.map { in =>
+          if (in.contract == scripts.settlement) underOp(in, subOp, code) else in
+        })
+
+      // Hop 0: a chain input alone.
+      val pair0 = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val (signed0, built0, state1, prod1) = runBatch(child, scripts, state0, guard, pair0, Seq(chain0), prod0, producer, height)
+      accepts(producer, asOp(built0.tx, LD2Scripts.SubOpChain, scripts.settlementChain))
+      refused("chain hop under the plain op", producer, asOp(built0.tx, LD2Scripts.SubOpPlain, scripts.settlementPlain))
+      refused("chain op named as the plain op", producer, asOp(built0.tx, LD2Scripts.SubOpPlain, scripts.settlementChain))
+      refused("plain op named as the chain op", producer, asOp(built0.tx, LD2Scripts.SubOpChain, scripts.settlementPlain))
+      refused("chain hop under the initialization op", producer, asOp(built0.tx, LD2Scripts.SubOpInit, scripts.settlementInit))
+
+      // Hop 1: the last hop, paying hop 0's hub through a deposit-only leg on ERG/LIT.
+      val chain1 = LD2Chains.parse(findOutput(signed0, _.contract == scripts.chainOrder).get, scripts).get
+      val pair1  = LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA))
+      val built1 = LD2SettlementBuilder.buildBatch(child.context, scripts, state1, guard, pair1, Seq(chain1), prod1,
+        producer.getAddress, height, preHeader = Some(child.preHeader)).get
+      accepts(producer, built1.tx)
+      refused("last hop with an off-pair deposit leg under the plain op", producer,
+        asOp(built1.tx, LD2Scripts.SubOpPlain, scripts.settlementPlain))
     }
   }
 
@@ -483,6 +542,10 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
             LD2Settlement.auctionTerms(st3.entriesOnPair(ErgId, litId.getBytes), st3.entries, ErgId, litId.getBytes,
               tokenB.getBytes, litId.getBytes, surplus0.rollupAmount, height), Parameters.MinFee).setCreationHeight(height))
       refused("Exploit 9: rollup share claimed before the last pool", producer, earlyClaim)
+
+      // Cross-op: the same release under the plain op, which would let the surplus box go unchecked.
+      refused("surplus release under the plain op", producer, resignWith(child, built3.tx, producer,
+        mapInputs = _.map(in => if (in.contract == scripts.settlement) underOp(in, LD2Scripts.SubOpPlain, scripts.settlementPlain) else in)))
 
       // Final release (deliver v1 on ERG/LIT batch — off-pair deposit leg for v1 AND off-pair tokenB auction quoted via ERG/tokenB!).
       val (s4, _, st5, _) = runBatch(child, scripts, st4, guard,
@@ -725,7 +788,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val missingEntries = stateMissing.entries
       val singMissing = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(missingEntries))),
         bytes(Array.fill[Byte](32)(0))
       )), bctx, 0, "70" * 32)
@@ -740,7 +803,8 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
             .withCtxVar(9.toByte, ErgoValue.of(Colls.fromArray(Array((badLegsIdx, (1, 1)))),
               ErgoType.pairType(scalaIntType, ErgoType.pairType(scalaIntType, scalaIntType))))
             .withCtxVar(10.toByte, ErgoValue.pairOf(bytes(ErgId), bytes(litId.getBytes)))
-            .withCtxVar(64.toByte, bytes(scripts.settlementLogic.valueBytes))
+            .withCtxVar(63.toByte, ErgoValue.of(LD2Scripts.SubOpChain))
+            .withCtxVar(64.toByte, bytes(scripts.settlementChain.valueBytes))
           else in
         },
         mapOutputs = outs => outs.zipWithIndex.map { case (out, i) =>
@@ -773,7 +837,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
         .copy(entries = drainedEntries)
       val drainedSing = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(drainedEntries, st6After0.directions))),
         bytes(Array.fill[Byte](32)(0))
       )), bctx, 0, "70" * 32)
@@ -797,7 +861,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val drainedRelEntries = stRel1.entries.map(e => if (e.sameVenue(vDir.entry)) drainedDirEntry else e)
       val drainedRelSing = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(drainedRelEntries, stRel1.directions))),
         bytes(Array.fill[Byte](32)(0))
       )), bctx, 0, "70" * 32)
@@ -1022,20 +1086,28 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
         if (o.contract == scripts.rollupFeeBox) o.copy(value = Parameters.MinFee) else o
       }
 
-      // Controls: the batch rebuilt unchanged signs, and a forged surplus box with a zero rollup
-      // share beside it is harmless.
+      // A surplus box settles only under the chain op, so the forged box rides a chain-op batch.
+      val chainOp: Seq[InputUTXO] => Seq[InputUTXO] = _.map { in =>
+        if (in.contract == scripts.settlement) underOp(in, LD2Scripts.SubOpChain, scripts.settlementChain) else in
+      }
+
+      // Controls: the batch rebuilt unchanged signs under either batch op, and a forged surplus box
+      // with a zero rollup share beside it is harmless under the chain op and refused under the plain op.
       assert(singletonIdx >= 0)
       withClue("unchanged rebuild: ") { accepts(producer, resignWith(child, built.tx, producer)) }
+      withClue("unchanged rebuild, chain op: ") { accepts(producer, resignWith(child, built.tx, producer, mapInputs = chainOp)) }
       withClue("harmless forged box: ") {
-        accepts(producer, resignWith(child, built.tx, producer, extraFunding = Seq(forged(0L, "e3"))))
+        accepts(producer, resignWith(child, built.tx, producer, mapInputs = chainOp, extraFunding = Seq(forged(0L, "e3"))))
       }
+      refused("forged surplus box under the plain op", producer,
+        resignWith(child, built.tx, producer, extraFunding = Seq(forged(0L, "e4"))))
       // Isolating control: the same cut with a zero rollup share is refused.
-      refused("C1: fee box cut with a zero share", producer, resignWith(child, built.tx, producer, mapOutputs = cutFee,
-        extraFunding = Seq(forged(0L, "e1"))))
+      refused("C1: fee box cut with a zero share", producer, resignWith(child, built.tx, producer, mapInputs = chainOp,
+        mapOutputs = cutFee, extraFunding = Seq(forged(0L, "e1"))))
       // The exploit: a negative rollup share must not pay for the cut. Accepted before the logic
       // required every surplus share to be at least 0.
-      refused("C1: fee box cut with a negative share", producer, resignWith(child, built.tx, producer, mapOutputs = cutFee,
-        extraFunding = Seq(forged(-Parameters.OneErg, "e2"))))
+      refused("C1: fee box cut with a negative share", producer, resignWith(child, built.tx, producer, mapInputs = chainOp,
+        mapOutputs = cutFee, extraFunding = Seq(forged(-Parameters.OneErg, "e2"))))
     }
   }
 

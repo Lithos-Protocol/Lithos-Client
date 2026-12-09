@@ -49,7 +49,7 @@ class LithosDexV2ArbPoolSpec extends AnyFlatSpec with Matchers with MockitoSugar
     LDNodeFixtures.nodeBox(ctx, UTXO(scripts.settlement, Erg,
       Seq(Token(settlementNft, 1L)),
       Seq(longs(LD2Settlement.Params().toSeq: _*), byteColls(exclusions), byteColls(scripts.poolTypes),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(0), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), 0, "c2" * 32).toInputUTXO(ctx)
 

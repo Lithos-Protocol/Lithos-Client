@@ -251,7 +251,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
       val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "b0" * 32)
       val sing = LD2SettlementBuilder.Singleton.parse(singBox, scripts).get
@@ -345,7 +345,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
       val multiSingBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(threeEntries))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "ba" * 32)
       val multiState = LD2SettlementBuilder.ChainState(
@@ -371,7 +371,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val fundIn  = Seq(inputAt(UTXO(contractOf(voter), 2L * erg), ctx, 2, "c2" * 32))
       val sing0Box = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(0), bytes(LD2Settlement.stateHash(Seq.empty))),
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "c0" * 32)
       val sing0 = LD2SettlementBuilder.Singleton.parse(sing0Box, scripts).get
@@ -386,7 +386,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       // 2. Record a parameter change with voteChange and pendingR7
       val nextParams = LD2Settlement.Params(bestExecutionBps = 15L).toSeq
       val recTx = LD2SettlementBuilder.recordVote(
-        ctx, scripts, sing1, votesIn, scripts.settlement, nextParams, sing1.venueTypes, sing1.logicHash, fundIn, voter.getAddress
+        ctx, scripts, sing1, votesIn, scripts.settlement, nextParams, sing1.venueTypes, sing1.opHashes, fundIn, voter.getAddress
       )
       val recSigned = accepts(voter, recTx)
       val sing2 = LD2SettlementBuilder.Singleton.parse(InputUTXO(recSigned.getOutputsToSpend.get(0)), scripts).get
@@ -398,19 +398,19 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       org.mockito.Mockito.when(earlyCtx.getHeight).thenReturn(enactHeight - 1)
       assertThrows[IllegalArgumentException](
         LD2SettlementBuilder.enactVote(earlyCtx, scripts, sing2, votesIn, scripts.settlement,
-          nextParams, sing2.venueTypes, sing2.logicHash, fundIn, voter.getAddress)
+          nextParams, sing2.venueTypes, sing2.opHashes, fundIn, voter.getAddress)
       )
 
       // Construct an enact tx using a real pending record recorded VoteDelay blocks in the past
       val pastR7 = LD2Settlement.pendingR7(
-        sing2.logicHash,
-        LD2Settlement.voteChange(scripts.settlement.propBytes, nextParams, sing2.venueTypes, sing2.logicHash),
+        sing2.opHashes,
+        LD2Settlement.voteChange(scripts.settlement.propBytes, nextParams, sing2.venueTypes, sing2.opHashes),
         height - LD2Settlement.VoteDelay
       )
       val pastSingBox = inputAt(sing0Box.toUTXO.withRegNum(7, bytes(pastR7)), ctx, 0, "c3" * 32)
       val pastSing = LD2SettlementBuilder.Singleton.parse(pastSingBox, scripts).get
       val enactTx = LD2SettlementBuilder.enactVote(
-        ctx, scripts, pastSing, votesIn, scripts.settlement, nextParams, pastSing.venueTypes, pastSing.logicHash,
+        ctx, scripts, pastSing, votesIn, scripts.settlement, nextParams, pastSing.venueTypes, pastSing.opHashes,
         fundIn, voter.getAddress
       )
       val enactedSing = LD2SettlementBuilder.Singleton.parse(InputUTXO(accepts(voter, enactTx).getOutputsToSpend.get(0)), scripts).get
@@ -438,7 +438,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       def runWith(p: LD2Settlement.Params, tag: String): SignedTransaction = {
         val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
           longs(p.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
-          bytes(scripts.settlementLogic.hashedValueBytes),
+          bytes(scripts.settlementOpHashes),
           ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
           bytes(Array.fill[Byte](32)(0)))), bctx, 0, tag * 32)
         val state = LD2SettlementBuilder.ChainState(
@@ -490,7 +490,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val prodIn  = inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 2, "e2" * 32)
       val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
-        bytes(scripts.settlementLogic.hashedValueBytes),
+        bytes(scripts.settlementOpHashes),
         ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries))),
         bytes(Array.fill[Byte](32)(0)))), bctx, 0, "e0" * 32)
       val state = LD2SettlementBuilder.ChainState(LD2SettlementBuilder.Singleton.parse(singBox, scripts).get, entries,
