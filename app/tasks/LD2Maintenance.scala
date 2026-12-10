@@ -2,7 +2,7 @@ package tasks
 
 import akka.Done
 import akka.actor.{ActorSystem, CoordinatedShutdown}
-import configs.{Contexts, LD2AuctionBuyerConfig, LD2FallbackExecutorConfig}
+import configs.{Contexts, LD2AuctionBuyerConfig, LD2ClientConfig, LD2FallbackExecutorConfig, LD2MaintenanceConfig}
 import org.slf4j.LoggerFactory
 import play.api.Configuration
 import play.api.libs.json.JsObject
@@ -15,19 +15,21 @@ import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 
 /**
- * Opt-in background scheduler for LithosDex V2 maintenance, stranded-creation advancement,
+ * Background scheduler for LithosDex V2 maintenance, stranded-creation advancement,
  * public-fallback order execution, and mempool fee-auction buying.
  *
- * Every pass runs on the DEX worker dispatcher (never on Akka's default or mining dispatchers):
- *   - Under `lithosdex-v2.client.enabled = true`:
- *     - Fee flushes run every `lithosdex-v2.maintenance.interval` (>= 1 minute) whenever a positive
- *       `minPendingNanoErg` or `minPendingRawLit` threshold is configured.
- *     - Pool rent renewals, provision renewals, and optional permissionless advancement of stranded
- *       `LD2_FullRangeCreate` boxes run on `maintenance.refreshInterval` / `maintenance.interval`.
- *   - Under `lithosdex-v2.fallbackExecutor.enabled = true`: fills fallback-ready `LD2_Order` boxes
- *     in normal blocks via `LD2FallbackExecutor`.
- *   - Under `lithosdex-v2.auctionBuyer.enabled = true`: buys profitable `LD2_FeeAuction` boxes and
- *     resells through public ERG pools via `LD2AuctionBuyer`.
+ * Every pass runs on the DEX worker dispatcher (never on Akka's default or mining dispatchers), and
+ * becomes a zero-I/O no-op when no V2 deployment exists for the configured network:
+ *   - Under `lithosdex-v2.client.enabled = true` (default):
+ *     - Wallet-funded fee flushes run every `lithosdex-v2.maintenance.interval` (>= 1 minute) only
+ *       when a positive `minPendingNanoErg` or `minPendingRawLit` threshold is configured.
+ *     - Provision renewals (`refreshProvisions`, on by default), optional pool/vault renewals
+ *       (`refresh`, off by default), and permissionless advancement of stranded
+ *       `LD2_FullRangeCreate` boxes (`advanceCreations`, on by default) run on their schedules.
+ *   - Under `lithosdex-v2.fallbackExecutor.enabled = true` (default): fills fallback-ready
+ *     `LD2_Order` boxes in normal blocks via `LD2FallbackExecutor`.
+ *   - Under `lithosdex-v2.auctionBuyer.enabled = true` (default): buys profitable `LD2_FeeAuction`
+ *     boxes and resells through public ERG pools via `LD2AuctionBuyer`.
  */
 @Singleton
 class LD2Maintenance(system: ActorSystem,
@@ -46,13 +48,14 @@ class LD2Maintenance(system: ActorSystem,
            auctionBuyer: LD2AuctionBuyer) =
     this(system, shutdown, config, dex, Some(fallbackExecutor), Some(auctionBuyer))
 
-  private val log          = LoggerFactory.getLogger(getClass)
-  private val configPrefix = "lithosdex-v2.maintenance."
+  private val log         = LoggerFactory.getLogger(getClass)
+  private val clientCfg   = LD2ClientConfig(config)
+  private val maintCfg    = LD2MaintenanceConfig(config)
 
-  if (config.getOptional[Boolean]("lithosdex-v2.client.enabled").contains(true)) {
-    val minPendingErg = config.getOptional[Long](configPrefix + "minPendingNanoErg").filter(_ > 0L)
-    val minPendingLit = config.getOptional[Long](configPrefix + "minPendingRawLit").filter(_ > 0L)
-    val maintenanceInterval = config.getOptional[FiniteDuration](configPrefix + "interval").filter(_ >= 1.minute)
+  if (clientCfg.enabled) {
+    val minPendingErg = maintCfg.minPendingNanoErg.filter(_ > 0L)
+    val minPendingLit = maintCfg.minPendingRawLit.filter(_ > 0L)
+    val maintenanceInterval = maintCfg.interval.filter(_ >= 1.minute)
 
     if (minPendingErg.nonEmpty || minPendingLit.nonEmpty) {
       maintenanceInterval.foreach { flushInterval =>
@@ -60,17 +63,16 @@ class LD2Maintenance(system: ActorSystem,
       }
     }
 
-    val refreshInterval = config.getOptional[FiniteDuration](configPrefix + "refreshInterval").getOrElse(1.day)
-    if (refreshInterval >= 1.minute) {
-      if (config.getOptional[Boolean](configPrefix + "refresh").contains(true)) {
-        schedulePass("refresh", refreshInterval)(dex.maintain(None, None, refresh = true))
+    if (maintCfg.refreshInterval >= 1.minute) {
+      if (maintCfg.refresh) {
+        schedulePass("refresh", maintCfg.refreshInterval)(dex.maintain(None, None, refresh = true))
       }
-      if (config.getOptional[Boolean](configPrefix + "refreshProvisions").contains(true)) {
-        schedulePass("refresh-provisions", refreshInterval)(dex.maintainProvisions())
+      if (maintCfg.refreshProvisions) {
+        schedulePass("refresh-provisions", maintCfg.refreshInterval)(dex.maintainProvisions())
       }
     }
 
-    if (config.getOptional[Boolean](configPrefix + "advanceCreations").contains(true)) {
+    if (maintCfg.advanceCreations) {
       val creationPeriod = maintenanceInterval.getOrElse(5.minutes)
       schedulePass("advance-creations", creationPeriod)(dex.advanceCreations())
     }

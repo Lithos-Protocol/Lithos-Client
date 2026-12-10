@@ -78,8 +78,10 @@ class LD2Execution @Inject()(node: NodeContext,
   private def requireHubIds: LD2Scripts.FullRangeIds =
     hubIdsOpt.getOrElse(throw LithosNotFound("No LithosDex V2 hub is configured"))
 
+  private def clientEnabled: Boolean = configs.LD2ClientConfig(config).enabled
+
   private def requireClientEnabled(): Unit =
-    if (!config.getOptional[Boolean]("lithosdex-v2.client.enabled").contains(true)) {
+    if (!clientEnabled) {
       throw LithosNotFound("LithosDex V2 client routes are disabled")
     }
 
@@ -1209,7 +1211,8 @@ class LD2Execution @Inject()(node: NodeContext,
    * wallet-funded renewal of an aged vault.
    */
   def maintain(minPendingX: Option[Long], minPendingY: Option[Long], refresh: Boolean): Option[JsObject] =
-    withMutationLock("maintenance", waitMs = if (refresh) 15000L else 0L) { ctx =>
+    if (!clientEnabled || scriptsOpt.isEmpty) None
+    else withMutationLock("maintenance", waitMs = if (refresh) 15000L else 0L) { ctx =>
       scriptsOpt.flatMap { scripts =>
         val liveHubOpt = hubIdsOpt.flatMap(ids => index.v2Hub(ctx, scripts, ids).get.map(ids -> _))
         val flushCandidate = liveHubOpt.filter { case (_, hubPool) =>
@@ -1247,7 +1250,9 @@ class LD2Execution @Inject()(node: NodeContext,
     }
 
   /** Renew at most one aged provision whose bearer NFT is held by this wallet. */
-  def maintainProvisions(): Option[JsObject] = withMutationLock("provision maintenance") { ctx =>
+  def maintainProvisions(): Option[JsObject] =
+    if (!clientEnabled || scriptsOpt.isEmpty || hubIdsOpt.isEmpty) None
+    else withMutationLock("provision maintenance") { ctx =>
     for {
       scripts <- scriptsOpt
       ids     <- hubIdsOpt
@@ -1419,60 +1424,63 @@ class LD2Execution @Inject()(node: NodeContext,
    * Permissionlessly advance stranded `LD2_FullRangeCreate` boxes (stage 0..3) through their
    * remaining creation stages using zero wallet ERG (each stage pays its fee from the stage box).
    */
-  def advanceCreations(): Option[JsObject] = withMutationLock("advance creations") { ctx =>
-    val scripts = requireScripts
-    val pending = index.v2PendingCreations(ctx, scripts, MaxAdvancedCreationsPerPass, unadvanceable.contains).get
-    if (pending.isEmpty) None
-    else {
-      val broadcaster = new EngineBroadcast(engine, nodeApi)
-      val results = pending.flatMap { box =>
-        // Set once only the box itself can be at fault: a box whose provenance is refuted, or whose
-        // stages cannot be signed, never advances, since nothing about it changes. A provenance read
-        // that fails or is pending is retried on a later pass.
-        var boxAtFault = false
-        val advanced = Try {
-          val startStage = Try(box.parseCollReg[Long](3).headOption.map(_.toInt).getOrElse(-1)).getOrElse(-1)
-          if (startStage >= 1) {
-            val poolNft = box.tokens.headOption.map(_.id)
-              .getOrElse { boxAtFault = true; throw new IllegalArgumentException(s"Creation box ${box.id} missing pool NFT") }
-            val provenance = LDDeployments.classifyV2FullRangeCreation(nodeApi, poolNft, scripts).get
-            boxAtFault = provenance == LDDeployments.Provenance.Refuted
-            require(provenance == LDDeployments.Provenance.Proven,
-              s"Creation box ${box.id} has no confirmed stage-0 creation for pool NFT $poolNft")
-          }
-          boxAtFault = true
-          require(startStage >= 0 && startStage <= 3, s"Creation box ${box.id} has invalid stage $startStage")
-          val stages = (startStage until 4).foldLeft((Vector.empty[org.ergoplatform.appkit.SignedTransaction], box)) {
-            case ((built, current), _) =>
-              val signed = wallet.sign(LD2Genesis.creationStage(ctx, scripts, current, wallet.p2pk))
-              val next = InputUTXO(signed.getOutputsToSpend.get(0))
-              (built :+ signed, next)
-          }._1
-          boxAtFault = false
-          var stopped = false
-          val outcomes = stages.map { tx =>
-            val txId = transactions.candidate.BlockTxMessages.CandidateTx.txId(tx)
-            if (stopped) Json.obj("txId" -> txId, "outcome" -> DexPoolCreation.Unsent)
-            else {
-              val res = broadcaster.send(tx, Seq.empty, "dex-v2:advance-creation", () => true)
-              stopped = res.outcome != EngineBroadcast.Accepted
-              Json.obj("txId" -> res.txId, "outcome" -> res.outcome, "reason" -> res.reason)
+  def advanceCreations(): Option[JsObject] =
+    if (!clientEnabled || scriptsOpt.isEmpty) None
+    else withMutationLock("advance creations") { ctx =>
+      scriptsOpt.flatMap { scripts =>
+        val pending = index.v2PendingCreations(ctx, scripts, MaxAdvancedCreationsPerPass, unadvanceable.contains).get
+        if (pending.isEmpty) None
+        else {
+          val broadcaster = new EngineBroadcast(engine, nodeApi)
+          val results = pending.flatMap { box =>
+            // Set once only the box itself can be at fault: a box whose provenance is refuted, or whose
+            // stages cannot be signed, never advances, since nothing about it changes. A provenance read
+            // that fails or is pending is retried on a later pass.
+            var boxAtFault = false
+            val advanced = Try {
+              val startStage = Try(box.parseCollReg[Long](3).headOption.map(_.toInt).getOrElse(-1)).getOrElse(-1)
+              if (startStage >= 1) {
+                val poolNft = box.tokens.headOption.map(_.id)
+                  .getOrElse { boxAtFault = true; throw new IllegalArgumentException(s"Creation box ${box.id} missing pool NFT") }
+                val provenance = LDDeployments.classifyV2FullRangeCreation(nodeApi, poolNft, scripts).get
+                boxAtFault = provenance == LDDeployments.Provenance.Refuted
+                require(provenance == LDDeployments.Provenance.Proven,
+                  s"Creation box ${box.id} has no confirmed stage-0 creation for pool NFT $poolNft")
+              }
+              boxAtFault = true
+              require(startStage >= 0 && startStage <= 3, s"Creation box ${box.id} has invalid stage $startStage")
+              val stages = (startStage until 4).foldLeft((Vector.empty[org.ergoplatform.appkit.SignedTransaction], box)) {
+                case ((built, current), _) =>
+                  val signed = wallet.sign(LD2Genesis.creationStage(ctx, scripts, current, wallet.p2pk))
+                  val next = InputUTXO(signed.getOutputsToSpend.get(0))
+                  (built :+ signed, next)
+              }._1
+              boxAtFault = false
+              var stopped = false
+              val outcomes = stages.map { tx =>
+                val txId = transactions.candidate.BlockTxMessages.CandidateTx.txId(tx)
+                if (stopped) Json.obj("txId" -> txId, "outcome" -> DexPoolCreation.Unsent)
+                else {
+                  val res = broadcaster.send(tx, Seq.empty, "dex-v2:advance-creation", () => true)
+                  stopped = res.outcome != EngineBroadcast.Accepted
+                  Json.obj("txId" -> res.txId, "outcome" -> res.outcome, "reason" -> res.reason)
+                }
+              }
+              Json.obj("boxId" -> box.id.toString, "stages" -> outcomes)
             }
+            advanced.failed.foreach { ex =>
+              if (boxAtFault) {
+                if (unadvanceable.size >= MaxUnadvanceable) unadvanceable.clear()
+                unadvanceable.add(box.id.toString)
+              }
+              logger.debug(s"Creation box ${box.id} cannot advance: ${ex.getMessage}")
+            }
+            advanced.toOption
           }
-          Json.obj("boxId" -> box.id.toString, "stages" -> outcomes)
+          if (results.isEmpty) None else Some(Json.obj("advanced" -> results))
         }
-        advanced.failed.foreach { ex =>
-          if (boxAtFault) {
-            if (unadvanceable.size >= MaxUnadvanceable) unadvanceable.clear()
-            unadvanceable.add(box.id.toString)
-          }
-          logger.debug(s"Creation box ${box.id} cannot advance: ${ex.getMessage}")
-        }
-        advanced.toOption
       }
-      if (results.isEmpty) None else Some(Json.obj("advanced" -> results))
     }
-  }
 
   // ── Status, quotes and wallet views ────────────────────────────────────────────────────────────
 

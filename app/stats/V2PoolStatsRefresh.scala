@@ -47,7 +47,7 @@ class NodeV2StatsSource @Inject()(node: NodeContext, index: LDPoolIndex, config:
   private val settings = cache.settings.dex
   private lazy val scriptsOpt = LD2ArbSource.configuredScripts(config, node.getNetwork)
   private lazy val hubIdsOpt  = LD2ArbSource.configuredHubIds(config, node.getNetwork)
-  private def enabled: Boolean = config.getOptional[Boolean]("lithosdex-v2.client.enabled").contains(true)
+  private def enabled: Boolean = configs.LD2ClientConfig(config).enabled
 
   private val lineages = new ConcurrentHashMap[String, (Vector[V2PoolState], Boolean)]()
   private val facts    = new ConcurrentHashMap[String, V2TxFacts]()

@@ -78,11 +78,11 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
     defaults.sources(CandidateSourceConfig.ErgoDex).enabled shouldBe true
   }
 
-  it should "leave the separate V2 candidate flush source off by default" in {
+  it should "leave the separate V2 candidate flush source on by default" in {
     val name = CandidateSourceConfig.LithosDexV2Flush
     val defaults = CandidateConfig(Configuration.empty).sources(name)
     CandidateConfig(shipped).sources(name) shouldBe defaults
-    defaults.enabled shouldBe false
+    defaults.enabled shouldBe true
     defaults.maxTxs shouldBe 1
   }
 
@@ -164,14 +164,33 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
     ArbConfig(Configuration.empty) shouldEqual ArbConfig.Default
   }
 
+  "LD2ClientConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
+    LD2ClientConfig(shipped) shouldEqual LD2ClientConfig.Default
+    LD2ClientConfig(Configuration.empty) shouldEqual LD2ClientConfig.Default
+    LD2ClientConfig.Default.enabled shouldBe true
+  }
+
+  "LD2MaintenanceConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
+    LD2MaintenanceConfig(shipped) shouldEqual LD2MaintenanceConfig.Default
+    LD2MaintenanceConfig(Configuration.empty) shouldEqual LD2MaintenanceConfig.Default
+    LD2MaintenanceConfig.Default.interval shouldBe None
+    LD2MaintenanceConfig.Default.minPendingNanoErg shouldBe None
+    LD2MaintenanceConfig.Default.minPendingRawLit shouldBe None
+    LD2MaintenanceConfig.Default.refresh shouldBe false
+    LD2MaintenanceConfig.Default.refreshProvisions shouldBe true
+    LD2MaintenanceConfig.Default.advanceCreations shouldBe true
+  }
+
   "LD2AuctionBuyerConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
     LD2AuctionBuyerConfig(shipped) shouldEqual LD2AuctionBuyerConfig.Default
     LD2AuctionBuyerConfig(Configuration.empty) shouldEqual LD2AuctionBuyerConfig.Default
+    LD2AuctionBuyerConfig.Default.enabled shouldBe true
   }
 
   "LD2FallbackExecutorConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
     LD2FallbackExecutorConfig(shipped) shouldEqual LD2FallbackExecutorConfig.Default
     LD2FallbackExecutorConfig(Configuration.empty) shouldEqual LD2FallbackExecutorConfig.Default
+    LD2FallbackExecutorConfig.Default.enabled shouldBe true
   }
 
   "ForwardsOffersConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {
@@ -374,6 +393,10 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
   }
 
   "LithosDex V2 config defaults" should "equal what the shipped application.conf parses and pass ConfigValidation" in {
+    LD2ClientConfig(shipped) shouldEqual LD2ClientConfig.Default
+    LD2ClientConfig(Configuration.empty) shouldEqual LD2ClientConfig.Default
+    LD2MaintenanceConfig(shipped) shouldEqual LD2MaintenanceConfig.Default
+    LD2MaintenanceConfig(Configuration.empty) shouldEqual LD2MaintenanceConfig.Default
     LD2AuctionBuyerConfig(shipped) shouldEqual LD2AuctionBuyerConfig.Default
     LD2AuctionBuyerConfig(Configuration.empty) shouldEqual LD2AuctionBuyerConfig.Default
     LD2FallbackExecutorConfig(shipped) shouldEqual LD2FallbackExecutorConfig.Default
@@ -384,9 +407,19 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
     shipped.get[Int]("lithosdex-v2.settlement.maxBatchesPerBlock") shouldBe
       transactions.batching.lithosdex.LD2ArbSource.DefaultMaxBatchesPerBlock
 
+    // Mainnet stays inactive until its deployment IDs exist.
+    lithosdex.v2.LD2Deployment.settlementNft(org.ergoplatform.appkit.NetworkType.MAINNET) shouldBe None
+    lithosdex.v2.LD2Deployment.hubIds(org.ergoplatform.appkit.NetworkType.MAINNET) shouldBe None
+
     // ConfigValidation rejects malformed lithosdex-v2.* and batching.arb.lithosdexV2.* keys.
     def withOverrides(hocon: String): Configuration =
       Configuration(ConfigFactory.parseString(hocon).withFallback(shipped.underlying).resolve())
+
+    // Kind 5 (Mew token/token) is accepted alongside ErgoDEX kinds 2 and 3.
+    noException should be thrownBy Configs.validateAll(withOverrides(s"""
+      node.networkType = "TESTNET"
+      lithosdex-v2.settlement.legacyVenues = ["${"11" * 32}:2", "${"22" * 32}:3", "${"33" * 32}:5"]
+    """))
 
     val badHex = intercept[ConfigValidationException](Configs.validateAll(withOverrides("""
       node.networkType = "TESTNET"

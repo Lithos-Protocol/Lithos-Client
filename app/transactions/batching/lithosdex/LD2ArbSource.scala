@@ -3,7 +3,7 @@ package transactions.batching.lithosdex
 import akka.actor.ActorRef
 import configs.NodeContext
 import lithosdex.LDHelpers
-import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Chains, LD2FeeAuctions, LD2Orders, LD2PublicGate, LD2Routes, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Streams, LD2Swaps}
+import lithosdex.v2.{LD2BuyLits, LD2CandidateContext, LD2Chains, LD2Deployment, LD2FeeAuctions, LD2Orders, LD2PublicGate, LD2Routes, LD2Scripts, LD2Settlement, LD2SettlementBuilder, LD2Streams, LD2Swaps}
 import node.MutationConversions._
 import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
 import org.bouncycastle.util.encoders.Hex
@@ -1602,15 +1602,33 @@ object LD2ArbSource {
       }
     }.toVector
 
-  /** Compile the shared [[LD2Scripts.Compiled]] set when `batching.arb.lithosdexV2.settlementNft` is configured. */
-  def configuredScripts(config: Configuration, network: NetworkType): Option[LD2Scripts.Compiled] =
-    config.getOptional[String]("batching.arb.lithosdexV2.settlementNft")
-      .map(_.trim).filter(_.nonEmpty)
-      .map(nft => LD2Scripts(network, LD2Scripts.Protocol.forNetwork(network, ErgoId.create(nft))))
+  /** Resolve the settlement NFT from `batching.arb.lithosdexV2.settlementNft`, falling back to [[LD2Deployment]]. */
+  def configuredSettlementNft(config: Configuration, network: NetworkType): Option[ErgoId] =
+    configuredSettlementNft(config, LD2Deployment.settlementNft(network))
 
-  /** Configured canonical ERG/LIT hub full-range IDs when `poolNft`, `vaultNft`, and `provisionToken` are set. */
+  private[lithosdex] def configuredSettlementNft(config: Configuration,
+                                                 defaultSettlementNft: Option[ErgoId]): Option[ErgoId] =
+    config.getOptional[String]("batching.arb.lithosdexV2.settlementNft")
+      .map(_.trim).filter(_.nonEmpty).map(ErgoId.create)
+      .orElse(defaultSettlementNft)
+
+  /** Compile the shared [[LD2Scripts.Compiled]] set when a settlement NFT is configured or shipped for `network`. */
+  def configuredScripts(config: Configuration, network: NetworkType): Option[LD2Scripts.Compiled] =
+    configuredSettlementNft(config, network)
+      .map(nft => LD2Scripts(network, LD2Scripts.Protocol.forNetwork(network, nft)))
+
+  /**
+   * Canonical ERG/LIT hub full-range IDs from `batching.arb.lithosdexV2.{poolNft,vaultNft,provisionToken}`,
+   * falling back to [[LD2Deployment.hubIds]] when no config override points at a different settlement NFT.
+   */
   def configuredHubIds(config: Configuration, network: NetworkType): Option[LD2Scripts.FullRangeIds] =
-    config.getOptional[String]("batching.arb.lithosdexV2.poolNft").map(_.trim).filter(_.nonEmpty).map { poolId =>
+    configuredHubIds(config, network, LD2Deployment.settlementNft(network), LD2Deployment.hubIds(network))
+
+  private[lithosdex] def configuredHubIds(config: Configuration,
+                                          network: NetworkType,
+                                          defaultSettlementNft: Option[ErgoId],
+                                          defaultHubIds: Option[LD2Scripts.FullRangeIds]): Option[LD2Scripts.FullRangeIds] = {
+    val overrideHub = config.getOptional[String]("batching.arb.lithosdexV2.poolNft").map(_.trim).filter(_.nonEmpty).map { poolId =>
       LD2Scripts.FullRangeIds(
         poolNft = ErgoId.create(poolId),
         vaultNft = ErgoId.create(config.get[String]("batching.arb.lithosdexV2.vaultNft")),
@@ -1619,6 +1637,12 @@ object LD2ArbSource {
         tokenY = LDHelpers.getTokenY(network)
       )
     }
+    overrideHub.orElse {
+      val overrideNft = config.getOptional[String]("batching.arb.lithosdexV2.settlementNft").map(_.trim).filter(_.nonEmpty)
+      val foreignSettlement = overrideNft.exists(id => !defaultSettlementNft.exists(_.toString.equalsIgnoreCase(id)))
+      if (foreignSettlement) None else defaultHubIds
+    }
+  }
 
   /** Both compiled protocol scripts and configured ERG/LIT hub IDs, for candidate flush and API execution. */
   def configuredHub(config: Configuration,

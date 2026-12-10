@@ -39,7 +39,7 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
 
   private def offPool(result: => Result): Future[Result] = Future(result)(dexContext)
 
-  // ── LithosDex V2 endpoints (opt-in via lithosdex-v2.client.enabled) ──────
+  // ── LithosDex V2 endpoints (controlled by lithosdex-v2.client.enabled) ──
 
   /** GET /dex/v2/pools */
   def listV2Pools(): Action[AnyContent] = Action.async { _ =>

@@ -490,6 +490,41 @@ class ConfigsSpec extends AnyFlatSpec with Matchers {
     TasksConfig.isEnabled(on, TasksConfig.DictionarySync) shouldBe true
   }
 
+  it should "accept V2 legacyVenues kinds 2, 3 and 5 and reject other kinds or non-boolean V2 switches" in {
+    def withV2(hocon: String): Configuration =
+      Configuration(ConfigFactory.parseString(hocon).withFallback(shipped.underlying).resolve())
+
+    noException should be thrownBy Configs.validateAll(withV2(s"""
+      lithosdex-v2.client.enabled = false
+      lithosdex-v2.maintenance.refreshProvisions = false
+      lithosdex-v2.maintenance.advanceCreations = false
+      lithosdex-v2.auctionBuyer.enabled = false
+      lithosdex-v2.fallbackExecutor.enabled = false
+      stratum.candidate.sources.lithosdexV2Flush.enabled = false
+      lithosdex-v2.settlement.legacyVenues = ["${"aa" * 32}:2", "${"bb" * 32}:3", "${"cc" * 32}:5"]
+    """))
+
+    val badKind = the[ConfigValidationException] thrownBy Configs.validateAll(withV2(s"""
+      lithosdex-v2.settlement.legacyVenues = ["${"aa" * 32}:4"]
+    """))
+    badKind.getMessage should include("lithosdex-v2.settlement.legacyVenues")
+
+    val badBools = the[ConfigValidationException] thrownBy Configs.validateAll(withV2("""
+      lithosdex-v2.client.enabled = "sometimes"
+      lithosdex-v2.maintenance.refreshProvisions = "maybe"
+      lithosdex-v2.maintenance.advanceCreations = "later"
+      lithosdex-v2.auctionBuyer.enabled = "never"
+      lithosdex-v2.fallbackExecutor.enabled = "always"
+    """))
+    Seq(
+      "lithosdex-v2.client.enabled",
+      "lithosdex-v2.maintenance.refreshProvisions",
+      "lithosdex-v2.maintenance.advanceCreations",
+      "lithosdex-v2.auctionBuyer.enabled",
+      "lithosdex-v2.fallbackExecutor.enabled"
+    ).foreach(k => badBools.getMessage should include(k))
+  }
+
   it should "name every task the shipped conf configures" in {
     // Keep task construction and validation names aligned.
     TasksConfig.Names should contain theSameElementsAs

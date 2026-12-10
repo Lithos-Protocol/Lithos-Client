@@ -29,6 +29,8 @@ class LD2MaintenanceSpec extends TestKit(ActorSystem("LD2MaintenanceSpec",
         interval = 10 minutes
         minPendingNanoErg = 1
         refresh = true
+        refreshProvisions = false
+        advanceCreations = false
       }
     """).withFallback(system.settings.config))
     val dex = mock[LD2Execution]
@@ -44,5 +46,45 @@ class LD2MaintenanceSpec extends TestKit(ActorSystem("LD2MaintenanceSpec",
 
     timer.timePasses(1.minute)
     verify(dex, timeout(1000)).maintain(None, None, refresh = true)
+  }
+
+  it should "schedule advanceCreations and refreshProvisions by default, leaving wallet flushes and refresh off" in {
+    val config = Configuration(system.settings.config)
+    val dex = mock[LD2Execution]
+    when(dex.advanceCreations()).thenReturn(None)
+    when(dex.maintainProvisions()).thenReturn(None)
+    new LD2Maintenance(system, CoordinatedShutdown(system), config, dex)
+    val timer = system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler]
+
+    timer.timePasses(5.minutes)
+    verify(dex, timeout(1000)).advanceCreations()
+    verify(dex, never()).maintain(None, None, refresh = true)
+    verify(dex, never()).maintainProvisions()
+
+    timer.timePasses(23.hours + 55.minutes)
+    verify(dex, timeout(1000)).maintainProvisions()
+    verify(dex, never()).maintain(None, None, refresh = true)
+  }
+
+  it should "schedule no client maintenance passes when lithosdex-v2.client.enabled is false" in {
+    val config = Configuration(ConfigFactory.parseString("""
+      lithosdex-v2.client.enabled = false
+      lithosdex-v2.maintenance {
+        interval = 5 minutes
+        minPendingNanoErg = 1
+        refresh = true
+        refreshProvisions = true
+        advanceCreations = true
+      }
+    """).withFallback(system.settings.config))
+    val dex = mock[LD2Execution]
+    new LD2Maintenance(system, CoordinatedShutdown(system), config, dex)
+    val timer = system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler]
+
+    timer.timePasses(25.hours)
+    verify(dex, never()).advanceCreations()
+    verify(dex, never()).maintainProvisions()
+    verify(dex, never()).maintain(Some(1L), None, refresh = false)
+    verify(dex, never()).maintain(None, None, refresh = true)
   }
 }

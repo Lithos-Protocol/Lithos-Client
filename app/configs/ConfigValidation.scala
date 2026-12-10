@@ -567,12 +567,14 @@ object Configs {
             case Array(nft, kind) =>
               nft.trim.matches("(?i)[0-9a-f]{64}") &&
                 Try(kind.trim.toByte).toOption.exists(k =>
-                  k == lithosdex.v2.LD2Settlement.KindErgoDexN2T || k == lithosdex.v2.LD2Settlement.KindErgoDexT2T)
+                  k == lithosdex.v2.LD2Settlement.KindErgoDexN2T ||
+                    k == lithosdex.v2.LD2Settlement.KindErgoDexT2T ||
+                    k == lithosdex.v2.LD2Settlement.KindMewT2T)
             case _ => false
           }
           if (!ok)
             v.problem("lithosdex-v2.settlement.legacyVenues",
-              s""""$raw" must be "<64-hex-nft>:<kind>" where kind is 2 (ERG/token) or 3 (token/token)""")
+              s""""$raw" must be "<64-hex-nft>:<kind>" where kind is 2 (ERG/token), 3 (token/token), or 5 (Mew token/token)""")
         }
       case Success(None) => ()
       case Failure(_) =>

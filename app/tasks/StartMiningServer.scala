@@ -147,7 +147,7 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
                 )
                 Some(mining.MiningMessages.CandidateSource(v2FlushName, flushActor))
               case Success(None) =>
-                logger.warn("V2 candidate flush enabled without a hub deployment, mining without V2 flushes")
+                logger.debug("No LithosDex V2 hub deployment for this network; mining without V2 candidate flushes")
                 None
               case Failure(ex) =>
                 logger.warn(s"Ignoring invalid V2 candidate flush deployment: ${ex.getMessage}")
