@@ -558,12 +558,14 @@ object LD2SettlementBuilder {
    * A larger fill only lowers its side's rate, so the largest is found by bisection. Each step plans
    * the batch as [[buildBatch]] does, without building it; [[buildBatch]] then checks it in full. A
    * partial fill leaves at least the minimum fill behind, so no fill is ever smaller than the
-   * minimum unless the order was.
+   * minimum unless the order was. With `buyLitX`, the ERG that LD2_BuyLit boxes may sell beside it,
+   * the fill meets its limit both with and without them.
    */
   def sizeLimitFill(state: ChainState,
                     pair: (Array[Byte], Array[Byte]),
                     others: Seq[LD2Orders.Fill],
-                    limit: LD2Streams.LimitOrder): Option[LD2Streams.LimitOrder] = {
+                    limit: LD2Streams.LimitOrder,
+                    buyLitX: BigInt = BigInt(0)): Option[LD2Streams.LimitOrder] = {
     val params = state.singleton.params
     val onPair = state.entriesOnPair(pair._1, pair._2)
     val live   = state.liveOnPair(pair._1, pair._2)
@@ -573,8 +575,10 @@ object LD2SettlementBuilder {
     val baseY  = others.filterNot(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum
     val named  = terms.venues.map(_.toString).toSet
 
-    def meets(fill: Long): Boolean = Try {
-      val ox    = if (sellsX) baseX + fill else baseX
+    def meets(fill: Long): Boolean = meetsBeside(fill, BigInt(0)) && (buyLitX <= 0 || meetsBeside(fill, buyLitX))
+
+    def meetsBeside(fill: Long, extraX: BigInt): Boolean = Try {
+      val ox    = (if (sellsX) baseX + fill else baseX) + extraX
       val oy    = if (sellsX) baseY else baseY + fill
       val probe = LD2Settlement.batch(params, onPair, ox, oy, Seq.empty)
       val legs =

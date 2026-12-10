@@ -127,6 +127,118 @@ class LD2FullRangeLiquiditySpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
+  private val ProvSupply = lithosdex.LDHelpers.PROV_TOKEN_SUPPLY
+  private val ownerToken = org.ergoplatform.sdk.ErgoId.create("44" * 32)
+
+  /**
+   * The last provision on `pool` redeems: pool at input 0, provision 1, vault 2, owner unit 3, and the
+   * payout at output 0. Each argument moves one field off the known-good close.
+   */
+  private case class Close(ctx: BlockchainContext, pool: FullRange, vaultBox: UTXO) {
+    val lp: Lp = Lp(ctx)
+    // Checkpoints a tenth of the pool's accumulators: fees accrued and never claimed
+    val provBox: UTXO = provision(ctx, pool, ownerToken.getBytes, pool.supply - lithosdex.LDHelpers.MIN_SUPPLY,
+      pool.accX / 10, pool.accY / 10)
+    val poolIn: InputUTXO = liquidity(ctx, pool, 1, 0, 3 -> 1, 4 -> 2, 5 -> 3, 9 -> 0)
+    val provIn: InputUTXO = inputAt(provBox, ctx, 1, "80" * 32)
+      .withCtxVar(0.toByte, ErgoValue.of(1.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
+      .withCtxVar(64.toByte, bytes(scriptsOf(ctx, pool).provisionLogic.valueBytes))
+    val vaultIn: InputUTXO = inputAt(vaultBox, ctx, 2, "7f" * 32)
+      .withCtxVar(0.toByte, ErgoValue.of(3.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
+    val unit: InputUTXO = lp.funding(erg, Seq(Token(ownerToken, 1L)), 3, "81" * 32)
+    val poolBox: UTXO = pool.box(ctx)
+
+    private def held(box: UTXO, id: org.ergoplatform.sdk.ErgoId): Long = box.tokens.filter(_.id == id).map(_.amount).sum
+    val ergOut: Long = provBox.value + poolBox.value + vaultBox.value
+    val xOut: Option[Long] = pool.pair.x.map(id => held(poolBox, id) + held(vaultBox, id))
+    val yOut: Long = held(poolBox, pool.pair.y) + held(vaultBox, pool.pair.y)
+    val burnAll: Seq[Token] = Seq(Token(poolNft, 1L), Token(vaultNft, 1L), Token(provToken, ProvSupply), Token(ownerToken, 1L))
+
+    def tx(erg: Long = ergOut, x: Option[Long] = xOut, y: Long = yOut, burn: Seq[Token] = burnAll): UnsignedTransaction = {
+      val tokens = pool.pair.x.zip(x).map { case (id, amount) => Token(id, amount) }.toSeq :+ Token(pool.pair.y, y)
+      build(ctx, Seq(poolIn, provIn, vaultIn, unit),
+        Seq(UTXO(contractOf(lp.key), erg, tokens, Seq(bytes(provIn.id.getBytes)))), lp.key.getAddress, burn = burn)
+    }
+  }
+
+  property("Redeeming the last provision deletes the pool and its vault and pays the owner all they hold") {
+    withCtx { ctx =>
+      // Stale checkpoints and unflushed fees: deletion takes them all, so neither needs settling first.
+      val pool = base.copy(supply = shares + lithosdex.LDHelpers.MIN_SUPPLY, provisionSupply = ProvSupply - 1L,
+        pendingX = 5000L, pendingY = 7000L)
+      val c = Close(ctx, pool, vault(ctx, pool, 2L * erg, 50L * erg, pool.accX, pool.accY))
+      accepts(c.lp.key, c.tx())
+      rejectsAtSigning(c.lp.key, c.tx(erg = c.ergOut - 1L))
+      rejectsAtSigning(c.lp.key, c.tx(y = c.yOut - 1L))
+      // The vault's fees left out of the payout
+      rejectsAtSigning(c.lp.key, c.tx(y = c.yOut - 50L * erg))
+      // The pool NFT, or one provision token, kept rather than burned
+      rejectsAtSigning(c.lp.key, c.tx(burn = c.burnAll.filterNot(_.id == poolNft)))
+      rejectsAtSigning(c.lp.key, c.tx(burn = c.burnAll.filterNot(_.id == provToken) :+ Token(provToken, ProvSupply - 1L)))
+    }
+  }
+
+  property("Deleting a token/token pool pays the owner its rent buffer and both tokens") {
+    withCtx { ctx =>
+      val pool = FullRange(LitA, Reserves(100L * erg, 200L * erg, 0, 0), supply = shares + lithosdex.LDHelpers.MIN_SUPPLY,
+        provisionSupply = ProvSupply - 1L, pendingX = 3000L)
+      val c = Close(ctx, pool, vault(ctx, pool, vaultFloor, 4L * erg, pool.accX, pool.accY))
+      assert(c.poolBox.value == Rent && c.xOut.contains(100L * erg + 3000L + 4L * erg))
+      accepts(c.lp.key, c.tx())
+      rejectsAtSigning(c.lp.key, c.tx(erg = c.ergOut - 1L))
+      rejectsAtSigning(c.lp.key, c.tx(x = c.xOut.map(_ - 1L)))
+    }
+  }
+
+  property("The last provision cannot redeem into a pool successor") {
+    withCtx { ctx =>
+      val lp = Lp(ctx)
+      def redeem(held: Long) = {
+        val pool = base.copy(supply = 11L * shares, provisionSupply = held)
+        val outX = (BigInt(pool.reserves.realX) * shares / pool.supply).toLong
+        val outY = (BigInt(pool.reserves.realY) * shares / pool.supply).toLong
+        val next = pool.copy(reserves = Reserves(pool.reserves.realX - outX, pool.reserves.realY - outY, 0, 0),
+          supply = pool.supply - shares, provisionSupply = held + 1L)
+        val poolIn = liquidity(ctx, pool, 1, 0, 3 -> 1, 5 -> 2, 9 -> 1)
+        val prov = inputAt(provision(ctx, pool, ownerToken.getBytes, shares, pool.accX, pool.accY), ctx, 1, "80" * 32)
+          .withCtxVar(0.toByte, ErgoValue.of(1.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
+          .withCtxVar(64.toByte, bytes(scriptsOf(ctx, pool).provisionLogic.valueBytes))
+        val unit = lp.funding(erg, Seq(Token(ownerToken, 1L)), 2, "81" * 32)
+        build(ctx, Seq(poolIn, prov, unit), Seq(next.box(ctx),
+          UTXO(contractOf(lp.key), provisionValue + outX, Seq(Token(litId, outY)), Seq(bytes(prov.id.getBytes)))),
+          lp.key.getAddress, burn = Seq(Token(ownerToken, 1L)))
+      }
+      accepts(lp.key, redeem(ProvSupply - 2L))
+      rejectsAtSigning(lp.key, redeem(ProvSupply - 1L))
+    }
+  }
+
+  property("A vault closes only when its pool is deleted") {
+    withCtx { ctx =>
+      val lp = Lp(ctx)
+      val pool = base.copy(supply = 11L * shares, provisionSupply = 999L)
+      val outX = (BigInt(pool.reserves.realX) * shares / pool.supply).toLong
+      val outY = (BigInt(pool.reserves.realY) * shares / pool.supply).toLong
+      val next = pool.copy(reserves = Reserves(pool.reserves.realX - outX, pool.reserves.realY - outY, 0, 0),
+        supply = pool.supply - shares, provisionSupply = 1000L)
+      // An ordinary redeem, then the same redeem also spending the vault under Close to take its fees.
+      def redeem(withVault: Boolean) = {
+        val poolIn = liquidity(ctx, pool, 1, 0, 3 -> 1, 4 -> 3, 5 -> 2, 9 -> 1)
+        val prov = inputAt(provision(ctx, pool, ownerToken.getBytes, shares, pool.accX, pool.accY), ctx, 1, "80" * 32)
+          .withCtxVar(0.toByte, ErgoValue.of(1.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
+          .withCtxVar(64.toByte, bytes(scriptsOf(ctx, pool).provisionLogic.valueBytes))
+        val unit = lp.funding(erg, Seq(Token(ownerToken, 1L)), 2, "81" * 32)
+        val vaultIn = inputAt(vault(ctx, pool, 2L * erg, 50L * erg, pool.accX, pool.accY), ctx, 3, "7f" * 32)
+          .withCtxVar(0.toByte, ErgoValue.of(3.toByte)).withCtxVar(1.toByte, ErgoValue.of(0))
+        build(ctx, Seq(poolIn, prov, unit) ++ (if (withVault) Seq(vaultIn) else Seq.empty), Seq(next.box(ctx),
+          UTXO(contractOf(lp.key), provisionValue + outX, Seq(Token(litId, outY)), Seq(bytes(prov.id.getBytes)))),
+          lp.key.getAddress, burn = Seq(Token(ownerToken, 1L)) ++ (if (withVault) Seq(Token(vaultNft, 1L)) else Seq.empty))
+      }
+      accepts(lp.key, redeem(withVault = false))
+      rejectsAtSigning(lp.key, redeem(withVault = true))
+    }
+  }
+
   property("Resize flushes the pool, pays the old shares' fees and moves reserves with the new share count") {
     withCtx { ctx =>
       val lp = Lp(ctx)

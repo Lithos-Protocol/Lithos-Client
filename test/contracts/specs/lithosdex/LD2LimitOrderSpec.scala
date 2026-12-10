@@ -109,12 +109,12 @@ class LD2LimitOrderSpec extends AnyPropSpec with LD2SettlementSpecBase {
     LD2Streams.LimitTerms(None, Some(litId), left, limitOut, limitIn, minFill, 1000L, params.minLithosFeeErg, 0L,
       height, 1, height + 500, Vector(idWith(0x10)))
 
-  /** A limit order box at input 6, continuing \`origin\` when given. */
+  /** A limit order box at input 6 of transaction `tag`, continuing \`origin\` when given. */
   private def limitAt(ctx: BlockchainContext, trader: ErgoProver, t: LD2Streams.LimitTerms,
-                      origin: Option[Array[Byte]] = None): LD2Streams.LimitOrder = {
+                      origin: Option[Array[Byte]] = None, tag: String = "c4"): LD2Streams.LimitOrder = {
     val box = LD2Streams.fundLimit(v2(ctx), contractOf(trader), trader.getAddress.getSigmaBoolean, t)
     val held = origin.fold(box)(o => box.copy(registers = box.registers :+ bytes(o)))
-    LD2Streams.parseLimit(inputAt(held, ctx, 6, "c4" * 32), v2(ctx)).get
+    LD2Streams.parseLimit(inputAt(held, ctx, 6, tag * 32), v2(ctx)).get
   }
 
   private case class Block(child: LD2CandidateContext.Child, guard: LD2SettlementBuilder.GuardData,
@@ -183,6 +183,21 @@ class LD2LimitOrderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val sized = LD2SettlementBuilder.sizeLimitFill(state, ergLitPair, Seq.empty, wider).get
       assert(sized.fill >= 10L * erg && sized.fill < 13L * erg && 30L * erg - sized.fill >= 10L * erg)
       accepts(b.producer, b.build(state, Seq(sized)).tx)
+    }
+  }
+
+  property("Sizing beside LD2_BuyLit boxes meets the limit with the ERG they sell") {
+    withCtx { ctx =>
+      val b = block(ctx, ctx.getHeight + 1)
+      val state = initialState(b.ctx, b.height, Vector(hubVenue(b.ctx, 1000L * erg, 2000L * erg)))
+      val order = limitAt(b.ctx, b.trader, terms(b.height, 100L * erg, 190L * erg, 100L * erg, 10L * erg))
+      val alone = LD2SettlementBuilder.sizeLimitFill(state, ergLitPair, Seq.empty, order).get
+      val withBuyLits = LD2SettlementBuilder.sizeLimitFill(state, ergLitPair, Seq.empty, order, buyLitX = 20L * erg).get
+      // 20 ERG sold beside it by another order: the fill sized for LD2_BuyLit boxes signs there.
+      val other = limitAt(b.ctx, b.trader, terms(b.height, 20L * erg, 1L, 100L * erg, 20L * erg), tag = "c7")
+      val beside = LD2SettlementBuilder.sizeLimitFill(state, ergLitPair, Seq(other), order).get
+      assert(withBuyLits.fill < alone.fill && withBuyLits.fill == beside.fill, s"${withBuyLits.fill} ${alone.fill} ${beside.fill}")
+      accepts(b.producer, b.build(state, Seq(other, withBuyLits)).tx)
     }
   }
 

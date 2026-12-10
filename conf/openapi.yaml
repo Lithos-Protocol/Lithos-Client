@@ -3789,7 +3789,8 @@ paths:
       description: >
         Every provision on the hub and the genesis-proven full-range pools whose owner unit this
         wallet holds, with its share of the pool, its accrued fees and its share of fees the pool
-        holds until the next flush. Requires `lithosdex-v2.client.enabled`.
+        holds until the next flush. `closesPool` marks a pool's last provision: redeeming it
+        deletes the pool and its vault. Requires `lithosdex-v2.client.enabled`.
       operationId: listLD2Provisions
       security:
         - ApiKeyAuth: []
@@ -3821,6 +3822,42 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
+  /dex/v2/hub/provisions/{boxId}:
+    get:
+      summary: Read one full-range provision
+      description: >
+        A live provision on the hub or any genesis-proven full-range pool, found by the provision
+        token its box holds: its shares, principal, accrued fees and `closesPool`, as one entry of
+        the provision list. Any wallet's provision can be read.
+      operationId: getLD2Provision
+      tags:
+        - lithosdex
+      parameters:
+        - in: path
+          name: boxId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The provision.
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Malformed box ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: No live provision with this box ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
   /dex/v2/hub/{operation}/check:
     post:
       summary: Quote a full-range custody operation
@@ -3828,6 +3865,13 @@ paths:
         What `deposit`, `resize`, `redeem`, `claim` or `flush` would move on the full-range pool
         `poolId` names, the hub by default, without signing. `signedAmountX` and `signedAmountY`
         enter the pool when positive and leave it when negative.
+
+
+        A redeem reports `closesPool`. When it is true the provision is the pool's last, and
+        redeeming it deletes the pool and its vault: the payout takes everything the pool, the vault
+        and the provision hold, unflushed and unclaimed fees and the rent buffer included, and needs
+        no current fee checkpoint. The amounts are then the pool's whole X and Y, the accrued fields
+        what the vault holds, and `payoutNanoErg` all the ERG the payout takes.
       operationId: quoteLD2HubOperation
       tags:
         - lithosdex
@@ -3863,6 +3907,73 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '404':
           description: An unknown operation, or no such pool or provision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /dex/v2/hub/{operation}:
+    post:
+      summary: Run a full-range custody operation
+      description: >
+        Sign and send `deposit`, `resize`, `redeem`, `claim` or `flush` on the full-range pool
+        `poolId` names, the hub by default, from this wallet. `refresh`, `refresh-vault` and
+        `refresh-provision` renew the pool, its vault or a provision once storage rent nears.
+        `expectedPoolBoxId` refuses the operation if the pool has moved since it was quoted.
+
+
+        A redeem reports `closesPool`. When it is true the provision was the pool's last: the pool
+        and its vault are deleted and `payoutBoxId` holds everything they and the provision held.
+      operationId: executeLD2HubOperation
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - lithosdex
+      parameters:
+        - in: path
+          name: operation
+          required: true
+          schema:
+            type: string
+            enum: [deposit, resize, redeem, claim, flush, refresh, refresh-vault, refresh-provision]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                poolId: { type: string }
+                shares: { type: string }
+                provisionBoxId: { type: string }
+                expectedPoolBoxId: { type: string }
+      responses:
+        '200':
+          description: "`txId` and the IDs of the boxes it made, such as `poolBoxId`, `payoutBoxId` and `ownerBoxId`."
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Malformed body, or `poolId` names a CL position.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: An unknown operation, or no such pool or provision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: The pool's vault or the node is unavailable. Retry.
           content:
             application/json:
               schema:

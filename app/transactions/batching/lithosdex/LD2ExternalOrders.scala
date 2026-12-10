@@ -32,7 +32,7 @@ import scala.util.Try
  *
  * Each source is sized alone against the live batch state (including any CoW crossing with
  * customer orders and `LD2_BuyLit` boxes), checked against the block's direction lock,
- * `bestExecution` and `noGap`. Sources selling the same side then join one external order that
+ * `bestExecution`, `noGap` and every order's floor. Sources selling the same side then join one external order that
  * pays one fee: best profit per unit sold first, while the combined profit after the fee rises,
  * at most one slot-0 source and [[MaxSourcesPerOrder]] in all.
  *
@@ -157,7 +157,7 @@ object LD2ExternalOrders {
     val fee = feeTerms(pair, params, litBytes, litPrice).getOrElse(return None)
 
     val eval = new BatchEvaluator(params, onPair, liveVenues, state.directions, tokenX, tokenY,
-      baseX, baseY, requiredDirection)
+      baseX, baseY, requiredDirection, orders)
 
     val sources = Vector.newBuilder[Source]
     if (deadline.hasTimeLeft())
@@ -366,7 +366,8 @@ object LD2ExternalOrders {
                                      tokenY: Array[Byte],
                                      baseX: BigInt,
                                      baseY: BigInt,
-                                     requiredDirection: Option[Boolean]) {
+                                     requiredDirection: Option[Boolean],
+                                     orders: Seq[LD2Orders.Fill]) {
     // Venues a slot-0 external order can share a batch with: every one but ErgoDEX pools and the V1 hub.
     private val v2Venues = liveVenues.filterNot(_.onePerTx)
 
@@ -414,7 +415,7 @@ object LD2ExternalOrders {
           else {
             val plan = LD2Settlement.batch(params, onPair, totalX, totalY, allLegs.map(_.toSettlementLeg))
             val updated = LD2SettlementBuilder.applyToEntries(onPair, allLegs)
-            if (plan.oneWay && plan.validFlow && plan.bestExecution(updated) && plan.noGap(updated)) {
+            if (plan.oneWay && plan.validFlow && plan.bestExecution(updated) && plan.noGap(updated) && ordersKept(plan)) {
               val ox = if (extY > 0L) plan.owedFor(BigInt(extY), sellsX = false) else BigInt(0)
               val oy = if (extX > 0L) plan.owedFor(BigInt(extX), sellsX = true) else BigInt(0)
               if (ox.isValidLong && oy.isValidLong) Some((ox.toLong, oy.toLong)) else None
@@ -422,6 +423,25 @@ object LD2ExternalOrders {
           }
         }
       }
+    }
+
+    /**
+     * Does every order beside the external one still get its floor: maxDropBps against its venues'
+     * previous-block quotes, and its minOut, or a chain hop's step minimum? A chain's last hop is
+     * checked only by the build.
+     */
+    private def ordersKept(plan: LD2Settlement.Batch): Boolean = orders.forall { order =>
+      val sellsX = order.sellsCanonicalX
+      val amount = BigInt(order.terms.amountIn)
+      val owed   = plan.owedFor(amount, sellsX)
+      val named  = order.terms.venues.map(_.toString).toSet
+      val ref    = onPair.foldLeft(BigInt(0)) { (best, e) =>
+        if (named(new ErgoId(e.id).toString)) best.max(e.quote(amount, sellsX)) else best
+      }
+      owed * 10000L >= ref * (10000L - order.terms.maxDropBps) && (order match {
+        case c: LD2Chains.Chain => c.lastHop || owed >= BigInt(c.terms.minOut)
+        case _                  => owed >= BigInt(order.terms.minOut)
+      })
     }
 
     /** Rough upper-bound Y-per-X rate for fast pre-filtering before ternary search. */

@@ -3,7 +3,8 @@
   // Value: rentBuffer, plus realX + pendingX when X is ERG
   // Liquidity and fee-vault operations for any V2 full-range pool: deposit, redeem, flush and
   // resize. The pool's vault NFT, provision token and provision guard hash come from its identity
-  // register. Policy, accumulators, identity and rent buffer are preserved on every sub-operation.
+  // register. Policy, accumulators, identity and rent buffer are preserved on every sub-operation
+  // that leaves a successor. Redeeming the last provision deletes the pool and its vault instead.
 
   // REGISTERS
   // R4: Coll[Long] - [publicFeeNum, protectedFeeNum, publicPaidOutBps, protectedPaidOutBps]
@@ -13,18 +14,26 @@
   // R8: Long - locked LP shares; live supply = Long.MaxValue - R8, never below 1,000,000
   // R9: absent
 
+  // CONSTANTS
+  // CONST_MIN_RENT: rent buffer floor
+  // CONST_PROV_SUPPLY: provision tokens the creation contract mints for every pool
+
   // CONTEXT VARS
-  // CTX(1): Int  - pool successor output index
+  // CTX(1): Int  - pool successor output index; unread when the last provision redeems
   // CTX(2): Byte - sub-operation:
   //   0 Deposit - add proportional X and Y, mint the owner NFT from INPUTS(0).id and hand one
   //               provision token to a new provision box under the provision guard
   //   1 Redeem  - burn the owner NFT, return the provision token, withdraw proportional reserves;
-  //               the provision's checkpoints must equal the current accumulators
+  //               the provision's checkpoints must equal the current accumulators.
+  //               When the pool holds every provision token but this one, it deletes the pool:
+  //               the pool, its vault (CTX 4) and the provision close; the pool NFT, vault NFT,
+  //               every provision token and the owner NFT burn; and the payout takes all the ERG,
+  //               X and Y the three boxes hold, unflushed and unclaimed fees included
   //   2 Flush   - move both pending balances to the vault and advance its checkpoints
   //   3 Resize  - flush, pay the old shares' accrued fees, record the new share count and move
   //               reserves proportionally
   // CTX(3): Int - provision input index (1, 3)
-  // CTX(4): Int - vault input index (2, 3)
+  // CTX(4): Int - vault input index (2, 3, and 1 when it deletes the pool)
   // CTX(5): Int - owner NFT input index (1, 3)
   // CTX(6): Int - new or updated provision output index (0, 3)
   // CTX(7): Int - vault successor output index (2, 3)
@@ -36,9 +45,12 @@
   //   token, and check their own layouts. A box claiming another pool's vault NFT cannot spend that
   //   vault, because the vault only accepts its own pool.
   // - Provision boxes are created only by Deposit, under the provision guard named in R7.
+  // - The creation contract mints CONST_PROV_SUPPLY provision tokens, the pool holds all but one and
+  //   the first provision holds that one. Every provision token is therefore in the pool or in one
+  //   provision box, so a pool holding all but one has exactly one provision left.
 
   val subOp           = getVar[Byte](2).get
-  val nextPool        = OUTPUTS(getVar[Int](1).get)
+  val poolOutIdx      = getVar[Int](1).getOrElse(-1)
   val provisionInIdx  = getVar[Int](3).getOrElse(-1)
   val vaultInIdx      = getVar[Int](4).getOrElse(-1)
   val ownerInIdx      = getVar[Int](5).getOrElse(-1)
@@ -54,6 +66,14 @@
   val provisionToken     = identity(3)
   val provisionGuardHash = identity(4)
   val xIsErg             = tokenX.size == 0
+
+  val tokenCount     = if (xIsErg) 3 else 4
+  val provisionIndex = tokenCount - 1
+  val yIndex         = provisionIndex - 1
+
+  // The last provision's redeem leaves no successor, so the pool box stands in for it there.
+  val isLastRedeem = subOp == 1.toByte && SELF.tokens(provisionIndex)._2 == CONST_PROV_SUPPLY - 1L
+  val nextPool     = if (isLastRedeem) SELF else OUTPUTS.getOrElse(poolOutIdx, SELF)
 
   val policy         = SELF.R4[Coll[Long]].get
   val balances       = SELF.R6[Coll[Long]].get
@@ -91,12 +111,8 @@
   val realX1 = poolX1 - nextBalances(0)
   val realY1 = yTokens(nextPool) - nextBalances(1)
 
-  val tokenCount     = if (xIsErg) 3 else 4
-  val provisionIndex = tokenCount - 1
-  val yIndex         = provisionIndex - 1
-
-  // Invariants shared by all four sub-operations.
-  val validPoolBase =
+  // The pool as every sub-operation finds it: identity, token layout and accounting.
+  val validPoolSelf =
     identity.size == 5 &&
     tokenY.size == 32 &&
     (xIsErg || tokenX.size == 32) &&
@@ -105,40 +121,47 @@
     provisionToken.size == 32 &&
     provisionGuardHash.size == 32 &&
     SELF.tokens.size == tokenCount &&
-    nextPool.tokens.size == tokenCount &&
     SELF.tokens(0)._2 == 1L &&
     SELF.tokens(0)._1 != tokenX &&
     SELF.tokens(0)._1 != tokenY &&
     SELF.tokens(0)._1 != provisionToken &&
     provisionToken != tokenX &&
     provisionToken != tokenY &&
-    nextPool.tokens(0) == SELF.tokens(0) &&
-    (xIsErg || (SELF.tokens(1)._1 == tokenX && nextPool.tokens(1)._1 == tokenX)) &&
+    (xIsErg || SELF.tokens(1)._1 == tokenX) &&
     SELF.tokens(yIndex)._1 == tokenY &&
-    nextPool.tokens(yIndex)._1 == tokenY &&
     SELF.tokens(provisionIndex)._1 == provisionToken &&
+    policy.size == 4 &&
+    lockedLp >= 0L &&
+    liveSupply >= 1000000L &&
+    balances.size == 3 &&
+    balances(2) >= CONST_MIN_RENT &&
+    balances(0) >= 0L &&
+    balances(1) >= 0L &&
+    (xIsErg || SELF.value == balances(2)) &&
+    accumulators._1 >= 0 &&
+    accumulators._2 >= 0 &&
+    realX0 > 0 &&
+    realY0 > 0
+
+  // The successor every sub-operation leaves, except the last provision's redeem.
+  val validSuccessor =
+    poolOutIdx >= 0 &&
+    poolOutIdx < OUTPUTS.size &&
+    nextPool.tokens.size == tokenCount &&
+    nextPool.tokens(0) == SELF.tokens(0) &&
+    (xIsErg || nextPool.tokens(1)._1 == tokenX) &&
+    nextPool.tokens(yIndex)._1 == tokenY &&
     nextPool.tokens(provisionIndex)._1 == provisionToken &&
     nextPool.propositionBytes == SELF.propositionBytes &&
     nextPool.R9[Coll[Byte]].isDefined == false &&
     nextPool.R4[Coll[Long]].get == policy &&
     nextPool.R5[(BigInt, BigInt)].get == accumulators &&
     nextPool.R7[Coll[Coll[Byte]]].get == identity &&
-    policy.size == 4 &&
-    lockedLp >= 0L &&
     nextLockedLp >= 0L &&
-    liveSupply >= 1000000L &&
     liveSupply + deltaShares >= 1000000L &&
-    balances.size == 3 &&
     nextBalances.size == 3 &&
     nextBalances(2) == balances(2) &&
-    balances(2) >= CONST_MIN_RENT &&
-    balances(0) >= 0L &&
-    balances(1) >= 0L &&
-    (xIsErg || (SELF.value == balances(2) && nextPool.value == nextBalances(2))) &&
-    accumulators._1 >= 0 &&
-    accumulators._2 >= 0 &&
-    realX0 > 0 &&
-    realY0 > 0 &&
+    (xIsErg || nextPool.value == nextBalances(2)) &&
     realX1 > 0 &&
     realY1 > 0
 
@@ -248,7 +271,33 @@
     val withdrawalX = if (realX0 > realX1) realX0 - realX1 else 0L.toBigInt
     val withdrawalY = if (realY0 > realY1) realY0 - realY1 else 0L.toBigInt
 
-    if (subOp == 1.toByte) {
+    if (isLastRedeem) {
+      // Delete: the last provision takes everything the pool, its vault and itself hold. No
+      // provision is left to claim from the vault, so no fee checkpoint needs to match.
+      val closingVault = INPUTS.getOrElse(vaultInIdx, SELF)
+      val poolNftId    = SELF.tokens(0)._1
+      val allBurned    = OUTPUTS.forall { (closedBox: Box) =>
+        closedBox.tokens.forall { (closedToken: (Coll[Byte], Long)) =>
+          closedToken._1 != poolNftId &&
+          closedToken._1 != vaultNft &&
+          closedToken._1 != provisionToken &&
+          closedToken._1 != ownerNftId
+        }
+      }
+      val closedErg = provisionInBox.value.toBigInt + SELF.value + closingVault.value
+
+      isValidProvisionBox(provisionInBox) &&
+      currentShares > 0L &&
+      ownerAuthorized &&
+      payoutAttributed &&
+      vaultInIdx >= 0 &&
+      vaultInIdx < INPUTS.size &&
+      closingVault.tokens(0) == (vaultNft, 1L) &&
+      allBurned &&
+      payoutBox.value.toBigInt >= closedErg &&
+      (xIsErg || xTokens(payoutBox) >= xTokens(SELF) + xTokens(closingVault)) &&
+      yTokens(payoutBox) >= yTokens(SELF) + yTokens(closingVault)
+    } else if (subOp == 1.toByte) {
       // Redeem: fees must be settled through the current accumulators before the NFT burns.
       val ownerNftBurned = OUTPUTS.forall { (burnBox: Box) =>
         burnBox.tokens.forall { (burnToken: (Coll[Byte], Long)) => burnToken._1 != ownerNftId }
@@ -317,5 +366,5 @@
     false
   }
 
-  sigmaProp(validPoolBase && subOpValid)
+  sigmaProp(validPoolSelf && (isLastRedeem || validSuccessor) && subOpValid)
 }

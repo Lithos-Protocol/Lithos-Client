@@ -15,6 +15,7 @@ import work.lithos.mutations.{Contract, InputUTXO, Mutator, Token, TxBuilder, UT
 import java.math.BigInteger
 import scala.collection.JavaConverters._
 import scala.io.Source
+import scala.util.Try
 
 /**
  * End-to-end verification of all Step 3 client builders against the real compiled [[LD2Scripts]]
@@ -138,7 +139,24 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
       val redeemPlan = LD2Custody.redeem(ctx, hubAfterResize, provAfterResize, user.getAddress)
       val redeemFund = inputAt(UTXO(contractOf(user), redeemPlan.erg + erg), ctx, 6, "1b" * 32)
-      accepts(user, redeemPlan.build(Seq(ownerAfterResize, redeemFund)))
+      val redeemSigned = accepts(user, redeemPlan.build(Seq(ownerAfterResize, redeemFund)))
+      val hubAfterRedeem = hubAfterResize.follow(InputUTXO(redeemSigned.getOutputsToSpend.get(0))).get
+
+      // The deposit's provision is now the last: redeeming it deletes the hub and its vault
+      val vaultAfterResize = InputUTXO(resizeSigned.getOutputsToSpend.get(3))
+      val lastProv  = LD2Custody.provision(InputUTXO(depSigned.getOutputsToSpend.get(1)), frScripts, ids)
+      val lastOwner = InputUTXO(depSigned.getOutputsToSpend.get(2))
+      assert(!LD2Custody.isLastProvision(hubAfterResize) && LD2Custody.isLastProvision(hubAfterRedeem))
+      assert(Try(LD2Custody.redeem(ctx, hubAfterRedeem, lastProv, user.getAddress)).isFailure)
+      val (closeErg, _, closeY) = LD2Custody.closeAmounts(hubAfterRedeem, vaultAfterResize, lastProv)
+      val closePlan   = LD2Custody.closePool(ctx, hubAfterRedeem, vaultAfterResize, lastProv, user.getAddress)
+      val closeFund   = inputAt(UTXO(contractOf(user), closePlan.erg + erg), ctx, 7, "1d" * 32)
+      val closeSigned = accepts(user, closePlan.build(Seq(lastOwner, closeFund)))
+      val closeOuts   = closeSigned.getOutputsToSpend.asScala.toVector
+      val closedIds   = Set(ids.poolNft, ids.vaultNft, ids.provisionToken, lastProv.ownerId)
+      assert(closeOuts.forall(_.getTokens.asScala.forall(t => !closedIds.contains(t.getId))))
+      assert(closeOuts.head.getValue == closeErg &&
+        closeOuts.head.getTokens.asScala.map(t => t.getId -> t.getValue).toMap == Map(litId -> closeY))
 
       // 2. CL mint request -> clTerms -> clMint -> resize -> reconfigure -> sweep -> exit
       val clSeed = LD2Genesis.CLSeed(None, litId, Reserves(20L * erg, 40L * erg, BigInt(60L * erg), BigInt(120L * erg)),

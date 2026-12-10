@@ -245,6 +245,13 @@ object LD2Scripts {
     private def minRentOnly(name: String): Contract =
       compile(name, ConstantsBuilder.create().item("CONST_MIN_RENT", LDHelpers.MIN_RENT).build())
 
+    /** Full-range liquidity op; the provision supply tells it when a redeem takes the last provision. */
+    private def fullRangeLiquidity: Contract =
+      compile("LD2_FRLiquidity", ConstantsBuilder.create()
+        .item("CONST_MIN_RENT", LDHelpers.MIN_RENT)
+        .item("CONST_PROV_SUPPLY", LDHelpers.PROV_TOKEN_SUPPLY)
+        .build())
+
     private def guarded(publicSwap: Contract, settle: Contract, admin: Contract, refresh: Contract): PoolOps = {
       val pins = Seq(publicSwap, settle, admin, refresh).flatMap(_.hashedValueBytes).toArray
       val guard = compile("LD2_PoolGuard", ConstantsBuilder.create().item("CONST_GUARD_PINS", Colls.fromArray(pins)).build())
@@ -254,7 +261,7 @@ object LD2Scripts {
     /** The one guard and op set every full-range pool runs, whatever its pair. */
     lazy val fullRange: PoolOps =
       guarded(swapOp(cl = false, settle = false), swapOp(cl = false, settle = true),
-        minRentOnly("LD2_FRLiquidity"), refreshOp(cl = false))
+        fullRangeLiquidity, refreshOp(cl = false))
 
     /** The one guard and op set every CL position runs, whatever its pair. */
     lazy val cl: PoolOps =

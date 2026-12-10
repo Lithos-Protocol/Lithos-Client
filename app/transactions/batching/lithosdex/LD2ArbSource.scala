@@ -728,11 +728,14 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           }
 
           // Limit orders sell as much as their limit allows beside the batch's other orders, each sized
-          // against those before it; one that cannot meet its limit even at its least fill is left out.
-          def sizedLimits(fills: Vector[LD2Orders.Fill], pair: (Array[Byte], Array[Byte])): Vector[LD2Orders.Fill] = {
+          // against those before it, with and without the offered LD2_BuyLit boxes. One that cannot meet
+          // its limit even at its least fill, or that time runs out before, is left out.
+          def sizedLimits(fills: Vector[LD2Orders.Fill], pair: (Array[Byte], Array[Byte]),
+                          buyLitX: BigInt): Vector[LD2Orders.Fill] = {
             val (limits, rest) = fills.partition(_.isInstanceOf[LD2Streams.LimitOrder])
             limits.collect { case l: LD2Streams.LimitOrder => l }.foldLeft(rest) { (acc, l) =>
-              LD2SettlementBuilder.sizeLimitFill(chainState, pair, acc, l).fold(acc)(acc :+ _)
+              if (!until.hasTimeLeft()) acc
+              else LD2SettlementBuilder.sizeLimitFill(chainState, pair, acc, l, buyLitX).fold(acc)(acc :+ _)
             }
           }
 
@@ -756,7 +759,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 // Truncation by budget or caps may drop orders on the net side; trim the opposing
                 // side until the batch nets the block's way again.
                 val selectedOrders = grouping.direction.fold(fitting)(dir => trimToDirection(fitting, dir, grouping.refs))
-                val pairOrders     = sizedLimits(selectedOrders.map(_.order), pair)
+                val pairOrders     = sizedLimits(selectedOrders.map(_.order), pair, buyLits.map(b => BigInt(b.sells)).sum)
                 val missingAnc     = selectedOrders.flatMap(_.ancestors).distinct.filterNot(tx => runCarried(tx.id))
                 val batchAllowance = runBudget.less(missingAnc.map(_.sizeBytes.toLong).sum, missingAnc.map(_.cost).sum)
 
@@ -767,10 +770,12 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                     else LD2ExternalOrders.best(child.context, scripts, chainState, pair, pairOrders, buyLits,
                       extSnapshot, runClaims ++ mempoolSpent, height, producer,
                       requiredDirection = grouping.direction, minProfitNanoErg = 0L, deadline = until).map(_.order)
+                  // The external order joins only a batch that takes every order; otherwise the orders go
+                  // without it, before any is dropped.
                   def buildWith(offered: Vector[LD2BuyLits.BuyLitBox]) =
                     extOpt.flatMap(ext => tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, runFunding,
                       wallet.p2pk, height, explicitArb = None, requiredDirection = grouping.direction,
-                      buyLits = offered, external = Some(ext), surpluses = surps))
+                      buyLits = offered, external = Some(ext), surpluses = surps, dropOrders = false))
                       .orElse(tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, runFunding, wallet.p2pk,
                         height, explicitArb = None, requiredDirection = grouping.direction, buyLits = offered, surpluses = surps))
                   val firstTry = buildWith(buyLits)
@@ -967,7 +972,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
    * that causes the batch to fail, retry with one order at a time (bounded by order count).
    * With `requiredDirection`, a batch is kept only if it routes no residual or routes one in that
    * direction (true for a residual in X): a retry that drops orders may not lock the pair the
-   * other way and strand the block's second batch.
+   * other way and strand the block's second batch. Without `dropOrders`, no order is dropped.
    */
   private def tryBuildPairBatch(child: LD2CandidateContext.Child,
                                 chainState: LD2SettlementBuilder.ChainState,
@@ -983,7 +988,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                 external: Option[LD2SettlementBuilder.ExternalOrder] = None,
                                 surpluses: Vector[LD2Chains.Surplus] = Vector.empty,
                                 deliverPoolIds: Option[Set[String]] = None,
-                                trySurplusesAlone: Boolean = true)
+                                trySurplusesAlone: Boolean = true,
+                                dropOrders: Boolean = true)
   : Option[(LD2SettlementBuilder.BuiltBatch, Vector[LD2Orders.Fill], Vector[LD2BuyLits.BuyLitBox])] = {
     def attemptRaw(currentOrders: Vector[LD2Orders.Fill],
                    currentBuyLits: Vector[LD2BuyLits.BuyLitBox],
@@ -1030,7 +1036,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     if (orders.isEmpty && buyLits.isEmpty && external.isEmpty)
       attempt(Vector.empty, Vector.empty).map(b => (b, Vector.empty, Vector.empty))
     else withOrders(orders).orElse {
-      orders.iterator.flatMap(single => withOrders(Vector(single))).take(1).toVector.headOption
+      if (!dropOrders) None
+      else orders.iterator.flatMap(single => withOrders(Vector(single))).take(1).toVector.headOption
     }
   }
 

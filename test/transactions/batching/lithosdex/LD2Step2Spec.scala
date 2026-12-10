@@ -170,8 +170,9 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
                             amountIn: Long,
                             height: Int,
                             venueIds: Vector[ErgoId],
-                            tag: String): LD2Orders.Order = {
-    val terms = LD2Orders.Terms(tokenIn, tokenOut, amountIn, 1L, 1000L,
+                            tag: String,
+                            minOut: Long = 1L): LD2Orders.Order = {
+    val terms = LD2Orders.Terms(tokenIn, tokenOut, amountIn, minOut, 1000L,
       LD2Settlement.Params().minLithosFeeErg, 0L, 0, height + 50, venueIds)
     val box = LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms)
     LD2Orders.parse(inputAt(box, ctx, 0, tag * 32), scripts).get
@@ -208,6 +209,40 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
         Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader), external = Some(ext.order)).get
       val signed = producer.sign(built.tx)
       signed.getSignedInputs.asScala.map(_.getId.toString) should contain allOf (aucBox.id.toString, ord.input.id.toString)
+    }
+  }
+
+  it should "pass over an external order that would push a customer order below its floor" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("7a" * 32)))
+    val litId = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("4d" * 32), ErgoId.create("4e" * 32),
+        ErgoId.create("4f" * 32), None, litId)
+      val hub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "f1"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(hub), height, "f2")
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      // The auction sells LIT into the batch, the same side as these orders.
+      val aucBox = inputAt(LD2FeeAuctions.output(scripts, Token(litId, 4L * erg),
+        Seq(2L * erg, height - 30L, 15L, 4L), Parameters.MinFee), child.context, 0, "f3" * 32)
+      val snap = LD2ExternalOrders.Snapshot(feeAuctions = Vector(LD2FeeAuctions.parse(aucBox, scripts).get))
+      val prodIn = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "f4" * 32)
+
+      def sellingLit(minOut: Long) =
+        customerOrder(child.context, scripts, lender(ctx), Some(litId), None, 10L * erg, height, Vector(hubIds.poolNft), "f5", minOut)
+      val alone = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, pair, Seq(sellingLit(1L)),
+        Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader)).get
+      val owedAlone = alone.plan.owedFor(BigInt(10L * erg), sellsX = false).toLong
+
+      LD2ExternalOrders.best(child.context, scripts, state, pair, Seq(sellingLit(1L)), Seq.empty,
+        snap, Set.empty, height, producer.contract).map(_.source) shouldBe Some("fee-auction")
+      // At exactly its own batch's rate the order has no room for more LIT sold beside it.
+      val tight = sellingLit(owedAlone)
+      producer.sign(LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, pair, Seq(tight),
+        Seq(prodIn), producer.p2pk, height, preHeader = Some(child.preHeader)).get.tx)
+      LD2ExternalOrders.best(child.context, scripts, state, pair, Seq(tight), Seq.empty,
+        snap, Set.empty, height, producer.contract) shouldBe None
     }
   }
 

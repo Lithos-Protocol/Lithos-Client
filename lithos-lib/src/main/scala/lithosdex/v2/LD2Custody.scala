@@ -11,8 +11,8 @@ import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
  * Unsigned wallet custody and maintenance transaction plans for authenticated LithosDex V2 boxes
  * under [[LD2Scripts]].
  *
- * Covers full-range liquidity operations (`deposit`, `resize`, `redeem`, `flush`, `candidateFlush`,
- * `claim`, `refreshVault`, `refreshProvision`), CL owner admin operations (`resizePosition`,
+ * Covers full-range liquidity operations (`deposit`, `resize`, `redeem`, `closePool`, `flush`,
+ * `candidateFlush`, `claim`, `refreshVault`, `refreshProvision`), CL owner admin operations (`resizePosition`,
  * `reconfigurePosition`, `sweepPosition`, `exitPosition`), and permissionless pool rent renewal
  * (`refresh`). Supports both ERG/token and token/token pairs uniformly.
  */
@@ -187,6 +187,7 @@ object LD2Custody {
     val ids             = requireFullRangeIds(pool)
     val poolScripts     = pool.scripts.fullRangePool(ids)
     val (accX, accY, _) = pool.hubAccounting
+    require(!isLastProvision(pool), "This is the pool's last provision: redeeming it closes the pool")
     require(p.x == accX && p.y == accY, "Flush and claim the provision's accrued fees before redeeming")
 
     val (deltaX, deltaY, nextPoolBox) = adjustFullRangeShares(pool, -p.shares, provDelta = 1L)
@@ -206,6 +207,67 @@ object LD2Custody {
           outputs = Seq(nextPoolBox, payoutBox, ownerReturn),
           change = change,
           burn = Seq(Token(p.ownerId, 1L))
+        )
+    }
+  }
+
+  /** True when `pool` holds every provision token but one, so redeeming that provision deletes it. */
+  def isLastProvision(pool: LD2Swaps.Pool): Boolean =
+    pool.isFullRange && pool.input.tokens.lastOption.exists(_.amount == LDHelpers.PROV_TOKEN_SUPPLY - 1L)
+
+  /**
+   * `(nanoErg, x, y)` closing `pool` pays its last provision's owner: everything the pool, its vault
+   * and the provision hold. `x` is 0 when X is ERG, since the ERG then counts it.
+   */
+  def closeAmounts(pool: LD2Swaps.Pool, vault: InputUTXO, p: Provision): (Long, Long, Long) = {
+    val erg = Math.addExact(Math.addExact(p.box.value, pool.input.value), vault.value)
+    val x   = pool.tokenX.fold(0L)(id => Math.addExact(tokenBalance(pool.input, id), tokenBalance(vault, id)))
+    val y   = Math.addExact(tokenBalance(pool.input, pool.tokenY), tokenBalance(vault, pool.tokenY))
+    (erg, x, y)
+  }
+
+  /**
+   * Full-range Op 2 sub-op 1 on the pool's last provision: delete the pool and close its vault and
+   * the provision. The pool NFT, vault NFT, every provision token and the owner NFT burn, and the
+   * payout takes everything the three boxes hold, unflushed and unclaimed fees and the rent buffer
+   * included, so no checkpoint needs to be current.
+   *
+   * Inputs:  `[0: ownerBox, 1: pool, 2: provision, 3: vault, ...funding]`.
+   * Outputs: `[0: attributedPayout, 1: ownerBoxWithoutNft]`.
+   */
+  def closePool(ctx: BlockchainContext,
+                pool: LD2Swaps.Pool,
+                vault: InputUTXO,
+                p: Provision,
+                change: Address): Plan = {
+    val ids         = requireFullRangeIds(pool)
+    val poolScripts = pool.scripts.fullRangePool(ids)
+    require(isLastProvision(pool), "Only the pool's last provision closes it")
+    require(vault.tokens.headOption.contains(Token(ids.vaultNft, 1L)), "Expected the pool's own vault")
+
+    val (ergOut, xOut, yOut) = closeAmounts(pool, vault, p)
+    // No CTX(1): a deletion has no pool successor.
+    val poolSpendInput = attachOpLogic(
+      bindOpVars(pool.input, opCode = LD2Scripts.OpAdmin, 3 -> 2, 4 -> 3, 5 -> 0, 9 -> 0)
+        .withCtxVar(2, ErgoValue.of(1.toByte)),
+      pool.ops.admin
+    )
+    val provisionSpendInput = buildProvisionInput(p, poolScripts, opCode = 1, 1 -> 1)
+    val vaultSpendInput     = bindOpVars(vault, opCode = 3, 1 -> 1)
+    val burned = Seq(Token(ids.poolNft, 1L), Token(ids.vaultNft, 1L),
+      Token(ids.provisionToken, LDHelpers.PROV_TOKEN_SUPPLY), Token(p.ownerId, 1L))
+
+    planOwnedOperation(p.ownerId, ergContribution = 0L, tokenContribution = Seq.empty, extraPayoutTopUp = 0L) {
+      (ownerBox, extraFunding) =>
+        val payoutBox   = buildAttributedPayout(ownerBox, p.box.id, pool.tokenX, xOut, pool.tokenY, yOut, baseErg = ergOut)
+        val ownerReturn = ownerBox.toUTXO.removeToken(p.ownerId, 1L)
+
+        buildWalletTx(
+          ctx = ctx,
+          inputs = Seq(ownerBox, poolSpendInput, provisionSpendInput, vaultSpendInput) ++ extraFunding,
+          outputs = Seq(payoutBox, ownerReturn),
+          change = change,
+          burn = burned
         )
     }
   }

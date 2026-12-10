@@ -1043,6 +1043,8 @@ class LD2Execution @Inject()(node: NodeContext,
     def loadTargetProvision(): LD2Custody.Provision =
       fetchAuthenticatedProvision(ctx, scripts, ids, requireField[String](body, "provisionBoxId"))
 
+    // Redeeming the pool's last provision deletes the pool and its vault, so it leaves no pool box.
+    var closesPool = false
     val custodyPlan = operation match {
       case "deposit" =>
         LD2Custody.deposit(ctx, loadExpectedHub(), requirePositiveLong(body, "shares"), change)
@@ -1052,7 +1054,10 @@ class LD2Execution @Inject()(node: NodeContext,
       case "claim" =>
         LD2Custody.claim(ctx, poolScripts, ids, loadAuthenticatedVault(), loadTargetProvision(), change)
       case "redeem" =>
-        LD2Custody.redeem(ctx, loadExpectedHub(), loadTargetProvision(), change)
+        val livePool = loadExpectedHub()
+        closesPool = LD2Custody.isLastProvision(livePool)
+        if (closesPool) LD2Custody.closePool(ctx, livePool, loadAuthenticatedVault(), loadTargetProvision(), change)
+        else LD2Custody.redeem(ctx, livePool, loadTargetProvision(), change)
       case "flush" =>
         LD2Custody.flush(ctx, loadExpectedHub(), loadAuthenticatedVault(), change)
       case "refresh" =>
@@ -1069,6 +1074,7 @@ class LD2Execution @Inject()(node: NodeContext,
       case "deposit"           => Vector("poolBoxId", "provisionBoxId", "ownerBoxId")
       case "resize"            => Vector("poolBoxId", "ownerBoxId", "provisionBoxId", "vaultBoxId")
       case "claim"             => Vector("ownerBoxId", "vaultBoxId", "provisionBoxId")
+      case "redeem" if closesPool => Vector("payoutBoxId", "ownerBoxId")
       case "redeem"            => Vector("poolBoxId", "payoutBoxId", "ownerBoxId")
       case "flush"             => Vector("poolBoxId", "vaultBoxId")
       case "refresh"           => Vector("poolBoxId")
@@ -1077,7 +1083,8 @@ class LD2Execution @Inject()(node: NodeContext,
       case _                   => Vector.empty
     }
 
-    reserveSignAndBroadcast(custodyPlan, s"hub-$operation", namedOutputs)
+    val sent = reserveSignAndBroadcast(custodyPlan, s"hub-$operation", namedOutputs)
+    if (operation == "redeem") sent ++ Json.obj("closesPool" -> closesPool) else sent
   }
 
   // ── CL position mint & admin operations ────────────────────────────────────────────────────────
@@ -1926,6 +1933,10 @@ class LD2Execution @Inject()(node: NodeContext,
     pool -> pool.fullRangeIds.getOrElse(throw LithosBadRequest(s"${pool.id} is a CL position, not a full-range pool"))
   }
 
+  /** Raw units of `id` across every entry of `box`. */
+  private def tokenAmount(box: InputUTXO, id: ErgoId): Long =
+    box.tokens.foldLeft(0L)((sum, t) => if (t.id == id) Math.addExact(sum, t.amount) else sum)
+
   private def provisionJson(pool: LD2Swaps.Pool, prov: LD2Custody.Provision, height: Int): JsObject = {
     val (accX, accY, supply) = pool.hubAccounting
     val current   = prov.x <= accX && prov.y <= accY
@@ -1947,6 +1958,8 @@ class LD2Execution @Inject()(node: NodeContext,
       "pendingX"          -> (BigInt(pool.balances(0)) * prov.shares / supply).toString,
       "pendingY"          -> (BigInt(pool.balances(1)) * prov.shares / supply).toString,
       "checkpointCurrent" -> (prov.x == accX && prov.y == accY),
+      // Redeeming the last provision deletes the pool and its vault, paying out all they hold
+      "closesPool"        -> LD2Custody.isLastProvision(pool),
       "creationHeight"    -> prov.box.input.getCreationHeight,
       "refreshEligible"   -> (height.toLong - prov.box.input.getCreationHeight > LD2Custody.ProvisionRefreshAge)
     )
@@ -1993,7 +2006,20 @@ class LD2Execution @Inject()(node: NodeContext,
     val (accX, accY, supply) = pool.hubAccounting
     def target(): LD2Custody.Provision =
       fetchAuthenticatedProvision(ctx, scripts, ids, requireField[String](body, "provisionBoxId"))
+    // ERG the payout takes when this redeem closes the pool, which pays out every box it deletes.
+    var closePayoutErg = Option.empty[Long]
     val (shares, dX, dY, feeX, feeY, warnings): (Long, Long, Long, Long, Long, Vector[String]) = operation match {
+      case "redeem" if LD2Custody.isLastProvision(pool) =>
+        val p     = target()
+        val vault = index.v2Vault(ctx, scripts, ids).get.getOrElse(
+          throw LithosUnavailable("The authenticated V2 vault is unavailable"))
+        val (erg, _, _) = LD2Custody.closeAmounts(pool, vault, p)
+        closePayoutErg = Some(erg)
+        // The pool's whole X and Y leave it; the vault's, fees no provision claimed, count as accrued
+        val poolX  = pool.tokenX.fold(pool.reserves.realX + pool.balances(0))(id => tokenAmount(pool.input, id))
+        val vaultX = pool.tokenX.fold(vault.value)(id => tokenAmount(vault, id))
+        (p.shares, -poolX, -tokenAmount(pool.input, pool.tokenY), vaultX, tokenAmount(vault, pool.tokenY),
+          Vector("This is the pool's last provision: redeeming it deletes the pool and its vault and pays out everything they hold"))
       case "deposit" =>
         val s = requirePositiveLong(body, "shares")
         val (x, y) = LD2Custody.shareAmounts(pool, s)
@@ -2039,7 +2065,8 @@ class LD2Execution @Inject()(node: NodeContext,
       "accruedY"        -> feeY.toString,
       "minerFeeNanoErg" -> minerFee.toString,
       "warnings"        -> warnings
-    )
+    ) ++ (if (operation == "redeem") Json.obj("closesPool" -> closePayoutErg.isDefined) else Json.obj()) ++
+      closePayoutErg.fold(Json.obj())(erg => Json.obj("payoutNanoErg" -> erg.toString))
   }
 
   // ── This wallet's CL positions ──

@@ -1,10 +1,10 @@
 {
   // LD2_Vault
   // Value: at least 0.1 ERG, plus flushed X fees when X is ERG
-  // Permanent singleton holding the paid-out X and Y fees flushed from one V2 full-range pool.
-  // Provisions claim their share here without contending with swaps. Checkpoints (R4, R5) advance
-  // only when the pool's flush or resize delivers the matching fees, so the vault always covers
-  // every live provision's entitlement.
+  // Singleton holding the paid-out X and Y fees flushed from one V2 full-range pool, for as long as
+  // the pool lives. Provisions claim their share here without contending with swaps. Checkpoints
+  // (R4, R5) advance only when the pool's flush or resize delivers the matching fees, so the vault
+  // always covers every live provision's entitlement. It closes with the pool's last provision.
 
   // TOKENS
   // 0: vault NFT (CONST_VAULT_NFT, 1)
@@ -29,18 +29,23 @@
   //             CTX(1): Int pool input index; CTX(2): Int vault successor output index.
   //   2 Refresh - permissionless storage-rent renewal once the vault is older than 525,600 blocks
   //             (about two years). CTX(2): Int vault successor output index.
+  //   3 Close   - burn with the pool when its last provision redeems (the pool's liquidity op,
+  //             sub-op 1, deleting the pool). CTX(1): Int pool input index. No successor.
 
   // ASSUMPTIONS
-  // - The pool's liquidity op checks the balances and checkpoints on flush and resize.
+  // - The pool's liquidity op checks the balances and checkpoints on flush and resize, and on
+  //   deletion that its last provision's payout takes everything this vault holds.
   // - Provision tokens exist only in boxes under the provision guard (see LD2_FRLiquidity).
+  // - Every pool path but deletion keeps the pool NFT in a successor, so a spend that burns it is
+  //   the pool's deletion.
   // - Claims and flushes renew the box too. Refresh is for a vault no one has touched: a pool
   //   with nothing to flush, for example one whose paid-out rates are zero. It pays no bounty,
   //   because the ERG an ERG-X vault holds above its floor is owed to provisions.
 
   val opCode        = getVar[Byte](0).get
   val targetIndex   = getVar[Int](1).getOrElse(-1)
-  val countOrOutIdx = getVar[Int](2).get
-  val nextVault     = if (opCode == 0.toByte) OUTPUTS(CONTEXT.selfBoxIndex) else OUTPUTS(countOrOutIdx)
+  val countOrOutIdx = getVar[Int](2).getOrElse(-1)
+  val nextVault     = if (opCode == 0.toByte) OUTPUTS(CONTEXT.selfBoxIndex) else OUTPUTS.getOrElse(countOrOutIdx, SELF)
   val noToken       = SELF.id.slice(0, 0)
   val xIsErg        = CONST_TOKEN_X == noToken
 
@@ -152,6 +157,26 @@
       nextVault.value >= SELF.value &&
       nextVault.R4[BigInt].get == vaultAccX &&
       nextVault.R5[BigInt].get == vaultAccY
+    )
+  } else if (opCode == 3.toByte) {
+    // Close: the pool names this vault as its input and burns its own NFT, which only its deletion
+    // does. It reads no Byte variable at index 2, which holds an Int on a claim's provision.
+    val closingKnown = targetIndex >= 0 && targetIndex < INPUTS.size
+    val closingSlot  = if (closingKnown) targetIndex.toShort else 0.toShort
+    val closingPool  = INPUTS.getOrElse(targetIndex, SELF)
+    val bothBurned   = OUTPUTS.forall { (closeBox: Box) =>
+      closeBox.tokens.forall { (closeToken: (Coll[Byte], Long)) =>
+        closeToken._1 != CONST_POOL_NFT && closeToken._1 != CONST_VAULT_NFT
+      }
+    }
+
+    sigmaProp(
+      closingKnown &&
+      SELF.tokens(0) == (CONST_VAULT_NFT, 1L) &&
+      closingPool.tokens(0) == (CONST_POOL_NFT, 1L) &&
+      CONTEXT.getVarFromInput[Byte](closingSlot, 0.toByte).getOrElse(-1.toByte) == 2.toByte &&
+      CONTEXT.getVarFromInput[Int](closingSlot, 4.toByte).getOrElse(-1) == CONTEXT.selfBoxIndex &&
+      bothBurned
     )
   } else {
     sigmaProp(false)
