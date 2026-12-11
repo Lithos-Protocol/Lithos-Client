@@ -36,11 +36,12 @@ object LD2MewPools {
   def discover(api: NodeApi,
                ctx: BlockchainContext,
                singleton: LD2SettlementBuilder.Singleton,
-               verified: VerifiedRegistry): Try[Vector[(LD2SettlementBuilder.LegacyVenue, NodeBox)]] = Try {
+               verified: VerifiedRegistry, reads: Option[LD2CandidateReads] = None): Try[Vector[(LD2SettlementBuilder.LegacyVenue, NodeBox)]] = Try {
     if (!listed(singleton)) Vector.empty
     else {
       val (found, _) = utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
-        utils.PagedScan.byTree(api, LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, MempoolOptions.ConfirmedOnly)) { indexed =>
+        reads.map(_.byTree(LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, filterSpent = false))
+          .getOrElse(utils.PagedScan.byTree(api, LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, MempoolOptions.ConfirmedOnly))) { indexed =>
         Try(indexed.box.toInputUTXO(ctx))
           .flatMap(LD2SettlementBuilder.LegacyVenue.parse(_, LD2Settlement.KindMewT2T)).toOption
           .filter(v => bothVerified(v.entry, verified))

@@ -152,7 +152,14 @@ class CandidateTxBuilder(prover: NodeWallet, nodeApi: NodeApi, config: Candidate
    * collateral token rather than by address, because anyone may fund a box at the collateral
    * address but only the emission box mints that token.
    */
-  def loadCollateral(ctx: BlockchainContext): Seq[CollateralCandidate] = {
+  def loadCollateral(ctx: BlockchainContext): Seq[CollateralCandidate] =
+    parseCollateral(ctx, collateralCarriers(ProtocolContracts(ctx).collateral.ergoTreeHex))
+
+  /** Apply the same deployment and fee checks to tracked and indexed collateral.
+   * Unchanged box IDs reuse their parsed Appkit inputs across blocks. */
+  def parseCollateral(ctx: BlockchainContext, carriers: Seq[IndexedBox],
+                      previous: Seq[CollateralCandidate] = Seq.empty): Seq[CollateralCandidate] = {
+    val cached = previous.iterator.map(b => b.id -> b).toMap
     val c = ProtocolContracts(ctx)
     // Hoisted out of the filters below. `Contract.ergoTreeHex` is a def that re-serialises the tree
     // and hex-encodes it on every call, and these run once per box across the whole active set.
@@ -160,7 +167,7 @@ class CandidateTxBuilder(prover: NodeWallet, nodeApi: NodeApi, config: Candidate
     val collateralTree = c.collateral.ergoTreeHex
     // Collateral-shaped but not necessarily under this build's script. Proof-of-spend boxes carry
     // the token too, and the gate-tree test is what keeps them out of the count below.
-    val boxes = collateralCarriers(collateralTree)
+    val boxes = carriers
       .filter(b => collateralShaped(b) && b.ergoTree != gateTree)
 
     // A box under a different collateral script is unspendable here — its gate hash, LIT id or
@@ -185,7 +192,7 @@ class CandidateTxBuilder(prover: NodeWallet, nodeApi: NodeApi, config: Candidate
 
     // A box whose fee channel does not price is unusable rather than fatal: it is one lender's box,
     // and refusing to rank it leaves collateral mining running on every other box in the set.
-    known.flatMap { box =>
+    known.flatMap { box => cached.get(box.boxId).filter(_.inclusionHeight == box.inclusionHeight).orElse {
       Try {
         val input = box.toInputUTXO(ctx)
         CollateralCandidate(input, box.inclusionHeight, RollupProtocol.finderFee(input.parseReg[Long](0)))
@@ -196,7 +203,7 @@ class CandidateTxBuilder(prover: NodeWallet, nodeApi: NodeApi, config: Candidate
             s"finder fee (${ex.getMessage})")
           None
       }
-    }
+    }}
   }
 
   /**

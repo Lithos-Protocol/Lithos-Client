@@ -101,14 +101,17 @@ object LD2CandidateFlush {
     val nodeApi     = node.getNodeApi
     val poolScripts = scripts.fullRangePool(hubIds)
 
+    lazy val market = node.candidateTracker.flatMap(_.marketAt(height - 1, parentId,
+      deadline.timeLeft.min(150.millis)))
     def loadConfirmedSingleton(tokenId: ErgoId): Option[NodeBox] =
       if (deadline.isOverdue()) None
-      else nodeApi
+      else market.flatMap(_.pins.get(tokenId.toString)).map(_.box).orElse(nodeApi
         .unspentBoxesByTokenId(tokenId.toString, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly)
         .get match {
-        case Seq(indexedBox) => Some(indexedBox.box)
+        case Seq(indexedBox) if node.candidateTracker.isEmpty ||
+            nodeApi.boxById(indexedBox.boxId).get.exists(_.boxId == indexedBox.boxId) => Some(indexedBox.box)
         case _               => None
-      }
+      })
 
     node.getClient.execute { parentCtx =>
       val parentMatches = parentCtx.getHeight.toLong + 1L == height.toLong &&

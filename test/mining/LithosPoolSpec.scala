@@ -810,6 +810,21 @@ class LithosPoolSpec extends TestKit(ActorSystem("lithos-pool-spec", LithosPoolS
     f.miner.expectMsgType[BroadcastJob]
   }
 
+  it should "publish a recovered V2 settlement below the ordinary refresh threshold" in {
+    val f = fixture(cfg.copy(blockTransactions = true, minCandidateChangeRevenue = 1000000L))
+    genesis(f)
+    val extra = pkg(revision = 1)
+    val withSettlement = extra.copy(blockTxs = extra.blockTxs.map(_.copy(
+      kind = transactions.batching.lithosdex.LD2ArbSource.SettlementKind)))
+    f.pool ! BlockPackageReady(withSettlement, refreshed = true)
+    f.node.calls.poll(200, TimeUnit.MILLISECONDS) shouldBe null
+    f.pool ! BlockPackageReady(withSettlement.copy(revision = 2, settlementRecovery = true), refreshed = true)
+    val call = nextCall(f)
+    call.txs.last should include("extra-1")
+    call.response.complete(response(call, 2))
+    f.miner.expectMsgType[BroadcastJob]
+  }
+
   it should "hold protocol work to the configured count" in {
     val f = fixture(cfg.copy(blockTransactions = true, minNewProtocolTxs = 2))
     genesis(f)

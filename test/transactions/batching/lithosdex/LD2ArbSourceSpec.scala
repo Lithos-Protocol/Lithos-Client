@@ -128,6 +128,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     val digest = tree.digest
     val rootedClient = clientWithRoot(digest)
     val rootedNode = mock[configs.NodeContext]
+    when(rootedNode.candidateTracker).thenReturn(None)
     when(rootedNode.getClient).thenReturn(rootedClient)
     when(rootedNode.getNodeApi).thenReturn(api)
     when(rootedNode.getNodeWallet).thenReturn(producer)
@@ -256,6 +257,42 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       topUp shouldBe defined
       topUp.get.kind shouldBe CandidateTopUp.Kind
 
+      // Replay with an independent lagging index. Only the block contains the live singleton,
+      // hub and order. Removing the indexed singleton proves that preparation used the tracker.
+      val chain = new transactions.batching.tracking.ScriptedChain
+      val tip = ctx.getHeight
+      chain.extend(tip - 1, tip)
+      chain.indexed = tip - 1
+      val header = chain.header(tip).copy(id = parent)
+      when(chain.api.chainSlice(Some(tip - 2), Some(tip))).thenReturn(
+        Success(Seq(chain.header(tip - 1), header)))
+      val trackedEmission = support.CollateralNodeFixtures.emissionBox(ctx,
+        lenderSet = Seq(contractOf(lenderKey).hashedPropBytes))
+      val original = Seq(toIndexed(singBox), toIndexed(hubBox)).map(b =>
+        b.copy(box = b.box.copy(boxId = b.boxId.reverse), inclusionHeight = tip - 10))
+      chain.scans((original ++ Seq(toIndexed(vaultIn), toIndexed(cfgBox), toIndexed(clBox),
+        support.CollateralNodeFixtures.indexed(trackedEmission)).map(_.copy(inclusionHeight = tip - 10))): _*)
+      val replacement = transactions.batching.tracking.TrackerFixtures.tx("replacement", original.map(_.boxId),
+        Seq(singBox, hubBox, confirmedOrderBox, otherBuyLit).map(b => toIndexed(b).box))
+      when(chain.api.blockTransactions(parent)).thenReturn(Success(Some(NodeBlockTransactions(parent, Seq(replacement), 0))))
+      val trackerNode = mock[configs.NodeContext]
+      when(trackerNode.getNetwork).thenReturn(network)
+      when(trackerNode.getNodeApi).thenReturn(chain.api)
+      val tracker = new transactions.batching.tracking.CandidateTracker(trackerNode, settings)
+      tracker.follow(tip, parent, true, worker, worker)
+      tracker.at(tip, parent, 10.seconds) shouldBe defined
+      tracker.marketAt(tip, parent, 10.seconds).get.pins(settlementNft.toString).boxId shouldBe singBox.id.toString
+      when(rootedNode.candidateTracker).thenReturn(Some(tracker))
+      when(api.unspentBoxesByTokenId(settlementNft.toString, Paging(0, 2), SortDirection.Desc,
+        MempoolOptions.ConfirmedOnly)).thenReturn(Success(Seq.empty))
+      val trackedSource = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+      Await.result(trackedSource.prepare(parent, () => Some(Set.empty)), 10.seconds)
+      trackedSource.ready(parent) shouldBe true
+      val trackedBundle = trackedSource.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow)
+      trackedBundle.flatMap(_.members).count(_.kind == LD2ArbSource.SettlementKind) should be >= 2
+      when(rootedNode.candidateTracker).thenReturn(None)
+      stubConfirmedSingleton(settlementNft, singBox)
+
       // A box anyone made under LD2_BuyLit, ahead of the real one, for a producer of its own, whose group
       // no batch can pay: on mainnet, for one, a producer script of about 3 KB, whose payout needs more
       // than the 0.001 ERG its one member funds. The wallet stands in for that here, refusing any
@@ -362,6 +399,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     val digest = tree.digest
     val rootedClient = clientWithRoot(digest)
     val rootedNode = mock[configs.NodeContext]
+    when(rootedNode.candidateTracker).thenReturn(None)
     when(rootedNode.getClient).thenReturn(rootedClient)
     when(rootedNode.getNodeApi).thenReturn(api)
     when(rootedNode.getNodeWallet).thenReturn(producer)

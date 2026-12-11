@@ -68,6 +68,44 @@ class ArbStage(nodeContext: NodeContext,
   /** The last pending view, which a build on the same observation reuses. */
   private var pendingView: Option[ArbPending] = None
   private var building = false
+
+  // A single running preparation and the newest target. Never enqueue a worker per tip.
+  private var wanted = Option.empty[Target]
+  private var preparing = Option.empty[Target]
+  private var waiting = Option.empty[Waiting]
+  private var missed = Option.empty[RequestProtectedArbTxs]
+
+  protected def preparation: Option[Preparation] = protectedSource
+
+  private def prepare(target: Target): Unit = preparation.foreach { source =>
+    if (preparing.isEmpty) {
+      preparing = Some(target)
+      val start = System.nanoTime()
+      Try(source.prepare(target.parent, () => latestMempool(25.millis.fromNow)
+        .filter(_.fresh).flatMap(_.snapshot).filter(_.anchor == target.parent).map(_.spent))(worker))
+        .fold(Future.failed, identity)
+        .onComplete(_ => self ! Prepared(target, (System.nanoTime() - start) / 1000000L))(completions)
+    }
+  }
+
+  /** Resume one parked ask on readiness or expiry. The actor and both arb workers remain free. */
+  private def resume(pending: Waiting): Unit = if (waiting.exists(_ eq pending)) {
+    waiting = None
+    val work = pending.work
+    if (wanted.exists(_.parent == work.parentId)) {
+      if (!preparation.exists(_.ready(work.parentId))) missed = Some(work)
+      startBuild(work.request, Some(work), pending.replyTo)
+    } else pending.replyTo ! BlockTxsReady(work.request.blockHeight, Seq.empty)
+  }
+
+  private def recoverMiss(): Unit = if (!building) for {
+    work <- missed
+    target <- wanted if target.parent == work.parentId
+    source <- preparation if source.ready(target.parent)
+  } {
+    missed = None
+    target.owner ! ProtectedReady(target.parent, work.genesis.txId)
+  }
   /** Pool and route counts and the route and position caps last logged, so the index logs only when they change. */
   private var logged: (Int, Int, Boolean, Boolean) = (-1, -1, false, false)
   /** ZC boxes that priced for arb but failed to sign, skipped for an hour (bounded to 1,024 entries). */
@@ -101,9 +139,47 @@ class ArbStage(nodeContext: NodeContext,
         Try(zt.follow(blockHeight - 1, parentId)).failed
           .foreach(ex => logger.warn(s"Could not pass block $parentId to ZC tracking: ${ex.getMessage}"))
       }
-      protectedSource.foreach(_.prepare(parentId)(worker))
+      preparation.foreach { _ =>
+        val target = Target(parentId, sender())
+        wanted = Some(target)
+        missed = None
+        waiting.foreach(resume)
+        prepare(target)
+      }
+
+    case Prepared(target, elapsed) if preparing.contains(target) =>
+      preparing = None
+      if (wanted.exists(_ eq target)) {
+        val ready = preparation.exists(_.ready(target.parent))
+        logger.debug(s"V2 parent=${target.parent} preparationMs=$elapsed ready=$ready")
+        if (!ready && !target.retried) {
+          val retry = target.copy(retried = true)
+          wanted = Some(retry)
+          context.system.scheduler.scheduleOnce(150.millis, self, Retry(retry))(completions)
+        } else {
+          waiting.foreach(resume)
+          recoverMiss()
+        }
+      } else wanted.foreach(prepare)
+    case Retry(target) => if (wanted.exists(_ eq target)) prepare(target)
+    case pending: Waiting => resume(pending)
 
     case request: RequestArbTxs => startBuild(request, None, sender())
+    case work: RequestProtectedArbTxs if preparation.isDefined && !wanted.exists(_.parent == work.parentId) =>
+      sender() ! BlockTxsReady(work.request.blockHeight, Seq.empty)
+    case work: RequestProtectedArbTxs if preparation.isDefined =>
+      if (building || waiting.nonEmpty) {
+        missed = Some(work)
+        sender() ! BlockTxsReady(work.request.blockHeight, Seq.empty)
+      } else if (!preparation.exists(_.ready(work.parentId)) && preparing.nonEmpty) {
+        val pending = Waiting(work, sender())
+        waiting = Some(pending)
+        context.system.scheduler.scheduleOnce(math.min(600L, math.max(1L, buildBudgetMs / 4)).millis,
+          self, pending)(completions)
+      } else {
+        if (!preparation.exists(_.ready(work.parentId))) missed = Some(work)
+        startBuild(work.request, Some(work), sender())
+      }
     case request: RequestProtectedArbTxs => startBuild(request.request, Some(request), sender())
 
     case Built(blockHeight, replyTo, result) =>
@@ -129,6 +205,7 @@ class ArbStage(nodeContext: NodeContext,
           Seq.empty[CandidateBundle]
       }
       replyTo ! BlockTxsReady(blockHeight, bundles)
+      recoverMiss()
 
     // The tracker follows a new parent through the next PrepareBlockTxs, and a stake output whose block never
     // came is dropped at the next height's stake check
@@ -338,6 +415,16 @@ class ArbStage(nodeContext: NodeContext,
 }
 
 object ArbStage {
+  /** Preparations are serialized by the actor. The observation is fetched on the preparation worker. */
+  trait Preparation {
+    def ready(parent: String): Boolean
+    def prepare(parent: String, observation: () => Option[Set[String]])(implicit worker: ExecutionContext): Future[Unit]
+  }
+  private final case class Target(parent: String, owner: ActorRef, retried: Boolean = false)
+  private final case class Prepared(target: Target, elapsed: Long)
+  private final case class Retry(target: Target)
+  private final case class Waiting(work: RequestProtectedArbTxs, replyTo: ActorRef)
+  final case class ProtectedReady(parent: String, genesisId: String)
 
   /** The least profit a cycle can take, since its profit needs an output of its own. */
   final val MinProfitOutput: Long = UTXO.MIN_CHANGE

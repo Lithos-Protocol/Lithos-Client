@@ -740,6 +740,31 @@ class CandidateBuilderSpec extends TestKit(ActorSystem("candidate-builder-spec",
     published.blockTxs.map(_.id) shouldBe Seq("ordinary")
   }
 
+  it should "coalesce late V2 readiness during assembly and ignore stale parents and genesis IDs" in {
+    import transactions.batching.arb.ArbStage.ProtectedReady
+    val arb = TestProbe()
+    val f = fixture(sources = Seq(CandidateSource("arb", arb.ref, needsGenesis = true)),
+      config = collectingConfig.copy(waitForBlockPackage = true,
+        sources = Map("arb" -> configs.CandidateSourceConfig.Default.copy(maxTxs = 4))))
+    f.builder ! ChainAdvanced(100, "parent")
+    val genesis = f.parent.expectMsgType[BlockPackageReady].pkg
+    val req = arb.fishForSpecificMessage(3.seconds) { case r: RequestProtectedArbTxs => r }
+    req.genesis.txId shouldBe genesis.collateral.txId
+    val ready = ProtectedReady("parent", req.genesis.txId)
+    arb.send(f.builder, ready.copy(parent = "old"))
+    arb.send(f.builder, ready.copy(genesisId = "old"))
+    arb.send(f.builder, ready)
+    arb.reply(BlockTxsReady(100, Seq.empty))
+    f.parent.expectMsgType[BlockPackageReady].pkg.settlementRecovery shouldBe false
+    val retry = arb.expectMsgType[RequestProtectedArbTxs]
+    retry.request.refresh shouldBe true
+    retry.genesis shouldBe req.genesis
+    arb.reply(BlockTxsReady(100, Seq.empty))
+    f.parent.expectMsgType[BlockPackageReady].pkg.settlementRecovery shouldBe true
+    arb.send(f.builder, ready)
+    arb.expectNoMessage(200.millis)
+  }
+
   it should "include the V2 flush only after other sources have claimed their inputs" in {
     val name = configs.CandidateSourceConfig.LithosDexV2Flush
     val limits = configs.CandidateSourceConfig.Default.copy(maxTxs = 1)

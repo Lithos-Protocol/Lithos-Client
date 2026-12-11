@@ -40,9 +40,10 @@ private[transactions] object LD2FeeCollection {
    * fixed window of them, up to the batcher's ceiling.
    */
   def confirmed(api: NodeApi, ctx: BlockchainContext, guard: Contract,
-                keep: InputUTXO => Boolean = _ => true): Vector[InputUTXO] =
+                keep: InputUTXO => Boolean = _ => true, reads: Option[LD2CandidateReads] = None): Vector[InputUTXO] =
     Vector(SortDirection.Asc, SortDirection.Desc).flatMap { direction =>
-      val read = utils.PagedScan.byTree(api, guard.ergoTreeHex, direction, MempoolOptions(excludeMempoolSpent = true))
+      val read = reads.map(_.byTree(guard.ergoTreeHex, direction)).getOrElse(
+        utils.PagedScan.byTree(api, guard.ergoTreeHex, direction, MempoolOptions(excludeMempoolSpent = true)))
       val kept = Vector.newBuilder[InputUTXO]
       var count = 0
       var offset = 0
@@ -67,20 +68,22 @@ private[transactions] object LD2FeeCollection {
       .sortBy(box => (box.input.getCreationHeight, box.id.toString))
 
   /** ERG-only rollup fee boxes: one holding a token can never be spent. */
-  def confirmedFeeBoxes(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Vector[InputUTXO] =
-    confirmed(api, ctx, scripts.rollupFeeBox, _.tokens.isEmpty)
+  def confirmedFeeBoxes(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled,
+                        reads: Option[LD2CandidateReads] = None): Vector[InputUTXO] =
+    confirmed(api, ctx, scripts.rollupFeeBox, _.tokens.isEmpty, reads)
 
   /**
    * Fee auctions on one of the two schedules a settlement pins. Anyone can make an auction box with
    * other terms, which may never reach a price anyone pays; one on a pinned schedule reaches its floor
    * within 250 blocks and is swept.
    */
-  def confirmedAuctions(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Vector[InputUTXO] =
+  def confirmedAuctions(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled,
+                        reads: Option[LD2CandidateReads] = None): Vector[InputUTXO] =
     confirmed(api, ctx, scripts.feeAuction, box => LD2FeeAuctions.parse(box, scripts).toOption.exists { a =>
       val schedule = (a.terms(2), a.terms(3))
       schedule == ((LD2Settlement.FastHalvingBlocks, LD2Settlement.FastMaxHalvings)) ||
         schedule == ((LD2Settlement.SlowHalvingBlocks, LD2Settlement.SlowMaxHalvings))
-    })
+    }, reads)
 
   /**
    * Merge two or more unspent confirmed ERG-only fee boxes into one ERG-only successor so

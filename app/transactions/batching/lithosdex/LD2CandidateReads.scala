@@ -1,0 +1,53 @@
+package transactions.batching.lithosdex
+
+import node.NodeApi
+import node.model.{IndexedBox, MempoolOptions, NodeBox, Paging, SortDirection}
+import transactions.batching.tracking.CandidateTracker.{Market, Protocol}
+import utils.PagedScan
+
+import scala.util.{Success, Try}
+
+/** Parent-bound reads for a single preparation. Tracked trees contain confirmed boxes only.
+ * When pending claims are unknown or a script exceeded its quota, preserve the original paged,
+ * mempool-filtered read. No mempool result is written to confirmed state. */
+private[transactions] final class LD2CandidateReads(api: NodeApi, core: Option[Protocol],
+                                                    market: Option[Market], observation: () => Option[Set[String]],
+                                                    remember: (String, IndexedBox) => Unit = (_, _) => ()) {
+  def pinned(id: String): Option[NodeBox] =
+    core.iterator.flatMap(s => Iterator(s.emission, s.config)).find(_.assets.head.tokenId == id)
+      .orElse(market.flatMap(_.pins.get(id))).map(_.box)
+
+  def standing(id: String, tree: String): Boolean =
+    pinned(id) match {
+      case Some(box) => box.ergoTree.equalsIgnoreCase(tree)
+      case None if market.isEmpty => LDDeployments.checkVault(api, id, tree) == LDDeployments.VaultCheck.Standing
+      case None =>
+        api.unspentBoxesByTokenId(id, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly).get match {
+          case Seq(b) if b.ergoTree.equalsIgnoreCase(tree) && b.assets.headOption.exists(a =>
+            a.tokenId == id && a.amount == 1L) && api.boxById(b.boxId).get.exists(_.boxId == b.boxId) =>
+            remember(id, b)
+            true
+          case _ => false
+        }
+    }
+
+  // A newly advanced parent may not have a fresh mempool observation yet. One small page
+  // handles a quiet node. Never infer absence from a full page.
+  private lazy val spent = observation().orElse {
+    api.unconfirmedTransactions(Paging(0, 33)).toOption.filter(_.size < 33)
+      .map(_.iterator.flatMap(_.inputs.iterator.map(_.boxId)).toSet)
+  }
+
+  def byTree(tree: String, direction: SortDirection, filterSpent: Boolean = true): Paging => Try[Seq[IndexedBox]] = {
+    val tracked = market.flatMap(_.trees.get(tree)).flatMap { boxes =>
+      if (boxes.isEmpty || !filterSpent) Some(boxes)
+      else spent.map(ids => boxes.filterNot(b => ids(b.boxId)))
+    }
+    tracked match {
+      case Some(boxes) =>
+        val ordered = if (direction == SortDirection.Asc) boxes else boxes.reverse
+        paging => Success(ordered.slice(paging.offset, paging.offset + paging.limit))
+      case None => PagedScan.byTree(api, tree, direction, MempoolOptions(excludeMempoolSpent = filterSpent))
+    }
+  }
+}

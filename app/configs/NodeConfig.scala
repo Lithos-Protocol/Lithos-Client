@@ -104,6 +104,7 @@ class NodeConfig(config: Configuration) extends NodeContext {
   override def getNodeWallet: NodeWallet = nodeWallet
   override def getNodeKey: String        = nodeKey
   override def getNodeApi: NodeApi       = nodeApi
+  override lazy val candidateTracker = Some(new transactions.batching.tracking.CandidateTracker(this, config))
   /**
    * `node.url` may carry its own port for a node on a custom one; when it does not, the network's
    * default port is appended as before.

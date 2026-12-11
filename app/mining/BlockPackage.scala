@@ -29,7 +29,8 @@ case class BlockPackage(blockHeight: Int,
                         share: Option[CandidateBudget] = None,
                         revenueByTx: Map[String, Long] = Map.empty,
                         protocolTxs: Set[String] = Set.empty,
-                        atomicGroups: Seq[Set[String]] = Seq.empty) {
+                        atomicGroups: Seq[Set[String]] = Seq.empty,
+                        settlementRecovery: Boolean = false) {
 
   def identity: MiningMessages.CandidateIdentity =
     MiningMessages.CandidateIdentity(blockHeight, parentId, collateral.txId, revision)

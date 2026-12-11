@@ -25,7 +25,8 @@ class CandidateBuilder(client: ErgoClient,
                        prover: NodeWallet,
                        nodeApi: NodeApi,
                        config: CandidateConfig,
-                       txSources: Seq[MiningMessages.CandidateSource]) extends Actor {
+                       txSources: Seq[MiningMessages.CandidateSource],
+                       tracking: Option[transactions.batching.tracking.CandidateTracker] = None) extends Actor {
 
   private val logger: Logger = LoggerFactory.getLogger("CandidateBuilder")
 
@@ -101,6 +102,24 @@ class CandidateBuilder(client: ErgoClient,
 
   /** The pre-loaded collateral set, and the box ranked out of it for the height being mined. */
   private var collateralSet: Vector[CollateralCandidate] = Vector.empty
+  private var refreshParent = ""
+  private var recovery = Option.empty[String]
+  private var recovered = false
+
+  private def followParent(): Unit = tracking.foreach(_.follow(blockHeight - 1, parentId,
+    config.blockTransactions && (arbStage.exists(_.needsGenesis) ||
+      askedSources.exists(_.name == configs.CandidateSourceConfig.LithosDexV2Flush)),
+    context.system.dispatchers.lookup(Contexts.key(Contexts.CandidateTracking)), ec))
+
+  /** A readiness event may overtake the answer to the first collection. Coalesce it until assembly
+   * completes, and never bypass the ordinary admission, conflict and publication checks. */
+  private def recoverSettlement(): Unit =
+    if (!recovered && collectingFor.isEmpty && !blockTxsBlockedAt.contains(blockHeight))
+      currentPackage.filter(p => recovery.contains(p.collateral.txId)).foreach { pkg =>
+        recovered = true
+        if (!pkg.blockTxs.exists(_.kind == transactions.batching.lithosdex.LD2ArbSource.SettlementKind))
+          collectBlockTxs(blockHeight, refresh = true, catchUp = true)
+      }
   private var selectedId: Option[String] = None
 
   /** Collateral boxes excluded after a build failure or rejection at this height. */
@@ -201,6 +220,9 @@ class CandidateBuilder(client: ErgoClient,
         if (blockHeight > 0) dropCandidates(blockHeight, rebuilding = height == blockHeight)
         blockHeight = height
         parentId = parent
+        recovery = None
+        recovered = false
+        followParent()
         buildGeneration = UUID.randomUUID()
         currentPackage = None
         blockTxsBlockedAt = None
@@ -269,6 +291,12 @@ class CandidateBuilder(client: ErgoClient,
           collectBlockTxs(blockHeight)
         }
       }
+
+    case transactions.batching.arb.ArbStage.ProtectedReady(parent, genesis)
+        if parent == parentId && arbStage.exists(s => s.needsGenesis && s.ref == sender()) &&
+          currentPackage.exists(_.collateral.txId == genesis) =>
+      recovery = Some(genesis)
+      recoverSettlement()
 
     case RefreshBlockPackage(identity) =>
       currentPackage.filter(_.identity.sameGenesis(identity)).foreach { pkg =>
@@ -360,13 +388,19 @@ class CandidateBuilder(client: ErgoClient,
             .filter(_ => txs.nonEmpty || attempt.refresh || config.waitForBlockPackage).foreach { pkg =>
               val updated = pkg.withBlockTxs(txs, revenue, from, late, limits, share, revenueByTx, protocol, atomicGroups)
               currentPackage = Some(updated)
-              publish(updated, "augmentedBuildMs", collectStartedAt, refreshed = attempt.refresh)
+              publish(updated.copy(settlementRecovery = attempt.catchUp), "augmentedBuildMs", collectStartedAt, refreshed = attempt.refresh)
             }
         }
       }
 
+      recoverSettlement()
+
     case CollectTimedOut(attempt) =>
       if (collectingFor.exists(_.attempt == attempt)) expireCollection(attempt)
+
+    case _: CollateralSetLoaded if tracking.isDefined && refreshParent != parentId =>
+      refreshing = false
+      if (rebuildAfterRefresh) startRefresh()
 
     case CollateralSetLoaded(boxes) =>
       refreshing = false
@@ -415,7 +449,10 @@ class CandidateBuilder(client: ErgoClient,
   /** Filters observed spends and retires spent IDs the indexer no longer reports. */
   private def usable(boxes: Seq[CollateralCandidate]): Vector[CollateralCandidate] = {
     val reported = boxes.map(_.id).toSet
-    knownSpent = knownSpent.filterKeys(reported.contains).toMap
+    val canonical = tracking.flatMap(_.at(blockHeight - 1, parentId, Duration.Zero))
+    knownSpent = knownSpent.filter { case (id, _) =>
+      reported(id) && (skipped(id) || !canonical.exists(_.collateral.contains(id)))
+    }
     boxes.filterNot(b => knownSpent.contains(b.id)).toVector
   }
 
@@ -474,26 +511,49 @@ class CandidateBuilder(client: ErgoClient,
       val generation = buildGeneration
       buildStartedAt = System.nanoTime()
       val snapshot = collateralSet
+      val parent = parentId
       val sticky = selectedId
       // knownSpent as well as skipped, because the bootstrap branch below loads its own set and
       // would otherwise be the one path that can still draw a box we watched get spent.
+      val refused = skipped
       val avoid = skipped ++ knownSpent.keySet
       Future {
         client.execute { ctx =>
-          val loaded = if (snapshot.isEmpty) Some(txBuilder.loadCollateral(ctx)) else None
+          val tracked = tracking.flatMap(_.at(height - 1, parent, 90.millis))
+          if (tracking.isDefined && parent.nonEmpty)
+            require(ctx.getHeight == height - 1 && lithosdex.v2.LD2CandidateContext.parentId(ctx) == parent,
+              "genesis context no longer matches its parent")
+          val loaded = tracked.map(s => txBuilder.parseCollateral(ctx, s.collateral.values.toVector, snapshot))
+            .orElse(if (snapshot.isEmpty) Some(txBuilder.loadCollateral(ctx)) else None)
           val all = loaded.getOrElse(snapshot)
-          val boxes = all.filterNot(b => avoid.contains(b.id))
+          // A rolled-back spend can legitimately put a box back into the authoritative set.
+          val exclusions = if (tracked.isDefined) refused else avoid
+          val boxes = all.filterNot(b => exclusions.contains(b.id))
           if (boxes.isEmpty)
             throw new CollateralNotFoundException(
-              s"no usable collateral boxes: ${all.size} live, ${avoid.size} skipped this block")
+              s"no usable collateral boxes: ${all.size} live, ${exclusions.size} skipped this block")
 
           // Keep the selected miner key at this height; otherwise draw under the configured strategy.
           val excludedKeys = lfsm.MinerExclusions.forNetwork(ctx.getNetworkType)
-          val chosen = sticky
+          def choose(boxes: Seq[CollateralCandidate]) = sticky
             .flatMap(id => boxes.find(_.id == id))
             .getOrElse(CandidateTxBuilder.draw(boxes, height, config.clearanceAge, config.collateralStrategy,
               box => box.lenderEntry.exists(excludedKeys.contains), random))
 
+          // During catch-up the index may still list a spent box. Check
+          // only the drawn ID against the node's UTXO state, with a bounded redraw.
+          var available = boxes
+          var chosen = choose(available)
+          if (tracking.isDefined && tracked.isEmpty) {
+            var checks = 0
+            while (checks < 3 && nodeApi.boxById(chosen.id).get.isEmpty) {
+              checks += 1
+              available = available.filterNot(_.id == chosen.id)
+              if (available.isEmpty || checks == 3)
+                throw new CollateralNotFoundException("no live collateral in bounded UTXO checks")
+              chosen = choose(available)
+            }
+          }
           val chosenId = chosen.id
           Try(txBuilder.buildGenesis(ctx, chosen.input, height)) match {
             case Success(data) => GenesisReady(generation, height, loaded, chosenId, data)
@@ -523,10 +583,10 @@ class CandidateBuilder(client: ErgoClient,
    * Asks every enabled source for its allowance. Each answer reaches the mailbox on its own, and the
    * round assembles once all have answered or the source deadline passes, whichever is first.
    */
-  private def collectBlockTxs(height: Int, refresh: Boolean = false): Unit =
+  private def collectBlockTxs(height: Int, refresh: Boolean = false, catchUp: Boolean = false): Unit =
     if (collectingFor.isEmpty && askedSources.nonEmpty && totalTxLimit > 0) {
       val attempt = CollectionAttempt(UUID.randomUUID(), height,
-        currentPackage.get.collateral.txId, nowNanos(), refresh)
+        currentPackage.get.collateral.txId, nowNanos(), refresh, catchUp)
       // Started with the round so assembly does not wait on it
       val round = new Collection(attempt, readBudgets(height))
       collectingFor = Some(round)
@@ -938,8 +998,17 @@ class CandidateBuilder(client: ErgoClient,
   private def startRefresh(): Unit =
     if (!refreshing) {
       refreshing = true
+      refreshParent = parentId
+      val parent = parentId
+      val height = blockHeight
+      val cached = collateralSet
+      if (height > 0) followParent()
       Future {
-        client.execute(ctx => CollateralSetLoaded(txBuilder.loadCollateral(ctx)))
+        client.execute { ctx =>
+          val tracked = tracking.flatMap(_.at(height - 1, parent, 100.millis))
+          CollateralSetLoaded(tracked.map(s => txBuilder.parseCollateral(ctx, s.collateral.values.toVector, cached))
+            .getOrElse(txBuilder.loadCollateral(ctx)))
+        }
       }(refreshEc).onComplete {
         case Success(msg) => self ! msg
         case Failure(ex) => self ! RefreshFailed(ex)
@@ -979,7 +1048,7 @@ object CandidateBuilder {
                                           data: CollateralData)
 
   private[mining] case class CollectionAttempt(id: UUID, height: Int, genesisId: String, startedAt: Long,
-                                              refresh: Boolean = false)
+                                              refresh: Boolean = false, catchUp: Boolean = false)
 
   /** One source's admitted bundles for a round; empty when it failed. `index` is its place among enabled sources. */
   private[mining] case class SourceAnswered(attempt: CollectionAttempt, index: Int, bundles: Seq[CandidateBundle])

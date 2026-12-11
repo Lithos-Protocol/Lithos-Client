@@ -37,6 +37,58 @@ class ArbStageSpec extends TestKit(ActorSystem("arb-stage-spec", ArbStageSpec.co
 
   private val tip = 1908200
 
+  "Protected preparation" should "park the first ask, coalesce tips and signal a missed deadline once" in {
+    import scala.concurrent.{ExecutionContext, Future, Promise}
+    import transactions.candidate.BlockTxMessages.RequestProtectedArbTxs
+    val chain = new ScriptedChain
+    chain.extend(tip - 1, tip + 3)
+    chain.indexed = tip
+    val (node, _, wallet) = FakeNodeContext(chain.api, numAddresses = 1)
+    val stakes = new ArbStake(() => chain.api, stakeContract(wallet), node.getNetwork, 10 * Erg)
+    val starts = TestProbe()
+    val owner = TestProbe()
+    val asks = TestProbe()
+    val ids = Vector.tabulate(4)(i => chain.header(tip + i).id)
+    val waits = ids.map(_ -> Promise[Unit]()).toMap
+    val controlled = new ArbStage.Preparation {
+      def ready(parent: String): Boolean = waits(parent).isCompleted
+      def prepare(parent: String, observation: () => Option[Set[String]])(implicit worker: ExecutionContext): Future[Unit] = {
+        starts.ref ! parent
+        waits(parent).future
+      }
+    }
+    val stage = system.actorOf(Props(new ArbStage(node, ArbConfig.Default, BatchingConfig.Default, Set.empty,
+      TrackerFixtures.tracker(chain), stakes, useTrueProp = false, buildBudgetMs = 2400L) {
+      override protected def preparation: Option[ArbStage.Preparation] = Some(controlled)
+    }))
+    val genesis = stratum.CollateralData("id", "{}", "pk", Array.emptyByteArray, Array.emptyByteArray, "c", "a")
+    def ask(i: Int): Unit = asks.send(stage, RequestProtectedArbTxs(
+      RequestArbTxs(tip + i + 1, 0, refresh = false, Seq.empty), ids(i), genesis))
+    def prepare(i: Int): Unit = owner.send(stage, PrepareBlockTxs(tip + i + 1, 1, ids(i)))
+    prepare(0)
+    starts.expectMsg(ids(0))
+    ask(0)
+    asks.expectNoMessage(80.millis)
+    waits(ids(0)).success(())
+    asks.expectMsgType[BlockTxsReady]
+    owner.expectNoMessage(80.millis)
+    prepare(1)
+    starts.expectMsg(ids(1))
+    prepare(2)
+    prepare(3)
+    // A stale ask also acts as a mailbox barrier before the old worker completes.
+    owner.send(stage, RequestProtectedArbTxs(RequestArbTxs(tip + 2, 1, false, Seq.empty), ids(1), genesis))
+    owner.expectMsgType[BlockTxsReady]
+    waits(ids(1)).success(())
+    starts.expectMsg(ids(3))
+    ask(3)
+    asks.expectMsgType[BlockTxsReady](2.seconds)
+    waits(ids(3)).success(())
+    owner.expectMsg(ArbStage.ProtectedReady(ids(3), "id"))
+    owner.expectNoMessage(100.millis)
+    system.stop(stage)
+  }
+
   "The arb stage" should "offer a signed cycle on the tracked pools, and the same cycles on a refresh without rebuilding" in {
     val chain = new ScriptedChain
     val api = chain.api

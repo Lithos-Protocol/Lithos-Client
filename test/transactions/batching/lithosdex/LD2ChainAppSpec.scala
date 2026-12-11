@@ -278,6 +278,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     val digest = tree.digest
     val rootedClient = clientWithRoot(digest)
     val rootedNode = mock[configs.NodeContext]
+    when(rootedNode.candidateTracker).thenReturn(None)
     when(rootedNode.getClient).thenReturn(rootedClient)
     when(rootedNode.getNodeApi).thenReturn(api)
     when(rootedNode.getNodeWallet).thenReturn(producer)

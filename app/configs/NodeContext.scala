@@ -27,6 +27,9 @@ trait NodeContext {
 
   def getNodeApi: NodeApi
 
+  /** Candidate-only confirmed snapshots. Standalone clients retain direct node reads. */
+  def candidateTracker: Option[transactions.batching.tracking.CandidateTracker] = None
+
   def getNodeUrl: String
 
   /**

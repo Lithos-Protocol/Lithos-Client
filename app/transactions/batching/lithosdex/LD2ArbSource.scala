@@ -24,7 +24,7 @@ import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapita
 import transactions.engine.wallet.EngineFunding
 import work.lithos.mutations.{Contract, InputUTXO, UTXO}
 
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.AtomicReference
 import scala.collection.JavaConverters._
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
@@ -53,13 +53,12 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                             legacyVenues: Vector[(ErgoId, Byte)] = Vector.empty,
                                             listV1Hub: Boolean = LD2ArbSource.DefaultListV1Hub,
                                             externalSources: LD2ArbSource.ExternalSources = LD2ArbSource.ExternalSources(),
-                                            useTrueProp: Boolean = false) {
+                                            useTrueProp: Boolean = false) extends transactions.batching.arb.ArbStage.Preparation {
 
   import LD2ArbSource._
 
   private val logger       = LoggerFactory.getLogger(getClass)
   private val parentProofs = new LD2ParentProofs(node.getNodeApi)
-  private val isPreparing  = new AtomicBoolean(false)
   // Final verdicts on which pools and positions a creation or mint contract made.
   private val verdicts     = new LDDeployments.ProvenanceCache()
   private val cachedArbIndex = new AtomicReference[Option[ArbIndex]](None)
@@ -73,27 +72,37 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   // passed over for RefusedTtlMs, so a box anyone made to fail cannot hold back the boxes behind it.
   private val refusedBoxes = new AtomicReference(Map.empty[String, Long])
 
+  /** A failed proof may be retried once by the arb actor for the same parent. */
+  def ready(parent: String): Boolean =
+    preparedSnapshot.exists(s => s.parentHeaderId == parent && (s.venues.isEmpty || s.initProof.nonEmpty))
+
   /**
    * Prepare confirmed singleton, emission boxes, authenticated venues, combined parent-UTXO proof,
    * confirmed orders and confirmed fee boxes on `worker`.
    */
-  def prepare(parent: String)(implicit worker: ExecutionContext): Future[Unit] = {
-    val alreadyPrepared = preparedSnapshot.exists(_.parentHeaderId == parent)
-    if (parent.nonEmpty && !alreadyPrepared && isPreparing.compareAndSet(false, true)) {
+  def prepare(parent: String, observation: () => Option[Set[String]] = () => None)(implicit worker: ExecutionContext): Future[Unit] = {
+    val alreadyPrepared = ready(parent)
+    if (parent.nonEmpty && !alreadyPrepared) {
       Future {
-        try {
           val nodeApi = node.getNodeApi
 
-          def loadConfirmedSingleton(tokenId: ErgoId): NodeBox = {
-            val matches = nodeApi
-              .unspentBoxesByTokenId(tokenId.toString, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly)
-              .get
-            require(matches.size == 1, s"Expected one confirmed box holding $tokenId")
-            matches.head.box
-          }
-
+          val started = System.nanoTime()
+          val until = 200.millis.fromNow
           Try(node.getClient.execute { parentCtx =>
             require(LD2CandidateContext.parentId(parentCtx) == parent, "Appkit loaded a different candidate parent")
+            val core = node.candidateTracker.flatMap(_.at(parentCtx.getHeight, parent, until.timeLeft))
+            val market = node.candidateTracker.flatMap(_.marketAt(parentCtx.getHeight, parent, until.timeLeft))
+            val reads = new LD2CandidateReads(nodeApi, core, market, observation,
+              (id, b) => node.candidateTracker.foreach(_.rememberVault(parentCtx.getHeight, parent, id, b)))
+            def loadConfirmedSingleton(tokenId: ErgoId): NodeBox = reads.pinned(tokenId.toString).getOrElse {
+              val matches = nodeApi.unspentBoxesByTokenId(tokenId.toString, Paging(0, 2),
+                SortDirection.Desc, MempoolOptions.ConfirmedOnly).get
+              require(matches.size == 1, s"Expected one confirmed box holding $tokenId")
+              val box = matches.head.box
+              if (node.candidateTracker.isDefined)
+                require(nodeApi.boxById(box.boxId).get.isDefined, s"Stale indexed NFT $tokenId")
+              box
+            }
 
             val singletonBox = loadConfirmedSingleton(scripts.protocol.settlementNft)
             require(LDDeployments.verifyV2Singleton(singletonBox, scripts),
@@ -112,7 +121,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 require(LDDeployments.verifyV2FullRange(box, scripts, ids),
                   "V2 hub guard does not match configured deployment")
                 require(
-                  LDDeployments.checkVault(nodeApi, ids.vaultNft.toString, poolScripts.vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing,
+                  reads.standing(ids.vaultNft.toString, poolScripts.vault.ergoTreeHex),
                   "V2 hub has no authenticated standing vault"
                 )
                 val pool = LD2Swaps.fullRange(box.toInputUTXO(parentCtx), scripts).get
@@ -124,10 +133,10 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               }.toOption.filter(_ != null)
             }
 
-            val (fullRanges, ergPrices) = discoverFullRanges(parentCtx, hubIds.map(_.poolNft),
+            val (fullRanges, ergPrices) = discoverFullRanges(parentCtx, reads, hubIds.map(_.poolNft),
               hubVenueOpt.map(_.pool), MaxPreparedVenues - hubVenueOpt.size, deadline)
             fullRanges.foreach { case (_, box) => boxes += box.boxId -> box }
-            val positions = discoverPositions(parentCtx, MaxPreparedVenues - hubVenueOpt.size - fullRanges.size,
+            val positions = discoverPositions(parentCtx, reads, MaxPreparedVenues - hubVenueOpt.size - fullRanges.size,
               ergPrices, deadline)
             positions.foreach { case (v, box) => boxes += box.boxId -> box }
 
@@ -163,7 +172,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 
             // Mew token/token pools with both tokens verified, when the singleton lists kind 5.
             val mewPools = LD2MewPools.discover(nodeApi, parentCtx, singleton,
-              configs.VerifiedRegistry.forNetwork(parentCtx.getNetworkType)).recover { case ex =>
+              configs.VerifiedRegistry.forNetwork(parentCtx.getNetworkType), Some(reads)).recover { case ex =>
               logger.warn(s"V2 Mew pool discovery skipped at $parent: ${ex.getMessage}")
               Vector.empty
             }.get
@@ -178,9 +187,16 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val allVenues: Vector[LD2SettlementBuilder.Venue] =
               listable(singleton.params, prioritized).take(MaxPreparedVenues).sortBy(_.idHex)
 
-            val publicGate = LD2PublicGate.load(nodeApi, parentCtx, emissionBox, singleton.input,
-              scripts.protocol.gate.ergoTreeHex).toOption
+            // The protected path never needs a queue scan. Public quotes require a complete prefix.
+            val publicGate = core match {
+              case Some(s) => Try(s.window.map(_.toInputUTXO(parentCtx))).flatMap(candidates =>
+                LD2PublicGate(emissionBox, singleton.input, candidates = candidates)).toOption
+              case None if node.candidateTracker.isDefined => None
+              case _ => LD2PublicGate.load(nodeApi, parentCtx, emissionBox, singleton.input,
+                scripts.protocol.gate.ergoTreeHex).toOption
+            }
 
+            val proofStart = System.nanoTime()
             val initProofOpt =
               if (allVenues.isEmpty) None
               else {
@@ -192,13 +208,14 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 fetched.toOption
               }
 
+            val proofEnd = System.nanoTime()
             // Orders, streams, and chains, each scanned on its own so none crowds out the others. The
             // whole script is read up to the batcher's ceiling: a newest-first window would let anyone
             // hide every older order behind a page of cheap well-formed boxes.
             def confirmedFills(tree: String, kind: String): Vector[LD2Orders.Fill] =
               if (!customerOrdersEnabled) Vector.empty
               else Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
-                utils.PagedScan.byTree(nodeApi, tree, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)))(
+                reads.byTree(tree, SortDirection.Desc))(
                 indexed => parseFill(indexed.box, parentCtx)))
                 .map { case (found, exhausted) =>
                   if (!exhausted) logger.warn(s"V2 $kind scan stopped after ${Batcher.MaxScannedPerTemplate} boxes; " +
@@ -219,7 +236,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             // boxes that never settle could fill for good.
             def oldestFirst[A](tree: String, kind: String)(parse: InputUTXO => Try[A]): Vector[A] =
               Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
-                utils.PagedScan.byTree(nodeApi, tree, SortDirection.Asc, MempoolOptions(excludeMempoolSpent = true)))(
+                reads.byTree(tree, SortDirection.Asc))(
                 indexed => Try(indexed.box.toInputUTXO(parentCtx)).flatMap(parse).toOption))
                 .map { case (found, exhausted) =>
                   if (!exhausted) logger.warn(s"V2 $kind scan stopped after ${Batcher.MaxScannedPerTemplate} boxes; " +
@@ -234,10 +251,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               LD2Chains.parseSurplus(_, scripts))
             val buyLits = oldestFirst(scripts.buyLit.ergoTreeHex, "LD2_BuyLit")(LD2BuyLits.parse(_, scripts))
 
-            val feeBoxes = LD2FeeCollection.confirmedFeeBoxes(nodeApi, parentCtx, scripts)
-            val auctions = LD2FeeCollection.confirmedAuctions(nodeApi, parentCtx, scripts)
+            val feeBoxes = LD2FeeCollection.confirmedFeeBoxes(nodeApi, parentCtx, scripts, Some(reads))
+            val auctions = LD2FeeCollection.confirmedAuctions(nodeApi, parentCtx, scripts, Some(reads))
             val (externalBase, resalePools) = prepareExternalSources(parentCtx, auctions)
             require(nodeApi.info().get.bestFullHeaderId.contains(parent), "Candidate parent changed during preparation")
+            logger.debug(s"V2 parent=$parent trackedProtocol=${core.isDefined} trackedMarket=${market.isDefined} " +
+              s"venues=${allVenues.size} venuesMs=${(proofStart - started) / 1000000L} " +
+              s"proofMs=${(proofEnd - proofStart) / 1000000L} ordersAndFeesMs=${(System.nanoTime() - proofEnd) / 1000000L}")
 
             PreparedSnapshot(
               parentHeaderId = parent,
@@ -262,9 +282,6 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             case Success(snapshot) => preparedSnapshot = Some(snapshot)
             case Failure(ex)       => logger.warn(s"V2 settlement preparation skipped at $parent: ${ex.getMessage}")
           }
-        } finally {
-          isPreparing.set(false)
-        }
       }
     } else {
       Future.successful(())
@@ -1159,7 +1176,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   : (LD2ExternalOrders.Snapshot, Vector[(ArbPool, NodeBox)]) = {
     val parsedAuctions = rawAuctions.flatMap(LD2FeeAuctions.parse(_, scripts).toOption)
     val nodeApi = node.getNodeApi
-    val indexOpt = externalSources.poolTracker.flatMap(_.latest).flatMap { tracked =>
+    val indexOpt = externalSources.poolTracker.flatMap(_.latest).filter(_.headerId == LD2CandidateContext.parentId(parentCtx)).flatMap { tracked =>
       Try {
         val next = ArbDiscovery.index(parentCtx, tracked, cachedArbIndex.get, externalSources.ergoDexConfig,
           externalSources.deniedPools, {
@@ -1220,14 +1237,14 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
    * batcher's ceiling or the deadline, and a box whose genesis was refuted once is never checked
    * again: newer boxes cannot push a pool out of reach, and each costs its maker one check.
    */
-  private def discoverFullRanges(ctx: BlockchainContext,
+  private def discoverFullRanges(ctx: BlockchainContext, reads: LD2CandidateReads,
                                  hubNft: Option[ErgoId],
                                  hub: Option[LD2Swaps.Pool],
                                  limit: Int,
                                  deadline: Deadline): (Vector[(LD2SettlementBuilder.V2Venue, NodeBox)], ErgPrices) = {
     val api  = node.getNodeApi
     val seen = scala.collection.mutable.HashSet.empty[String]
-    val candidates = scanTree(api, scripts.fullRange.guard.ergoTreeHex, "full-range pool", deadline) { box =>
+    val candidates = scanTree(reads, scripts.fullRange.guard.ergoTreeHex, "full-range pool", deadline) { box =>
       Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.fullRange(_, scripts)).toOption
         .filterNot(pool => hubNft.contains(pool.id))
         .filter(pool => seen.add(pool.id.toString))
@@ -1247,8 +1264,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 
     val listed = proven.sortBy { case (pool, _, _) => (-ergDepth(pool, prices), pool.id.toString) }.iterator
       .filter { case (_, ids, _) =>
-        deadline.hasTimeLeft() && Try(LDDeployments.checkVault(api, ids.vaultNft.toString,
-          scripts.fullRangePool(ids).vault.ergoTreeHex) == LDDeployments.VaultCheck.Standing).getOrElse(false)
+        deadline.hasTimeLeft() && Try(reads.standing(ids.vaultNft.toString,
+          scripts.fullRangePool(ids).vault.ergoTreeHex)).getOrElse(false)
       }
       .map { case (pool, _, box) => LD2SettlementBuilder.V2Venue(pool) -> box }
       .take(limit).toVector
@@ -1259,9 +1276,9 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
    * The parsed boxes under `tree`, newest first, read a page at a time to the batcher's ceiling or
    * `deadline`. A short read is logged and what was read is kept.
    */
-  private def scanTree[A](api: _root_.node.NodeApi, tree: String, what: String, deadline: Deadline)
+  private def scanTree[A](reads: LD2CandidateReads, tree: String, what: String, deadline: Deadline)
                          (parse: NodeBox => Option[A]): Vector[A] = {
-    val read  = utils.PagedScan.byTree(api, tree, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))
+    val read  = reads.byTree(tree, SortDirection.Desc)
     val found = Vector.newBuilder[A]
     var offset = 0
     var exhausted = false
@@ -1327,14 +1344,14 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
    * offsets can set anywhere; at most [[MaxPositionsPerPair]] of each pair are kept, so no pair's
    * positions crowd out another's.
    */
-  private def discoverPositions(ctx: BlockchainContext,
+  private def discoverPositions(ctx: BlockchainContext, reads: LD2CandidateReads,
                                 limit: Int,
                                 prices: ErgPrices,
                                 deadline: Deadline): Vector[(LD2SettlementBuilder.V2Venue, NodeBox)] = {
     if (limit <= 0) return Vector.empty
     val api  = node.getNodeApi
     val seen = scala.collection.mutable.HashSet.empty[String]
-    val scanned = scanTree(api, scripts.cl.guard.ergoTreeHex, "CL position", deadline) { box =>
+    val scanned = scanTree(reads, scripts.cl.guard.ergoTreeHex, "CL position", deadline) { box =>
       LDDeployments.v2PositionIdentity(box, scripts).filter(seen.add).flatMap { id =>
         Try(box.toInputUTXO(ctx)).flatMap(LD2Swaps.position(_, scripts, ErgoId.create(id)))
           .toOption.map(pool => LD2SettlementBuilder.V2Venue(pool) -> box)

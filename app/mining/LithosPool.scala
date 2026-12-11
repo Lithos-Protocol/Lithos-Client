@@ -62,7 +62,7 @@ class LithosPool(options: Options,
   protected lazy val nodeInterface: MiningNodeInterface = new MiningNodeInterface(options.nodeApiUrl)
   protected def createCandidateBuilder(): Option[ActorRef] =
     if (useCollateral) Some(context.actorOf(Props(new CandidateBuilder(
-      client, prover, Globals.getNodeConfig.getNodeApi, candidateConfig, txSources)), "candidate-builder"))
+      client, prover, Globals.getNodeConfig.getNodeApi, candidateConfig, txSources, Globals.getNodeConfig.candidateTracker)), "candidate-builder"))
     else None
   lazy val candidateBuilder: Option[ActorRef] = createCandidateBuilder()
   protected def nowNanos(): Long = System.nanoTime()
@@ -184,13 +184,16 @@ class LithosPool(options: Options,
         // source late for the served job that this refresh brings back is worth more than its ERG says
         val dropped = pkg.late.intersect(servedSources)
         val recovered = servedLate.intersect(pkg.sources)
+        val settlementRecovered = pkg.settlementRecovery && gain >= 0 &&
+          servedProtocol.subsetOf(pkg.protocolTxs) &&
+          pkg.blockTxs.exists(_.kind == transactions.batching.lithosdex.LD2ArbSource.SettlementKind)
         // Rollup and emission work earns nothing, so no revenue gain can reflect it
         val newProtocol = (pkg.protocolTxs -- servedProtocol).size
         val protocolGain = candidateConfig.refreshForProtocolTxs && newProtocol >= candidateConfig.minNewProtocolTxs
         if (judged && dropped.nonEmpty) {
           logger.warn(s"Keeping published package for block ${pkg.blockHeight}: it carries work from " +
             s"${dropped.mkString(", ")}, which did not answer the refresh")
-        } else if (!judged || recovered.nonEmpty || candidateConfig.minCandidateChangeRevenue == 0L ||
+        } else if (!judged || settlementRecovered || recovered.nonEmpty || candidateConfig.minCandidateChangeRevenue == 0L ||
           gain >= candidateConfig.minCandidateChangeRevenue || protocolGain) {
           // Taken when it is the first package for a height, a new genesis or a dirty node cache, or
           // when the refresh gains enough revenue, enough rollup or emission transactions, or brings

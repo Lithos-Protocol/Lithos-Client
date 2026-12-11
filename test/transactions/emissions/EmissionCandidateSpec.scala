@@ -165,6 +165,36 @@ class EmissionCandidateSpec extends TestKit(ActorSystem("emission-candidate-spec
 
   // ─── reading the mempool chain ───────────────────────────────────────────
 
+  "A tracked candidate" should "rank live collateral and sign activation after token scans go offline" in {
+    import transactions.batching.tracking.{CandidateTracker, ScriptedChain}
+    val chain = new ScriptedChain
+    val (node, _, wallet) = FakeNodeContext(chain.api, numAddresses = 3)
+    val tracker = new CandidateTracker(node, Configuration.empty)
+    val io = scala.concurrent.ExecutionContext.global
+    node.getClient.execute { ctx =>
+      val tip = ctx.getHeight
+      val parent = chain.headerId(tip)
+      val active = Fx.collateralBox(ctx, wallet.addresses(1), permit)
+      val state = confirmedState(ctx, Seq(wallet.addresses(1)), Seq(wallet.addresses(2))) :+ active
+      chain.extend(tip - 2, tip)
+      chain.indexed = tip
+      chain.scans(state.map(b => Fx.indexed(b)): _*)
+      tracker.follow(tip, parent, includeV2 = false, io, io)
+      val snapshot = tracker.at(tip, parent, 5.seconds).get
+      chain.scansFailing = true
+      when(chain.api.unconfirmedTransactionsByErgoTree(anyString(), any[Paging])).thenReturn(Success(Seq.empty))
+      val scans = chain.scanPages.get
+      val genesis = new mining.CandidateTxBuilder(wallet, chain.api, configs.CandidateConfig.Default)
+      val ranked = genesis.parseCollateral(ctx, snapshot.collateral.values.toVector)
+      ranked.map(_.id) shouldBe Seq(active.boxId)
+      val txs = new EmissionTransactions(wallet, chain.api, EmissionConfig.Default, UnusedWallet)
+      val (_, steps) = txs.candidateQueueSpends(ctx, tip + 1, 5, tracked = Some(snapshot))
+      steps.size shouldBe 1
+      firstInput(steps.head) shouldBe state.head.boxId
+      chain.scanPages.get shouldBe scans
+    }
+  }
+
   "The emission chain" should "be walked in spend order whatever order the mempool lists it in" in {
     // Regression: the walk asked the node for an input and decoded it as a transaction, so a spent
     // emission box read as spent without being recreated and no chain was ever walked.

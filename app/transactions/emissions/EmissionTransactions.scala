@@ -194,8 +194,11 @@ class EmissionTransactions(prover: NodeWallet,
    * script returns the whole chain; it is ordered here by which box each transaction spends.
    */
   def emissionChain(ctx: BlockchainContext, maxDepth: Int): EmissionChain = {
+    followEmission(ctx, maxDepth, emissionBox(ctx, MempoolOptions.ConfirmedOnly))
+  }
+
+  private def followEmission(ctx: BlockchainContext, maxDepth: Int, confirmed: InputUTXO): EmissionChain = {
     val nft = LFSMHelpers.getEmissionNft(ctx.getNetworkType).toString
-    val confirmed = emissionBox(ctx, MempoolOptions.ConfirmedOnly)
     if (maxDepth <= 0) EmissionChain(confirmed, Vector.empty, confirmed, complete = false)
     else {
       val page = Paging(0, maxDepth + 1)
@@ -779,11 +782,21 @@ class EmissionTransactions(prover: NodeWallet,
                            blockHeight: Int,
                            limit: Int,
                            hold: Option[QueueHold] = None,
-                           fundedOwns: Boolean = false): (CandidateQueue, Seq[EmissionSpend]) = {
+                           fundedOwns: Boolean = false,
+                           tracked: Option[transactions.batching.tracking.CandidateTracker.Protocol] = None): (CandidateQueue, Seq[EmissionSpend]) = {
     // At least one step even when broadcasts follow none: this path must know whether a spend exists.
-    val chain = emissionChain(ctx, math.max(1, config.maxChainDepth))
-    val steps = planQueue(ctx, chain.confirmed, queueView(ctx, Seq.empty, MempoolOptions.ConfirmedOnly),
-      blockHeight, limit)
+    val depth = math.max(1, config.maxChainDepth)
+    val chain = tracked.fold(emissionChain(ctx, depth))(s => followEmission(ctx, depth, s.emission.toInputUTXO(ctx)))
+    val view = tracked.fold(queueView(ctx, Seq.empty, MempoolOptions.ConfirmedOnly)) { s =>
+      val needed = math.min(limit.toLong, s.tail - s.head).toInt
+      val head = s.head
+      val confirmed = if (needed <= s.window.size && (0 until needed).forall(i => s.queue.contains(head + i))) s.window
+        else s.window ++ queueBoxes(ctx, MempoolOptions.ConfirmedOnly).filter { b =>
+          queuePosition(b.box.registerValues).exists(p => !s.queue.contains(p) && s.positions.get(p).contains(b.boxId))
+        }
+      QueueView(Seq.empty, confirmed, s.proofs.values.toVector.sortBy(b => (b.inclusionHeight, b.boxId)))
+    }
+    val steps = planQueue(ctx, chain.confirmed, view, blockHeight, limit)
     val confirmedHead = readEmission(chain.confirmed).head
     val headAdvanced = readEmission(chain.tip).head > confirmedHead
     val choice = EmissionTransactions.chooseCandidate(steps, chain.pending, chain.spends.map(_.id),
@@ -798,7 +811,8 @@ class EmissionTransactions(prover: NodeWallet,
 
     val spends =
       if (choice.steps.isEmpty) Seq.empty[EmissionSpend]
-      else buildQueueSpends(ctx, chain.confirmed, configBox(ctx), choice.steps, funded = false)
+      else buildQueueSpends(ctx, chain.confirmed, tracked.fold(configBox(ctx))(_.config.toInputUTXO(ctx)),
+        choice.steps, funded = false)
     (choice, spends)
   }
 

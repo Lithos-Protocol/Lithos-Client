@@ -108,10 +108,13 @@ trait EmissionsCore extends Actor with InjectedActorSupport {
   protected def finishEmission(): Unit = { spending = false }
 
   /** Build the fee-less copies for one height, unless this source has nothing to offer. */
-  private def startCandidateBuild(blockHeight: Int, limit: Int, replyTo: Option[ActorRef]): Unit =
+  private var candidateParent = ""
+  private def startCandidateBuild(blockHeight: Int, limit: Int, replyTo: Option[ActorRef]): Unit = {
+    val parent = candidateParent
     if (!emissionConfig.enabled || limit <= 0) emissionPreparation.answerEmpty(blockHeight, replyTo)
-    else if (!emissionPreparation.start(blockHeight, replyTo)(candidateBundles(blockHeight, limit)))
+    else if (!emissionPreparation.start(blockHeight, replyTo)(candidateBundles(blockHeight, limit, parent)))
       logger.warn(s"Every engine candidate worker is busy; emissions offer nothing for block $blockHeight")
+  }
 
   // ─── lifecycle ────────────────────────────────────────────────────────────
 
@@ -173,7 +176,9 @@ trait EmissionsCore extends Actor with InjectedActorSupport {
       emissionPreparation.drop(blockHeight)
       rest.applyOrElse(dropped, (_: Any) => ())
 
-    case PrepareBlockTxs(blockHeight, limit, _) => startCandidateBuild(blockHeight, limit, None)
+    case PrepareBlockTxs(blockHeight, limit, parent) =>
+      candidateParent = parent
+      startCandidateBuild(blockHeight, limit, None)
 
     case RequestBlockTxs(blockHeight, limit, refresh) =>
       val replyTo = sender()
@@ -190,16 +195,19 @@ trait EmissionsCore extends Actor with InjectedActorSupport {
    * state beyond the atomics in `queueOwnership`. The bundle carries no mempool ancestor: its spends
    * either stand alone or supersede the pending chain.
    */
-  private def candidateBundles(blockHeight: Int, limit: Int): Seq[transactions.candidate.CandidateBundle] =
+  private def candidateBundles(blockHeight: Int, limit: Int, parent: String): Seq[transactions.candidate.CandidateBundle] =
     try {
       require(emissionAlive.get(), "emission engine attempt was superseded")
-      client.execute(ctx => candidateBundlesAt(ctx, blockHeight, limit))
+      client.execute(ctx => candidateBundlesAt(ctx, blockHeight, limit, parent))
     } finally queueOwnership.candidateFinished(blockHeight)
 
   private def candidateBundlesAt(ctx: org.ergoplatform.appkit.BlockchainContext,
-                                 blockHeight: Int, limit: Int): Seq[transactions.candidate.CandidateBundle] = {
+                                 blockHeight: Int, limit: Int, parent: String): Seq[transactions.candidate.CandidateBundle] = {
     val (hold, fundedOwns) = queueOwnership.candidateView(blockHeight)
-    val (choice, spends) = txs.candidateQueueSpends(ctx, blockHeight, limit, hold, fundedOwns)
+    val tracked = nodeConfig.candidateTracker.flatMap(_.at(blockHeight - 1, parent, scala.concurrent.duration.Duration(150, "ms")))
+    if (tracked.nonEmpty) require(ctx.getHeight == blockHeight - 1 &&
+      lithosdex.v2.LD2CandidateContext.parentId(ctx) == parent, "emission candidate parent changed")
+    val (choice, spends) = txs.candidateQueueSpends(ctx, blockHeight, limit, hold, fundedOwns, tracked)
     queueOwnership.candidateDecided(blockHeight, choice.hold)
     // Refreshes repeat every few seconds, so only the first handover at a height runs a pass: a
     // failing funded pass then retries once a block rather than on every refresh.
