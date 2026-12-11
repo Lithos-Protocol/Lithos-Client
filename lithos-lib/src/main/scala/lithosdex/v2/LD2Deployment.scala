@@ -14,9 +14,9 @@ object LD2Deployment {
 
   // -- Testnet deployment IDs ------------
   final val SETTLEMENT_NFT_TESTNET: String      = "3cd7a34306d1c1afc01e3a2ba9cc0d5ee6ff4a16261da52df599640833415429"
-  final val HUB_POOL_NFT_TESTNET: String        = ""
-  final val HUB_VAULT_NFT_TESTNET: String       = ""
-  final val HUB_PROVISION_TOKEN_TESTNET: String = ""
+  final val HUB_POOL_NFT_TESTNET: String        = "4eb4fa79155f6e8de02fcd474f53a3c151204b0f9944a6ac68ef7ffbf5028fdd"
+  final val HUB_VAULT_NFT_TESTNET: String       = "41932036d3d4e085c4aa3e059d611404f97a34003b35930b52f8a9e6cb755625"
+  final val HUB_PROVISION_TOKEN_TESTNET: String = "ed9befe1f155d8ea9c921dc5dcd0ea468b0c2d975d0d2eca0a2b3c5135e0e0c3"
 
   // -- Mainnet deployment IDs (populated only at mainnet launch) ---------------------------------
   final val SETTLEMENT_NFT_MAINNET: String      = ""

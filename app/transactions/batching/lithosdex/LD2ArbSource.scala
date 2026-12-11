@@ -119,7 +119,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 boxes += box.boxId -> box
                 LD2SettlementBuilder.V2Venue(pool)
               }.recover { case ex =>
-                logger.debug(s"V2 hub unavailable at $parent: ${ex.getMessage}")
+                logger.info(s"V2 hub unavailable at $parent: ${ex.getMessage}")
                 null
               }.toOption.filter(_ != null)
             }
@@ -157,7 +157,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 boxes += box.boxId -> box
                 venue
               }
-              loaded.failed.foreach(ex => logger.debug(s"V1 hub unlisted at $parent: ${ex.getMessage}"))
+              loaded.failed.foreach(ex => logger.info(s"V1 hub unlisted at $parent: ${ex.getMessage}"))
               loaded.toOption
             }
 
@@ -188,7 +188,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 val fetched = parentProofs.ready(parent, ids)
                   .map(Success(_))
                   .getOrElse(parentProofs.fetch(parent, ids))
-                fetched.failed.foreach(ex => logger.debug(s"V2 init proof unavailable at $parent: ${ex.getMessage}"))
+                fetched.failed.foreach(ex => logger.info(s"V2 init proof unavailable at $parent: ${ex.getMessage}"))
                 fetched.toOption
               }
 
@@ -709,7 +709,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             } match {
               case Success(_) => true
               case Failure(ex) =>
-                logger.debug(s"V2 batch on pair $key skipped: ${ex.getMessage}")
+                logger.info(s"V2 batch on pair $key skipped: ${ex.getMessage}")
                 false
             }
 
@@ -1064,7 +1064,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         lastSigned = Some((built.tx, signed))
         true
       case Failure(ex) =>
-        logger.debug(s"V2 batch attempt refused at signing: ${ex.getMessage}")
+        logger.info(s"V2 batch attempt refused at signing: ${ex.getMessage}")
         false
     }
 

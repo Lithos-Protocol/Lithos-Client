@@ -220,6 +220,9 @@ object LD2SettlementBuilder {
         .filter(q => q.amountOut > 0L && q.amountOut < (if (sellsX) pool.reservesY else pool.reservesX))
         .map { q => val next = pool.afterSwap(q); (q.amountOut, next.reservesX, next.reservesY) }
 
+    /** The hub's input as a batch spends it: the V1 pool script reads its op, swap (0), from CTX(0). */
+    def spent: InputUTXO = input.withCtxVar(0.toByte, ErgoValue.of(0.toByte))
+
     /** The hub's successor after an exact-input swap of `amountIn`, selling ERG when `sellsX`. */
     def swapSuccessor(amountIn: Long, sellsX: Boolean): Try[(UTXO, Long)] = Try {
       val (out, _, _) = previewSwap(amountIn, sellsX).getOrElse(
@@ -1386,7 +1389,7 @@ object LD2SettlementBuilder {
           val nextBox = nextBoxRaw.setCreationHeight(height)
           val (_, nx, ny) = hub.previewSwap(planned.amountIn, planned.sellsX).get
           val nextEntry = hub.entry.copy(state = LD2Settlement.stateOf(toBoxView(nextBox, ctx)), curX = nx, curY = ny)
-          (entryIx, inSlot, outSlot, hub.input, nextBox, nextEntry)
+          (entryIx, inSlot, outSlot, hub.spent, nextBox, nextEntry)
       }
     }
 

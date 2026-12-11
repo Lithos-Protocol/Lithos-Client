@@ -2,6 +2,7 @@ package contracts.specs.lithosdex
 
 import lithosdex.v2.LD2Settlement.Params
 import lithosdex.v2.LD2SwapMath.Reserves
+import lithosdex.{LDHelpers, LDLiquidityPool}
 import lithosdex.v2._
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
@@ -20,6 +21,7 @@ import scala.collection.JavaConverters._
  *  - a chain through a Mew hop pays one fee tier for its one ErgoDEX hop
  *  - parsing a Mew pool box
  *  - choosing which Mew pools to list
+ *  - the V1 ERG/LIT hub as a leg, spent under its own swap op
  */
 class LD2MewVenueSpec extends AnyPropSpec with LD2SettlementSpecBase {
   import LD2SettlementSpecBase._
@@ -88,12 +90,13 @@ class LD2MewVenueSpec extends AnyPropSpec with LD2SettlementSpecBase {
       LD2Settlement.KindMewT2T).get
 
   private def initialState(ctx: BlockchainContext, height: Int, venues: Vector[LD2SettlementBuilder.Venue],
-                           p: Params = params): LD2SettlementBuilder.ChainState = {
+                           p: Params = params,
+                           types: BlockchainContext => Vector[Array[Byte]] = venueTypes): LD2SettlementBuilder.ChainState = {
     val scripts = v2(ctx)
     val sorted  = venues.sortBy(_.idHex)
     val entries = sorted.map(_.entry)
     val singBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
-      longs(p.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
+      longs(p.toSeq: _*), byteColls(Seq.empty), byteColls(types(ctx)),
       bytes(scripts.settlementOpHashes),
       ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries, Seq.empty))),
       bytes(Array.fill[Byte](32)(0))
@@ -169,6 +172,34 @@ class LD2MewVenueSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val mewOut = allOutputs(signed).find(_.contract == LD2Scripts.mewT2TPool).get
       assert(mewOut.tokens(2).amount > 1000L * erg && mewOut.tokens(3).amount < 1000L * erg)
       state.advance(signed, v2(s.ctx), built.updatedEntries, built.directionsAfter).get
+    }
+  }
+
+  property("An ERG/LIT batch spends the V1 hub under its swap op, CTX(0) = 0") {
+    setup { s =>
+      val v1Script = LithosDexSpecBase.compiled(s.ctx).liquidityPool
+      val v1Types: BlockchainContext => Vector[Array[Byte]] =
+        c => venueTypes(c).updated(LD2Settlement.KindV1Hub.toInt, v1Script.hashedPropBytes)
+      val p = LDLiquidityPool(100L * erg, 200L * erg, 0L, 0L, LDHelpers.GENESIS_SUPPLY, LDHelpers.GENESIS_FEE_PARAMS,
+        BigInt(0), BigInt(0), LithosDexSpecBase.poolNFT, litId, LithosDexSpecBase.provToken, LDHelpers.PROV_TOKEN_SUPPLY)
+      val v1Box = UTXO(v1Script, p.boxValue,
+        Seq(Token(p.poolNFT, 1L), Token(litId, p.tokenBalance), Token(p.provToken, p.provTokensLeft)),
+        Seq(ErgoValue.of(p.liquidityReg), longs(p.feeParams.toSeq: _*), longs(p.pendingX, p.pendingY), number(p.accX),
+          number(p.accY)))
+      val v1 = LD2SettlementBuilder.V1HubVenue.parse(inputAt(v1Box, s.ctx, 0, "5c" * 32), litId).get
+      assert(v1.input.ctxVars.isEmpty, "the listed hub carries no context variables of its own")
+      val state = initialState(s.ctx, s.height, Vector(v1), types = v1Types)
+      val leg = LD2SettlementBuilder.PlannedLeg(v1, sellsX = true, 2L * erg, v1.previewSwap(2L * erg, sellsX = true).get._1)
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val terms = LD2Orders.Terms(None, Some(litId), 2L * erg, 1L, 1000L, params.minLithosFeeErg, 0L, 0,
+        s.height + 50, Vector(p.poolNFT))
+      val order = LD2Orders.parse(inputAt(LD2Orders.fund(v2(s.ctx), contractOf(s.trader), s.trader.getAddress.getSigmaBoolean,
+        terms), s.ctx, 6, "b3" * 32), v2(s.ctx)).get
+      val built = s.build(state, pair, Seq(order), explicitLegs = Some(Vector(leg))).get
+      val hubIn = inputsWithVars(built.tx).head
+      assert(hubIn.tokens.head.id == p.poolNFT, "the hub sits at input 0")
+      assert(hubIn.ctxVars.find(_.getId == 0.toByte).map(_.getValue.getValue) == Some(0.toByte))
+      accepts(s.producer, built.tx)
     }
   }
 
