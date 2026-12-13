@@ -351,7 +351,7 @@ class LD2Execution @Inject()(node: NodeContext,
       expiryHeight = requireField[Int](body, "expiryHeight"),
       venues = venues
     )
-    if (isProtected && !terms.feeTierMet(params, ergLit, defaultLit)) {
+    if (isProtected && !terms.feeTierMet(params, if (paysLit) ergLit else Seq.empty, defaultLit)) {
       throw LithosBadRequest(
         if (paysLit) s"The LIT tier needs at least ${params.minLitTierErg} nanoERG and LIT worth ${params.minLitFeeValueErg} nanoERG"
         else s"A protected order needs a Lithos execution fee of at least ${params.minLithosFeeErg} nanoERG")
@@ -404,10 +404,10 @@ class LD2Execution @Inject()(node: NodeContext,
         .getOrElse(if (tokenInOpt.isEmpty) Some(defaultLit) else None)
       if (tokenInOpt == tokenOutOpt) throw LithosBadRequest("tokenIn and tokenOut must differ")
       lazy val singletonOpt = index.v2Singleton(ctx, scripts).get
-      lazy val liveV1Hub    = v1Hub(ctx, scripts, singletonOpt)
+      lazy val live = planningVenues(ctx, scripts, singletonOpt)
       lazy val params = singletonOpt.map(_.params).getOrElse(
         throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable"))
-      lazy val ergLit = ergLitEntries(ctx, scripts, liveV1Hub)
+      lazy val ergLit = LD2Settlement.ergLitEntries(live.map(_.entry), defaultLit.getBytes)
 
       val chunks   = optionalField[Int](body, "chunks").getOrElse(LD2Streams.DefaultChunks)
       val interval = optionalField[Int](body, "minInterval").getOrElse(LD2Streams.DefaultMinInterval)
@@ -439,8 +439,9 @@ class LD2Execution @Inject()(node: NodeContext,
         else optionalField[String](body, "lithosExecFeeLit").map(parseRawLong(_, "lithosExecFeeLit")).getOrElse(
           LD2Settlement.litFeeQuote(params, ergLit, defaultLit.getBytes, LitFeeCushionBps).getOrElse(
             throw LithosUnavailable("The listed ERG/LIT venues are too shallow to price a LIT fee")))
-      val venues = optionalField[Vector[String]](body, "venues").map(_.map(parseHexId))
-        .getOrElse(defaultVenues(ctx, scripts, tokenInOpt, tokenOutOpt, liveV1Hub))
+      val requested = optionalField[Vector[String]](body, "venues").map(_.map(parseHexId))
+      val venues = requested.getOrElse(stableReferences(live, tokenInOpt, tokenOutOpt).getOrElse(
+        throw LithosBadRequest("No full-range pool on this pair. Name the order's venues")))
 
       val terms = Try(LD2Streams.Terms(
         tokenIn = tokenInOpt,
@@ -470,7 +471,7 @@ class LD2Execution @Inject()(node: NodeContext,
       val streamBox = LD2Streams.fund(scripts, wallet.contract, cancelProp, terms)
       // One chunk at today's reserves; later chunks see the pools after arbitrage has moved them back.
       val chunkQuote = singletonOpt.flatMap(s =>
-        directQuote(ctx, scripts, s, tokenInOpt, tokenOutOpt, chunkIn, Some(venues)))
+        directQuote(live, s, tokenInOpt, tokenOutOpt, chunkIn, requested))
       val quoteJson = chunkQuote.fold(Json.obj(
         "estimatedChunkOut" -> JsNull, "estimatedTotalOut" -> JsNull, "priceImpactBps" -> JsNull,
         "effectiveFeeBps" -> JsNull, "legs" -> Json.arr())) { q =>
@@ -532,10 +533,10 @@ class LD2Execution @Inject()(node: NodeContext,
         .getOrElse(if (tokenInOpt.isEmpty) Some(defaultLit) else None)
       if (tokenInOpt == tokenOutOpt) throw LithosBadRequest("tokenIn and tokenOut must differ")
       lazy val singletonOpt = index.v2Singleton(ctx, scripts).get
-      lazy val liveV1Hub    = v1Hub(ctx, scripts, singletonOpt)
+      lazy val live = planningVenues(ctx, scripts, singletonOpt)
       lazy val params = singletonOpt.map(_.params).getOrElse(
         throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable"))
-      lazy val ergLit = ergLitEntries(ctx, scripts, liveV1Hub)
+      lazy val ergLit = LD2Settlement.ergLitEntries(live.map(_.entry), defaultLit.getBytes)
 
       val amountIn  = requirePositiveLong(body, "amountIn")
       val minOutput = requirePositiveLong(body, "minOutput")
@@ -564,8 +565,9 @@ class LD2Execution @Inject()(node: NodeContext,
         else optionalField[String](body, "lithosExecFeeLit").map(parseRawLong(_, "lithosExecFeeLit")).getOrElse(
           LD2Settlement.litFeeQuote(params, ergLit, defaultLit.getBytes, LitFeeCushionBps).getOrElse(
             throw LithosUnavailable("The listed ERG/LIT venues are too shallow to price a LIT fee")))
-      val venues = optionalField[Vector[String]](body, "venues").map(_.map(parseHexId))
-        .getOrElse(defaultVenues(ctx, scripts, tokenInOpt, tokenOutOpt, liveV1Hub))
+      val requested = optionalField[Vector[String]](body, "venues").map(_.map(parseHexId))
+      val venues = requested.getOrElse(stableReferences(live, tokenInOpt, tokenOutOpt).getOrElse(
+        throw LithosBadRequest("No full-range pool on this pair. Name the order's venues")))
 
       val terms = Try(LD2Streams.LimitTerms(
         tokenIn = tokenInOpt,
@@ -595,7 +597,7 @@ class LD2Execution @Inject()(node: NodeContext,
         throw LithosBadRequest("Wallet contract cannot sign limit order cancellation"))
       val limitBox = LD2Streams.fundLimit(scripts, wallet.contract, cancelProp, terms)
       // The whole amount at today's reserves: where the market stands against the limit.
-      val quote = singletonOpt.flatMap(s => directQuote(ctx, scripts, s, tokenInOpt, tokenOutOpt, amountIn, Some(venues)))
+      val quote = singletonOpt.flatMap(s => directQuote(live, s, tokenInOpt, tokenOutOpt, amountIn, requested))
       val quoteJson = quote.fold(Json.obj("estimatedOut" -> JsNull, "fillsNow" -> JsNull, "priceImpactBps" -> JsNull,
         "effectiveFeeBps" -> JsNull, "legs" -> Json.arr())) { q =>
         Json.obj(
@@ -1571,20 +1573,32 @@ class LD2Execution @Inject()(node: NodeContext,
                                        venues: Vector[ErgoId], effectiveFeeBps: Long, poolFeeAmountIn: Long,
                                        priceImpactBps: Long)
 
-  private def directQuote(ctx: BlockchainContext,
-                          scripts: LD2Scripts.Compiled,
+  // Default R5 references must survive withdrawal of a CL position used by today's route.
+  private def stableReferences(live: Vector[LD2SettlementBuilder.Venue],
+                               tokenIn: Option[ErgoId],
+                               tokenOut: Option[ErgoId]): Option[Vector[ErgoId]] = {
+    val (x, y) = LD2SettlementBuilder.canonicalPair(tokenIn, tokenOut)
+    val ids = live.filter(_.entry.onPair(x, y)).collect {
+      case v: LD2SettlementBuilder.V2Venue if v.pool.isFullRange => v.pool.id
+      case v: LD2SettlementBuilder.V1HubVenue => v.pool.poolNFT
+    }
+    Option(ids).filter(_.nonEmpty)
+  }
+
+  private def directQuote(liveVenues: Vector[LD2SettlementBuilder.Venue],
                           singleton: LD2SettlementBuilder.Singleton,
                           tokenIn: Option[ErgoId],
                           tokenOut: Option[ErgoId],
                           amountIn: Long,
                           namedVenues: Option[Vector[ErgoId]]): Option[DirectQuote] = {
     val params     = singleton.params
-    val liveVenues = planningVenues(ctx, scripts, Some(singleton))
     val entries    = liveVenues.map(_.entry)
-    // The residual routes only through venues the order names; a CL-only pair names what it uses.
-    val named = namedVenues.orElse(
-      Try(defaultVenues(ctx, scripts, tokenIn, tokenOut, v1Hub(ctx, scripts, Some(singleton)))).toOption)
-    val allowed = named.fold(liveVenues)(ns => liveVenues.filter(v => ns.exists(_.toString.equalsIgnoreCase(v.idHex))))
+    val named      = namedVenues.orElse(stableReferences(liveVenues, tokenIn, tokenOut))
+    // Only an explicit selection restricts the preview. Every listed rival still binds best execution.
+    val allowed    = namedVenues.fold(liveVenues) { ids =>
+      val selected = ids.map(_.toString).toSet
+      liveVenues.filter(v => selected(v.idHex))
+    }
     LD2ChainPlanner.directLegs(params, entries, allowed, tokenIn, tokenOut, amountIn).map { case (owed, legs) =>
       val traded  = legs.filter(_.amountIn > 0L)
       val inTotal = BigInt(traded.map(_.amountIn).sum)
@@ -1675,10 +1689,11 @@ class LD2Execution @Inject()(node: NodeContext,
     } else {
       val singleton = index.v2Singleton(ctx, scripts).get.getOrElse(
         throw LithosUnavailable("The live LithosDex V2 settlement singleton is unavailable"))
-      lazy val ergLit  = ergLitEntries(ctx, scripts, v1Hub(ctx, scripts, Some(singleton)))
+      lazy val live    = planningVenues(ctx, scripts, Some(singleton))
+      lazy val ergLit  = LD2Settlement.ergLitEntries(live.map(_.entry), lit.getBytes)
       val paysLit      = feeTierOf(body)
       val (ergFee, litFee) = lithosFees(body, singleton.params, ergLit, lit, paysLit)
-      val quote = directQuote(ctx, scripts, singleton, tokenInOpt, tokenOutOpt, amountIn, named)
+      val quote = directQuote(live, singleton, tokenInOpt, tokenOutOpt, amountIn, named)
         .getOrElse(throw LithosUnprocessable("No listed venue on this pair can fill the order"))
       Json.obj(
         "executionHeight"     -> ctx.getHeight,
@@ -2408,14 +2423,16 @@ class LD2Execution @Inject()(node: NodeContext,
       .foldLeft(Vector.empty[LD2SettlementBuilder.Venue])((acc, v) => if (acc.exists(_.idHex == v.idHex)) acc else acc :+ v)
   }
 
-  /** The ERG/LIT venues a settlement lists whose midpoint prices a LIT fee: full-range V2 pools and the V1 hub. */
+  /** Include authenticated CL depth in the ERG/LIT fee midpoint, as settlement does. */
   private def ergLitEntries(ctx: BlockchainContext,
                             scripts: LD2Scripts.Compiled,
                             liveV1Hub: => Option[LD2SettlementBuilder.V1HubVenue]): Seq[LD2Settlement.Entry] = {
     val lit            = scripts.protocol.litId
     val canonicalHub   = hubIdsOpt.flatMap(index.v2Hub(ctx, scripts, _).get).toVector
     val (fullRange, _) = index.v2FullRanges(ctx, scripts).get
-    val v2 = deduplicateByPoolId(canonicalHub ++ fullRange).filter(p => p.tokenX.isEmpty && p.tokenY == lit).map(_.toEntry)
+    val (positions, _) = index.v2Positions(ctx, scripts).get
+    val v2 = deduplicateByPoolId(canonicalHub ++ fullRange ++ positions)
+      .filter(p => p.tokenX.isEmpty && p.tokenY == lit).map(_.toEntry)
     v2 ++ liveV1Hub.map(_.entry).toSeq
   }
 

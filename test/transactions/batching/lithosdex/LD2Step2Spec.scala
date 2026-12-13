@@ -3,7 +3,7 @@ package transactions.batching.lithosdex
 import akka.actor.{Actor, ActorSystem, Props}
 import akka.testkit.TestKit
 import api.LDPoolIndex
-import api.LithosApiErrors.{LithosBadRequest, LithosUnavailable}
+import api.LithosApiErrors.{LithosBadRequest, LithosUnavailable, LithosUnprocessable}
 import com.google.gson.JsonParser
 import configs.{CandidateConfig, LD2AuctionBuyerConfig, LithosDexBatchingConfig}
 import contracts.specs.emission.EmissionSpecBase
@@ -1024,6 +1024,122 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
   }
 
   // ── 4. API-level LD2Execution tests (placeOrder, order-backed swap, createPool, advanceCreations) ─
+
+  "Protected routing" should "quote and sign with competitive CL without pinning it to the order" in {
+    val (node, api, producer) = FakeNodeContext(numAddresses = 1)
+    val lit = LFSMHelpers.getLitId(node.getNetwork)
+    val ids = LD2Scripts.FullRangeIds(ErgoId.create("64" * 32), ErgoId.create("65" * 32),
+      ErgoId.create("66" * 32), None, lit)
+    val config = Configuration.from(Map(
+      "lithosdex-v2.client.enabled" -> true,
+      "lithosdex-v2.settlement.listV1Hub" -> false,
+      "batching.arb.lithosdexV2.settlementNft" -> ("7a" * 32),
+      "batching.arb.lithosdexV2.poolNft" -> ids.poolNft.toString,
+      "batching.arb.lithosdexV2.vaultNft" -> ids.vaultNft.toString,
+      "batching.arb.lithosdexV2.provisionToken" -> ids.provisionToken.toString))
+    val scripts = LD2ArbSource.configuredScripts(config, node.getNetwork).get
+    val index = mock[LDPoolIndex]
+    val exec = new LD2Execution(node, index, config, system, system.deadLetters)
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hub = makeFullRange(ctx, scripts, ids, 5813390049049L, 99284021975752L, "a1")
+      val id = ErgoId.create("54" * 32)
+      val box = UTXO(scripts.cl.guard, 500L * erg + rent, Seq(Token(id, 2L), Token(lit, 8971683322224L)),
+        Seq(longs(9500L, 9970L, 15L, LDHelpers.MIN_RENT, 0L),
+          ErgoValue.pairOf(ErgoValue.of(BigInt(20257080739768L).bigInteger), ErgoValue.of(BigInt(345528262996821L).bigInteger)),
+          longs(0L, 0L, rent), byteColls(Seq(Array.emptyByteArray, lit.getBytes))))
+      val cl = LD2Swaps.position(inputAt(box, ctx, 0, "a2" * 32), scripts, id).get
+      val venues = Vector(hub, cl).map(LD2SettlementBuilder.V2Venue(_))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, venues, height, "a3")
+      when(index.v2Singleton(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Some(state.singleton)))
+      when(index.v2Hub(any[BlockchainContext], any[LD2Scripts.Compiled], any[LD2Scripts.FullRangeIds])).thenReturn(Success(Some(hub)))
+      when(index.v2FullRanges(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Vector.empty[LD2Swaps.Pool] -> false))
+      when(index.v2Positions(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Vector(cl) -> false))
+      when(api.unspentBoxesByErgoTree(any[String], any[Paging], any[SortDirection], any[MempoolOptions]))
+        .thenReturn(Success(Seq.empty[IndexedBox]))
+      val req = Json.obj("tokenIn" -> "ERG", "amountIn" -> (10L * erg).toString, "minOutput" -> "1", "feeTier" -> "lit")
+      val q = exec.checkOrder(req)
+      val expected = cl.quote(10L * erg, xIn = true, settle = true).get.amountOut
+      (q \ "amountOut").as[String] shouldBe expected.toString
+      (q \ "venues").as[Vector[String]] shouldBe Vector(ids.poolNft.toString)
+      (q \ "legs" \ 0 \ "kind").as[String] shouldBe "CL"
+      val chain = exec.placeChain(req, send = false)
+      (chain \ "mode").as[String] shouldBe "direct-only"
+      (chain \ "direct" \ "expectedOut").as[String] shouldBe expected.toString
+      (chain \ "direct" \ "venues") shouldBe (q \ "venues")
+      an[LithosUnprocessable] should be thrownBy exec.checkOrder(req ++ Json.obj("venues" -> Vector(ids.poolNft.toString)))
+      val reverse = exec.checkOrder(req ++ Json.obj("tokenIn" -> lit.toString, "tokenOut" -> "ERG",
+        "amountIn" -> (1700L * erg).toString))
+      (reverse \ "amountOut").as[String].toLong should be > 0L
+      val clOnly = Vector(venues.last.entry)
+      val tooMuch = venues.last.maxInput(sellsX = true) + 1L
+      LD2ChainPlanner.quoteDirect(state.singleton.params, clOnly, Vector(venues.last), None, Some(lit), tooMuch) shouldBe None
+      LD2ChainPlanner.quoteDirect(state.singleton.params, clOnly, Vector.empty, None, Some(lit), erg).isDefined shouldBe true
+      val fee = LD2Settlement.litFeeQuote(state.singleton.params, state.entries, lit.getBytes, 400L).get
+      (q \ "lithosExecFeeLit").as[String] shouldBe fee.toString
+      (exec.status() \ "litTierQuoteLit").as[String] shouldBe fee.toString
+      val stream = exec.placeStream(req ++ Json.obj("chunks" -> 2, "amountIn" -> (20L * erg).toString), send = false)
+      (stream \ "estimatedChunkOut").as[String] shouldBe expected.toString
+      (exec.placeLimit(req, send = false) \ "estimatedOut").as[String] shouldBe expected.toString
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(lit))
+      val hubOut = hub.quote(10L * erg, xIn = true, settle = true).get.amountOut
+      val references = (q \ "venues").as[Vector[String]].map(ErgoId.create)
+      val order = customerOrder(child.context, scripts, lender(ctx), None, Some(lit), 10L * erg, height,
+        references, "a4", hubOut)
+      val funding = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "a5" * 32)
+      val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, pair, Seq(order),
+        Seq(funding), producer.p2pk, height, preHeader = Some(child.preHeader)).get
+      built.plan.traderRouted shouldBe BigInt(expected)
+      producer.sign(built.tx).getSignedInputs.asScala.map(_.getId.toString) should contain (cl.input.id.toString)
+
+      // The same order can still clear if the position disappears and the hub meets its minimum.
+      when(index.v2Positions(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Vector.empty[LD2Swaps.Pool] -> false))
+      (exec.checkOrder(req) \ "amountOut").as[String] shouldBe hubOut.toString
+      val (nextGuard, withoutCL, next) = makeGuardAndState(ctx, scripts, producer, venues.take(1), height, "a6")
+      val rerouted = LD2SettlementBuilder.buildBatch(next.context, scripts, withoutCL, nextGuard, pair, Seq(order),
+        Seq(funding), producer.p2pk, height, preHeader = Some(next.preHeader)).get
+      rerouted.plan.traderRouted shouldBe BigInt(hubOut)
+      producer.sign(rerouted.tx).getSignedInputs.asScala.map(_.getId.toString) should contain (hub.input.id.toString)
+    }
+  }
+
+  it should "compare the split with V1 alone and refine the three-pool allocation" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("71" * 32)))
+    val lit = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      def route(x: Long, y: Long, vx: Long, vy: Long, amount: Long) = {
+        val pools = Vector(("21", "22", "23"), ("31", "32", "33")).map { case (a, b, c) =>
+          val ids = LD2Scripts.FullRangeIds(ErgoId.create(a * 32), ErgoId.create(b * 32), ErgoId.create(c * 32), None, lit)
+          LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, ids, x, y, a))
+        }
+        val v1Box = LDGenesisBuilder.n2tPool(LDContracts(node.getNetwork), N2TSeed(lit, vx, vy))
+        val v1 = LD2SettlementBuilder.V1HubVenue.parse(inputAt(v1Box, ctx, 0, "fb" * 32), lit).get
+        val live = pools :+ v1
+        val params = LD2Settlement.Params()
+        val entries = live.map(_.entry)
+        val plan = LD2ChainPlanner.directLegs(params, entries, live, None, Some(lit), amount).get
+        LD2SettlementBuilder.noGap(params, entries, plan._2) shouldBe true
+        val height = ctx.getHeight + 1
+        val types = scripts.poolTypes ++ Vector.fill(2)(Array.fill[Byte](32)(0)) :+ v1.input.contract.hashedPropBytes
+        val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, live, height, "b3", Some(types))
+        val order = customerOrder(child.context, scripts, lender(ctx), None, Some(lit), amount, height,
+          entries.map(e => new ErgoId(e.id)), "b4", plan._1)
+        val funding = inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "b5" * 32)
+        val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard,
+          LD2SettlementBuilder.canonicalPair(None, Some(lit)), Seq(order), Seq(funding), producer.p2pk, height,
+          preHeader = Some(child.preHeader)).get
+        producer.sign(built.tx)
+        plan
+      }
+      val small = route(5813385369680L, 99284101652515L, 49202489216051L, 839042149201341L, 49000000L)
+      small._1 shouldBe 833082772L
+      small._2.map(_.amountIn) shouldBe Vector(48999999L, 1L)
+      val large = route(5771453587448L, 99996557549071L, 48996288587143L, 842557305363816L, 100L * erg)
+      large._1 shouldBe 1713652232842L
+      large._2.map(_.amountIn).sum shouldBe 100L * erg
+    }
+  }
 
   "LD2Execution" should "validate placeOrder tiers, default public swaps to orders, and pre-sign 5-tx pool creation" in {
     val (node, api, wallet) = FakeNodeContext(numAddresses = 1)

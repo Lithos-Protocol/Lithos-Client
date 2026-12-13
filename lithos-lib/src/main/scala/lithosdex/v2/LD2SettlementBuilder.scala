@@ -212,7 +212,8 @@ object LD2SettlementBuilder {
     override def flipped: Boolean = false
 
     override def maxInput(sellsX: Boolean): Long =
-      if ((if (sellsX) entry.curY else entry.curX) <= 1L) 0L else Long.MaxValue / 4L
+      if ((if (sellsX) entry.curY else entry.curX) <= 1L) 0L
+      else math.min(Long.MaxValue / 4L, Long.MaxValue - (if (sellsX) pool.boxValue else pool.tokenBalance))
 
     override def previewSwap(amountIn: Long, sellsX: Boolean): Option[(Long, Long, Long)] =
       if (amountIn <= 0L) None
@@ -614,14 +615,9 @@ object LD2SettlementBuilder {
 
   // ── Equal-marginal-rate residual splitting ─────────────────────────────────────────────────────
 
-  /**
-   * Split `residualIn` across live venues on a pair at equal post-swap marginal rates, respecting
-   * CL real-reserve edges, at most one one-per-transaction leg (ErgoDEX or the V1 hub), and
-   * `LD2Settlement.Batch.bestExecution`.
-   *
-   * Uses scale-invariant water-filling over the post-swap shifted spot rate, comparing the V2 and
-   * Mew venues alone against them plus the best live one-per-transaction venue, and verifying
-   * `bestExecution` against every entry in `onPair`.
+  /** Compare executable single venues and splits by the residual output the trader retains.
+   * The contract bounds post-swap spots. The output curve's derivative gives a second split
+   * to try inside those bounds when fees differ.
    */
   def splitResidual(params: LD2Settlement.Params,
                     onPair: Seq[LD2Settlement.Entry],
@@ -635,32 +631,100 @@ object LD2SettlementBuilder {
     val liveDex = liveVenues.filter(v => v.onePerTx && v.entry.usable(sellsX) && v.maxInput(sellsX) > 0L)
       .sortBy(v => (-spotRatio(v.entry, sellsX), v.idHex)).toVector
 
-    // At most one ErgoDEX or V1 hub leg fits per batch, and if used it must satisfy bestDexLeg.
-    val bestDexOpt = liveDex.headOption.filter { dex =>
+    val eligibleDex = liveDex.filter { dex =>
       onPair.forall { rival =>
         !rival.onePerTx || rival.sameVenue(dex.entry) || !rival.usable(sellsX) ||
           LD2Settlement.rateAtLeast(dex.entry, rival, sellsX, params.bestExecutionBps)
       }
     }
+    def leg(v: Venue, amount: Long): Option[PlannedLeg] = {
+      if (amount <= 0L || amount > v.maxInput(sellsX)) None
+      else v.previewSwap(amount, sellsX).map(q => PlannedLeg(v, sellsX, amount, q._1))
+    }
+    val singles = (liveV2 ++ eligibleDex).flatMap(leg(_, residualIn)).map(Vector(_))
+    // At a V1 fee step the final unit can produce nothing. Try it on another pool instead.
+    val edgeSplits = singles.collect { case Vector(l @ PlannedLeg(_: V1HubVenue, _, _, _)) => l }
+      .flatMap { full =>
+        leg(full.venue, residualIn - 1L).filter(_.amountOut == full.amountOut).toVector.flatMap { shorter =>
+          liveV2.flatMap(leg(_, 1L)).map(other => Vector(shorter, other))
+        }
+      }
+    // One slot-zero venue per split. Keep the number of water fills independent of the legacy list.
+    val sets = Vector(liveV2) ++ eligibleDex.headOption.map(d => liveV2 :+ d)
+    val splits = sets.filter(_.size > 1).flatMap(waterFill(_, residualIn, sellsX))
+    val candidates = singles ++ edgeSplits ++ splits ++ splits.flatMap(refineSplit(_, sellsX))
+    val x = if (sellsX) BigInt(residualIn) else BigInt(0)
+    val y = if (sellsX) BigInt(0) else BigInt(residualIn)
+    candidates.map { legs =>
+      val batch = LD2Settlement.batch(params, onPair, x, y, legs.map(_.toSettlementLeg))
+      (legs, batch)
+    }.sortBy { case (legs, batch) => (-batch.traderRouted, legs.size, -batch.routeOut) }
+      .collectFirst { case (legs, batch) if {
+        val after = applyToEntries(onPair, legs)
+        batch.bestExecution(after) && batch.noGap(after)
+      } => legs }
+  }
 
-    val venueSets = Vector(liveV2) ++ bestDexOpt.map(d => liveV2 :+ d).toVector
-    val validPlans = venueSets.filter(_.nonEmpty).flatMap { candidates =>
-      waterFill(candidates, residualIn, sellsX).filter { planned =>
-        val settlementLegs = planned.map(_.toSettlementLeg)
-        val after = applyToEntries(onPair, planned)
-        val checkBatch = LD2Settlement.batch(
-          params, onPair,
-          orderedX = if (sellsX) BigInt(residualIn) else BigInt(0),
-          orderedY = if (sellsX) BigInt(0) else BigInt(residualIn),
-          legs = settlementLegs
-        )
-        checkBatch.bestExecution(after)
+  /** For input reserve X, output reserve Y and fee multiplier f, equal derivatives give
+   * input = t * sqrt(X * Y / f) - X / f. Keep the water fill's active set and verify each
+   * integer allocation against the actual swaps, including the V1 input fee staircase.
+   */
+  private def refineSplit(legs: Vector[PlannedLeg], sellsX: Boolean): Vector[Vector[PlannedLeg]] = {
+    if (legs.size < 2) return Vector.empty
+    val scale = BigInt(1) << 96
+    val total = legs.map(l => BigInt(l.amountIn)).sum
+    val caps = legs.map(_.venue.maxInput(sellsX))
+    def sideFee(hub: V1HubVenue): Long = if (sellsX) hub.pool.ergFeeNum else hub.pool.tokenFeeNum
+    val hub = legs.zipWithIndex.collectFirst {
+      case (PlannedLeg(h: V1HubVenue, _, _, _), i) => (i, sideFee(h))
+    }
+    val curves = legs.map { leg =>
+      val e = leg.venue.entry
+      val x = BigInt(e.curX) + e.virtualX
+      val y = BigInt(e.curY) + e.virtualY
+      val (in, out) = if (sellsX) (x, y) else (y, x)
+      val fee = leg.venue match {
+        case h: V1HubVenue => h.pool.dexFeeNum * (10000L - sideFee(h))
+        case _             => e.feeNum * 10000L
+      }
+      if (fee <= 0L || in <= 0 || out <= 0) return Vector.empty
+      val offset = in * scale * 100000000 / fee
+      val weight = BigInt((offset * out * scale).bigInteger.sqrt())
+      (offset, weight)
+    }
+    val budget = total * scale + curves.map(_._1).sum
+    val weights = curves.map(_._2).sum
+    val shares = curves.map { case (offset, weight) => (budget * weight / weights - offset) / scale }
+    if (shares.exists(_ <= 0)) return Vector.empty
+    val remainder = (total - shares.sum).toInt
+    val base = shares.indices.map(i => shares(i) + (if (i < remainder) 1 else 0)).toVector
+
+    // Immediately before a V1 fee increment, the same traded input costs one less raw unit.
+    // Probe a fixed neighbourhood there, sharing the difference over the other legs.
+    val probes = hub.toVector.flatMap { case (hubIndex, rate) =>
+      if (rate <= 0L) Vector.empty
+      else {
+        val n = base(hubIndex)
+        val edge = ((n * rate / 10000 + 1) * 10000 - 1) / rate
+        (0 until 8).map { step =>
+          val delta = edge - step - n
+          val count = legs.size - 1
+          base.indices.map { i =>
+            val j = if (i < hubIndex) i else i - 1
+            if (i == hubIndex) n + delta
+            else base(i) - (delta * (j + 1) / count - delta * j / count)
+          }.toVector
+        }
       }
     }
-
-    validPlans
-      .sortBy(legs => (-legs.map(l => BigInt(l.amountOut)).sum, legs.size))
-      .headOption
+    (base +: probes).flatMap { amounts =>
+      val planned = legs.indices.flatMap { i =>
+        val a = amounts(i)
+        if (a <= 0 || a > caps(i)) None
+        else legs(i).venue.previewSwap(a.toLong, sellsX).map(q => legs(i).copy(amountIn = a.toLong, amountOut = q._1))
+      }.toVector
+      if (planned.size == legs.size) Some(planned) else None
+    }
   }
 
   /**

@@ -534,6 +534,8 @@ object LD2ChainPlanner {
           Some((owed.toLong, rec, usedIds))
         }
 
+      // A capped CL quote or failed execution check must not turn into a synthetic fill.
+      case _ if liveOnPair.nonEmpty => None
       case _ =>
         // Single-entry fallback (when only `Entry` snapshots are available).
         val bestOpt = onPair
