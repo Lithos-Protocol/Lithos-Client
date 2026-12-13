@@ -1,12 +1,13 @@
 package tasks
 
 import akka.Done
-import akka.actor.{ActorSystem, CoordinatedShutdown}
+import akka.actor.{Actor, ActorSystem, CoordinatedShutdown, Props}
 import configs.{Contexts, LD2AuctionBuyerConfig, LD2ClientConfig, LD2FallbackExecutorConfig, LD2MaintenanceConfig}
 import org.slf4j.LoggerFactory
 import play.api.Configuration
 import play.api.libs.json.JsObject
 import transactions.batching.lithosdex.{LD2AuctionBuyer, LD2FallbackExecutor}
+import transactions.engine.PublicTxRetry
 import transactions.engine.execution.LD2Execution
 
 import javax.inject.{Inject, Singleton}
@@ -111,17 +112,47 @@ class LD2Maintenance(system: ActorSystem,
 
   private def scheduleWorker(operationName: String, period: FiniteDuration)(attempt: scala.concurrent.ExecutionContext => Int): Unit = {
     val dexWorker = system.dispatchers.lookup(Contexts.key(Contexts.Dex))
-    val scheduledTask = system.scheduler.scheduleWithFixedDelay(period, period)(new Runnable {
-      override def run(): Unit = Try(attempt(dexWorker)) match {
-        case Success(count) if count > 0 => log.info(s"LithosDex V2 $operationName broadcast $count transaction(s)")
-        case Success(_)                  => ()
-        case Failure(error)              => log.warn(s"LithosDex V2 $operationName skipped: ${error.getMessage}")
-      }
-    })(dexWorker)
+    val worker = system.actorOf(Props(new LD2Maintenance.PublicWorker(operationName, period, () => attempt(dexWorker))))
 
     shutdown.addTask(CoordinatedShutdown.PhaseBeforeServiceUnbind, s"stop-lithosdex-v2-$operationName") { () =>
-      scheduledTask.cancel()
+      system.stop(worker)
       Future.successful(Done)
+    }
+  }
+}
+
+private object LD2Maintenance {
+  private case class Finished(result: Try[Int])
+
+  /** One pass at a time per source. Collapse any number of new revisions into one follow-up. */
+  final class PublicWorker(name: String, period: FiniteDuration, attempt: () => Int) extends Actor {
+    import context.dispatcher
+    private val log = LoggerFactory.getLogger(getClass)
+    private val worker = context.system.dispatchers.lookup(Contexts.key(Contexts.Dex))
+    private val timer = context.system.scheduler.scheduleWithFixedDelay(1.second, period, self, PublicTxRetry.Recheck)
+    private var busy = false
+    private var again = false
+
+    override def preStart(): Unit = context.system.eventStream.subscribe(self, PublicTxRetry.Recheck.getClass)
+    override def postStop(): Unit = {
+      timer.cancel()
+      context.system.eventStream.unsubscribe(self)
+    }
+
+    override def receive: Receive = {
+      case PublicTxRetry.Recheck if busy => again = true
+      case PublicTxRetry.Recheck =>
+        busy = true
+        Try(Future(attempt())(worker).onComplete(result => self ! Finished(result)))
+          .failed.foreach(ex => self ! Finished(Failure(ex)))
+      case Finished(result) =>
+        busy = false
+        result match {
+          case Success(count) if count > 0 => log.info(s"LithosDex V2 $name broadcast $count transaction(s)")
+          case Success(_) => ()
+          case Failure(error) => log.warn(s"LithosDex V2 $name skipped: ${error.getMessage}")
+        }
+        if (again) { again = false; self ! PublicTxRetry.Recheck }
     }
   }
 }

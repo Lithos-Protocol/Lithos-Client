@@ -10,11 +10,12 @@ import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
 import org.ergoplatform.appkit.{BlockchainContext, Parameters, SignedTransaction}
 import org.slf4j.LoggerFactory
 import play.api.Configuration
-import transactions.batching.Batcher
+import transactions.batching.{Batcher, PublicRetryBackoff}
 import transactions.batching.arb._
 import transactions.batching.tracking.{PoolDeployment, PoolTracker}
 import transactions.candidate.BlockTxMessages.CandidateTx
-import transactions.engine.EngineBroadcast
+import state.synchronization.CompleteMempool
+import transactions.engine.{EngineBroadcast, PublicTxRetry}
 import transactions.engine.wallet.EngineFunding
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
@@ -143,9 +144,8 @@ object LD2AuctionMempoolArb {
     val auctionIns = LD2FeeAuctions.buyInputs(planned.auctions, payoutIdx = 1, firstInputIdx = 1)
     val inputs     = (swap.pool.legInput(poolBox, swap, Seq.empty) +: auctionIns) ++ funding
     val height     = math.max(planned.height, TxBuilder.newestInput(inputs))
-    val signingCtx =
-      if (height == ctx.getHeight + 1) LD2CandidateContext.upcoming(ctx, wallet.p2pk.getPublicKeyGE)
-      else LD2CandidateContext.child(ctx, height, wallet.p2pk.getPublicKeyGE).context
+    val signingCtx = LD2CandidateContext.admission(ctx)
+    require(height == signingCtx.getHeight && height == planned.height, "Auction plan is for a different block")
     val poolOut    = swap.pool.legSuccessor(poolBox, swap).setCreationHeight(height)
     val payoutOut  = LD2FeeAuctions.payout(scripts, planned.auctions, height).setCreationHeight(height)
 
@@ -232,34 +232,30 @@ class LD2AuctionBuyer @Inject()(node: NodeContext,
   private val ergoDex  = BatchingConfig(config, CandidateSourceConfig.ErgoDex)
   private val denied   = ergoDex.deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools
   private val arbIndex = new AtomicReference[Option[ArbIndex]](None)
-  private val refused  = new AtomicReference[Map[String, Long]](Map.empty)
+  private val refused  = new PublicRetryBackoff(512, 120000L)
 
   private val scriptsOpt = Try(LD2ArbSource.configuredScripts(config, node.getNetwork)).toOption.flatten
   private val hubIdsOpt  = Try(LD2ArbSource.configuredHubIds(config, node.getNetwork)).toOption.flatten
-
-  private val RefusedTtlMs = 120000L
-  private val MaxRefused   = 512
 
   /** Execute one bounded mempool auction-buying pass. Returns number of accepted broadcasts. */
   def runPass()(implicit ec: ExecutionContext): Int = {
     val scripts = scriptsOpt.getOrElse(return 0)
     if (!settings.enabled || settings.maxErgIn <= LD2AuctionMempoolArb.TxFee) return 0
     val api = node.getNodeApi
-    val now = System.currentTimeMillis()
-    var skip = refused.get.collect { case (id, at) if now - at < RefusedTtlMs => id }.toSet
 
     node.getClient.execute { ctx =>
       val height = ctx.getHeight + 1
       val rawAuctions = LD2FeeCollection.confirmedAuctions(api, ctx, scripts)
       val parsed = rawAuctions.flatMap(LD2FeeAuctions.parse(_, scripts).toOption)
-        .filter(a => !skip(a.input.id.toString) && a.priceAt(height).isDefined)
+        .filter(_.priceAt(height).isDefined)
       if (parsed.isEmpty) return 0
+      val parent = LD2CandidateContext.parentId(ctx)
 
       // Gather ErgoDEX + V1 ERG pools from PoolTracker, plus authenticated V2 ERG pools via LDPoolIndex.
       val poolsMap = scala.collection.mutable.HashMap.empty[String, ArbPool]
       val boxesMap = scala.collection.mutable.HashMap.empty[String, NodeBox]
 
-      poolTracker.latest.foreach { tracked =>
+      poolTracker.latest.filter(_.headerId.equalsIgnoreCase(parent)).foreach { tracked =>
         Try {
           val next = ArbDiscovery.index(ctx, tracked, arbIndex.get, ergoDex, denied, {
             case PoolDeployment.LithosDexNative(c) => LDDeployments.vaultStands(api, c)
@@ -305,44 +301,54 @@ class LD2AuctionBuyer @Inject()(node: NodeContext,
         }
       }.failed.foreach(ex => log.warn(s"V2 public pools unavailable for auction buyer: ${ex.getMessage}"))
 
+      val observed = CompleteMempool.observe(walletRef, api, 40.seconds, "fee auction")
+      val snapshot = observed.snapshot.get
+      require(snapshot.anchor == parent, "Fee auction parent changed")
+      var skip = snapshot.spent ++ PublicTxRetry.heldInputs(walletRef)
       val broadcaster = new EngineBroadcast(walletRef, api)
       val fundingHelper = EngineFunding(walletRef, EngineFunding.askTimeout(config), ec)
       var sent = 0
       var attempts = 0
       var going = true
-      val maxAttempts = settings.maxPerPass * 2
+      val limit = settings.maxPerPass.max(0).min(32)
+      val deadline = 8.seconds.fromNow
 
-      while (going && sent < settings.maxPerPass && attempts < maxAttempts) {
+      while (going && sent < limit && attempts < limit * 2 && observed.fresh && deadline.hasTimeLeft()) {
         LD2AuctionMempoolArb.best(parsed, poolsMap.toMap, boxesMap.toMap, height, settings, skip) match {
           case None => going = false
           case Some(planned) =>
             attempts += 1
             skip ++= planned.auctionIds
             poolsMap.remove(planned.swap.pool.nft)
-            val needsFunding = planned.net < UTXO.MIN_CHANGE
-            val allocation = if (needsFunding) Some(fundingHelper.reserve(UTXO.MIN_CHANGE, Seq.empty)) else None
-            val result = try {
-              val poolIn = planned.poolBox.toInputUTXO(ctx)
-              val signed = LD2AuctionMempoolArb.sign(ctx, node.getNodeWallet, scripts, planned, poolIn,
-                allocation.fold(Seq.empty[InputUTXO])(_.inputs), settings)
-              val outcome = broadcaster.send(signed, allocation.toSeq, LD2AuctionMempoolArb.Kind, () => true)
-              Success(outcome)
-            } catch {
-              case scala.util.control.NonFatal(ex) =>
-                allocation.foreach(_.release())
-                Failure(ex)
-            }
-            result match {
-              case Success(r) if r.outcome == EngineBroadcast.Accepted =>
-                sent += 1
-                log.info(s"Broadcast V2 fee-auction buy ${r.txId} (${planned.auctions.size} auction(s), " +
-                  s"net ${planned.net} nanoERG on ${planned.paid} paid)")
-              case Success(r) =>
-                noteRefused(planned.auctionIds)
-                log.warn(s"V2 fee-auction buy was ${r.outcome}: ${r.reason.getOrElse("no reason")}")
-              case Failure(ex) =>
-                noteRefused(planned.auctionIds)
-                log.warn(s"V2 fee-auction buy skipped: ${ex.getMessage}")
+            val key = (planned.auctionIds.sorted ++ Seq(planned.poolBox.boxId, planned.totalPrice.toString) ++
+              planned.swap.pool.dataInputs(ctx).map(_.id.toString)).mkString("/")
+            if (!refused.blocked(key)) {
+              val needsFunding = planned.net < UTXO.MIN_CHANGE
+              val allocation = if (needsFunding) Some(fundingHelper.reserve(UTXO.MIN_CHANGE, Seq.empty)) else None
+              val result = try {
+                val poolIn = planned.poolBox.toInputUTXO(ctx)
+                val signed = LD2AuctionMempoolArb.sign(ctx, node.getNodeWallet, scripts, planned, poolIn,
+                  allocation.fold(Seq.empty[InputUTXO])(_.inputs), settings)
+                val outcome = broadcaster.send(signed, allocation.toSeq, LD2AuctionMempoolArb.Kind,
+                  () => deadline.hasTimeLeft(), Some(observed), allocation.map(_ => PublicTxRetry.Window(from = height)))
+                Success(outcome)
+              } catch {
+                case scala.util.control.NonFatal(ex) =>
+                  allocation.foreach(_.release())
+                  Failure(ex)
+              }
+              result match {
+                case Success(r) if r.outcome == EngineBroadcast.Accepted =>
+                  sent += 1
+                  log.info(s"Broadcast V2 fee-auction buy ${r.txId} (${planned.auctions.size} auction(s), " +
+                    s"net ${planned.net} nanoERG on ${planned.paid} paid)")
+                case Success(r) =>
+                  if (r.outcome == EngineBroadcast.Rejected) refused.failed(key)
+                  log.warn(s"V2 fee-auction buy was ${r.outcome}: ${r.reason.getOrElse("no reason")}")
+                case Failure(ex) =>
+                  if (observed.fresh && deadline.hasTimeLeft()) refused.failed(key)
+                  log.warn(s"V2 fee-auction buy skipped: ${ex.getMessage}")
+              }
             }
         }
       }
@@ -350,11 +356,4 @@ class LD2AuctionBuyer @Inject()(node: NodeContext,
     }
   }
 
-  private def noteRefused(ids: Seq[String]): Unit = if (ids.nonEmpty) {
-    val now = System.currentTimeMillis()
-    refused.updateAndGet { held =>
-      val live = held.filter { case (_, at) => now - at < RefusedTtlMs } ++ ids.map(_ -> now)
-      if (live.size <= MaxRefused) live else live.toVector.sortBy(-_._2).take(MaxRefused).toMap
-    }
-  }
 }

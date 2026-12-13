@@ -57,6 +57,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
 
   "The V2 settlement candidate source" should "build init + batch with orders, mempool ancestors, rollup token sales and Holding top-up" in {
     val (node, api, producer) = FakeNodeContext()
+    when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
     val tokenY = LDHelpers.getTokenY(network)
     val settlementNft = ErgoId.create("71" * 32)
@@ -197,6 +198,14 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       val status = mock[NodeInfo]
       when(status.bestFullHeaderId).thenReturn(Some(parent))
       when(api.info()).thenReturn(Success(status))
+      val verification = new LD2ParentProofs(api)
+      val moved = orderedVenues.updated(0, producerBox)
+      val absent = tree.lookUp(moved.map(_.id.getBytes): _*).proof.ergoValue.getValue.asInstanceOf[sigma.Coll[Byte]].toArray
+      when(api.boxesBinaryProof(moved.map(_.id.toString)))
+        .thenReturn(Success(Some(BoxesBinaryProof(Seq.empty, Hex.toHexString(absent), Hex.toHexString(digest)))))
+      verification.membership(parent, digest, moved).isFailure shouldBe true
+      verification.ready(parent, moved.map(_.id.toString)) shouldBe None
+      verification.membership(parent, digest, orderedVenues).get.toVector shouldBe proofBytes.toVector
 
       // Also build an unconfirmed mempool sell-LIT order to exercise mempool ancestor carrying + CoW!
       val lenderKey = lender(ctx)
@@ -231,7 +240,13 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       }))
 
       val source = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
-      Await.result(source.prepare(parent), 10.seconds)
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions.ConfirmedOnly)).thenReturn(Success(Seq(toIndexed(confirmedOrderBox))))
+      Seq(SortDirection.Asc, SortDirection.Desc).foreach { direction =>
+        when(api.unspentBoxesByErgoTree(scripts.feeAuction.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), direction,
+          MempoolOptions.ConfirmedOnly)).thenReturn(Success(Seq(toIndexed(floorAuction))))
+      }
+      Await.result(source.prepare(parent, () => Some(Set(floorAuction.id.toString))), 10.seconds)
 
       val bundles = source.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow,
         maxTransactions = 8, observation = Some(observation))
@@ -245,7 +260,10 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       settlementBundle.members(2).inputIds should contain(otherBuyLit.id.toString)
 
       // Merge the two remaining confirmed ERG-only fee boxes via buildFees
-      val mergeOpt = source.buildFees(parent, height, genesis, Seq.empty, bundles, slots = 2, 10.seconds.fromNow)
+      val pendingFees = source.buildFees(parent, height, genesis, Seq.empty, bundles, slots = 2, 10.seconds.fromNow)
+      pendingFees.toVector.flatMap(_.members).map(_.kind) should not contain LD2FeeCollection.SweepKind
+      val mergeOpt = source.buildFees(parent, height, genesis, Seq.empty, bundles, slots = 2, 10.seconds.fromNow,
+        observation = Some(observation))
       mergeOpt shouldBe defined
       val mergeBundle = mergeOpt.get
       mergeBundle.members.map(_.kind) shouldBe Vector(LD2FeeCollection.Kind, LD2FeeCollection.SweepKind)
@@ -286,9 +304,15 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       when(api.unspentBoxesByTokenId(settlementNft.toString, Paging(0, 2), SortDirection.Desc,
         MempoolOptions.ConfirmedOnly)).thenReturn(Success(Seq.empty))
       val trackedSource = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
-      Await.result(trackedSource.prepare(parent, () => Some(Set.empty)), 10.seconds)
+      Await.result(trackedSource.prepare(parent, () => Some(Set(confirmedOrderBox.id.toString))), 10.seconds)
       trackedSource.ready(parent) shouldBe true
-      val trackedBundle = trackedSource.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow)
+      val hidden = trackedSource.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow)
+      hidden.flatMap(_.members).flatMap(_.inputIds) should not contain confirmedOrderBox.id.toString
+      val cleared = CompleteMempool.Observation(2L,
+        Some(CompleteMempool.Snapshot(parent, Set.empty, Set.empty, System.nanoTime())), None)
+      val trackedBundle = trackedSource.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow,
+        observation = Some(cleared))
+      trackedBundle.flatMap(_.members).flatMap(_.inputIds) should contain (confirmedOrderBox.id.toString)
       trackedBundle.flatMap(_.members).count(_.kind == LD2ArbSource.SettlementKind) should be >= 2
       when(rootedNode.candidateTracker).thenReturn(None)
       stubConfirmedSingleton(settlementNft, singBox)
@@ -338,6 +362,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
 
   it should "close an opening gap with an order-less arb batch before the pair's orders" in {
     val (node, api, producer) = FakeNodeContext()
+    when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
     val tokenY = LDHelpers.getTokenY(network)
     val settlementNft = ErgoId.create("72" * 32)

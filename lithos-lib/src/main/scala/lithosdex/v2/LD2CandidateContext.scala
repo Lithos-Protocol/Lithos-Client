@@ -3,6 +3,8 @@ package lithosdex.v2
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit._
 import org.ergoplatform.appkit.impl.{BlockchainContextImpl, ScalaBridge}
+import sigma.crypto.CryptoConstants
+import sigma.data.CGroupElement
 import sigma.{Coll, GroupElement}
 
 import java.util
@@ -26,6 +28,10 @@ object LD2CandidateContext {
     Hex.toHexString(ScalaBridge.toSigmaHeader(impl.getHeaders.get(0)).id.toArray)
   }
 
+  /** The root used by LastBlockUtxoRootHash in the child, from the same header as parentId. */
+  def parentRoot(context: BlockchainContext): Array[Byte] =
+    ScalaBridge.toSigmaHeader(requireNodeContext(context).getHeaders.get(0)).stateRoot.digest.toArray
+
   /**
    * Build a child context and explicit pre-header for candidate-block signing at `height = parentHeight + 1`.
    *
@@ -45,6 +51,14 @@ object LD2CandidateContext {
    */
   def upcoming(parent: BlockchainContext, miner: GroupElement): BlockchainContext =
     buildChild(parent, Math.addExact(parent.getHeight, 1), miner, useUpcomingHeight = true).context
+
+  /**
+   * Ergo's simplifiedUpcoming uses the group generator for mempool validation. The signing
+   * wallet may itself be a lender, which says nothing about the miner of a future public fill.
+   * Candidate builders must still supply the actual miner to child or upcoming.
+   */
+  def admission(parent: BlockchainContext): BlockchainContext =
+    upcoming(parent, CGroupElement(CryptoConstants.dlogGroup.generator))
 
   private def buildChild(parent: BlockchainContext,
                          height: Int,

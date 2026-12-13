@@ -21,7 +21,8 @@ object EngineWalletMessages {
   private[transactions] final case class EngineHold(operation: String, reservationId: String,
     txId: String, signedInputIds: Set[String], walletInputIds: Set[String],
     sendFinished: Boolean = false, accepted: Boolean = false,
-    outputIds: Set[String] = Set.empty, supersedes: Map[String, Set[String]] = Map.empty)
+    outputIds: Set[String] = Set.empty, supersedes: Map[String, Set[String]] = Map.empty,
+    publicSpend: Boolean = false)
 
   /**
    * Bind a reservation to a signed transaction. `previousTxId` names the attempt being replaced.

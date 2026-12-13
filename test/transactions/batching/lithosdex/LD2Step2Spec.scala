@@ -901,6 +901,11 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       val auction = LD2FeeAuctions.parse(aucBox, scripts).get
 
       val plan = LD2AuctionMempoolArb.best(Seq(auction), Map(v1Pool.nft -> v1Pool), Map(v1Pool.nft -> v1NodeBox), height, cfg, Set.empty).get
+      val other = LD2FeeAuctions.parse(inputAt(aucBox.toUTXO, ctx, 0, "ea" * 32), scripts).get
+      def group(excluded: Set[String]) = LD2AuctionMempoolArb.best(Seq(auction, other),
+        Map(v1Pool.nft -> v1Pool), Map(v1Pool.nft -> v1NodeBox), height, cfg, excluded).get
+      group(Set.empty).auctionIds.toSet shouldBe Set(aucBox.id.toString, other.input.id.toString)
+      group(Set(other.input.id.toString)).auctionIds shouldBe plan.auctionIds
       plan.net should be > Parameters.MinFee
       val signed = LD2AuctionMempoolArb.sign(ctx, producer, scripts, plan, v1NodeBox.toInputUTXO(ctx), Seq.empty, cfg)
       LD2AuctionMempoolArb.checked(signed, plan, scripts, Seq.empty, producer.contract, cfg).isRight shouldBe true
@@ -922,7 +927,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "dc" * 32)
       val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg,
         Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
-        Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lender(ctx)).hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))),
+        Seq(ErgoValue.of(7), byteColls(Seq(producer.contract.hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))),
         ctx, 0, "dd" * 32)
       val gate = LD2PublicGate(emIn, singIn, Vector.empty)
       val v2ArbPool = LithosDexV2ArbPool(v2HubFresh, gate, height)
@@ -931,6 +936,22 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       val v2Signed = LD2AuctionMempoolArb.sign(ctx, producer, scripts, v2Plan, v2NodeBox.toInputUTXO(ctx), Seq.empty, cfg)
       LD2AuctionMempoolArb.checked(v2Signed, v2Plan, scripts, Seq.empty, producer.contract, cfg).isRight shouldBe true
     }
+  }
+
+  "PublicRetryBackoff" should "back off one route, admit new inputs or a smaller group and evict oldest failures" in {
+    var now = 0L
+    val cache = new transactions.batching.PublicRetryBackoff(2, 120000L, () => now)
+    cache.failed("a/b/pool/gate")
+    now += 10.seconds.toNanos
+    cache.blocked("a/b/pool/gate") shouldBe true
+    cache.blocked("a/b/successor/gate") shouldBe false
+    cache.blocked("a/pool/gate") shouldBe false
+    cache.blocked("a/b/pool/replacement") shouldBe false
+    cache.failed("other")
+    cache.failed("latest")
+    cache.blocked("a/b/pool/gate") shouldBe false
+    now += 120.seconds.toNanos
+    cache.blocked("latest") shouldBe false
   }
 
   // ── 3. Public fallback executor ───────────────────────────────────────────────────────────────
@@ -968,11 +989,17 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
         bytes(Array.fill[Byte](32)(0)))), ctx, 0, "eb" * 32)
       val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg,
         Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
-        Seq(ErgoValue.of(7), byteColls(Seq(contractOf(trader).hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))),
+        Seq(ErgoValue.of(7), byteColls(Seq(producer.contract.hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))),
         ctx, 0, "ec" * 32)
       val gate = LD2PublicGate(emIn, singIn, Vector.empty)
 
+      // The executor is also a live lender. Only the block's miner key belongs in the gate.
+      val restricted = LD2CandidateContext.upcoming(ctx, producer.p2pk.getPublicKeyGE)
+      val blocked = LD2Orders.publicFallbackRouted(restricted, ord, planned.legs, planned.xIn,
+        gate, Seq.empty, producer.p2pk).get
+      intercept[sigma.exceptions.InterpreterException](producer.sign(blocked))
       val signed = LD2FallbackExecutor.sign(ctx, producer, planned, gate, Seq.empty).get
+      signed.getId shouldBe blocked.getId
       signed.getSignedInputs should have size 3 // hub + CL + order, ZERO wallet inputs!
       signed.getOutputsToSpend.asScala.exists(o =>
         InputUTXO(o).contract == producer.contract && o.getValue == 2000000L) shouldBe true
@@ -981,6 +1008,18 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       LD2FallbackExecutor.plan(ord, Vector(hub, cl), height - 1, Parameters.MinFee) shouldBe None
       LD2FallbackExecutor.plan(ord, Vector(hub, cl), height + 100, Parameters.MinFee) shouldBe None
       LD2FallbackExecutor.plan(ord, Vector(hub, cl), height, 3000000L) shouldBe None
+
+      def protectedOrder(fallback: Int): LD2Orders.Order = {
+        val terms = publicTerms.copy(lithosExecFeeErg = LD2Settlement.Params().minLithosFeeErg,
+          fallbackHeight = fallback)
+        LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
+          terms), ctx, 0, "ed" * 32), scripts).get
+      }
+      LD2FallbackExecutor.plan(protectedOrder(0), Vector(hub, cl), height, Parameters.MinFee) shouldBe None
+      val eligible = LD2FallbackExecutor.plan(protectedOrder(height), Vector(hub, cl), height, Parameters.MinFee).get
+      val filled = LD2FallbackExecutor.sign(ctx, producer, eligible, gate, Seq.empty).get
+      filled.getOutputsToSpend.get(2).getValue shouldBe
+        eligible.order.input.value - publicTerms.amountIn - publicTerms.publicExecFeeErg
     }
   }
 

@@ -504,6 +504,8 @@ class LithosDexBatcher(nodeContext: NodeContext,
    * ErgoDEX, a pool only a mempool order names is read and checked here. Each pool is its own run with its
    * own takings box, and a pool that fails, in its read or its run, costs that pool alone.
    */
+  override protected def retryPublic: Boolean = true
+
   override protected def broadcastPass(orders: Tracked, refused: Map[String, String]): BroadcastResult = {
     val observed = observation()
     require(observed.fresh, s"no fresh mempool observation: ${observed.failure.getOrElse("too old")}")

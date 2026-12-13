@@ -312,6 +312,8 @@ class ErgoDexBatcher(nodeContext: NodeContext,
   }
 
   /** Builds unclaimed orders against the mempool pool tip and records rejected executions. */
+  override protected def retryPublic: Boolean = true
+
   override protected def broadcastPass(orders: Tracked, refused: Map[String, String]): BroadcastResult = {
     val observed = observation()
     require(observed.fresh, s"no fresh mempool observation: ${observed.failure.getOrElse("too old")}")

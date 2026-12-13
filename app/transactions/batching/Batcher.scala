@@ -13,7 +13,7 @@ import state.synchronization.CompleteMempool
 import transactions.candidate.BlockTxMessages.{BlockTxsReady, CandidateTxsDropped, PrepareBlockTxs, RequestBlockTxs, RequestPostArbTxs}
 import transactions.candidate.{CandidateBundle, CandidatePreparation}
 import transactions.batching.tracking.{PoolTracker, TrackedPools}
-import transactions.engine.EngineBroadcast
+import transactions.engine.{EngineBroadcast, PublicTxRetry}
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.collection.JavaConverters._
@@ -94,6 +94,8 @@ abstract class Batcher(nodeContext: NodeContext,
   /** A scan, or the broadcast that follows it, is running. */
   private var busy: Boolean = false
   private var ticker: Option[Cancellable] = None
+  private var retryTicker: Option[Cancellable] = None
+  private var retryPending = false
 
   /**
    * Order box ids that priced but could not be built, each with the time it was last refused. Written by
@@ -157,6 +159,11 @@ abstract class Batcher(nodeContext: NodeContext,
    */
   protected def broadcastDue(tracked: Tracked): Boolean = tracked.nonEmpty || batching.broadcastMempoolOrders
 
+  /** Rebuild public runs from the latest pool tips in spend order. Never replay a candidate. */
+  protected def retryPublic: Boolean = false
+  protected def retryPass(orders: Tracked, refused: Map[String, String]): BroadcastResult =
+    broadcastPass(orders, refused)
+
   override def preStart(): Unit = {
     val name = getClass.getSimpleName
     if (!batching.enabled)
@@ -170,14 +177,34 @@ abstract class Batcher(nodeContext: NodeContext,
         s"broadcast=${batching.broadcast}, servesCandidates=$servesCandidates, strategy=${strategy.name}")
       ticker = Some(context.system.scheduler.scheduleWithFixedDelay(
         1.second, batching.scanIntervalMs.milliseconds, self, ScanTick)(context.dispatcher))
+      if (batching.broadcast && retryPublic) {
+        context.system.eventStream.subscribe(self, PublicTxRetry.Recheck.getClass)
+        // V1 and ErgoDEX already rescan every eight seconds by default.
+        if (batching.scanIntervalMs.milliseconds > PublicTxRetry.Interval)
+          retryTicker = Some(context.system.scheduler.scheduleWithFixedDelay(PublicTxRetry.Interval,
+            PublicTxRetry.Interval, self, PublicTxRetry.Recheck)(context.dispatcher))
+      }
     }
   }
 
-  override def postStop(): Unit = { alive.set(false); ticker.foreach(_.cancel()) }
+  override def postStop(): Unit = {
+    alive.set(false)
+    ticker.foreach(_.cancel())
+    retryTicker.foreach(_.cancel())
+    context.system.eventStream.unsubscribe(self)
+  }
 
   override def receive: Receive = batchingReceive.orElse(preparation.receive)
 
   private def batchingReceive: Receive = {
+
+    case PublicTxRetry.Recheck if batching.enabled && batching.broadcast && retryPublic =>
+      if (busy) retryPending = true
+      else if (broadcastDue(tracked)) {
+        busy = true
+        val (orders, refused) = (tracked, rejected)
+        offMailbox(retryPass(orders, refused))(Broadcasted)
+      }
 
     case ScanTick if !busy =>
       busy = true
@@ -186,6 +213,7 @@ abstract class Batcher(nodeContext: NodeContext,
     case ScanTick => ()
 
     case Scanned(Success(found)) =>
+      retryPending = false
       if (found.size != tracked.size)
         logger.info(s"$label scan holds ${found.size} executable order(s) across " +
           s"${found.values.toSet.size} pool(s)")
@@ -198,11 +226,13 @@ abstract class Batcher(nodeContext: NodeContext,
 
     case Scanned(Failure(ex)) =>
       busy = false
+      if (retryPending) { retryPending = false; self ! PublicTxRetry.Recheck }
       // The previous set stands: ids that went stale are dropped when a build fails to read them.
       logger.warn(s"$label scan failed, keeping ${tracked.size} tracked order(s): ${ex.getMessage}")
 
     case Broadcasted(result) =>
       busy = false
+      if (retryPending) { retryPending = false; self ! PublicTxRetry.Recheck }
       result match {
         case Success(pass) =>
           broadcastUnconfirmed = pass.unconfirmed

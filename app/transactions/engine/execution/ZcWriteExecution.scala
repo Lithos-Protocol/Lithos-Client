@@ -21,7 +21,7 @@ import transactions.batching.sigmafi.zc.ZcUserTransactions.ZcSpend
 import transactions.batching.sigmafi.zc._
 import transactions.batching.sigmafi.{SFPlan, SigmaFiBoxes}
 import transactions.batching.{Batcher, BatchingMempool}
-import transactions.engine.{EngineBroadcast, ZcIntent}
+import transactions.engine.{EngineBroadcast, PublicTxRetry, ZcIntent}
 import transactions.engine.wallet.{EngineFunding, FundingAllocation}
 import work.lithos.mutations.{Contract, InputUTXO, Token, UTXO}
 
@@ -809,6 +809,14 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
    */
   def collateralArb(planned: ZcMempoolPlan, settings: configs.ZcCollateralArbConfig): JsObject = withCtx { ctx =>
     val ids = Seq(planned.targetId, planned.poolBox.boxId)
+    require(planned.height == ctx.getHeight + 1, "ZC auction plan is for a different height")
+    val until = planned.plan.target match {
+      case ZcLotTarget(lot, _, _) => lot.expiry
+      case ZcSaleOrderTarget(ask, _, _, _) => ask.expiry
+      case ZcVaultTarget(v, _, _, _) if ZcRules.excessAuction(v) => Math.addExact(v.auction(6), v.auction(3))
+      case _ => Long.MaxValue
+    }
+    require(planned.height < until, "ZC purchase window closed")
     if (planned.paid > settings.maxErgIn) refuse(s"the arb pays out ${planned.paid} nanoERG, over maxErgIn ${settings.maxErgIn}")
     val snapshot = fresh(ids)
     val Seq(zcBox, poolBox) = readAll(ids)
@@ -821,7 +829,8 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       stillRunning()
       ZcMempoolArb.sign(ctx, wallet, planned, pool, zc, reservation.inputs, settings)
     } catch { case NonFatal(ex) => reservation.release(); throw ex }
-    val sent = broadcast(signed, Seq(reservation), Some(snapshot))
+    val sent = broadcast(signed, Seq(reservation), Some(snapshot),
+      Some(PublicTxRetry.Window(planned.height, until)))
     val outs = signed.getOutputsToSpend
     val net = outs.get(outs.size - 2).getValue - reservation.inputs.map(_.value).sum
     Json.obj("txId" -> sent.txId, "outcome" -> sent.outcome, "reason" -> sent.reason, "boxId" -> planned.targetId,
@@ -878,18 +887,21 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     else {
       limit(body, math.max(0L, -marketNet), math.max(0L, marketNet))
       val plan = ZcUserTransactions.plan(ctx, wallet, spend)
-      val (signed, sent) = sendPlan(ctx, plan, held, snapshot)
+      val retry = if (action == "buyLot" || action == "buyVault")
+        Some(PublicTxRetry.Window(h1(ctx), validThrough.min(Long.MaxValue - 2L) + 2L)) else None
+      val (signed, sent) = sendPlan(ctx, plan, held, snapshot, retry)
       result(signed, sent, Some(outputId(signed, 0)), warnings, assetId)
     }
   }
 
   private def sendPlan(ctx: BlockchainContext, plan: SFPlan, held: Seq[FundingAllocation],
-                       snapshot: Option[CompleteMempool.Snapshot]): (SignedTransaction, EngineBroadcast.Result) = {
+                       snapshot: Option[CompleteMempool.Snapshot],
+                       retry: Option[PublicTxRetry.Window] = None): (SignedTransaction, EngineBroadcast.Result) = {
     stillRunning()
     if (ZcUserTransactions.selfFunded(plan)) {
       val signed = sign(ctx, plan.build(Seq.empty))
       guardRefresh(signed)
-      (signed, broadcast(signed, held, snapshot))
+      (signed, broadcast(signed, held, snapshot, retry))
     } else {
       val reservation = walletSelector.reserveAvoiding(plan.value, plan.tokens, plan.avoidTokens)
       val signed = try {
@@ -897,7 +909,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
         guardRefresh(s)
         s
       } catch { case NonFatal(ex) => reservation.release(); throw ex }
-      (signed, broadcast(signed, held :+ reservation, snapshot))
+      (signed, broadcast(signed, held :+ reservation, snapshot, retry))
     }
   }
 
@@ -1099,10 +1111,12 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   }
 
   private def broadcast(signed: SignedTransaction, funding: Seq[FundingAllocation],
-                        snapshot: Option[CompleteMempool.Snapshot] = None): EngineBroadcast.Result =
+                        snapshot: Option[CompleteMempool.Snapshot] = None,
+                        retry: Option[PublicTxRetry.Window] = None): EngineBroadcast.Result =
     try new EngineBroadcast(walletSelector.walletRef, executionNode)
       .send(signed, funding, operation(signed), alive,
-        observed = snapshot.map(s => CompleteMempool.Observation(0L, Some(s), None)).filter(_.fresh))
+        observed = snapshot.map(s => CompleteMempool.Observation(0L, Some(s), None)).filter(_.fresh),
+        retry = retry)
     catch { case _: IllegalArgumentException if !alive() => throw stopped }
 
   private def stillRunning(): Unit = if (!alive()) throw stopped

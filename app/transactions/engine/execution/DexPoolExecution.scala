@@ -15,7 +15,7 @@ import org.ergoplatform.appkit.BlockchainContext
 import org.ergoplatform.sdk.ErgoId
 import state.synchronization.CompleteMempool
 import transactions.batching.lithosdex._
-import transactions.engine.EngineBroadcast
+import transactions.engine.{EngineBroadcast, PublicTxRetry}
 import transactions.engine.wallet.{EngineFunding, FundingAllocation, WalletInventory}
 import work.lithos.mutations.{Eip27Adjustment, InputUTXO, Token}
 
@@ -235,11 +235,11 @@ class DexPoolExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
           case n: LiveN2T =>
             val built = fund(LithosDexTransactions.swap(ctx, wallet, n.contracts, n.box, amountIn, ergIn(n, request.tokenIn),
               minOutput), (_: LDSwapTx) => ())
-            (send(built), built.value.quote.amountOut)
+            (send(built, retry = Some(PublicTxRetry.Window())), built.value.quote.amountOut)
           case t: LiveT2T =>
             val built = fund(LithosDexTransactions.t2tSwap(ctx, wallet, t.contracts, t.box, amountIn,
               sideOf(t, request.tokenIn) == t.pool.tokenX, minOutput), (_: LDT2TSwapTx) => ())
-            (send(built), built.value.quote.amountOut)
+            (send(built, retry = Some(PublicTxRetry.Window())), built.value.quote.amountOut)
         }
         LDPoolDirectResult(sent.outcome, sent.txId, live.indexed.nft, "SWAP", LDAmounts(amountIn), LDAmounts(out))
       }
@@ -803,7 +803,7 @@ class DexPoolExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       if (!reads) throw new IllegalStateException(
         s"the order box ${tx.order.id} does not read back as this wallet's order on pool ${live.indexed.nft}")
     })
-    val result = send(built)
+    val result = send(built, retry = Some(PublicTxRetry.Window()))
     val redeem = kind == "REDEEM"
     LDPoolOrderPlaced(result.outcome, result.txId, live.indexed.nft, kind, built.value.order.id.toString,
       if (redeem) Some(LDAmounts(built.value.claimedX)) else None,
@@ -814,10 +814,10 @@ class DexPoolExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   private final case class Funded[A <: LDFundedTx](value: A, reservation: Option[FundingAllocation])
 
   /** Sends a signed transaction through the engine, which holds its reservation until the outcome is known. */
-  private def send(built: Funded[_ <: LDFundedTx]) = {
+  private def send(built: Funded[_ <: LDFundedTx], retry: Option[PublicTxRetry.Window] = None) = {
     val operation = "dex:" + transactions.candidate.BlockTxMessages.CandidateTx.txId(built.value.tx)
     new EngineBroadcast(walletSelector.walletRef, nodeApi)
-      .send(built.value.tx, built.reservation.toSeq, operation, alive)
+      .send(built.value.tx, built.reservation.toSeq, operation, alive, retry = retry)
   }
 
   /** Reserves what `plan` needs, builds, signs and checks it, releasing the reservation if any step throws. */

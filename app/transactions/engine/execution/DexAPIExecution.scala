@@ -27,7 +27,7 @@ import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 import state.synchronization.CompleteMempool
 import transactions.engine.DexIntent
-import transactions.engine.EngineBroadcast
+import transactions.engine.{EngineBroadcast, PublicTxRetry}
 
 /**
  * Provides a default implementation for [[LithosDexApi]].
@@ -142,7 +142,7 @@ class DexAPIExecution(nodeContext: NodeContext, walletSelector: EngineFunding,
 
         val built = fund(LithosDexTransactions.swap(
           ctx, wallet, poolBox, amountIn, request.ergIn, minOutput))
-        val submission = send(ctx, built)
+        val submission = send(ctx, built, retry = Some(PublicTxRetry.Window()))
         LDSwapResult(LDAmounts(built.value.quote.amountOut), submission.txId, outcome = submission.outcome)
       }
     }
@@ -835,7 +835,7 @@ class DexAPIExecution(nodeContext: NodeContext, walletSelector: EngineFunding,
       if (parsed.isEmpty)
         throw new IllegalStateException(s"the order box ${tx.order.id} does not read back as this wallet's order on this pool")
     })
-    val submission = send(ctx, built)
+    val submission = send(ctx, built, retry = Some(PublicTxRetry.Window()))
     val owned = LDOrderBook.Owned(parsed.get, None, LDOrderBook.Status.Pending, None, submission.txId)
     val described = describeOrder(ctx, owned, liquidity, provisions)
     LDOrderPlacementResult(
@@ -994,10 +994,11 @@ class DexAPIExecution(nodeContext: NodeContext, walletSelector: EngineFunding,
     }
   }
 
-  private def send(ctx: BlockchainContext, built: Funded[_ <: LDFundedTx]): Submission = {
+  private def send(ctx: BlockchainContext, built: Funded[_ <: LDFundedTx],
+                   retry: Option[PublicTxRetry.Window] = None): Submission = {
     val operation = "dex:" + _root_.transactions.candidate.BlockTxMessages.CandidateTx.txId(built.value.tx)
     val result = new EngineBroadcast(walletSelector.walletRef, executionNode)
-      .send(built.value.tx, built.reservation.toSeq, operation, alive)
+      .send(built.value.tx, built.reservation.toSeq, operation, alive, retry = retry)
     Submission(result.txId, result.outcome)
   }
   private def positive(field: String, value: Long): Long =

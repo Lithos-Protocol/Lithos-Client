@@ -15,7 +15,7 @@ import org.slf4j.LoggerFactory
 import play.api.Configuration
 import play.api.libs.json._
 import transactions.batching.lithosdex.{LD2ArbSource, LDBoxes, LDDeployments}
-import transactions.engine.EngineBroadcast
+import transactions.engine.{EngineBroadcast, PublicTxRetry}
 import transactions.engine.wallet.{EngineFunding, FundingAllocation}
 import work.lithos.mutations.{InputUTXO, Token, TxBuilder, UTXO}
 
@@ -253,7 +253,8 @@ class LD2Execution @Inject()(node: NodeContext,
             "mode"           -> "order",
             "fallbackHeight" -> terms.fallbackHeight,
             "expiryHeight"   -> terms.expiryHeight
-          ) ++ reserveSignAndBroadcast(orderPlan, "public-swap-order", Vector("orderBoxId"))
+          ) ++ reserveSignAndBroadcast(orderPlan, "public-swap-order", Vector("orderBoxId"),
+            Some(PublicTxRetry.Window(until = terms.expiryHeight)))
           journalPlacement(result, "orderBoxId", boxId =>
             orderEntry(boxId, "public", terms, totalOutput, (result \ "txId").as[String], ctx.getHeight))
           result
@@ -283,7 +284,8 @@ class LD2Execution @Inject()(node: NodeContext,
             )
           )
 
-          quoteJson ++ Json.obj("mode" -> "direct") ++ reserveSignAndBroadcast(swapPlan, "swap")
+          quoteJson ++ Json.obj("mode" -> "direct") ++ reserveSignAndBroadcast(swapPlan, "swap",
+            retry = Some(PublicTxRetry.Window()))
         }
       }
     }
@@ -364,7 +366,8 @@ class LD2Execution @Inject()(node: NodeContext,
       TxBuilder(ctx).setInputs(inputs: _*).setOutputs(orderBox, UTXO.feeBox(minerFee)).buildTx(0L, wallet.p2pk)
     )
 
-    val result = reserveSignAndBroadcast(plan, "place-order", Vector("orderBoxId")) ++ Json.obj(
+    val result = reserveSignAndBroadcast(plan, "place-order", Vector("orderBoxId"),
+      Some(PublicTxRetry.Window(until = terms.expiryHeight))) ++ Json.obj(
       "lithosExecFeeErg" -> lithosExecFeeErg.toString,
       "lithosExecFeeLit" -> lithosExecFeeLit.toString,
       "venues"           -> venues.map(_.toString)
@@ -1004,7 +1007,8 @@ class LD2Execution @Inject()(node: NodeContext,
         val outNames =
           if (legs.size == 1) Vector("poolBoxId", "payoutBoxId")
           else legs.indices.map(i => s"poolBoxId_$i").toVector :+ "payoutBoxId"
-        val res = reserveSignAndBroadcast(plan, "order-fallback", outNames)
+        val res = reserveSignAndBroadcast(plan, "order-fallback", outNames,
+          Some(PublicTxRetry.Window(order.terms.fallbackHeight, order.terms.expiryHeight)))
         if (legs.size == 1) res
         else {
           val ids = legs.indices.map(i => (res \ s"poolBoxId_$i").as[String])
@@ -2281,7 +2285,8 @@ class LD2Execution @Inject()(node: NodeContext,
         if (totalPrice + totalBox > maxCost) throw LithosStateChanged("The auctions now cost more than maxCostNanoErg")
         val plan = LD2Custody.Plan((totalPrice + minerFee + Parameters.MinFee).toLong, Seq.empty, funding =>
           LD2FeeAuctions.buy(ctx, scripts, chosen, funding, wallet.p2pk, minerFee))
-        summary ++ reserveSignAndBroadcast(plan, "auction-buy", Vector("payoutBoxId"))
+        summary ++ reserveSignAndBroadcast(plan, "auction-buy", Vector("payoutBoxId"),
+          Some(PublicTxRetry.Window(from = ctx.getHeight)))
       }
     }
     if (send) withMutationLock("auction buy")(run) else withUpcomingContext(run)
@@ -2475,7 +2480,8 @@ class LD2Execution @Inject()(node: NodeContext,
 
   private def reserveSignAndBroadcast(plan: LD2Custody.Plan,
                                       operationName: String,
-                                      outputNames: Vector[String] = Vector.empty): JsObject = {
+                                      outputNames: Vector[String] = Vector.empty,
+                                      retry: Option[PublicTxRetry.Window] = None): JsObject = {
     var allocations = Vector.empty[FundingAllocation]
     val signedTx = try {
       plan.owner.foreach(ownerNftId => allocations :+= funding.reserve(0L, Seq(Token(ownerNftId, 1L))))
@@ -2490,7 +2496,7 @@ class LD2Execution @Inject()(node: NodeContext,
     }
 
     val broadcastOutcome = new EngineBroadcast(engine, nodeApi).send(
-      signedTx, allocations, s"dex-v2:$operationName", () => true
+      signedTx, allocations, s"dex-v2:$operationName", () => true, retry = retry
     )
     val namedOutputFields = outputNames.zipWithIndex.map { case (fieldName, outIdx) =>
       fieldName -> JsString(signedTx.getOutputsToSpend.get(outIdx).getId.toString)
@@ -2505,7 +2511,7 @@ class LD2Execution @Inject()(node: NodeContext,
 
   private def withUpcomingContext[A](run: BlockchainContext => A): A = {
     requireClientEnabled()
-    try node.getClient.execute(parentCtx => run(LD2CandidateContext.upcoming(parentCtx, wallet.p2pk.getPublicKeyGE)))
+    try node.getClient.execute(parentCtx => run(LD2CandidateContext.admission(parentCtx)))
     catch { case ex: NodeError => throw LithosUnavailable(ex.getMessage) }
   }
 

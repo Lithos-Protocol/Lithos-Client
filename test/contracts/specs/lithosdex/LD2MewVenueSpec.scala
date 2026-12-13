@@ -7,7 +7,7 @@ import lithosdex.v2._
 import org.ergoplatform.appkit._
 import org.ergoplatform.sdk.ErgoId
 import org.scalatest.propspec.AnyPropSpec
-import work.lithos.mutations.{Contract, InputUTXO, Mutator, Token, UTXO}
+import work.lithos.mutations.{Contract, InputUTXO, Mutator, Token, TxBuilder, UTXO}
 
 import java.math.BigInteger
 import scala.collection.JavaConverters._
@@ -200,6 +200,20 @@ class LD2MewVenueSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(hubIn.tokens.head.id == p.poolNFT, "the hub sits at input 0")
       assert(hubIn.ctxVars.find(_.getId == 0.toByte).map(_.getValue.getValue) == Some(0.toByte))
       accepts(s.producer, built.tx)
+
+      // Reconstruct the pre-ef97f84a spend, removing only the V1 input's swap selector.
+      val inputs = inputsWithVars(built.tx)
+      val outputs = built.tx.getOutputs.asScala.map(b =>
+        InputUTXO(b.convertToInputWith("00" * 32, 0)).toUTXO.setCreationHeight(b.getCreationHeight))
+      def rebuild(first: InputUTXO): UnsignedTransaction = TxBuilder(s.ctx)
+        .setInputs((first +: inputs.tail): _*)
+        .setDataInputs(built.tx.getDataInputs.asScala.map(InputUTXO(_)): _*)
+        .setOutputs(outputs: _*)
+        .setPreHeader(s.child.preHeader)
+        .buildTx(0L, s.producer.getAddress)
+      assert(rebuild(hubIn).getId == built.tx.getId)
+      val missingOp = rebuild(v1.input)
+      assert(rejects(s.producer, missingOp).getMessage.contains("None.get"))
     }
   }
 

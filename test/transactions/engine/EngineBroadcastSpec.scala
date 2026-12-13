@@ -31,7 +31,7 @@ class EngineBroadcastSpec extends TestKit(ActorSystem("engine-broadcast-spec"))
   private val anchor = "cc" * 32
 
   private def exercise(response: Try[String], outcome: String, pin: Boolean = true,
-                       quoted: Boolean = false): Unit = {
+                       quoted: Boolean = false, public: Boolean = false): Unit = {
     val api = mock[NodeApi]
     val (ctx, _, wallet) = FakeNodeContext(api)
     val input = ctx.getClient.execute(c => UTXO(wallet.contract, 10000000L)
@@ -48,12 +48,15 @@ class EngineBroadcastSpec extends TestKit(ActorSystem("engine-broadcast-spec"))
       Seq.empty, Seq.empty)).toString)
     when(api.info()).thenReturn(Success(ChainFixtures.infoAt(100000).copy(bestFullHeaderId = Some(anchor))))
     when(api.sendTransaction(anyString())).thenReturn(response)
-    val result = Future(new EngineBroadcast(owner.ref, api).send(signed, Seq(allocation), "operation", () => true))
+    val window = if (public) Some(PublicTxRetry.Window(99990, 100100)) else None
+    val result = Future(new EngineBroadcast(owner.ref, api).send(signed, Seq(allocation), "operation", () => true,
+      retry = window))
     owner.expectMsg(CompleteMempool.Refresh)
     owner.reply(CompleteMempool.Observation(1L,
       Some(CompleteMempool.Snapshot(anchor, Set.empty, Set.empty, System.nanoTime())), None))
     val hold = owner.expectMsgType[PinEngineInputs]
     hold.hold.signedInputIds shouldBe Set(protocol, input.id.toString)
+    hold.hold.publicSpend shouldBe public
     verify(api, never()).sendTransaction(anyString())
     owner.reply(pin)
     if (pin) {
@@ -64,7 +67,14 @@ class EngineBroadcastSpec extends TestKit(ActorSystem("engine-broadcast-spec"))
       owner.expectMsg(EngineSendFinished(allocation.reservationId, txId, outcome == "accepted"))
       owner.expectMsg(RefreshBoxes)
       if (outcome == "rejected") owner.expectMsg(EngineSendRefused(allocation.reservationId, txId))
-      else owner.expectNoMessage(200.millis)
+      else if (public) {
+        val watch = owner.expectMsgType[PublicTxRetry.Watch]
+        watch.id shouldBe txId
+        watch.reservations shouldBe Set(allocation.reservationId)
+        watch.window shouldBe window.get
+        watch.json shouldBe signed.toJson(false)
+      }
+      owner.expectNoMessage(200.millis)
     } else {
       intercept[IllegalArgumentException](Await.result(result, 5.seconds))
       owner.expectMsg(CancelEngineInputs(allocation.reservationId, txId))
@@ -99,6 +109,12 @@ class EngineBroadcastSpec extends TestKit(ActorSystem("engine-broadcast-spec"))
 
   "The engine broadcast boundary" should "report acceptance only for the signed transaction ID" in {
     exercise(Success(txId), "accepted")
+  }
+
+  it should "retain only accepted or uncertain opted-in public sends for local retry" in {
+    exercise(Success(txId), "accepted", public = true)
+    exercise(Failure(new RuntimeException("lost reply")), "uncertain", public = true)
+    exercise(Failure(NodeError.Rejected("script failed")), "rejected", public = true)
   }
   it should "report a different node transaction ID as uncertain" in {
     exercise(Success("ef" * 32), "uncertain")

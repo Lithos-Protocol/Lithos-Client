@@ -187,6 +187,25 @@ class EngineWalletStateSpec extends TestKit(ActorSystem("wallet-manager-spec", E
     offered(f, erg / 2) should have size 1
   }
 
+  it should "refuse to fund the same public auction twice while the first reply is uncertain" in {
+    val f = fixture(w => Seq(walletBox(w, erg), walletBox(w, 2 * erg)))
+    def purchase(name: String, tx: String, target: String): EngineHold = {
+      val inputs = selected(f, SelectInputs(erg / 2, Seq.empty, reservationId = name), track = true)
+      val ids = inputs.map(_.id.toString).toSet
+      EngineHold("auction", name, tx, ids + target, ids, publicSpend = true)
+    }
+    val first = purchase("one", "ab" * 32, "ee" * 32)
+    f.probe.send(f.mgr, PinEngineInputs(first))
+    f.probe.expectMsg(true)
+    f.probe.send(f.mgr, EngineSendFinished(first.reservationId, first.txId, accepted = false))
+    val second = purchase("two", "cd" * 32, "ee" * 32)
+    f.probe.send(f.mgr, PinEngineInputs(second))
+    f.probe.expectMsg(false)
+    f.probe.send(f.mgr, PinEngineInputs(second.copy(signedInputIds = second.walletInputIds + ("ff" * 32))))
+    f.probe.expectMsg(true)
+    system.stop(f.mgr)
+  }
+
   "Two selections inside one refresh window" should "never return the same box" in {
     // The highest-value test in the wallet list: the symptom of failure is a double spend that looks
     // like someone else's. Reservations are subtracted at SELECTION, not only at refresh.

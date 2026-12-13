@@ -222,6 +222,7 @@ class LithosPool(options: Options,
     case CandidateFetched(id, result) if activeRequest.exists(_.id == id) =>
       val request = activeRequest.get
       activeRequest = None
+      if (result.isSuccess) context.system.eventStream.publish(transactions.engine.PublicTxRetry.CandidateBuilt)
       admitCandidate(request, result)
 
     case CandidateExpired(id) if activeRequest.orElse(publishing.map(_._1)).exists(_.id == id) =>

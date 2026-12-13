@@ -387,7 +387,14 @@ class EngineWalletState @Inject()(nodeContext: NodeContext,
     case PinEngineInputs(hold, previousTxId, cancelling) =>
       val reserved = usedInputs.filter { case (_, state) => state.id == hold.reservationId }
       val alreadyPinned = usedInputs.values.count(_.status.isInstanceOf[ReservationEngine])
-      val accepted = reserved.nonEmpty && reserved.keySet == hold.walletInputIds &&
+      // A second public purchase must not fund the same order/lot again while the first
+      // response is ambiguous. Check at pin time too, after the worker's snapshot and build.
+      val conflict = hold.publicSpend && previousTxId.isEmpty && usedInputs.valuesIterator.exists {
+        case ReservationState(_, _, ReservationEngine(other)) =>
+          other.txId != hold.txId && other.signedInputIds.exists(hold.signedInputIds)
+        case _ => false
+      }
+      val accepted = !conflict && reserved.nonEmpty && reserved.keySet == hold.walletInputIds &&
         reserved.values.forall(_.status match {
           case ReservationSelected | ReservationKnown => previousTxId.isEmpty && !cancelling
           case ReservationEngine(previous) => previous.sendFinished && previousTxId.contains(previous.txId) &&

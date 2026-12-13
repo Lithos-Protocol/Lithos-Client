@@ -38,6 +38,22 @@ private[transactions] final class LD2CandidateReads(api: NodeApi, core: Option[P
       .map(_.iterator.flatMap(_.inputs.iterator.map(_.boxId)).toSet)
   }
 
+  // A tentative spend can disappear on the very next revision. Retain the confirmed box
+  // and the original veto separately, so a missing/stale later observation cannot lift it.
+  private var hidden = Set.empty[String]
+  def pendingAtPreparation: Set[String] = hidden
+
+  def recoverable(tree: String, direction: SortDirection): Paging => Try[Seq[IndexedBox]] =
+    spent match {
+      case None => byTree(tree, direction)
+      case Some(claimed) =>
+        val read = byTree(tree, direction, filterSpent = false)
+        paging => read(paging).map { page =>
+          hidden ++= page.iterator.map(_.boxId).filter(claimed)
+          page
+        }
+    }
+
   def byTree(tree: String, direction: SortDirection, filterSpent: Boolean = true): Paging => Try[Seq[IndexedBox]] = {
     val tracked = market.flatMap(_.trees.get(tree)).flatMap { boxes =>
       if (boxes.isEmpty || !filterSpent) Some(boxes)

@@ -14,10 +14,10 @@ import transactions.batching.arb.{ArbDiscovery, ArbIndex}
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.batching.lithosdex.LDDeployments
 import transactions.batching.tracking.{PoolDeployment, PoolTracker}
-import transactions.batching.{Batcher, BatchingMempool}
+import transactions.batching.{Batcher, BatchingMempool, PublicRetryBackoff}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, IncludeExisting}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital}
-import transactions.engine.{EngineBroadcast, EngineIntent, TransactionEngine, ZcIntent}
+import transactions.engine.{EngineBroadcast, EngineIntent, PublicTxRetry, TransactionEngine, ZcIntent}
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.Await
@@ -68,6 +68,7 @@ class ZcBatcher(nodeContext: NodeContext,
   private val cachedMatches = new AtomicReference[Option[ZcPrecomputedMatches]](None)
   /** Boxes refused by broadcast, suppressed for `skippedOrderTtlMs` even when the book exceeds `maxTrackedOrders`. */
   private val broadcastRefused = new AtomicReference[Map[String, Long]](Map.empty)
+  private val arbRefused = new PublicRetryBackoff(batching.maxSkippedOrders, batching.skippedOrderTtlMs)
 
   private def activeBroadcastRefused(): Set[String] = {
     val cutoff = System.currentTimeMillis() - batching.skippedOrderTtlMs
@@ -86,6 +87,23 @@ class ZcBatcher(nodeContext: NodeContext,
 
   /** ZC broadcasts only from confirmed book state; skip idle mempool polling when the book is empty. */
   override protected def broadcastDue(tracked: Tracked): Boolean = tracked.nonEmpty
+
+  override protected def retryPublic: Boolean = settings.collateralArb.broadcast && pools.isDefined
+
+  /** Reprice purchases without repeating discovery, resolver warmup or unrelated ZC batching. */
+  override protected def retryPass(orders: Tracked, refused: Map[String, String]): BroadcastResult = {
+    tracker.book.filter(_ => tracker.enabled).foreach { book =>
+      val observed = observation()
+      if (observed.fresh && observed.snapshot.exists(_.anchor == book.headerId)) {
+        nodeContext.getClient.execute { ctx =>
+          if (ctx.getHeight == book.height && lithosdex.v2.LD2CandidateContext.parentId(ctx) == book.headerId) {
+            collateralArbPass(ctx, book, observed, skippedOrders() ++ PublicTxRetry.heldInputs(engine), book.height + 1)
+          }
+        }
+      }
+    }
+    BroadcastResult(Map.empty)
+  }
 
   /**
    * Passes the candidate's parent block to [[ZcTracker]] on `PrepareBlockTxs` (via `receive` override) so the
@@ -211,10 +229,12 @@ class ZcBatcher(nodeContext: NodeContext,
             }
           }
           noteBroadcastRefused(refusedOut.keys)
-          val arbRefused = collateralArbPass(ctx, book, observed,
-            excluded ++ built.txs.flatMap(_._1.spentIds), tip + 1)
-          noteBroadcastRefused(arbRefused)
-          BroadcastResult(refusedOut.toMap ++ arbRefused.map(id => id -> id))
+          if (retryPublic && tip == book.height && snapshot.anchor == book.headerId &&
+              lithosdex.v2.LD2CandidateContext.parentId(ctx) == snapshot.anchor) {
+            collateralArbPass(ctx, book, observed,
+              excluded ++ built.txs.flatMap(_._1.spentIds) ++ PublicTxRetry.heldInputs(engine), tip + 1)
+          }
+          BroadcastResult(refusedOut.toMap)
         }
     }
 
@@ -242,7 +262,7 @@ class ZcBatcher(nodeContext: NodeContext,
         case _ => true
       })
       arbIndex.set(Some(index))
-      var poolStates = ZcMempoolArb.freePools(index.parsed, snapshot.spent)
+      var poolStates = ZcMempoolArb.freePools(index.parsed, snapshot.spent ++ excluded)
       val poolBoxes = index.parsed.map { case (nft, e) => nft -> e.box }
       var skip = excluded ++ snapshot.spent
       val budget = new ZcBudget(ZcCollateralArb.MaxResolverReads)
@@ -254,7 +274,7 @@ class ZcBatcher(nodeContext: NodeContext,
       val passDeadline = Deadline.now + collateralArbPassBudget
       var going = true
       while (going && sent < ZcMempoolArb.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
-        !passDeadline.isOverdue() && alive.get()) {
+        !passDeadline.isOverdue() && observed.fresh && alive.get()) {
         ZcMempoolArb.best(book, poolStates, poolBoxes, resolveScript, height, arb, minLegProceeds, skip,
           deadline = Some(passDeadline)) match {
           case None => going = false
@@ -262,7 +282,8 @@ class ZcBatcher(nodeContext: NodeContext,
             attempts += 1
             skip += planned.targetId
             poolStates -= planned.swap.pool.nft
-            submitArb(planned) match {
+            val route = s"${planned.targetId}/${planned.poolBox.boxId}/${planned.paid}"
+            if (!arbRefused.blocked(route)) submitArb(planned) match {
               case Success(result) if (result \ "outcome").asOpt[String].contains(EngineBroadcast.Accepted) =>
                 val txId = (result \ "txId").as[String]
                 tracker.ownArbs.note(Seq(planned.targetId, planned.poolBox.boxId), txId)
@@ -277,6 +298,7 @@ class ZcBatcher(nodeContext: NodeContext,
                 going = false
                 logger.warn(s"ZC collateral arb for ${planned.targetId} had uncertain broadcast outcome: $result; stopping pass")
               case Success(result) =>
+                arbRefused.failed(route)
                 refused += planned.targetId
                 logger.warn(s"ZC collateral arb for ${planned.targetId} was not accepted: $result")
               case Failure(ex: java.util.concurrent.TimeoutException) =>
@@ -284,6 +306,7 @@ class ZcBatcher(nodeContext: NodeContext,
                 going = false
                 logger.warn(s"ZC collateral arb for ${planned.targetId} timed out waiting on engine: ${ex.getMessage}; stopping pass")
               case Failure(ex) =>
+                arbRefused.failed(route)
                 refused += planned.targetId
                 logger.warn(s"ZC collateral arb for ${planned.targetId} was not sent: ${ex.getMessage}")
             }

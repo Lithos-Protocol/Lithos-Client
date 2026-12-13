@@ -230,8 +230,11 @@ class TransactionEngine @Inject()(node: NodeContext,
       override protected def executionNode: _root_.node.NodeApi = TransactionEngine.this.nodeApi
     }
 
+  private lazy val publicRetry = context.actorOf(PublicTxRetry.props(self, nodeApi), "public-retry")
+
   override def preStart(): Unit = {
     super.preStart()
+    publicRetry
     // Consolidation is invisible otherwise: it has no log of its own, and its status is only
     // readable over the API, so "nothing happened" and "it is switched off" look identical.
     if (consolidationEnabled)
@@ -263,6 +266,7 @@ class TransactionEngine @Inject()(node: NodeContext,
   override def receive: Receive = engineReceive.orElse(super.receive)
 
   private def engineReceive: Receive = {
+    case sent: PublicTxRetry.Watch => publicRetry ! sent
     case state.synchronization.CompleteMempool.Refresh =>
       mempool.forward(state.synchronization.CompleteMempool.Refresh)
     case GetConsolidationStatus => sender() ! consolidationStatus

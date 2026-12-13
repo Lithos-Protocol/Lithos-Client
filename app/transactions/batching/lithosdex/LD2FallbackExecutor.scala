@@ -10,14 +10,15 @@ import node.model.{MempoolOptions, Paging, SortDirection}
 import org.ergoplatform.appkit.{BlockchainContext, Parameters, SignedTransaction}
 import org.slf4j.LoggerFactory
 import play.api.Configuration
-import transactions.batching.Batcher
-import transactions.engine.EngineBroadcast
+import transactions.batching.{Batcher, PublicRetryBackoff}
+import state.synchronization.CompleteMempool
+import transactions.engine.{EngineBroadcast, PublicTxRetry}
 import transactions.engine.wallet.EngineFunding
 import work.lithos.mutations.{InputUTXO, UTXO}
 
-import java.util.concurrent.atomic.AtomicReference
 import javax.inject.{Inject, Named, Singleton}
 import scala.concurrent.ExecutionContext
+import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 
 /**
@@ -88,7 +89,7 @@ object LD2FallbackExecutor {
            planned: Plan,
            gate: LD2PublicGate,
            funding: Seq[InputUTXO]): Try[SignedTransaction] = Try {
-    val upcoming = LD2CandidateContext.upcoming(ctx, wallet.p2pk.getPublicKeyGE)
+    val upcoming = LD2CandidateContext.admission(ctx)
     val unsigned = LD2Orders.publicFallbackRouted(
       upcoming, planned.order, planned.legs, planned.xIn, gate, funding, wallet.p2pk
     ).get
@@ -112,7 +113,7 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
 
   private val log      = LoggerFactory.getLogger(getClass)
   private val settings = LD2FallbackExecutorConfig(config)
-  private val skipped  = new AtomicReference[Map[String, Long]](Map.empty)
+  private val skipped  = new PublicRetryBackoff(settings.maxSkipped, settings.skipTtlMs)
 
   private val scriptsOpt = Try(LD2ArbSource.configuredScripts(config, node.getNetwork)).toOption.flatten
   private val hubIdsOpt  = Try(LD2ArbSource.configuredHubIds(config, node.getNetwork)).toOption.flatten
@@ -122,19 +123,16 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
     val scripts = scriptsOpt.getOrElse(return 0)
     if (!settings.enabled) return 0
     val api = node.getNodeApi
-    val now = System.currentTimeMillis()
-    val activeSkipped = skipped.get.collect { case (id, at) if now - at < settings.skipTtlMs => id }.toSet
 
     node.getClient.execute { ctx =>
-      val upcoming = LD2CandidateContext.upcoming(ctx, node.getNodeWallet.p2pk.getPublicKeyGE)
+      val upcoming = LD2CandidateContext.admission(ctx)
       val executionHeight = upcoming.getHeight
 
       // Every order box to the batchers' ceiling, not a newest-first window a page of cheap
       // well-formed boxes could fill; only fillable ones are kept.
       val candidates = Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(utils.PagedScan.byTree(api,
         scripts.order.ergoTreeHex, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))) { b =>
-        if (activeSkipped(b.boxId)) None
-        else Try(b.box.toInputUTXO(upcoming)).filter(_.id.toString == b.boxId)
+        Try(b.box.toInputUTXO(upcoming)).filter(_.id.toString == b.boxId)
           .flatMap(LD2Orders.parse(_, scripts)).toOption
           .filter(o => o.terms.fallbackHeight > 0 && executionHeight >= o.terms.fallbackHeight &&
             executionHeight < o.terms.expiryHeight &&
@@ -143,7 +141,7 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
       }) match {
         case Success((found, exhausted)) =>
           if (!exhausted) log.warn(s"V2 fallback order scan stopped after ${Batcher.MaxScannedPerTemplate} boxes")
-          found.sortBy(o => (-o.terms.publicExecFeeErg, o.input.id.toString))
+          found.sortBy(o => (o.terms.expiryHeight, -o.terms.publicExecFeeErg, o.input.id.toString))
         case Failure(ex) =>
           log.warn(s"V2 fallback order scan failed: ${ex.getMessage}")
           Vector.empty
@@ -184,21 +182,36 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
         .foldLeft(Vector.empty[LD2Swaps.Pool])((acc, p) => if (acc.exists(_.id == p.id)) acc else acc :+ p)
       if (allPools.isEmpty) return 0
 
+      val observed = CompleteMempool.observe(walletRef, api, 40.seconds, "public fallback")
+      val snapshot = observed.snapshot.get
+      require(snapshot.anchor == LD2CandidateContext.parentId(ctx), "Fallback parent changed")
+      val unavailable = snapshot.spent ++ PublicTxRetry.heldInputs(walletRef)
+      val gateIds = gate.dataInputs.map(_.id.toString)
       val broadcaster   = new EngineBroadcast(walletRef, api)
       val fundingHelper = EngineFunding(walletRef, EngineFunding.askTimeout(config), ec)
-      var usedPoolBoxes = Set.empty[String]
+      var usedPoolBoxes = unavailable
       var sent = 0
+      var attempts = 0
+      val limit = settings.maxPerPass.max(0).min(32)
+      val deadline = 8.seconds.fromNow
 
-      candidates.foreach { order =>
-        if (sent < settings.maxPerPass) {
+      candidates.iterator.takeWhile(_ => sent < limit && attempts < 2 * limit &&
+        observed.fresh && deadline.hasTimeLeft()).foreach { order =>
+        if (!unavailable(order.input.id.toString)) {
           val livePools = allPools.filterNot(p => usedPoolBoxes(p.input.id.toString))
-          LD2FallbackExecutor.plan(order, livePools, executionHeight, settings.minRevenueNanoErg).foreach { planned =>
+          def key(p: LD2FallbackExecutor.Plan): String =
+            (order.input.id.toString +: (p.poolBoxIds.toVector.sorted ++ gateIds)).mkString("/")
+          LD2FallbackExecutor.plan(order, livePools, executionHeight, settings.minRevenueNanoErg)
+            .filterNot(p => skipped.blocked(key(p))).foreach { planned =>
+            attempts += 1
             val needsFunding = planned.rewardNanoErg < UTXO.MIN_CHANGE
             val allocation = if (needsFunding) Some(fundingHelper.reserve(UTXO.MIN_CHANGE, Seq.empty)) else None
             val result = try {
               val signed = LD2FallbackExecutor.sign(ctx, node.getNodeWallet, planned, gate,
                 allocation.fold(Seq.empty[InputUTXO])(_.inputs)).get
-              Success(broadcaster.send(signed, allocation.toSeq, LD2FallbackExecutor.Kind, () => true))
+              val retry = allocation.map(_ => PublicTxRetry.Window(order.terms.fallbackHeight, order.terms.expiryHeight))
+              Success(broadcaster.send(signed, allocation.toSeq, LD2FallbackExecutor.Kind,
+                () => deadline.hasTimeLeft(), Some(observed), retry))
             } catch {
               case scala.util.control.NonFatal(ex) =>
                 allocation.foreach(_.release())
@@ -211,10 +224,11 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
                 log.info(s"Broadcast V2 order public fallback ${r.txId} for order ${order.input.id} " +
                   s"(reward ${planned.rewardNanoErg} nanoERG, ${planned.legs.size} leg(s))")
               case Success(r) =>
-                noteSkipped(order.input.id.toString)
+                if (r.outcome == EngineBroadcast.Uncertain) usedPoolBoxes ++= planned.poolBoxIds
+                else skipped.failed(key(planned))
                 log.warn(s"V2 order fallback for ${order.input.id} was ${r.outcome}: ${r.reason.getOrElse("no reason")}")
               case Failure(ex) =>
-                noteSkipped(order.input.id.toString)
+                if (observed.fresh && deadline.hasTimeLeft()) skipped.failed(key(planned))
                 log.warn(s"V2 order fallback for ${order.input.id} skipped: ${ex.getMessage}")
             }
           }
@@ -224,11 +238,4 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
     }
   }
 
-  private def noteSkipped(orderId: String): Unit = {
-    val now = System.currentTimeMillis()
-    skipped.updateAndGet { held =>
-      val live = held.filter { case (_, at) => now - at < settings.skipTtlMs } + (orderId -> now)
-      if (live.size <= settings.maxSkipped) live else live.toVector.sortBy(-_._2).take(settings.maxSkipped).toMap
-    }
-  }
 }

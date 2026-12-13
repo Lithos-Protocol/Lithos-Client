@@ -92,7 +92,7 @@ object LD2AuctionBuyerConfig {
   /** Mirrors `lithosdex-v2.auctionBuyer` in `conf/application.conf`; keep the two in step. */
   val Default: LD2AuctionBuyerConfig = LD2AuctionBuyerConfig(
     enabled = true,
-    interval = 30.seconds,
+    interval = 10.seconds,
     minProfitNanoErg = 1000000L,
     minReturnPercent = 2,
     maxErgIn = 100000000000L,
@@ -135,7 +135,7 @@ object LD2FallbackExecutorConfig {
   /** Mirrors `lithosdex-v2.fallbackExecutor` in `conf/application.conf`; keep the two in step. */
   val Default: LD2FallbackExecutorConfig = LD2FallbackExecutorConfig(
     enabled = true,
-    interval = 15.seconds,
+    interval = 10.seconds,
     minRevenueNanoErg = 1000000L,
     maxPerPass = 4,
     skipTtlMs = 120000L,

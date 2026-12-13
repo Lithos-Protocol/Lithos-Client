@@ -73,10 +73,11 @@ class EngineBroadcast(owner: ActorRef, node: NodeApi, requestTimeout: FiniteDura
 
   /** @param observed as for `sendOwned` */
   def send(tx: SignedTransaction, allocations: Seq[FundingAllocation], operation: String,
-           alive: () => Boolean, observed: Option[CompleteMempool.Observation] = None): Result =
-    sendOwned(tx, allocations.map(allocation =>
+           alive: () => Boolean, observed: Option[CompleteMempool.Observation] = None,
+           retry: Option[PublicTxRetry.Window] = None): Result =
+    submit(tx, allocations.map(allocation =>
       Funding(allocation.reservationId, allocation.inputs.map(_.id.toString).toSet)), operation, alive,
-      observed = observed)
+      _ => None, cancelling = false, observed, retry)
 
   /**
    * @param replaces the finished attempt this transaction supersedes, when rebuilding on the same
@@ -105,7 +106,8 @@ class EngineBroadcast(owner: ActorRef, node: NodeApi, requestTimeout: FiniteDura
   /** @param previous the attempt each allocation's boxes are bound to now, when replacing one */
   private def submit(tx: SignedTransaction, allocations: Seq[Funding], operation: String,
                      alive: () => Boolean, previous: Funding => Option[EngineHold], cancelling: Boolean,
-                     observed: Option[CompleteMempool.Observation]): Result = {
+                     observed: Option[CompleteMempool.Observation],
+                     retry: Option[PublicTxRetry.Window] = None): Result = {
     val txId = CandidateTx.txId(tx)
     // Distinguishes "the node never heard of this" from "the answer was lost", which decides
     // whether the inputs may be released below.
@@ -133,7 +135,7 @@ class EngineBroadcast(owner: ActorRef, node: NodeApi, requestTimeout: FiniteDura
         require(alive(), "engine attempt was superseded")
         val replaced = previous(allocation)
         val hold = EngineHold(operation, allocation.reservationId, txId, signedInputIds,
-          allocation.walletInputIds, outputIds = outputIds,
+          allocation.walletInputIds, outputIds = outputIds, publicSpend = retry.isDefined,
           supersedes = if (cancelling) replaced.map(old => old.supersedes + (old.txId -> old.outputIds))
             .getOrElse(Map.empty) else Map.empty)
         require(Await.result((owner ? PinEngineInputs(hold, replaced.map(_.txId), cancelling))
@@ -144,10 +146,16 @@ class EngineBroadcast(owner: ActorRef, node: NodeApi, requestTimeout: FiniteDura
       require(alive() && unspent.fresh && CompleteMempool.anchor(node) == unspent.snapshot.get.anchor,
         "transaction send observation changed")
       crossedSendBoundary = true
-      val response = node.sendTransaction(signedJson)
+      val response = try node.sendTransaction(signedJson) catch { case NonFatal(ex) => Failure(ex) }
       val accepted = response.toOption.exists(_.replace("\"", "") == txId)
       allocations.foreach(a => owner ! EngineSendFinished(a.reservationId, txId, accepted))
       owner ! RefreshBoxes
+      if (!response.failed.toOption.exists(_.isInstanceOf[_root_.node.NodeError.Rejected])) {
+        retry.foreach { window =>
+          owner ! PublicTxRetry.Watch(txId, signedJson, signedInputIds, decoded.dataInputs.map(_.boxId).toSet,
+            outputIds, allocations.iterator.map(_.reservationId).toSet, window)
+        }
+      }
       response match {
         case Success(_) if accepted => Result(txId, Accepted)
         // The node's own answer, not a fault here: usually the chain or mempool moved since the

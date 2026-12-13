@@ -235,12 +235,12 @@ class ArbStage(nodeContext: NodeContext,
         val buildDeadline = started + buildBudgetMs.milliseconds
         val protectedDeadline = started + math.max(1L, buildBudgetMs / 2L).milliseconds
 
+        lazy val observation = latestMempool(protectedDeadline)
         val protectedBundles = Try {
           (for {
             protectedWork <- protectedRequest
             v2ArbSource   <- protectedSource
           } yield {
-            val observation = if (v2ArbSource.customerOrdersEnabled) latestMempool(protectedDeadline) else None
             v2ArbSource.build(
               parent = protectedWork.parentId,
               height = blockHeight,
@@ -270,7 +270,7 @@ class ArbStage(nodeContext: NodeContext,
           work <- protectedRequest
           source <- protectedSource
           fees <- source.buildFees(work.parentId, blockHeight, work.genesis, request.basis, arbBundles,
-            request.limit - arbBundles.map(_.members.size).sum, buildDeadline)
+            request.limit - arbBundles.map(_.members.size).sum, buildDeadline, observation)
         } yield fees
         ordinaryOutcome.copy(bundles = feeBundle.fold(arbBundles)(arbBundles :+ _))
       }(result => Built(blockHeight, replyTo, result))

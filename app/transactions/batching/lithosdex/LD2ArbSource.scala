@@ -91,7 +91,9 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           Try(node.getClient.execute { parentCtx =>
             require(LD2CandidateContext.parentId(parentCtx) == parent, "Appkit loaded a different candidate parent")
             val core = node.candidateTracker.flatMap(_.at(parentCtx.getHeight, parent, until.timeLeft))
-            val market = node.candidateTracker.flatMap(_.marketAt(parentCtx.getHeight, parent, until.timeLeft))
+            // A negative membership proof warrants a fresh indexed read on the bounded second pass.
+            val refresh = preparedSnapshot.exists(s => s.parentHeaderId == parent && s.initProof.isEmpty)
+            val market = if (refresh) None else node.candidateTracker.flatMap(_.marketAt(parentCtx.getHeight, parent, until.timeLeft))
             val reads = new LD2CandidateReads(nodeApi, core, market, observation,
               (id, b) => node.candidateTracker.foreach(_.rememberVault(parentCtx.getHeight, parent, id, b)))
             def loadConfirmedSingleton(tokenId: ErgoId): NodeBox = reads.pinned(tokenId.toString).getOrElse {
@@ -200,10 +202,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val initProofOpt =
               if (allVenues.isEmpty) None
               else {
-                val ids = allVenues.map(_.input.id.toString)
-                val fetched = parentProofs.ready(parent, ids)
-                  .map(Success(_))
-                  .getOrElse(parentProofs.fetch(parent, ids))
+                val fetched = parentProofs.membership(parent, LD2CandidateContext.parentRoot(parentCtx),
+                  allVenues.map(_.input))
                 fetched.failed.foreach(ex => logger.info(s"V2 init proof unavailable at $parent: ${ex.getMessage}"))
                 fetched.toOption
               }
@@ -215,7 +215,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             def confirmedFills(tree: String, kind: String): Vector[LD2Orders.Fill] =
               if (!customerOrdersEnabled) Vector.empty
               else Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
-                reads.byTree(tree, SortDirection.Desc))(
+                if (tree == scripts.order.ergoTreeHex) reads.recoverable(tree, SortDirection.Desc)
+                else reads.byTree(tree, SortDirection.Desc))(
                 indexed => parseFill(indexed.box, parentCtx)))
                 .map { case (found, exhausted) =>
                   if (!exhausted) logger.warn(s"V2 $kind scan stopped after ${Batcher.MaxScannedPerTemplate} boxes; " +
@@ -269,6 +270,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               venues = allVenues,
               initProof = initProofOpt,
               orders = confirmedOrders,
+              pendingAtPreparation = reads.pendingAtPreparation,
               surpluses = confirmedSurpluses,
               buyLits = buyLits,
               feeBoxes = feeBoxes,
@@ -304,8 +306,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     val basisIds      = basisMembers.iterator.map(_.id).toSet
     val spentInputIds = basisMembers.iterator.flatMap(_.inputIds).toSet + genesis.collateralId
     val observed      = observation.filter(_.fresh).filter(_.snapshot.exists(_.anchor == parent))
-    val orderRevision = if (customerOrdersEnabled) observed.map(_.revision) else None
-    val mempoolSpent  = observed.flatMap(_.snapshot).fold(Set.empty[String])(_.spent)
+    val orderRevision = observed.map(_.revision)
 
     def reusable(bundle: CandidateBundle): Boolean =
       bundle.members.size <= maxTransactions &&
@@ -331,7 +332,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           genesis = genesis,
           guardData = LD2SettlementBuilder.GuardData(snapshot.emissionBox, beaconBox, snapshot.emissionConfig, holdingBox),
           spentInputIds = spentInputIds,
-          mempoolSpent = mempoolSpent,
+          mempoolSpent = observed.flatMap(_.snapshot).fold(snapshot.pendingAtPreparation)(_.spent),
           basisIds = basisIds,
           observed = observed,
           maxTransactions = maxTransactions,
@@ -354,10 +355,14 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 basis: Seq[CandidateBundle],
                 arb: Seq[CandidateBundle],
                 slots: Int,
-                until: Deadline): Option[CandidateBundle] = {
+                until: Deadline,
+                observation: Option[CompleteMempool.Observation] = None): Option[CandidateBundle] = {
     if (slots <= 0 || !until.hasTimeLeft()) None
     else preparedSnapshot.filter(s => s.parentHeaderId == parent && s.context.getHeight + 1 == height).flatMap { state =>
       val members   = arb.flatMap(_.members)
+      val pending = observation.filter(_.fresh).flatMap(_.snapshot).filter(_.anchor == parent)
+        .fold(state.pendingAtPreparation)(_.spent)
+      val available = state.auctions.filterNot(a => pending(a.id.toString))
       val remaining = budget.less(members.map(_.sizeBytes.toLong).sum, members.map(_.cost).sum)
       val merge = Try(LD2FeeCollection.buildMerge(state.context, node.getNodeWallet, genesis, state.emissionConfig,
         scripts.rollupFeeBox, state.feeBoxes, basis ++ arb, remaining, until)).recover { case ex =>
@@ -369,7 +374,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       val profitTo = CandidateCapital.collectionContract(node.getNodeWallet, useTrueProp)
       val resales = if (slots - usedAfterMerge <= 0 || state.resalePools.isEmpty) None
         else Try(LD2FeeCollection.buildAuctionResales(state.context, node.getNodeWallet, genesis, state.emissionConfig,
-          scripts, state.auctions, state.resalePools, profitTo, basis ++ arb ++ merge.toSeq,
+          scripts, available, state.resalePools, profitTo, basis ++ arb ++ merge.toSeq,
           slots - usedAfterMerge, afterMerge, until)).recover { case ex =>
           logger.warn(s"V2 auction resale omitted at height $height: ${ex.getMessage}")
           None
@@ -378,7 +383,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       val afterResales = resales.fold(afterMerge)(r => afterMerge.less(r.members.map(_.sizeBytes.toLong).sum, r.members.map(_.cost).sum))
       val sweep = if (slots - usedAfterResales <= 0) None
         else Try(LD2FeeCollection.buildFloorSweep(state.context, node.getNodeWallet, genesis, state.emissionConfig,
-          scripts, state.auctions, basis ++ arb ++ merge.toSeq ++ resales.toSeq, afterResales, until)).recover { case ex =>
+          scripts, available, basis ++ arb ++ merge.toSeq ++ resales.toSeq, afterResales, until)).recover { case ex =>
           logger.warn(s"V2 auction sweep omitted at height $height: ${ex.getMessage}")
           None
         }.get
@@ -572,7 +577,11 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               preHeader = Some(child.preHeader),
               fee = 0L
             ).get
-            val signedInit = Batcher.withNodeMinimums(child.context, wallet.sign(initBuilt._1))
+            val signedInit = Try(Batcher.withNodeMinimums(child.context, wallet.sign(initBuilt._1))).recover {
+              case ex => throw new IllegalStateException(
+                s"initialization singleton ${snapshot.singleton.input.id} on ${snapshot.parentHeaderId}, " +
+                  s"venues ${listedVenues.map(_.input.id).mkString(",")}: ${ex.getMessage}", ex)
+            }.get
             val initMember = CandidateTx.signed(signedInit, SettlementKind)
             if (!until.hasTimeLeft() || initMember.sizeBytes > remainingBudget.maxBytes || initMember.cost > remainingBudget.maxCost) {
               (probeState, false)
@@ -1566,6 +1575,7 @@ object LD2ArbSource {
                                             venues: Vector[LD2SettlementBuilder.Venue],
                                             initProof: Option[Array[Byte]],
                                             orders: Vector[LD2Orders.Fill],
+                                            pendingAtPreparation: Set[String],
                                             surpluses: Vector[LD2Chains.Surplus] = Vector.empty,
                                             buyLits: Vector[LD2BuyLits.BuyLitBox],
                                             feeBoxes: Vector[InputUTXO],
