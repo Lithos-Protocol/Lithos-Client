@@ -135,7 +135,7 @@ object LD2FallbackExecutorConfig {
   /** Mirrors `lithosdex-v2.fallbackExecutor` in `conf/application.conf`; keep the two in step. */
   val Default: LD2FallbackExecutorConfig = LD2FallbackExecutorConfig(
     enabled = true,
-    interval = 10.seconds,
+    interval = 5.seconds,
     minRevenueNanoErg = 1000000L,
     maxPerPass = 4,
     skipTtlMs = 120000L,

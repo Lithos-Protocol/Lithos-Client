@@ -81,6 +81,53 @@ class LD2ControllerSpec extends TestKit(ActorSystem("LD2ControllerSpec"))
     status(c.getV2PoolRecentActivity("06" * 32, None).apply(FakeRequest())) shouldBe SERVICE_UNAVAILABLE
   }
 
+  it should "expose volatility, timeInRangePct, and avgLithosWaitBlocks-scaled fallback guidance on V2 endpoints" in {
+    val v2 = mock[LD2Execution]
+    val cache = mock[StatsCache]
+    val poolId = "07" * 32
+    val hist1D = stats.V2PriceHistory(poolId, "1D", 0.01, partial = false, Seq.empty,
+      realizedVolatility = Some(0.0325), volatilityBps = Some(325L), returnSamples = 12)
+    val hist1W = stats.V2PriceHistory(poolId, "1W", -0.02, partial = false, Seq.empty,
+      realizedVolatility = Some(0.041), volatilityBps = Some(410L), returnSamples = 20)
+    val reading = stats.V2PoolStats(poolId, 500, 0, complete = true, 9, 9, Map("1D" -> hist1D, "1W" -> hist1W),
+      Vector.empty, BigInt(1000), BigInt(5), 2, partial24h = false, timeInRangePct = Some(82.5))
+    when(cache.v2PoolStats(poolId)).thenReturn(Right((reading, "ready")))
+
+    // Simulate 10% Lithos block share (10 blocks in 100-block window -> avgWait = 10.0 -> recommendedFallbackBlocks = 30).
+    val blocks = (0 until 10).map(i => stats.LithosBlockRecord(s"b$i", 410 + i * 10, 1000L * i, s"tx$i",
+      s"h$i", s"c$i", "1000000000", "1000000000", "0")).toVector
+    val miningView = stats.MiningStatsView(status = "ready", sourceHeight = Some(500), recentFromHeight = Some(401), blocks = blocks)
+    when(cache.snapshot()).thenReturn(stats.StatsView(enabled = true,
+      local = stats.LocalStatsView(stats.StratumStatsView()), mining = miningView))
+
+    when(v2.status()).thenReturn(Json.obj("enabled" -> true, "executionHeight" -> 501))
+    when(v2.pools()).thenReturn(Json.obj("executionHeight" -> 501, "pools" -> Json.arr(Json.obj("poolId" -> poolId))))
+    when(v2.lookupPosition(poolId)).thenReturn(Json.obj("kind" -> "cl-position",
+      "position" -> Json.obj("positionId" -> poolId, "inRange" -> true)))
+    val orderReq = Json.obj("tokenIn" -> "ERG", "amountIn" -> "1000000000")
+    when(v2.checkOrder(orderReq)).thenReturn(Json.obj("executionHeight" -> 501, "amountOut" -> "990"))
+
+    val c = controller(v2, cache)
+    val statusRes = contentAsJson(c.getV2Status().apply(FakeRequest(GET, "/dex/v2/status")))
+    (statusRes \ "avgLithosWaitBlocks").as[Double] shouldBe 10.0
+    (statusRes \ "recommendedFallbackBlocks").as[Int] shouldBe 30
+    (statusRes \ "smallSwapPublicThresholdErg").as[String] shouldBe "5000000000"
+
+    val orderRes = contentAsJson(c.quoteV2Order().apply(FakeRequest(POST, "/dex/v2/orders/check").withJsonBody(orderReq)))
+    (orderRes \ "recommendedFallbackBlocks").as[Int] shouldBe 30
+    (orderRes \ "recommendedPublicFallbackHeight").as[Int] shouldBe 531
+
+    val poolsRes = contentAsJson(c.listV2Pools().apply(FakeRequest(GET, "/dex/v2/pools")))
+    val firstPool = (poolsRes \ "pools" \ 0).as[play.api.libs.json.JsObject]
+    (firstPool \ "volatility24h").as[Double] shouldBe 0.0325
+    (firstPool \ "volatility24hBps").as[Long] shouldBe 325L
+    (firstPool \ "volatility7d").as[Double] shouldBe 0.041
+    (firstPool \ "timeInRangePct").as[Double] shouldBe 82.5
+
+    val posRes = contentAsJson(c.lookupV2Position(poolId).apply(FakeRequest(GET, s"/dex/v2/positions/lookup/$poolId")))
+    (posRes \ "position" \ "timeInRangePct").as[Double] shouldBe 82.5
+  }
+
   "V2 routes" should "keep quotes public and require the API key for every wallet mutation" in {
     val v2 = mock[LD2Execution]
     val c = controller(v2)

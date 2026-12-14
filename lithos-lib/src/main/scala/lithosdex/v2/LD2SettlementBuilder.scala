@@ -649,20 +649,40 @@ object LD2SettlementBuilder {
           liveV2.flatMap(leg(_, 1L)).map(other => Vector(shorter, other))
         }
       }
-    // One slot-zero venue per split. Keep the number of water fills independent of the legacy list.
-    val sets = Vector(liveV2) ++ eligibleDex.headOption.map(d => liveV2 :+ d)
+    // One slot-zero venue per split. Try each eligible slot-zero venue, and when another legacy
+    // venue stays untouched on the pair also try band-capped V2 splits so every traded V2 leg
+    // finishes strictly between the traded slot-zero venue and the untouched legacy venue.
+    val dexChoices = eligibleDex.take(4)
+    val sets = Vector(liveV2) ++ dexChoices.map(d => liveV2 :+ d)
     val splits = sets.filter(_.size > 1).flatMap(waterFill(_, residualIn, sellsX))
-    val candidates = singles ++ edgeSplits ++ splits ++ splits.flatMap(refineSplit(_, sellsX))
     val x = if (sellsX) BigInt(residualIn) else BigInt(0)
     val y = if (sellsX) BigInt(0) else BigInt(residualIn)
-    candidates.map { legs =>
-      val batch = LD2Settlement.batch(params, onPair, x, y, legs.map(_.toSettlementLeg))
-      (legs, batch)
-    }.sortBy { case (legs, batch) => (-batch.traderRouted, legs.size, -batch.routeOut) }
-      .collectFirst { case (legs, batch) if {
-        val after = applyToEntries(onPair, legs)
-        batch.bestExecution(after) && batch.noGap(after)
-      } => legs }
+
+    def pickBest(candidates: Vector[Vector[PlannedLeg]]): Option[Vector[PlannedLeg]] =
+      candidates.map { legs =>
+        val batch = LD2Settlement.batch(params, onPair, x, y, legs.map(_.toSettlementLeg))
+        (legs, batch)
+      }.sortBy { case (legs, batch) => (-batch.traderRouted, legs.size, -batch.routeOut) }
+        .collectFirst { case (legs, batch) if {
+          val after = applyToEntries(onPair, legs)
+          batch.bestExecution(after) && batch.noGap(after)
+        } => legs }
+
+    val baseCandidates = singles ++ edgeSplits ++ splits ++ splits.flatMap(refineSplit(_, sellsX))
+    pickBest(baseCandidates).orElse {
+      // Only compute band-capped V2 splits when unconstrained splits fail bestExecution/noGap
+      // against an untouched legacy venue on the same pair.
+      if (liveV2.isEmpty) None
+      else {
+        val bandCapped = dexChoices.flatMap { dex =>
+          val hasUntouchedLegacy = onPair.exists(o => !o.isV2 && !o.sameVenue(dex.entry) && o.inRange)
+          if (!hasUntouchedLegacy) Vector.empty
+          else Vector(0L, params.bestExecutionBps).distinct.flatMap(tol =>
+            bandCappedSplit(liveV2, dex, residualIn, sellsX, tol))
+        }
+        pickBest(bandCapped)
+      }
+    }
   }
 
   /** For input reserve X, output reserve Y and fee multiplier f, equal derivatives give
@@ -728,14 +748,87 @@ object LD2SettlementBuilder {
   }
 
   /**
+   * Split `amount` across `v2s :+ dex` while capping each V2 leg strictly inside `dex`'s post-swap
+   * raw price (and within `spotTolBps` of `dex`'s post-swap spot) so `dex` bridges `noGap` against
+   * any untouched legacy venue on the pair.
+   */
+  private def bandCappedSplit(v2s: Vector[Venue],
+                              dex: Venue,
+                              amount: Long,
+                              sellsX: Boolean,
+                              spotTolBps: Long): Option[Vector[PlannedLeg]] = {
+    val maxDex = math.min(dex.maxInput(sellsX), amount)
+    if (maxDex <= 0L) return None
+
+    def afterEntry(v: Venue, dx: Long): Option[LD2Settlement.Entry] =
+      if (dx <= 0L) Some(v.entry)
+      else v.previewSwap(dx, sellsX).map { case (_, nx, ny) => v.entry.copy(curX = nx, curY = ny) }
+
+    def insideBound(vAfter: LD2Settlement.Entry, dexAfter: LD2Settlement.Entry): Boolean = {
+      val priceOk = if (sellsX) LD2Settlement.priceAbove(vAfter, dexAfter)
+        else LD2Settlement.priceAbove(dexAfter, vAfter)
+      priceOk && LD2Settlement.rateAtLeast(vAfter, dexAfter, sellsX, spotTolBps)
+    }
+
+    def maxV2For(v: Venue, dexAfter: LD2Settlement.Entry, limit: Long): Long = {
+      val cap = math.min(v.maxInput(sellsX), limit)
+      if (cap <= 0L || !insideBound(v.entry, dexAfter)) 0L
+      else if (afterEntry(v, cap).exists(insideBound(_, dexAfter))) cap
+      else {
+        var lo = 0L
+        var hi = cap
+        while (lo < hi) {
+          val mid = lo + (hi - lo + 1L) / 2L
+          if (afterEntry(v, mid).exists(insideBound(_, dexAfter))) lo = mid else hi = mid - 1L
+        }
+        lo
+      }
+    }
+
+    def capsAt(dxDex: Long): Option[(LD2Settlement.Entry, Vector[Long])] =
+      afterEntry(dex, dxDex).map { dexAfter =>
+        val rem = amount - dxDex
+        dexAfter -> v2s.map(maxV2For(_, dexAfter, rem))
+      }
+
+    // Check feasibility at maxDex first; find the smallest dxDex where dxDex + sum(caps) >= amount.
+    if (capsAt(maxDex).forall { case (_, caps) => BigInt(maxDex) + caps.map(BigInt(_)).sum < BigInt(amount) })
+      return None
+
+    var lo = 1L
+    var hi = maxDex
+    while (lo < hi) {
+      val mid = lo + (hi - lo) / 2L
+      val ok = capsAt(mid).exists { case (_, caps) => BigInt(mid) + caps.map(BigInt(_)).sum >= BigInt(amount) }
+      if (ok) hi = mid else lo = mid + 1L
+    }
+
+    val dxDex = lo
+    val remV2 = amount - dxDex
+    for {
+      (dexOut, _, _) <- dex.previewSwap(dxDex, sellsX)
+      (_, v2Caps)    <- capsAt(dxDex)
+      dexLeg = PlannedLeg(dex, sellsX, dxDex, dexOut)
+      allLegs <- if (remV2 <= 0L) Some(Vector(dexLeg))
+                 else waterFill(v2s, remV2, sellsX, Some(v2Caps)).map(dexLeg +: _)
+    } yield allLegs
+  }
+
+  /**
    * Equal-marginal-rate water-filling across `candidates` for exact total input `amount`.
    *
    * Each venue's post-swap spot rate `afterSpot(v, dx)` is monotone non-increasing in `dx` up to
    * its real-output edge `maxInput`. Outer binary search over a normalized target rate `t / 2^60`
    * finds the equilibrium frontier in O(K * log(amount) * 60) BigInt ops.
    */
-  private def waterFill(candidates: Vector[Venue], amount: Long, sellsX: Boolean): Option[Vector[PlannedLeg]] = {
-    val caps = candidates.map(v => math.min(v.maxInput(sellsX), amount))
+  private def waterFill(candidates: Vector[Venue],
+                        amount: Long,
+                        sellsX: Boolean,
+                        maxCaps: Option[Vector[Long]] = None): Option[Vector[PlannedLeg]] = {
+    val caps = candidates.indices.map { i =>
+      val venueCap = maxCaps.fold(candidates(i).maxInput(sellsX))(c => math.min(c(i), candidates(i).maxInput(sellsX)))
+      math.min(venueCap, amount)
+    }.toVector
     if (caps.map(BigInt(_)).sum < BigInt(amount)) return None
 
     def afterSpot(v: Venue, dx: Long): (BigInt, BigInt) =

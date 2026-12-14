@@ -494,6 +494,199 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     }
   }
 
+  it should "clear large same-direction ERG/LIT orders via sequential V1+V2 then ErgoDEX+V2 batches, preserve page-1 orders on page-2 failure, and respect budgetOverride" in {
+    val (node, api, producer) = FakeNodeContext()
+    when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
+    val network = node.getNetwork
+    val litId = LDHelpers.getTokenY(network)
+    val settlementNft = ErgoId.create("71" * 32)
+    val hubIds = LD2Scripts.FullRangeIds(
+      poolNft = ErgoId.create("41" * 32),
+      vaultNft = ErgoId.create("42" * 32),
+      provisionToken = ErgoId.create("43" * 32),
+      tokenX = None,
+      tokenY = litId
+    )
+    val ergoDexNft = ErgoId.create("82" * 32)
+    val settings = Configuration.from(Map(
+      "batching.arb.lithosdexV2.settlementNft" -> settlementNft.toString,
+      "batching.arb.lithosdexV2.poolNft" -> hubIds.poolNft.toString,
+      "batching.arb.lithosdexV2.vaultNft" -> hubIds.vaultNft.toString,
+      "batching.arb.lithosdexV2.provisionToken" -> hubIds.provisionToken.toString,
+      "lithosdex-v2.settlement.listV1Hub" -> true,
+      "lithosdex-v2.settlement.legacyVenues" -> Seq(s"$ergoDexNft:2")
+    ))
+    val scripts = LD2ArbSource.configuredScripts(settings, network).get
+    val hubScripts = scripts.fullRangePool(hubIds)
+    val rent = 2L * Parameters.OneErg
+    val erg = Parameters.OneErg
+    val litPerErg = 18L
+    val zero = ErgoValue.of(java.math.BigInteger.ZERO)
+    val clId = ErgoId.create("51" * 32)
+    val mintTxId = "59" * 32
+
+    val (hubBox, clBox, clOwnerBox, clReqBox, v1Box, ergoDexBox, singBox, emBox, cfgBox,
+      orders, prodIn, tree) = node.getClient.execute { ctx =>
+      val protocol = ProtocolContracts(ctx)
+      val lenderKey = lender(ctx)
+      val legN2t = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 2) }", Seq.empty[work.lithos.mutations.Mutator])
+      val legT2t = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 3) }", Seq.empty[work.lithos.mutations.Mutator])
+      val v1Contract = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 4) }", Seq.empty[work.lithos.mutations.Mutator])
+      val vTypes = scripts.poolTypes ++ Vector(legN2t.hashedPropBytes, legT2t.hashedPropBytes, v1Contract.hashedPropBytes)
+
+      val hubUtxo = UTXO(scripts.fullRange.guard, 539L * erg + rent,
+        Seq(Token(hubIds.poolNft, 1L), Token(litId, 539L * litPerErg * erg), Token(hubIds.provisionToken, 100L)),
+        Seq(longs(LD2Genesis.DefaultFullRangePolicy: _*), ErgoValue.pairOf(zero, zero), longs(0L, 0L, rent),
+          byteColls(Seq(Array.emptyByteArray, litId.getBytes, hubIds.vaultNft.getBytes,
+            hubIds.provisionToken.getBytes, hubScripts.provisionGuard.hashedPropBytes)),
+          ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY)))
+      // 20bp CL (Graph.scala seed 26 snapshot 2): single 24 ERG batch fails noGap against untouched ErgoDEX!
+      val clUtxo = UTXO(scripts.cl.guard, 77L * erg + rent, Seq(Token(clId, 2L), Token(litId, 77L * litPerErg * erg)),
+        Seq(longs(9700L, 9980L, 15L, LDHelpers.MIN_RENT, 5000L),
+          ErgoValue.pairOf(ErgoValue.of(BigInt(5L * 77L * erg).bigInteger), ErgoValue.of(BigInt(5L * 77L * litPerErg * erg).bigInteger)),
+          longs(0L, 0L, rent), byteColls(Seq(Array.emptyByteArray, litId.getBytes))))
+      val clOwner = LDGenesisBuilder.nftBox(producer.contract, clId, "CL", "Seq position")
+      val hubIn = inputAt(hubUtxo, ctx, 1, "e1" * 32)
+      val clIn  = inputAt(clUtxo, ctx, 1, mintTxId)
+      val clOwnerIn = inputAt(clOwner, ctx, 0, mintTxId)
+      val clReq = toIndexed(clIn).copy(
+        box = toIndexed(clIn).box.copy(boxId = clId.toString, ergoTree = scripts.positionMint.ergoTreeHex),
+        spentTransactionId = Some(mintTxId)
+      )
+      val v1In = inputAt(UTXO(v1Contract, 849L * erg,
+        Seq(Token(LDHelpers.getPoolNFT(network), 1L), Token(litId, 849L * litPerErg * erg), Token(ErgoId.create("84" * 32), 1000L)),
+        Seq(ErgoValue.of(1000L), longs(9985L, 15L, 15L), longs(0L, 0L), zero, zero)), ctx, 0, "e2" * 32)
+      val dexIn = inputAt(UTXO(legN2t, 246L * erg,
+        Seq(Token(ergoDexNft, 1L), Token(ErgoId.create("85" * 32), 1000L), Token(litId, 246L * litPerErg * erg)),
+        Seq(ErgoValue.of(996))), ctx, 0, "e3" * 32)
+      val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(vTypes),
+        bytes(scripts.settlementOpHashes),
+        ErgoValue.pairOf(ErgoValue.of(ctx.getHeight - 1), bytes(LD2Settlement.stateHash(Seq.empty))),
+        bytes(Array.fill[Byte](32)(0)))), ctx, 0, "e4" * 32)
+      val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg,
+        Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
+        Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lenderKey).hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))), ctx, 0, "e5" * 32)
+      val cfgIn = configInput(ctx, configBox(ctx, enforcerScript(ctx), protocol.holding.hashedPropBytes))
+      // 8 same-direction 2.0 ERG orders (= 16 ERG total): combined residual crosses ErgoDEX's 60 bp
+      // no-arb band (single batch caps at ~3.9 ERG, Batch 2 on ErgoDEX+CL caps at ~2.2 ERG), so
+      // prefix shrinking + sequential same-direction batches leapfrog V1+V2 -> ErgoDEX+V2 -> V1+V2!
+      val ords = (0 until 8).map { j =>
+        inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
+          LD2Orders.Terms(None, Some(litId), 2L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0,
+            ctx.getHeight + 50, Vector(hubIds.poolNft))), ctx, j, "e6" * 32)
+      }.toVector
+      val pIn = inputAt(UTXO(producer.contract, 20L * erg), ctx, 0, "e7" * 32)
+      val allVenues = Vector(hubIn, clIn, v1In, dexIn)
+      val t = treeWith(allVenues.map(in => in.id.getBytes -> in.bytes))
+      (hubIn, clIn, clOwnerIn, clReq, v1In, dexIn, singIn, emIn, cfgIn, ords, pIn, t)
+    }
+
+    val digest = tree.digest
+    val rootedClient = clientWithRoot(digest)
+    val rootedNode = mock[configs.NodeContext]
+    when(rootedNode.candidateTracker).thenReturn(None)
+    when(rootedNode.getClient).thenReturn(rootedClient)
+    when(rootedNode.getNodeApi).thenReturn(api)
+    when(rootedNode.getNodeWallet).thenReturn(producer)
+    when(rootedNode.getNetwork).thenReturn(network)
+
+    rootedClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val parent = LD2CandidateContext.parentId(ctx)
+      val protocol = ProtocolContracts(ctx)
+      val (emitted, public, split) = emissionAt(0, litSupply)
+      val collateral = inputAt(collateralUTXO(ctx, lender(ctx), lit = emitted + LFSMHelpers.PERMIT_FLOOR, pub = public,
+        founderSplit = split, rollupHash = protocol.holding.hashedPropBytes, contract = protocol.collateral), ctx, 0)
+      val genesis = new CandidateTxBuilder(producer, api, CandidateConfig.Default).buildGenesis(ctx, collateral, height)
+      val vaultIn = inputAt(UTXO(hubScripts.vault, LDHelpers.VAULT_MIN, Seq(Token(hubIds.vaultNft, 1L)),
+        Seq(zero, zero)), ctx, 0, "e8" * 32)
+      val mintTx = IndexedTransaction(mintTxId, Seq(clReqBox), Seq.empty,
+        Seq(toIndexed(clOwnerBox), toIndexed(clBox)), clBox.input.getCreationHeight, 100, "ff" * 32, 0L, 0, 0L, 100)
+
+      def stubConfirmedSingleton(nft: ErgoId, box: InputUTXO): Unit =
+        when(api.unspentBoxesByTokenId(nft.toString, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly))
+          .thenReturn(Success(Seq(toIndexed(box))))
+      stubConfirmedSingleton(settlementNft, singBox)
+      stubConfirmedSingleton(scripts.protocol.emissionNft, emBox)
+      stubConfirmedSingleton(scripts.protocol.configNft, cfgBox)
+      stubConfirmedSingleton(hubIds.poolNft, hubBox)
+      stubConfirmedSingleton(hubIds.vaultNft, vaultIn)
+      stubConfirmedSingleton(ergoDexNft, ergoDexBox)
+      stubConfirmedSingleton(LDHelpers.getPoolNFT(network), v1Box)
+      when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
+        MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(clBox))))
+      when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
+        MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubBox))))
+      when(api.indexedBoxById(clId.toString)).thenReturn(Success(Some(clReqBox)))
+      when(api.indexedTransactionById(mintTxId)).thenReturn(Success(Some(mintTx)))
+      Seq(scripts.streamOrder, scripts.chainOrder, scripts.chainSurplus, scripts.buyLit, scripts.feeAuction).foreach { c =>
+        Seq(SortDirection.Asc, SortDirection.Desc).foreach { dir =>
+          when(api.unspentBoxesByErgoTree(c.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), dir,
+            MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
+        }
+      }
+
+      // Page 0 has 100 boxes (3 live orders + 97 junk); page 1 fails permanently -> page 0 orders survive!
+      val junk = UTXO(scripts.order, Parameters.MinFee)
+      val page0 = orders.map(toIndexed) ++ Vector.tabulate(utils.PagedScan.PageSize - orders.size)(i =>
+        toIndexed(inputAt(junk, ctx, i, "e9" * 32)))
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(page0))
+      when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(utils.PagedScan.PageSize, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)))
+        .thenReturn(scala.util.Failure(new RuntimeException("transient page 1 fault")))
+
+      Seq(SortDirection.Asc, SortDirection.Desc).foreach { direction =>
+        when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), direction,
+          MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
+      }
+      val orderedVenues = Vector(hubBox, clBox, v1Box, ergoDexBox).sortBy(_.tokens.head.id.toString)
+      val proofBytes = tree.lookUp(orderedVenues.map(_.id.getBytes): _*).proof.ergoValue.getValue.asInstanceOf[sigma.Coll[Byte]].toArray
+      when(api.boxesBinaryProof(orderedVenues.map(_.id.toString)))
+        .thenReturn(Success(Some(BoxesBinaryProof(Seq.empty, Hex.toHexString(proofBytes), Hex.toHexString(digest)))))
+      val status = mock[NodeInfo]
+      when(status.bestFullHeaderId).thenReturn(Some(parent))
+      when(api.info()).thenReturn(Success(status))
+
+      val walletActor = system.actorOf(Props(new Actor {
+        override def receive: Receive = {
+          case s: SelectInputs => sender() ! WalletInputs(Seq(prodIn), s.reservationId)
+          case h: HoldReservationForCandidate => sender() ! ReservationHeldForCandidate(h.reservationId, accepted = true)
+          case _: ReleaseInputs => ()
+        }
+      }))
+
+      val source = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+      Await.result(source.prepare(parent), 10.seconds)
+
+      // Page-1 failure was surfaced via telemetry AND all 3 page-0 orders survived!
+      val prepMetrics = source.lastPreparationMetrics.get
+      prepMetrics.incompletePages shouldBe 1
+      prepMetrics.revalidated should be >= 1
+
+      // Sequential same-direction batches: Batch 1 uses V1 + V2, Batch 2 uses ErgoDEX + V2!
+      val bundles = source.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 10)
+      bundles should have size 1
+      val members = bundles.head.members
+      members.size should be >= 3 // init + at least 2 sequential same-direction batches
+      val batch1Inputs = members(1).inputIds
+      val batch2Inputs = members(2).inputIds
+      batch1Inputs should contain(v1Box.id.toString)
+      batch2Inputs should contain(ergoDexBox.id.toString)
+      val spentOrders = members.flatMap(_.inputIds).toSet
+      orders.count(o => spentOrders(o.id.toString)) should be >= 2
+
+      // Tight budgetOverride sizes the settlement chain to fit inside the override instead of exceeding it.
+      val tightCap = members.take(2).map(_.sizeBytes.toLong).sum + 256L
+      val tightBundles = source.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow,
+        maxTransactions = 10, budgetOverride = Some(CandidateBudget(tightCap, budget.maxCost)))
+      tightBundles should have size 1
+      tightBundles.head.members.map(_.sizeBytes.toLong).sum should be <= tightCap
+      tightBundles.head.members.size shouldBe 2
+    }
+  }
+
   private def clientWithRoot(digest: Array[Byte]): ErgoClient = {
     def read(name: String): String = {
       val s = Source.fromResource("mockwebserver/node_responses/" + name)

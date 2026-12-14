@@ -117,6 +117,12 @@ class MempoolView @Inject()(config: play.api.Configuration,
   private var lastFingerprint = Set.empty[String]
   private var revision = 0L
   private var healthy = false
+  // Lazily resolved V2 order script hex for event-driven public fallback wake-ups.
+  private lazy val v2OrderTree: Option[String] =
+    Try(transactions.batching.lithosdex.LD2ArbSource.configuredScripts(config, nodeContext.getNetwork))
+      .toOption.flatten.map(_.order.ergoTreeHex)
+  private var lastFallbackAnchor = ""
+  private var lastV2OrderIds = Set.empty[String]
 
   private val ticker: Cancellable =
     context.system.scheduler.scheduleWithFixedDelay(
@@ -169,10 +175,28 @@ class MempoolView @Inject()(config: play.api.Configuration,
       }
       completeWaiters.foreach(_ ! completeObservation)
       completeWaiters = Vector.empty
+      result.foreach(w => notifyFallbackOrders(w.observation))
       publishProjection(result.flatMap(_.projection))
 
     case _: WalkFinished => ()
   }
+
+  /** Wake public fallback workers when the chain tip changes or a new V2 order enters the mempool. */
+  private def notifyFallbackOrders(observed: CompleteMempool.Snapshot): Unit =
+    v2OrderTree.foreach { tree =>
+      val liveOrders = observed.transactions.iterator
+        .flatMap(_.body.outputs.iterator)
+        .filter(out => out.ergoTree.equalsIgnoreCase(tree) && !observed.spent(out.boxId))
+        .map(_.boxId)
+        .toSet
+      val anchorChanged = observed.anchor.nonEmpty && observed.anchor != lastFallbackAnchor
+      val hasNewOrder   = liveOrders.exists(!lastV2OrderIds.contains(_))
+      lastFallbackAnchor = observed.anchor
+      lastV2OrderIds = liveOrders
+      if (anchorChanged || hasNewOrder) {
+        context.system.eventStream.publish(transactions.engine.PublicTxRetry.Recheck)
+      }
+    }
 
   /** Publish the rollup view from one walk's derivation, or withdraw it when that derivation failed. */
   private def publishProjection(projection: Try[BuiltSnapshot]): Unit = projection match {

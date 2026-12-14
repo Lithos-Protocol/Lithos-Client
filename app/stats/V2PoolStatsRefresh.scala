@@ -121,7 +121,8 @@ class NodeV2StatsSource @Inject()(node: NodeContext, index: LDPoolIndex, config:
       r -> V2PoolHistory.series(poolId, r, states, moves, tip, complete, decX, decY, stamp)).toMap
     val (vol, fees, swaps, partial) = V2PoolHistory.day(states, moves, tip, complete)
     V2PoolStats(poolId, tip, lo, complete, decX, decY, prices,
-      V2PoolHistory.activity(shown, tokenX, tokenY, ActivityLimit, id => Option(facts.get(id))), vol, fees, swaps, partial)
+      V2PoolHistory.activity(shown, tokenX, tokenY, ActivityLimit, id => Option(facts.get(id))), vol, fees, swaps, partial,
+      V2PoolHistory.timeInRangePct(states, tip, cl))
   }
 
   /**

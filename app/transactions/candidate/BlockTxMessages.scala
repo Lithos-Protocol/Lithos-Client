@@ -144,7 +144,8 @@ object BlockTxMessages {
    * Wraps [[RequestArbTxs]] with the confirmed parent header ID and signed genesis transaction data
    * so an opt-in protected LithosDex V2 close can reference the current-height beacon and holding outputs.
    */
-  case class RequestProtectedArbTxs(request: RequestArbTxs, parentId: String, genesis: stratum.CollateralData)
+  case class RequestProtectedArbTxs(request: RequestArbTxs, parentId: String, genesis: stratum.CollateralData,
+                                    packageBudget: Option[CandidateBudget] = None)
 
   /**
    * A source's answer, in the order the node must apply it — any unconfirmed ancestor before

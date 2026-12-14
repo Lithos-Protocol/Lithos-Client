@@ -208,6 +208,162 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     }
   }
 
+  it should "resolve the ERG/LIT slot-zero conflict via band-capped splits on 30bp CL and direct+multi-hop split on 20bp CL" in {
+    val (node, api, wallet) = FakeNodeContext(numAddresses = 1)
+    val network = node.getNetwork
+    val litId   = LDHelpers.getTokenY(network)
+    val usdId   = ErgoId.create("58" * 32)
+    val settlementNft = ErgoId.create("71" * 32)
+    val scripts = LD2Scripts(network, LD2Scripts.Protocol.forNetwork(network, settlementNft))
+    val params  = LD2Settlement.Params()
+    val litPerErg = 18L
+
+    node.getClient.execute { ctx =>
+      val legN2tContract = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 2) }", Seq.empty[Mutator])
+      val legT2tContract = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 3) }", Seq.empty[Mutator])
+      val v1Contract     = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 4) }", Seq.empty[Mutator])
+      val vTypes         = scripts.poolTypes ++ Vector(legN2tContract.hashedPropBytes, legT2tContract.hashedPropBytes, v1Contract.hashedPropBytes)
+
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("41" * 32), ErgoId.create("42" * 32), ErgoId.create("43" * 32), None, litId)
+      val litUsdIds = LD2Scripts.FullRangeIds(ErgoId.create("44" * 32), ErgoId.create("45" * 32), ErgoId.create("46" * 32), Some(litId), usdId)
+      val vHub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 539L * erg, 539L * litPerErg * erg, "c1"))
+      val vLitUsd = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, litUsdIds, 400L * litPerErg * erg, 400L * erg, "c2"))
+      val vErgUsd = makeLegacyN2t(ctx, legN2tContract, usdId, 1800L * erg, 1800L * erg, ErgoId.create("81" * 32), feeInt = 997, txTag = "c3")
+      val vErgoDexLit = makeLegacyN2t(ctx, legN2tContract, litId, 246L * erg, 246L * litPerErg * erg, ErgoId.create("82" * 32), feeInt = 996, txTag = "c4")
+      val v1Box = inputAt(UTXO(v1Contract, 849L * erg,
+        Seq(Token(ErgoId.create("83" * 32), 1L), Token(litId, 849L * litPerErg * erg), Token(ErgoId.create("84" * 32), 1000L)),
+        Seq(ErgoValue.of(1000L), longs(9985L, 15L, 15L), longs(0L, 0L), zero, zero)), ctx, 0, "c5" * 32)
+      val v1Hub = LD2SettlementBuilder.V1HubVenue.parse(v1Box, litId).get
+
+      def makeCl(clIdHex: String, protFeeNum: Long, tag: String): LD2SettlementBuilder.V2Venue = {
+        val clId = ErgoId.create(clIdHex * 32)
+        val realX = 77L * erg
+        val realY = 77L * litPerErg * erg
+        val box = UTXO(scripts.cl.guard, realX + rent, Seq(Token(clId, 2L), Token(litId, realY)), Seq(
+          longs(9700L, protFeeNum, 15L, LDHelpers.MIN_RENT, 5000L),
+          ErgoValue.pairOf(ErgoValue.of(BigInt(5L * realX).bigInteger), ErgoValue.of(BigInt(5L * realY).bigInteger)),
+          longs(0L, 0L, rent),
+          byteColls(Seq(Array.emptyByteArray, litId.getBytes))
+        ))
+        LD2SettlementBuilder.V2Venue(LD2Swaps.parse(inputAt(box, ctx, 0, tag * 32), scripts).get)
+      }
+
+      // (a) With Balanced 30bp CL + 45bp Hub + 30bp V1 + 40bp ErgoDEX, band-capped splits clear
+      //     both 24 ERG and 100 ERG in both directions in a single direct batch and sign cleanly.
+      val cl30 = makeCl("51", 9970L, "c6")
+      val pair30 = Vector[LD2SettlementBuilder.Venue](vHub, cl30, v1Hub, vErgoDexLit)
+      val entries30 = pair30.map(_.entry)
+      for (sizeErg <- Seq(24L, 100L); sellsErg <- Seq(true, false)) {
+        val amt = if (sellsErg) sizeErg * erg else sizeErg * litPerErg * erg
+        val legsOpt = LD2SettlementBuilder.splitResidual(params, entries30, pair30, amt, sellsX = sellsErg)
+        withClue(s"30bp CL size=$sizeErg sellsErg=$sellsErg: ") {
+          legsOpt.isDefined shouldBe true
+          val legs = legsOpt.get
+          legs.map(_.amountIn).sum shouldBe amt
+          val batch = LD2Settlement.batch(params, entries30,
+            if (sellsErg) BigInt(amt) else BigInt(0), if (sellsErg) BigInt(0) else BigInt(amt),
+            legs.map(_.toSettlementLeg))
+          val after = LD2SettlementBuilder.applyToEntries(entries30, legs)
+          batch.bestExecution(after) shouldBe true
+          batch.noGap(after) shouldBe true
+        }
+      }
+
+      // Sign a real 100 ERG -> LIT direct batch with all 4 venues listed on ERG/LIT!
+      val height = ctx.getHeight + 1
+      val protocol = ProtocolContracts(ctx)
+      val lenderKey = lender(ctx)
+      val (emitted, public, split) = emissionAt(0, litSupply)
+      val collateral = inputAt(collateralUTXO(ctx, lenderKey, lit = emitted + LFSMHelpers.PERMIT_FLOOR, pub = public,
+        founderSplit = split, rollupHash = protocol.holding.hashedPropBytes, contract = protocol.collateral), ctx, 0, "c7" * 32)
+      val (_, _, apiKeyUnused) = (0, 0, 0)
+      val singStateHash = LD2Settlement.stateHash(entries30, Seq.empty)
+      val singIn30 = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(vTypes), bytes(scripts.settlementOpHashes),
+        ErgoValue.pairOf(ErgoValue.of(height), bytes(singStateHash)), bytes(Array.fill[Byte](32)(0))
+      )), ctx, 0, "c8" * 32)
+      val emIn = inputAt(UTXO(lfsm.ScriptGenerator.mkSigTrue(ctx), erg,
+        Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
+        Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lenderKey).hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))), ctx, 0, "ca" * 32)
+      val cfgIn = configInput(ctx, configBox(ctx, enforcerScript(ctx), protocol.holding.hashedPropBytes))
+      val genesis30 = new CandidateTxBuilder(wallet, api, CandidateConfig.Default).buildGenesis(ctx, collateral, height)
+      val guard30 = LD2SettlementBuilder.GuardData(emIn, genesis30.beaconOutput.get, cfgIn, genesis30.holdingOutput.get)
+      val state30 = LD2SettlementBuilder.ChainState(LD2SettlementBuilder.Singleton.parse(singIn30, scripts).get, entries30,
+        pair30.map(v => v.idHex -> v).toMap, Vector.empty)
+      val order100 = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, wallet.contract, wallet.contract.sigmaBoolean.get,
+        LD2Orders.Terms(None, Some(litId), 100L * erg, 1L, 1000L, params.minLithosFeeErg, 0L, 0, height + 50,
+          Vector(hubIds.poolNft))), ctx, 0, "cb" * 32), scripts).get
+      val prodIn = inputAt(UTXO(wallet.contract, 20L * erg), ctx, 0, "cc" * 32)
+      val lenderPk = Address.create(genesis30.lenderAddress).getPublicKeyGE
+      val child = LD2CandidateContext.child(ctx, height, lenderPk)
+      val built30 = LD2SettlementBuilder.buildBatch(child.context, scripts, state30, guard30,
+        LD2SettlementBuilder.canonicalPair(None, Some(litId)), Vector(order100), Seq(prodIn), wallet.p2pk, height,
+        preHeader = Some(child.preHeader)).get
+      wallet.sign(built30.tx).getId should not be empty
+
+      // (b) On the exact 20bp CL + 30bp V1 + 40bp ErgoDEX case where directOnlyOut == 0 for 24 & 100 ERG
+      //     (1,800 LIT), LD2ChainPlanner.plan(..., splitDirect = true) probes maxDirect inside the noGap band
+      //     and splits direct + multi-hop (beating chain-only) while signing both legs cleanly!
+      val cl20 = makeCl("52", 9980L, "cd")
+      val all20 = Vector[LD2SettlementBuilder.Venue](vHub, cl20, v1Hub, vErgoDexLit, vErgUsd, vLitUsd)
+      val entries20 = all20.map(_.entry)
+      val lit1800 = 100L * litPerErg * erg
+      val splitLit = LD2ChainPlanner.plan(params, entries20, all20, Some(litId), None, lit1800, 1L, splitDirect = true).get
+      splitLit.directOnlyOut shouldBe 0L
+      splitLit.mode shouldBe "split"
+      splitLit.directAmountIn should be > 0L
+      splitLit.chainAmountIn should be > 0L
+      splitLit.directAmountIn + splitLit.chainAmountIn shouldBe lit1800
+      splitLit.totalExpectedOut should be > splitLit.chainOnlyOut
+
+      val splitErg24 = LD2ChainPlanner.plan(params, entries20, all20, None, Some(litId), 24L * erg, 1L, splitDirect = true).get
+      splitErg24.directOnlyOut shouldBe 0L
+      splitErg24.mode shouldBe "split"
+      splitErg24.totalExpectedOut should be > splitErg24.chainOnlyOut
+
+      // Sign the direct slice + both hops of the 1,800 LIT split plan in real settlement batches!
+      val singIn20 = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(vTypes), bytes(scripts.settlementOpHashes),
+        ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries20, Seq.empty))), bytes(Array.fill[Byte](32)(0))
+      )), ctx, 0, "ce" * 32)
+      var st = LD2SettlementBuilder.ChainState(LD2SettlementBuilder.Singleton.parse(singIn20, scripts).get, entries20,
+        all20.map(v => v.idHex -> v).toMap, Vector.empty)
+      var funding = Seq(prodIn)
+
+      val dirOrd = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, wallet.contract, wallet.contract.sigmaBoolean.get,
+        LD2Orders.Terms(Some(litId), None, splitLit.directAmountIn, 1L, 1000L, params.minLithosFeeErg, 0L, 0, height + 50,
+          splitLit.directVenues)), ctx, 0, "cf" * 32), scripts).get
+      val cp = splitLit.chain.get
+      val chOrd = LD2Chains.parse(inputAt(LD2Chains.fund(scripts, wallet.contract, wallet.contract.sigmaBoolean.get,
+        LD2Chains.Terms(cp.path, 2000L, params.minLithosFeeErg, 0L, height + 50, cp.namedVenues)), ctx, 0, "d0" * 32), scripts).get
+
+      // Batch 1: direct LIT -> ERG slice inside the noGap band
+      val bDir = LD2SettlementBuilder.buildBatch(child.context, scripts, st, guard30,
+        LD2SettlementBuilder.canonicalPair(Some(litId), None), Vector(dirOrd), funding, wallet.p2pk, height,
+        preHeader = Some(child.preHeader)).get
+      val sDir = wallet.sign(bDir.tx)
+      st = st.advance(sDir, scripts, bDir.updatedEntries, bDir.directionsAfter).get
+      funding = sDir.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == wallet.contract).toSeq
+
+      // Batch 2: hop 0 (LIT -> USD6)
+      val bHop0 = LD2SettlementBuilder.buildBatch(child.context, scripts, st, guard30,
+        LD2SettlementBuilder.canonicalPair(Some(litId), Some(usdId)), Vector(chOrd), funding, wallet.p2pk, height,
+        preHeader = Some(child.preHeader)).get
+      val sHop0 = wallet.sign(bHop0.tx)
+      st = st.advance(sHop0, scripts, bHop0.updatedEntries, bHop0.directionsAfter).get
+      funding = sHop0.getOutputsToSpend.asScala.map(InputUTXO(_)).filter(_.contract == wallet.contract).toSeq
+      val contChain = sHop0.getOutputsToSpend.asScala.map(InputUTXO(_))
+        .flatMap(o => LD2Chains.parse(o, scripts).toOption).head
+
+      // Batch 3: hop 1 (USD6 -> ERG) finishing the chain with holdbacks & fee tiers settled
+      val bHop1 = LD2SettlementBuilder.buildBatch(child.context, scripts, st, guard30,
+        LD2SettlementBuilder.canonicalPair(Some(usdId), None), Vector(contChain), funding, wallet.p2pk, height,
+        preHeader = Some(child.preHeader)).get
+      val sHop1 = wallet.sign(bHop1.tx)
+      sHop1.getId should not be empty
+    }
+  }
+
   // ── 2. LD2ArbSource chain + surplus discovery and path-ordered block scheduling ────────────────
 
   "LD2ArbSource" should "schedule a 2-hop mempool chain across batches in path order, skip missing-direct or non-fitting chains, and release surplus boxes" in {

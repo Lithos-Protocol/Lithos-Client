@@ -42,10 +42,13 @@ object LD2MewPools {
       val (found, _) = utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
         reads.map(_.byTree(LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, filterSpent = false))
           .getOrElse(utils.PagedScan.byTree(api, LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, MempoolOptions.ConfirmedOnly))) { indexed =>
-        Try(indexed.box.toInputUTXO(ctx))
-          .flatMap(LD2SettlementBuilder.LegacyVenue.parse(_, LD2Settlement.KindMewT2T)).toOption
+        val raw = indexed.box
+        if (raw.assets.size < 4) None
+        else LD2ScanSupport.toInputWithContract(raw, LD2Scripts.mewT2TPool, LD2Scripts.MewT2TPoolTreeHex,
+          raw.additionalRegisters.ordered, ctx)
+          .flatMap(LD2SettlementBuilder.LegacyVenue.parse(_, LD2Settlement.KindMewT2T).toOption)
           .filter(v => bothVerified(v.entry, verified))
-          .map(_ -> indexed.box)
+          .map(_ -> raw)
       }
       select(found)
     }

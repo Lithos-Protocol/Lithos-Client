@@ -1,12 +1,14 @@
 package transactions.batching.lithosdex
 
 import akka.actor.ActorRef
+import akka.pattern.ask
+import akka.util.Timeout
 import api.LDPoolIndex
 import configs.{LD2FallbackExecutorConfig, NodeContext}
 import lithosdex.v2._
 import mutations.NodeWallet
 import node.MutationConversions._
-import node.model.{MempoolOptions, Paging, SortDirection}
+import node.model.{MempoolOptions, NodeBox, Paging, SortDirection}
 import org.ergoplatform.appkit.{BlockchainContext, Parameters, SignedTransaction}
 import org.slf4j.LoggerFactory
 import play.api.Configuration
@@ -111,9 +113,10 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
                                     index: LDPoolIndex,
                                     @Named("transaction-engine") walletRef: ActorRef) {
 
-  private val log      = LoggerFactory.getLogger(getClass)
-  private val settings = LD2FallbackExecutorConfig(config)
-  private val skipped  = new PublicRetryBackoff(settings.maxSkipped, settings.skipTtlMs)
+  private val log        = LoggerFactory.getLogger(getClass)
+  private val settings   = LD2FallbackExecutorConfig(config)
+  private val skipped    = new PublicRetryBackoff(settings.maxSkipped, settings.skipTtlMs)
+  private val scanCursor = new java.util.concurrent.atomic.AtomicInteger(0)
 
   private val scriptsOpt = Try(LD2ArbSource.configuredScripts(config, node.getNetwork)).toOption.flatten
   private val hubIdsOpt  = Try(LD2ArbSource.configuredHubIds(config, node.getNetwork)).toOption.flatten
@@ -127,27 +130,52 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
     node.getClient.execute { ctx =>
       val upcoming = LD2CandidateContext.admission(ctx)
       val executionHeight = upcoming.getHeight
+      val parentHeader = LD2CandidateContext.parentId(ctx)
+      val orderTree = scripts.order.ergoTreeHex
 
-      // Every order box to the batchers' ceiling, not a newest-first window a page of cheap
-      // well-formed boxes could fill; only fillable ones are kept.
-      val candidates = Try(utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(utils.PagedScan.byTree(api,
-        scripts.order.ergoTreeHex, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))) { b =>
-        Try(b.box.toInputUTXO(upcoming)).filter(_.id.toString == b.boxId)
-          .flatMap(LD2Orders.parse(_, scripts)).toOption
-          .filter(o => o.terms.fallbackHeight > 0 && executionHeight >= o.terms.fallbackHeight &&
-            executionHeight < o.terms.expiryHeight &&
-            o.terms.publicExecFeeErg - Parameters.MinFee >= settings.minRevenueNanoErg &&
-            LD2ArbSource.payoutMeetsMinimum(upcoming, o, publicFill = true))
-      }) match {
-        case Success((found, exhausted)) =>
-          if (!exhausted) log.warn(s"V2 fallback order scan stopped after ${Batcher.MaxScannedPerTemplate} boxes")
-          found.sortBy(o => (o.terms.expiryHeight, -o.terms.publicExecFeeErg, o.input.id.toString))
-        case Failure(ex) =>
-          log.warn(s"V2 fallback order scan failed: ${ex.getMessage}")
-          Vector.empty
+      def parseCandidate(box: NodeBox, excluded: Set[String]): Option[LD2Orders.Order] = {
+        if (excluded(box.boxId)) None
+        else {
+          val regs = box.additionalRegisters.ordered
+          if (!LD2ScanSupport.prefilterFallbackOrder(box, orderTree, regs, executionHeight, settings.minRevenueNanoErg)) None
+          else LD2ScanSupport.toInputWithContract(box, scripts.order, orderTree, regs, upcoming)
+            .flatMap(LD2Orders.parse(_, scripts).toOption)
+            .filter(o => o.terms.fallbackHeight > 0 && executionHeight >= o.terms.fallbackHeight &&
+              executionHeight < o.terms.expiryHeight &&
+              o.terms.publicExecFeeErg - Parameters.MinFee >= settings.minRevenueNanoErg &&
+              LD2ArbSource.payoutMeetsMinimum(upcoming, o, publicFill = true))
+        }
       }
 
-      if (candidates.isEmpty) return 0
+      // Peek the latest mempool view (zero HTTP) before forcing a full refresh walk so idle 5s ticks
+      // add no mempool load when neither confirmed nor unconfirmed fallback orders exist.
+      val latestOpt = Try(scala.concurrent.Await.result(
+        (walletRef ? CompleteMempool.Latest)(Timeout(2.seconds)).mapTo[CompleteMempool.Observation], 2.seconds
+      )).toOption.flatMap(_.snapshot)
+      val latestSpent = latestOpt.fold(Set.empty[String])(_.spent)
+      val hasPendingOrder = latestOpt.exists(_.transactions.exists(_.body.outputs.exists(out =>
+        !latestSpent(out.boxId) && parseCandidate(out, latestSpent).isDefined)))
+
+      val sameParent: () => Boolean = () =>
+        Try(Option(api.info()).flatMap(_.toOption)).toOption.flatten
+          .forall(_.bestFullHeaderId.forall(_ == parentHeader))
+
+      // Scan confirmed orders page-by-page (retaining earlier pages on a transient fault) with a
+      // rotating older window so spam at the head cannot bury live fallback orders.
+      val (confirmedCandidates, scanMetrics) = LD2ScanSupport.scanResilient(
+        "fallback-order", tracked = false,
+        utils.PagedScan.byTree(api, orderTree, SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true)),
+        sameParent, 4.seconds.fromNow, cursor = scanCursor, maxTotalBoxes = Batcher.MaxScannedPerTemplate
+      ) { box =>
+        parseCandidate(box, latestSpent) match {
+          case Some(order) => LD2ScanSupport.Accepted(order, cacheHit = false)
+          case None        => LD2ScanSupport.Rejected(cacheHit = false)
+        }
+      }
+      if (scanMetrics.incompletePages > 0)
+        log.warn(s"V2 fallback order scan had ${scanMetrics.incompletePages} incomplete page(s); retained ${confirmedCandidates.size} candidate(s)")
+
+      if (confirmedCandidates.isEmpty && !hasPendingOrder) return 0
 
       val singleton = index.v2Singleton(upcoming, scripts) match {
         case Success(Some(s)) => s
@@ -182,10 +210,26 @@ class LD2FallbackExecutor @Inject()(node: NodeContext,
         .foldLeft(Vector.empty[LD2Swaps.Pool])((acc, p) => if (acc.exists(_.id == p.id)) acc else acc :+ p)
       if (allPools.isEmpty) return 0
 
+      // Authorize spending against a fresh complete mempool snapshot and include unconfirmed order
+      // outputs so order-backed public swaps chain into the first normal block.
       val observed = CompleteMempool.observe(walletRef, api, 40.seconds, "public fallback")
       val snapshot = observed.snapshot.get
-      require(snapshot.anchor == LD2CandidateContext.parentId(ctx), "Fallback parent changed")
+      require(snapshot.anchor == parentHeader, "Fallback parent changed")
       val unavailable = snapshot.spent ++ PublicTxRetry.heldInputs(walletRef)
+      val liveConfirmed = confirmedCandidates.filterNot(o => unavailable(o.input.id.toString))
+      val confirmedIds = liveConfirmed.iterator.map(_.input.id.toString).toSet
+      val unconfirmedCandidates = snapshot.transactions.iterator
+        .flatMap(_.body.outputs.iterator)
+        .filter(out => !confirmedIds(out.boxId))
+        .flatMap(parseCandidate(_, unavailable))
+        .toVector
+      val candidates = (liveConfirmed ++ unconfirmedCandidates)
+        .foldLeft(Vector.empty[LD2Orders.Order]) { (acc, o) =>
+          if (acc.exists(_.input.id == o.input.id)) acc else acc :+ o
+        }
+        .sortBy(o => (o.terms.expiryHeight, -o.terms.publicExecFeeErg, o.input.id.toString))
+      if (candidates.isEmpty) return 0
+
       val gateIds = gate.dataInputs.map(_.id.toString)
       val broadcaster   = new EngineBroadcast(walletRef, api)
       val fundingHelper = EngineFunding(walletRef, EngineFunding.askTimeout(config), ec)

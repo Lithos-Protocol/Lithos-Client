@@ -50,7 +50,10 @@ final case class V2PricePoint(height: Int, timestamp: Option[Long], price: Doubl
                               reservesY: String, liquidityX: String, volumeX: String, feesX: String)
 
 final case class V2PriceHistory(poolId: String, range: String, changePct: Double, partial: Boolean,
-                                history: Seq[V2PricePoint])
+                                history: Seq[V2PricePoint],
+                                realizedVolatility: Option[Double] = None,
+                                volatilityBps: Option[Long] = None,
+                                returnSamples: Int = 0)
 
 /**
  * One pass's reading of one pool: its charts per range, its newest activity and its 24-hour
@@ -59,7 +62,8 @@ final case class V2PriceHistory(poolId: String, range: String, changePct: Double
 final case class V2PoolStats(poolId: String, height: Int, fromHeight: Int, complete: Boolean,
                              decimalsX: Int, decimalsY: Int, prices: Map[String, V2PriceHistory],
                              activity: Vector[V2ActivityEntry], volume24hX: BigInt, fees24hX: BigInt,
-                             swaps24h: Int, partial24h: Boolean)
+                             swaps24h: Int, partial24h: Boolean,
+                             timeInRangePct: Option[Double] = None)
 
 object V2PoolStats {
   implicit val activityWrites: OWrites[V2ActivityEntry] = Json.writes[V2ActivityEntry]
@@ -177,7 +181,51 @@ object V2PoolHistory {
     val covered = complete || states.headOption.exists(_.height <= tip - blocks)
     val change  = (for (first <- points.headOption; end <- points.lastOption if first.price > 0)
       yield end.price / first.price - 1).getOrElse(0.0)
-    V2PriceHistory(poolId, range, change, !covered || points.size < heights.size, points)
+    val (vol, volBps, samples) = realizedVolatility(points, bucket)
+    V2PriceHistory(poolId, range, change, !covered || points.size < heights.size, points, vol, volBps, samples)
+  }
+
+  /**
+   * Daily realized volatility from consecutive bucket log-returns: sample std dev scaled by
+   * `sqrt(DayBlocks / bucketBlocks)`. Returns `(sigmaDaily, sigmaDailyBps, sampleCount)`.
+   */
+  def realizedVolatility(points: Seq[V2PricePoint], bucketBlocks: Int): (Option[Double], Option[Long], Int) = {
+    val returns = points.sliding(2).collect {
+      case Seq(a, b) if a.price > 0.0 && b.price > 0.0 && a.height < b.height =>
+        val dt = (b.height - a.height).toDouble / math.max(1, bucketBlocks).toDouble
+        math.log(b.price / a.price) / math.sqrt(dt)
+    }.toVector
+    val n = returns.size
+    if (n < 2) (None, None, n)
+    else {
+      val mean = returns.sum / n.toDouble
+      val variance = returns.iterator.map { r => val d = r - mean; d * d }.sum / (n - 1).toDouble
+      val daily = math.sqrt(math.max(0.0, variance)) * math.sqrt(DayBlocks.toDouble / math.max(1, bucketBlocks).toDouble)
+      if (!java.lang.Double.isFinite(daily)) (None, None, n)
+      else {
+        val rounded = BigDecimal(daily).setScale(6, BigDecimal.RoundingMode.HALF_UP).toDouble
+        (Some(rounded), Some(math.round(daily * 10000.0)), n)
+      }
+    }
+  }
+
+  /** Block-weighted percentage of time a CL position held both real reserves in range across `states`. */
+  def timeInRangePct(states: Vector[V2PoolState], tip: Int, cl: Boolean): Option[Double] = {
+    if (!cl || states.isEmpty) None
+    else {
+      var inRangeBlocks = 0L
+      var totalBlocks   = 0L
+      states.indices.foreach { i =>
+        val cur = states(i)
+        val endHeight = if (i + 1 < states.size) states(i + 1).height else math.max(tip, cur.height)
+        val span = math.max(1L, (endHeight - cur.height).toLong)
+        totalBlocks += span
+        if (cur.realX > 0L && cur.realY > 0L) inRangeBlocks += span
+      }
+      if (totalBlocks <= 0L) None
+      else Some((BigDecimal(inRangeBlocks) * 100 / BigDecimal(totalBlocks))
+        .setScale(2, BigDecimal.RoundingMode.HALF_UP).toDouble)
+    }
   }
 
   /** The window's 24-hour volume, fees and swap count in raw X, and whether the read covered it. */

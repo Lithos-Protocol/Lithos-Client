@@ -77,6 +77,36 @@ class V2PoolHistorySpec extends AnyFlatSpec with Matchers {
     val full = V2PoolHistory.series("p", "1D", states, moves, tip = 1005, complete = true, decimalsX = 9,
       decimalsY = 9, timestamp = _ => None)
     full.history.map(_.height).head shouldBe 800
+    full.returnSamples should be >= 2
+    full.realizedVolatility shouldBe defined
+    full.volatilityBps shouldBe defined
+  }
+
+  it should "compute daily realized volatility and block-weighted CL time-in-range percentage" in {
+    val flatPoints = (0 until 10).map(i => V2PricePoint(100 + i * 8, None, 2.0, "100", "200", "200", "0", "0"))
+    val (flatVol, flatBps, flatSamples) = V2PoolHistory.realizedVolatility(flatPoints, bucketBlocks = 8)
+    flatSamples shouldBe 9
+    flatVol shouldBe Some(0.0)
+    flatBps shouldBe Some(0L)
+
+    // Alternating +/-2% log-moves per 8-block bucket -> positive daily volatility scaled by sqrt(720 / 8)
+    val swinging = (0 until 10).map { i =>
+      val p = if (i % 2 == 0) 2.0 else 2.04
+      V2PricePoint(100 + i * 8, None, p, "100", "200", "200", "0", "0")
+    }
+    val (vol, volBps, samples) = V2PoolHistory.realizedVolatility(swinging, bucketBlocks = 8)
+    samples shouldBe 9
+    vol.get should be > 0.1
+    volBps.get should be > 1000L
+
+    // CL time-in-range weights each state by blocks until the next state (or tip)
+    val clStates = Vector(
+      state(100, realX = 1000L, realY = 1000L, supply = 0L, units = 0L, virtualX = 5000, virtualY = 5000), // 100..150 = 50 blocks in range
+      state(150, realX = 0L, realY = 2000L, supply = 0L, units = 0L, virtualX = 5000, virtualY = 5000),    // 150..200 = 50 blocks out of range
+      state(200, realX = 1000L, realY = 1000L, supply = 0L, units = 0L, virtualX = 5000, virtualY = 5000)  // 200..300 = 100 blocks in range
+    )
+    V2PoolHistory.timeInRangePct(clStates, tip = 300, cl = true) shouldBe Some(75.0)
+    V2PoolHistory.timeInRangePct(clStates, tip = 300, cl = false) shouldBe None
   }
 
   "V2PoolHistory.day" should "total the last 720 blocks' swaps in raw X" in {

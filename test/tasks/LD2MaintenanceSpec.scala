@@ -89,9 +89,9 @@ class LD2MaintenanceSpec extends TestKit(ActorSystem("LD2MaintenanceSpec",
     verify(dex, never()).maintain(None, None, refresh = true)
   }
 
-  it should "run public checks every ten seconds and coalesce revisions during an active pass" in {
+  it should "run fallback checks every five seconds, auction checks every ten seconds, and coalesce revisions during an active pass" in {
     val cfg = Configuration(system.settings.config)
-    assert(configs.LD2FallbackExecutorConfig(cfg).interval == 10.seconds)
+    assert(configs.LD2FallbackExecutorConfig(cfg).interval == 5.seconds)
     assert(configs.LD2AuctionBuyerConfig(cfg).interval == 10.seconds)
     val timer = system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler]
     val events = TestProbe()

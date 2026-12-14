@@ -54,16 +54,24 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     offPool(respond(withV2Stats(v2.pool(poolId))))
   }
 
-  /** A pool's 24-hour volume and fees in raw X from the stats collector, null until it has read the pool. */
+  /** A pool's 24-hour volume, fees, realized volatility, and CL in-range share from the stats collector. */
   private def withV2Stats(pool: JsObject): JsObject =
-    statsCache.v2PoolStats((pool \ "poolId").as[String]) match {
+    Option(statsCache.v2PoolStats((pool \ "poolId").as[String])).getOrElse(Left("unavailable")) match {
       case Right((s, status)) => pool ++ Json.obj(
-        "volume24hX" -> s.volume24hX.toString,
-        "fees24hX"   -> s.fees24hX.toString,
-        "swaps24h"   -> s.swaps24h,
-        "stats"      -> Json.obj("status" -> status, "sourceHeight" -> s.height, "partial" -> s.partial24h))
+        "volume24hX"       -> s.volume24hX.toString,
+        "fees24hX"         -> s.fees24hX.toString,
+        "swaps24h"         -> s.swaps24h,
+        "volatility24h"    -> s.prices.get("1D").flatMap(_.realizedVolatility),
+        "volatility24hBps" -> s.prices.get("1D").flatMap(_.volatilityBps),
+        "volatility7d"     -> s.prices.get("1W").flatMap(_.realizedVolatility),
+        "volatility7dBps"  -> s.prices.get("1W").flatMap(_.volatilityBps),
+        "timeInRangePct"   -> s.timeInRangePct,
+        "stats"            -> Json.obj("status" -> status, "sourceHeight" -> s.height, "partial" -> s.partial24h))
       case Left(status) => pool ++ Json.obj(
-        "volume24hX" -> JsNull, "fees24hX" -> JsNull, "swaps24h" -> JsNull, "stats" -> Json.obj("status" -> status))
+        "volume24hX" -> JsNull, "fees24hX" -> JsNull, "swaps24h" -> JsNull,
+        "volatility24h" -> JsNull, "volatility24hBps" -> JsNull,
+        "volatility7d" -> JsNull, "volatility7dBps" -> JsNull, "timeInRangePct" -> JsNull,
+        "stats" -> Json.obj("status" -> status))
     }
 
   /** GET /dex/v2/pools/:poolId/price/history */
@@ -151,28 +159,63 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
   }
 
   /**
-   * How often a Lithos block comes, over the mining collector's recent window: the share of blocks
-   * and the mean gap between them. Null until that collector has a reading.
+   * How often a Lithos block comes, over the mining collector's recent window: the share of blocks,
+   * mean gap between them, and fallback-height guidance scaled to current wait times.
    */
   private def lithosBlockRate(): JsObject = {
-    val mining = statsCache.snapshot().mining
     val reading = for {
-      to   <- mining.sourceHeight
-      from <- mining.recentFromHeight
+      snap   <- Option(statsCache.snapshot())
+      mining <- Option(snap.mining)
+      to     <- mining.sourceHeight
+      from   <- mining.recentFromHeight
       if to >= from && (mining.status == "ready" || mining.status == "stale")
     } yield (to - from + 1, mining.blocks.count(_.height >= from))
-    reading.fold(Json.obj("lithosBlockShare" -> JsNull, "avgLithosWaitBlocks" -> JsNull, "lithosBlockWindow" -> JsNull)) {
-      case (window, count) => Json.obj(
-        "lithosBlockShare"    -> (BigDecimal(count) / window).setScale(4, BigDecimal.RoundingMode.HALF_UP),
-        "avgLithosWaitBlocks" -> (if (count > 0) JsNumber((BigDecimal(window) / count).setScale(1, BigDecimal.RoundingMode.HALF_UP))
-                                  else JsNull),
-        "lithosBlockWindow"   -> window)
+    val avgWaitOpt = reading.collect { case (window, count) if count > 0 =>
+      (BigDecimal(window) / count).setScale(1, BigDecimal.RoundingMode.HALF_UP)
     }
+    val recFallback = recommendedFallbackBlocks(avgWaitOpt.map(_.toDouble))
+    reading.fold(Json.obj(
+      "lithosBlockShare"            -> JsNull,
+      "avgLithosWaitBlocks"         -> JsNull,
+      "lithosBlockWindow"           -> JsNull,
+      "recommendedFallbackBlocks"   -> recFallback,
+      "smallSwapPublicThresholdErg" -> "5000000000"
+    )) {
+      case (window, count) => Json.obj(
+        "lithosBlockShare"            -> (BigDecimal(count) / window).setScale(4, BigDecimal.RoundingMode.HALF_UP),
+        "avgLithosWaitBlocks"         -> avgWaitOpt.fold[JsValue](JsNull)(JsNumber),
+        "lithosBlockWindow"           -> window,
+        "recommendedFallbackBlocks"   -> recFallback,
+        "smallSwapPublicThresholdErg" -> "5000000000"
+      )
+    }
+  }
+
+  /** Scale default public-fallback delay to ~3x the recent mean Lithos block wait, clamped to [10, 120] blocks. */
+  private def recommendedFallbackBlocks(avgWait: Option[Double]): Int =
+    avgWait.fold(30)(w => math.min(120, math.max(10, math.ceil(w * 3.0).toInt)))
+
+  private def enrichClPosition(pos: JsObject): JsObject = {
+    val pct = (pos \ "positionId").asOpt[String]
+      .flatMap(id => Option(statsCache.v2PoolStats(id)).flatMap(_.toOption))
+      .flatMap(_._1.timeInRangePct)
+    pos ++ Json.obj("timeInRangePct" -> pct)
   }
 
   /** POST /dex/v2/orders/check */
   def quoteV2Order(): Action[AnyContent] = Action.async { request =>
-    offPool(respond(v2.checkOrder(body[JsObject](request))))
+    offPool(respond {
+      val quoted = v2.checkOrder(body[JsObject](request))
+      val rate = lithosBlockRate()
+      val recBlocks = (rate \ "recommendedFallbackBlocks").as[Int]
+      val recHeight: JsValue = (quoted \ "executionHeight").asOpt[Int]
+        .fold[JsValue](JsNull)(h => JsNumber(h + recBlocks))
+      quoted ++ Json.obj(
+        "recommendedFallbackBlocks"       -> recBlocks,
+        "recommendedPublicFallbackHeight" -> recHeight,
+        "avgLithosWaitBlocks"             -> (rate \ "avgLithosWaitBlocks").getOrElse(JsNull)
+      )
+    })
   }
 
   /** GET /dex/v2/orders: this wallet's orders, streams and chained orders */
@@ -192,12 +235,24 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
 
   /** GET /dex/v2/positions: this wallet's CL positions and pending mints */
   def listV2Positions(poolId: Option[String]): Action[AnyContent] = withApiKey {
-    Action.async(_ => offPool(respond(v2.positions(poolId))))
+    Action.async(_ => offPool(respond {
+      val listed = v2.positions(poolId)
+      (listed \ "positions").asOpt[Vector[JsObject]] match {
+        case Some(ps) => listed ++ Json.obj("positions" -> ps.map(enrichClPosition))
+        case None     => listed
+      }
+    }))
   }
 
   /** GET /dex/v2/positions/lookup/:id: open, since every figure it returns is public chain state */
   def lookupV2Position(id: String): Action[AnyContent] = Action.async { _ =>
-    offPool(respond(v2.lookupPosition(id)))
+    offPool(respond {
+      val looked = v2.lookupPosition(id)
+      (looked \ "position").asOpt[JsObject] match {
+        case Some(pos) => looked ++ Json.obj("position" -> enrichClPosition(pos))
+        case None      => looked
+      }
+    })
   }
 
   /** GET /dex/v2/auctions */

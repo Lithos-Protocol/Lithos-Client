@@ -257,6 +257,10 @@ class LD2Execution @Inject()(node: NodeContext,
             Some(PublicTxRetry.Window(until = terms.expiryHeight)))
           journalPlacement(result, "orderBoxId", boxId =>
             orderEntry(boxId, "public", terms, totalOutput, (result \ "txId").as[String], ctx.getHeight))
+          if ((result \ "outcome").asOpt[String].contains(EngineBroadcast.Accepted)) {
+            engine ! state.synchronization.CompleteMempool.Refresh
+            system.eventStream.publish(PublicTxRetry.Recheck)
+          }
           result
         } else {
           val expectedBoxIdsRaw = requireField[Vector[String]](body, "expectedPoolBoxIds")
@@ -375,6 +379,10 @@ class LD2Execution @Inject()(node: NodeContext,
     journalPlacement(result, "orderBoxId", boxId => orderEntry(boxId, if (isProtected) "protected" else "public",
       terms, optionalField[String](body, "expectedOut").flatMap(v => Try(v.toLong).toOption).getOrElse(0L),
       (result \ "txId").as[String], ctx.getHeight))
+    if (fallbackHeight > 0 && (result \ "outcome").asOpt[String].contains(EngineBroadcast.Accepted)) {
+      engine ! state.synchronization.CompleteMempool.Refresh
+      system.eventStream.publish(PublicTxRetry.Recheck)
+    }
     result
   }
 
@@ -1143,7 +1151,9 @@ class LD2Execution @Inject()(node: NodeContext,
       virtualX = requireBigInt(body, "virtualX"),
       virtualY = requireBigInt(body, "virtualY")
     )
-    val policy = requirePolicy(body, "policy", 5)
+    val policy =
+      if (body.value.contains("policy")) requirePolicy(body, "policy", 5)
+      else LD2Genesis.DefaultClPolicy
     val seed   = LD2Genesis.CLSeed(tokenX, tokenY, reserves, requirePositiveLong(body, "rentBuffer"), policy)
 
     val description = requireField[String](body, "description")
@@ -1331,17 +1341,29 @@ class LD2Execution @Inject()(node: NodeContext,
       val existingSamePair = Try(index.v2FullRanges(ctx, scripts).get._1).getOrElse(Vector.empty)
         .filter(p => p.tokenX == tokenX && p.tokenY == tokenY)
         .map(p => s"V2 full-range pool ${p.id} already trades this pair")
+      val rawUnitsPerErgOpt =
+        if (tokenX.isEmpty && amountX > 0L) Some(BigInt(amountY) * Parameters.OneErg / BigInt(amountX))
+        else None
+      val coarsePrecision = rawUnitsPerErgOpt.exists(_ < CoarsePrecisionRawUnitsPerErg)
       val warnings = existingSamePair ++ (
         if (tokenX.isEmpty && BigInt(amountX) * LDHelpers.MIN_SUPPLY / LDHelpers.GENESIS_SUPPLY <= LDHelpers.MIN_RENT)
           Seq(s"initial ERG reserve leaves locked supply near ${LDHelpers.MIN_RENT} nanoERG minimum rent")
+        else Seq.empty
+      ) ++ (
+        if (coarsePrecision)
+          Seq(s"tokenY has fewer than $CoarsePrecisionRawUnitsPerErg raw units per ERG at the starting price; small swaps will suffer coarse rounding")
         else Seq.empty
       )
 
       val quoteJson = Json.obj(
         "tokenX"               -> formatAsset(tokenX),
         "tokenY"               -> tokenY.toString,
+        "tokenXMeta"           -> assetMeta(tokenX),
+        "tokenYMeta"           -> assetMeta(Some(tokenY)),
         "amountX"              -> amountX.toString,
         "amountY"              -> amountY.toString,
+        "rawUnitsPerX"         -> rawUnitsPerErgOpt.map(_.toString),
+        "coarsePrecision"      -> coarsePrecision,
         "rentBuffer"           -> rentBuffer.toString,
         "policy"               -> policy.map(_.toString),
         "creationValueNanoErg" -> creationValue.toString,
@@ -1513,9 +1535,40 @@ class LD2Execution @Inject()(node: NodeContext,
       // Raw LIT per raw nanoERG at the listed ERG/LIT midpoint, as the LIT fee prices it
       "litPerErgMidpoint" -> litPrice.map { case (refY, refX) =>
         (BigDecimal(refY) / BigDecimal(refX)).setScale(9, BigDecimal.RoundingMode.HALF_EVEN).toString },
-      "litTierQuoteLit"   -> litQuote.map(_.toString)
+      "litTierQuoteLit"   -> litQuote.map(_.toString),
+      "presets"           -> presetsJson
     )
   }
+
+  private def presetsJson: JsObject = Json.obj(
+    "cl" -> LD2Genesis.ClPresets.map { p =>
+      Json.obj(
+        "id"               -> p.id,
+        "name"             -> p.name,
+        "publicFeeBps"     -> p.publicFeeBps,
+        "protectedFeeBps"  -> p.protectedFeeBps,
+        "paidOutBps"       -> p.paidOutBps,
+        "compoundShareBps" -> p.compoundShareBps,
+        "offsetRange"      -> p.offsetRange,
+        "default"          -> p.isDefault,
+        "guidance"         -> p.guidance,
+        "policy"           -> p.policy.map(_.toString)
+      )
+    },
+    "fullRange" -> LD2Genesis.FullRangePresets.map { p =>
+      Json.obj(
+        "id"                  -> p.id,
+        "name"                -> p.name,
+        "publicFeeBps"        -> p.publicFeeBps,
+        "protectedFeeBps"     -> p.protectedFeeBps,
+        "publicPaidOutBps"    -> p.publicPaidOutBps,
+        "protectedPaidOutBps" -> p.protectedPaidOutBps,
+        "default"             -> p.isDefault,
+        "guidance"            -> p.guidance,
+        "policy"              -> p.policy.map(_.toString)
+      )
+    }
+  )
 
   private def paramsJson(p: LD2Settlement.Params): JsObject = Json.obj(
     "minLithosFeeErg"   -> p.minLithosFeeErg.toString,
@@ -2098,7 +2151,40 @@ class LD2Execution @Inject()(node: NodeContext,
 
   // ── This wallet's CL positions ──
 
-  private def positionJson(pool: LD2Swaps.Pool, height: Int): JsObject = {
+  /** Below 1,000 raw tokenY units per ERG, small swaps suffer coarse integer rounding. */
+  private val CoarsePrecisionRawUnitsPerErg: Long = 1000L
+  private val RangeEdgeApproachingBps: Long       = 500L
+
+  private final class ClEntryBaseline(val realX: Long, val realY: Long, val virtualX: BigInt, val virtualY: BigInt, val entryHeight: Int) {
+    def entryPrice(scale: BigDecimal): Double = {
+      val sx = BigDecimal(realX) + BigDecimal(virtualX)
+      val sy = BigDecimal(realY) + BigDecimal(virtualY)
+      if (sx <= 0) 0.0 else ((sy / sx) * scale).toDouble
+    }
+  }
+
+  private val clEntryCache = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+    .maximumSize(512L)
+    .build[String, ClEntryBaseline]()
+
+  /** Recover a CL position's mint-time reserves from its immutable `LD2_PositionMint` box (`boxId == positionId`). */
+  private def clEntryBaseline(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, pool: LD2Swaps.Pool): Option[ClEntryBaseline] = {
+    val key = pool.id.toString
+    Option(clEntryCache.getIfPresent(key)).orElse {
+      val loaded = Try(Option(nodeApi.indexedBoxById(key)).flatMap(_.toOption).flatten).toOption.flatten.flatMap { indexed =>
+        if (!indexed.box.ergoTree.equalsIgnoreCase(scripts.positionMint.ergoTreeHex)) None
+        else Try {
+          val terms = LD2Genesis.clTerms(scripts, indexed.box.toInputUTXO(ctx))
+          val r = terms.seed.reserves
+          new ClEntryBaseline(r.realX, r.realY, r.virtualX, r.virtualY, indexed.inclusionHeight)
+        }.toOption
+      }
+      loaded.foreach(clEntryCache.put(key, _))
+      loaded
+    }
+  }
+
+  private def positionJson(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, pool: LD2Swaps.Pool, height: Int): JsObject = {
     val r  = pool.reserves
     val sx = BigDecimal(r.realX) + BigDecimal(r.virtualX)
     val sy = BigDecimal(r.realY) + BigDecimal(r.virtualY)
@@ -2106,25 +2192,72 @@ class LD2Execution @Inject()(node: NodeContext,
     // Raw Y per raw X: at the lower edge Y runs out (sy = virtualY), at the upper X does (sx = virtualX)
     val scale = BigDecimal(10).pow(decimalsOf(pool.tokenX) - decimalsOf(Some(pool.tokenY)))
     def display(raw: BigDecimal): Double = (raw * scale).toDouble
+    val minPrice = display(BigDecimal(r.virtualY).pow(2) / k)
+    val maxPrice = display(k / BigDecimal(r.virtualX).pow(2))
+    val curPrice = display(sy / sx)
+    val span = maxPrice - minPrice
+    val rangePositionPct =
+      if (span <= 0.0) 50.0
+      else BigDecimal(math.max(0.0, math.min(100.0, (curPrice - minPrice) / span * 100.0)))
+        .setScale(2, BigDecimal.RoundingMode.HALF_UP).toDouble
+    val distLowerBps =
+      if (curPrice <= 0.0 || r.realY <= 0L) 0L
+      else math.max(0L, math.round((curPrice - minPrice) / curPrice * 10000.0))
+    val distUpperBps =
+      if (curPrice <= 0.0 || r.realX <= 0L) 0L
+      else math.max(0L, math.round((maxPrice - curPrice) / curPrice * 10000.0))
+    val edgeStatus =
+      if (r.realY <= 0L) "out-of-range-lower"
+      else if (r.realX <= 0L) "out-of-range-upper"
+      else if (distLowerBps <= RangeEdgeApproachingBps) "approaching-lower"
+      else if (distUpperBps <= RangeEdgeApproachingBps) "approaching-upper"
+      else "in-range"
+
+    val entryOpt = clEntryBaseline(ctx, scripts, pool)
+    val (vsHoldX, vsHoldBps) = entryOpt match {
+      case Some(base) if sy > 0 =>
+        val xPerY = sx / sy
+        val curValX  = BigDecimal(r.realX) + BigDecimal(pool.balances(0)) +
+          (BigDecimal(r.realY) + BigDecimal(pool.balances(1))) * xPerY
+        val holdValX = BigDecimal(base.realX) + BigDecimal(base.realY) * xPerY
+        val diffX    = (curValX - holdValX).setScale(0, BigDecimal.RoundingMode.HALF_UP).toBigInt
+        val bps      = if (holdValX > 0) Some(((curValX - holdValX) * 10000 / holdValX)
+          .setScale(0, BigDecimal.RoundingMode.HALF_UP).toLong) else None
+        (Some(diffX.toString), bps)
+      case _ => (None, None)
+    }
+
     Json.obj(
-      "positionId"      -> pool.id.toString,
-      "poolBoxId"       -> pool.input.id.toString,
-      "tokenX"          -> formatAsset(pool.tokenX),
-      "tokenY"          -> pool.tokenY.toString,
-      "realX"           -> r.realX.toString,
-      "realY"           -> r.realY.toString,
-      "virtualX"        -> r.virtualX.toString,
-      "virtualY"        -> r.virtualY.toString,
-      "pendingX"        -> pool.balances(0).toString,
-      "pendingY"        -> pool.balances(1).toString,
-      "rentBuffer"      -> pool.balances(2).toString,
-      "policy"          -> pool.policy.map(_.toString),
-      "creationHeight"  -> pool.input.input.getCreationHeight,
-      "refreshEligible" -> (height.toLong - pool.input.input.getCreationHeight > LD2Custody.RefreshAge),
-      "inRange"         -> (r.realX > 0L && r.realY > 0L),
-      "minPrice"        -> display(BigDecimal(r.virtualY).pow(2) / k),
-      "maxPrice"        -> display(k / BigDecimal(r.virtualX).pow(2)),
-      "currentPrice"    -> display(sy / sx)
+      "positionId"         -> pool.id.toString,
+      "poolBoxId"          -> pool.input.id.toString,
+      "tokenX"             -> formatAsset(pool.tokenX),
+      "tokenY"             -> pool.tokenY.toString,
+      "tokenXMeta"         -> assetMeta(pool.tokenX),
+      "tokenYMeta"         -> assetMeta(Some(pool.tokenY)),
+      "realX"              -> r.realX.toString,
+      "realY"              -> r.realY.toString,
+      "virtualX"           -> r.virtualX.toString,
+      "virtualY"           -> r.virtualY.toString,
+      "pendingX"           -> pool.balances(0).toString,
+      "pendingY"           -> pool.balances(1).toString,
+      "rentBuffer"         -> pool.balances(2).toString,
+      "policy"             -> pool.policy.map(_.toString),
+      "creationHeight"     -> pool.input.input.getCreationHeight,
+      "refreshEligible"    -> (height.toLong - pool.input.input.getCreationHeight > LD2Custody.RefreshAge),
+      "inRange"            -> (r.realX > 0L && r.realY > 0L),
+      "minPrice"           -> minPrice,
+      "maxPrice"           -> maxPrice,
+      "currentPrice"       -> curPrice,
+      "rangePositionPct"   -> rangePositionPct,
+      "distanceToLowerBps" -> distLowerBps,
+      "distanceToUpperBps" -> distUpperBps,
+      "rangeEdgeStatus"    -> edgeStatus,
+      "entryRealX"         -> entryOpt.map(_.realX.toString),
+      "entryRealY"         -> entryOpt.map(_.realY.toString),
+      "entryPrice"         -> entryOpt.map(_.entryPrice(scale)),
+      "entryHeight"        -> entryOpt.map(_.entryHeight),
+      "valueVsHoldX"       -> vsHoldX,
+      "valueVsHoldBps"     -> vsHoldBps
     )
   }
 
@@ -2167,7 +2300,7 @@ class LD2Execution @Inject()(node: NodeContext,
     }
     Json.obj(
       "executionHeight" -> ctx.getHeight,
-      "positions"       -> positions.map(positionJson(_, ctx.getHeight)),
+      "positions"       -> positions.map(positionJson(ctx, scripts, _, ctx.getHeight)),
       "pendingMints"    -> mints.result()
     )
   }
@@ -2183,14 +2316,14 @@ class LD2Execution @Inject()(node: NodeContext,
     def answer(kind: String, provision: JsValue = JsNull, position: JsValue = JsNull, mint: JsValue = JsNull) =
       Json.obj("kind" -> kind, "provision" -> provision, "position" -> position, "pendingMint" -> mint)
 
-    index.v2Position(ctx, id, scripts).get.map(p => answer("cl-position", position = positionJson(p, ctx.getHeight)))
+    index.v2Position(ctx, id, scripts).get.map(p => answer("cl-position", position = positionJson(ctx, scripts, p, ctx.getHeight)))
       .orElse {
         val box = nodeApi.indexedBoxById(idHex).get.filterNot(_.isSpent).map(_.box)
           .orElse(nodeApi.unconfirmedOutputByBoxId(idHex).get)
         box.flatMap { b =>
           if (b.ergoTree.equalsIgnoreCase(scripts.cl.guard.ergoTreeHex))
             LDDeployments.v2PositionIdentity(b, scripts).flatMap(pid => index.v2Position(ctx, ErgoId.create(pid), scripts).get)
-              .map(p => answer("cl-position", position = positionJson(p, ctx.getHeight)))
+              .map(p => answer("cl-position", position = positionJson(ctx, scripts, p, ctx.getHeight)))
           else if (b.ergoTree.equalsIgnoreCase(scripts.positionMint.ergoTreeHex)) Try {
             val request = b.toInputUTXO(ctx)
             answer("pending-mint", mint = mintJson(request, LD2Genesis.clTerms(scripts, request)))
@@ -2541,27 +2674,35 @@ class LD2Execution @Inject()(node: NodeContext,
   private def assetMeta(asset: Option[ErgoId]): JsObject = asset.fold(Json.obj(
     "tokenId" -> "ERG", "ticker" -> "ERG", "name" -> "Ergo", "decimals" -> 9, "verified" -> true))(tokenMeta)
 
-  private def serializePoolView(pool: LD2Swaps.Pool): JsObject =
+  private def serializePoolView(pool: LD2Swaps.Pool): JsObject = {
+    val sx = BigInt(pool.reserves.realX) + pool.reserves.virtualX
+    val sy = BigInt(pool.reserves.realY) + pool.reserves.virtualY
+    val rawUnitsPerErgOpt =
+      if (pool.tokenX.isEmpty && sx > 0) Some(sy * Parameters.OneErg / sx)
+      else None
     Json.obj(
-      "poolId"         -> pool.id.toString,
-      "poolBoxId"      -> pool.input.id.toString,
-      "kind"           -> (if (pool.isCL) "CL" else "full-range"),
-      "isHub"          -> hubIdsOpt.exists(_.poolNft == pool.id),
-      "liveSupply"     -> (if (pool.isCL) JsNull else JsString(pool.hubAccounting._3.toString)),
-      "tokenXMeta"     -> assetMeta(pool.tokenX),
-      "tokenYMeta"     -> assetMeta(Some(pool.tokenY)),
-      "realX"          -> pool.reserves.realX.toString,
-      "realY"          -> pool.reserves.realY.toString,
-      "virtualX"       -> pool.reserves.virtualX.toString,
-      "virtualY"       -> pool.reserves.virtualY.toString,
-      "pendingX"       -> pool.balances(0).toString,
-      "pendingY"       -> pool.balances(1).toString,
-      "rentBuffer"     -> pool.balances(2).toString,
-      "tokenX"         -> formatAsset(pool.tokenX),
-      "tokenY"         -> pool.tokenY.toString,
-      "policy"         -> pool.policy.map(_.toString),
-      "creationHeight" -> pool.input.input.getCreationHeight
+      "poolId"          -> pool.id.toString,
+      "poolBoxId"       -> pool.input.id.toString,
+      "kind"            -> (if (pool.isCL) "CL" else "full-range"),
+      "isHub"           -> hubIdsOpt.exists(_.poolNft == pool.id),
+      "liveSupply"      -> (if (pool.isCL) JsNull else JsString(pool.hubAccounting._3.toString)),
+      "tokenXMeta"      -> assetMeta(pool.tokenX),
+      "tokenYMeta"      -> assetMeta(Some(pool.tokenY)),
+      "rawUnitsPerX"    -> rawUnitsPerErgOpt.map(_.toString),
+      "coarsePrecision" -> rawUnitsPerErgOpt.exists(_ < CoarsePrecisionRawUnitsPerErg),
+      "realX"           -> pool.reserves.realX.toString,
+      "realY"           -> pool.reserves.realY.toString,
+      "virtualX"        -> pool.reserves.virtualX.toString,
+      "virtualY"        -> pool.reserves.virtualY.toString,
+      "pendingX"        -> pool.balances(0).toString,
+      "pendingY"        -> pool.balances(1).toString,
+      "rentBuffer"      -> pool.balances(2).toString,
+      "tokenX"          -> formatAsset(pool.tokenX),
+      "tokenY"          -> pool.tokenY.toString,
+      "policy"          -> pool.policy.map(_.toString),
+      "creationHeight"  -> pool.input.input.getCreationHeight
     )
+  }
 
   private def parseAssetOpt(raw: String): Option[ErgoId] =
     if (raw.equalsIgnoreCase("ERG")) None else Some(parseHexId(raw))

@@ -368,7 +368,7 @@ object LD2ChainPlanner {
     val chainOnlyOut = bestFullChain.expectedFinalNet
 
     // If caller supplied an explicit path or disabled direct splitting, return chain-only directly.
-    if (!splitDirect || explicitPath.isDefined || directOnlyOut <= 0L) {
+    if (!splitDirect || explicitPath.isDefined) {
       return Some(SplitPlan(
         mode = "chain-only",
         tokenIn = tokenIn,
@@ -386,46 +386,65 @@ object LD2ChainPlanner {
       ))
     }
 
-    // Optimize directAmount `d in [minLeg, amountIn - minLeg]` at equal marginal price over the top paths.
+    // Optimize directAmount `d in [minLeg, maxDirect]` at equal marginal price over the top paths.
+    // Even when full `amountIn` fails direct execution (e.g., due to a multi-legacy noGap envelope),
+    // a smaller direct slice `d <= maxDirect` can still clear directly alongside a multi-hop leg.
     val minLeg = math.max(1L, (BigInt(amountIn) * MinSplitLegBps / 10000L).toLong)
     var bestSplit: Option[(Long, Long, Long, Vector[Option[ErgoId]])] = None // (totalOut, d, dOut, path)
 
     if (amountIn >= 2L * minLeg) {
-      quotedFull.take(MaxSplitPaths).foreach { case (path, _) =>
-        def evalSplit(d: Long): (Long, Long) = {
-          val c = amountIn - d
-          val dOut = quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, d).map(_._1).getOrElse(0L)
-          val cOut = quoteChain(params, entries, liveVenues, path, c, minOut = 1L).map(_.expectedFinalNet).getOrElse(0L)
-          (dOut + cOut, dOut)
+      val upperBound = amountIn - minLeg
+      val maxDirect: Long =
+        if (directOnlyOut > 0L) upperBound
+        else if (quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, minLeg).isEmpty) 0L
+        else if (quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, upperBound).isDefined) upperBound
+        else {
+          var dLo = minLeg
+          var dHi = upperBound
+          var probeSteps = 0
+          while (dHi - dLo > 1L && probeSteps < 36) {
+            val mid = dLo + (dHi - dLo) / 2L
+            if (quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, mid).isDefined) dLo = mid
+            else dHi = mid
+            probeSteps += 1
+          }
+          dLo
         }
 
-        // Each step keeps two thirds of the range, so any Long range is down to 5 points within 105
-        // steps; only those few are then evaluated one by one. The amount comes from the caller, and
-        // the check endpoint takes it without an API key.
-        var lo = minLeg
-        var hi = amountIn - minLeg
-        var steps = 0
-        while (hi - lo > 4L && steps < MaxSplitSteps) {
-          val third = (hi - lo) / 3L
-          val m1 = lo + third
-          val m2 = hi - third
-          val (s1, _) = evalSplit(m1)
-          val (s2, _) = evalSplit(m2)
-          if (s1 < s2) lo = m1 + 1L else hi = m2
-          steps += 1
-        }
-        var d = lo
-        while (d <= hi && d <= lo + 4L) {
-          val (tot, dOut) = evalSplit(d)
-          if (dOut > 0L && tot > dOut && bestSplit.forall(_._1 < tot)) {
-            bestSplit = Some((tot, d, dOut, path))
+      if (maxDirect >= minLeg) {
+        quotedFull.take(MaxSplitPaths).foreach { case (path, _) =>
+          def evalSplit(d: Long): (Long, Long) = {
+            val c = amountIn - d
+            val dOut = quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, d).map(_._1).getOrElse(0L)
+            val cOut = quoteChain(params, entries, liveVenues, path, c, minOut = 1L).map(_.expectedFinalNet).getOrElse(0L)
+            if (dOut <= 0L || cOut <= 0L) (0L, 0L) else (dOut + cOut, dOut)
           }
-          d += 1L
+
+          var lo = minLeg
+          var hi = maxDirect
+          var steps = 0
+          while (hi - lo > 4L && steps < MaxSplitSteps) {
+            val third = (hi - lo) / 3L
+            val m1 = lo + third
+            val m2 = hi - third
+            val (s1, _) = evalSplit(m1)
+            val (s2, _) = evalSplit(m2)
+            if (s1 < s2) lo = m1 + 1L else hi = m2
+            steps += 1
+          }
+          val candidatesD = ((lo to math.min(hi, lo + 4L)).toVector :+ maxDirect).distinct
+          candidatesD.foreach { d =>
+            val (tot, dOut) = evalSplit(d)
+            if (dOut > 0L && tot > dOut && bestSplit.forall(_._1 < tot)) {
+              bestSplit = Some((tot, d, dOut, path))
+            }
+          }
         }
       }
     }
 
-    val bestSingle = net(directOnlyOut, 1L).max(net(chainOnlyOut, bestFullChain.feeTiers))
+    val directWins = directOnlyOut > 0L && net(directOnlyOut, 1L) >= net(chainOnlyOut, bestFullChain.feeTiers)
+    val bestSingle = if (directWins) net(directOnlyOut, 1L) else net(chainOnlyOut, bestFullChain.feeTiers)
     val splitTiers = (path: Vector[Option[ErgoId]]) =>
       1L + quotedFull.find(_._1 == path).map(_._2.feeTiers).getOrElse(bestFullChain.feeTiers)
     bestSplit match {
@@ -452,11 +471,11 @@ object LD2ChainPlanner {
             chainOnlyOut = chainOnlyOut
           )
         }.orElse(Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain,
-          chainWins = net(chainOnlyOut, bestFullChain.feeTiers) > net(directOnlyOut, 1L))))
+          chainWins = !directWins)))
 
       case _ =>
         Some(fallbackSingle(tokenIn, tokenOut, amountIn, minOutput, directOnlyOut, directDefaultVenues, bestFullChain,
-          chainWins = net(chainOnlyOut, bestFullChain.feeTiers) > net(directOnlyOut, 1L)))
+          chainWins = !directWins))
     }
   }
 

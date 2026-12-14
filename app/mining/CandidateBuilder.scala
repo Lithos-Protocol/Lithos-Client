@@ -158,6 +158,12 @@ class CandidateBuilder(client: ErgoClient,
   /** The round the current package was assembled from, kept so it can be assembled again. */
   private var lastAssembled: Option[Collection] = None
 
+  /** Last resolved package budget, reused if a round asks arb before `readBudgets` completes. */
+  @volatile private var lastPackageBudget: Option[CandidateBudget] = None
+
+  /** Last observed bytes and cost per pre-arb source, used to reserve headroom before it answers. */
+  private var lastPreArbUsage: Map[String, (Long, Long)] = Map.empty
+
   /** Transactions the node left out of a candidate at `leftOutAt`; bundles holding them are not offered again. */
   private var leftOut: Set[String] = Set.empty
   private var leftOutAt: Int = 0
@@ -356,6 +362,13 @@ class CandidateBuilder(client: ErgoClient,
           if (round.answers(index).isEmpty) {
             round.answers(index) = Some(bundles)
             round.waitingOn -= 1
+            if (preArbIndices.contains(index)) {
+              val name = enabledSources(index).name
+              if (name != configs.CandidateSourceConfig.LithosDexV2Flush) {
+                val ms = bundles.flatMap(_.members)
+                lastPreArbUsage = lastPreArbUsage.updated(name, (ms.map(_.sizeBytes.toLong).sum, ms.map(_.cost).sum))
+              }
+            }
           }
           if (arbStage.nonEmpty && !round.arbAsked && arbBasisIndices.forall(i => round.answers(i).nonEmpty))
             askArb(round)
@@ -569,9 +582,11 @@ class CandidateBuilder(client: ErgoClient,
 
   /** Starts enabled sources alongside genesis construction. */
   private def prepareBlockTxs(height: Int): Unit =
-    if (config.blockTransactions)
+    if (config.blockTransactions) {
+      if (arbStage.exists(_.needsGenesis)) readBudgets(height)
       askedSources.foreach(source =>
         source.ref ! PrepareBlockTxs(height, limitsFor(source.name).maxTxs, parentId))
+    }
 
   /** Reports bundles rejected by source or package admission. */
   private def logRefusals(where: String, height: Int, refused: Seq[CandidateRefusal]): Unit =
@@ -676,12 +691,38 @@ class CandidateBuilder(client: ErgoClient,
       val basisTxs = basis.iterator.flatMap(_.members.iterator.map(_.id)).toSet
       val limits = limitsFor(stage.name)
       val arbRequest = RequestArbTxs(attempt.height, limits.maxTxs, attempt.refresh, basis)
-      // Attach the current package's parent ID and signed genesis when the arb stage runs a protected V2 close source.
+      // Attach the current package's parent ID, signed genesis, and remaining package budget so a
+      // monolithic V2 settlement chain sizes itself to fit inside the package rather than being refused whole.
+      val remainingPkg = round.budgets.value.flatMap(_.toOption).map(_._2)
+        .filterNot(_ == CandidateBudget.Unbounded)
+        .orElse(lastPackageBudget)
+        .map { pkgBudget =>
+          val gen = currentPackage.filter(_.collateral.txId == attempt.genesisId).map(_.collateral)
+          val (preBytes, preCost) = preArbIndices.foldLeft((0L, 0L)) { case ((b, c), i) =>
+            val name = enabledSources(i).name
+            if (name == configs.CandidateSourceConfig.LithosDexV2Flush) (b, c)
+            else round.answers(i) match {
+              case Some(answered) =>
+                val ms = answered.flatMap(_.members)
+                (b + ms.map(_.sizeBytes.toLong).sum, c + ms.map(_.cost).sum)
+              case None =>
+                val (estB, estC) = lastPreArbUsage.getOrElse(name,
+                  if (configs.CandidateSourceConfig.Protocol.contains(name)) (8192L, 120000L) else (0L, 0L))
+                (b + estB, c + estC)
+            }
+          }
+          val topUpReserveBytes = 2048L
+          val topUpReserveCost  = 25000L
+          val usedBytes = gen.map(_.signedSizeBytes.toLong).getOrElse(0L) + preBytes + topUpReserveBytes
+          val usedCost  = gen.map(_.cost).getOrElse(0L) + preCost + topUpReserveCost
+          val left = pkgBudget.less(usedBytes, usedCost)
+          CandidateBudget(math.min(limits.budget.maxBytes, left.maxBytes), math.min(limits.budget.maxCost, left.maxCost))
+        }
       val arbMessage =
         if (stage.needsGenesis)
           currentPackage
             .filter(_.collateral.txId == attempt.genesisId)
-            .map(pkg => RequestProtectedArbTxs(arbRequest, pkg.parentId, pkg.collateral))
+            .map(pkg => RequestProtectedArbTxs(arbRequest, pkg.parentId, pkg.collateral, remainingPkg))
             .getOrElse(arbRequest)
         else arbRequest
       (stage.ref ? arbMessage)
@@ -955,7 +996,9 @@ class CandidateBuilder(client: ErgoClient,
         val fresh = Future(client.execute { ctx =>
           val parameters = ctx.getDataSource.getParameters
           val block = CandidateBudget(parameters.getMaxBlockSize, parameters.getMaxBlockCost)
-          block -> CandidateBudget.of(block.maxBytes, block.maxCost, config.blockShare)
+          val pkg = CandidateBudget.of(block.maxBytes, block.maxCost, config.blockShare)
+          lastPackageBudget = Some(pkg)
+          block -> pkg
         })(refreshEc)
         budgetsRead = Some(height -> fresh)
         fresh

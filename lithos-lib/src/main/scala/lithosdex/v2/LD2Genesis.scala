@@ -28,6 +28,60 @@ object LD2Genesis {
    */
   val DefaultFullRangePolicy: Vector[Long] = Vector(9900L, 9955L, 20L, 15L)
 
+  /**
+   * Default 5-field Balanced CL policy:
+   *   `[publicFeeNum = 9700 (3.00%), protectedFeeNum = 9970 (0.30%),
+   *     paidOutBps = 15 (0.15%), refreshBounty = MIN_RENT, compoundShareBps = 5000 (50%)]`.
+   */
+  val DefaultClPolicy: Vector[Long] = Vector(9700L, 9970L, 15L, LDHelpers.MIN_RENT, 5000L)
+
+  /** UI preset metadata for concentrated-liquidity positions. Every preset caps protected fee <= 100 bp. */
+  final case class ClPreset(id: String,
+                            name: String,
+                            publicFeeBps: Long,
+                            protectedFeeBps: Long,
+                            paidOutBps: Long,
+                            compoundShareBps: Long,
+                            offsetRange: String,
+                            isDefault: Boolean,
+                            guidance: String) {
+    def policy: Vector[Long] =
+      Vector(10000L - publicFeeBps, 10000L - protectedFeeBps, paidOutBps, LDHelpers.MIN_RENT, compoundShareBps)
+  }
+
+  /** UI preset metadata for full-range pools. */
+  final case class FullRangePreset(id: String,
+                                   name: String,
+                                   publicFeeBps: Long,
+                                   protectedFeeBps: Long,
+                                   publicPaidOutBps: Long,
+                                   protectedPaidOutBps: Long,
+                                   isDefault: Boolean,
+                                   guidance: String) {
+    def policy: Vector[Long] =
+      Vector(10000L - publicFeeBps, 10000L - protectedFeeBps, publicPaidOutBps, protectedPaidOutBps)
+  }
+
+  val ClPresets: Vector[ClPreset] = Vector(
+    ClPreset("stable", "Stable / Pegged", 100L, 50L, 15L, 5000L, "6x-10x", isDefault = false,
+      "Low-volatility or correlated pairs"),
+    ClPreset("balanced", "Balanced", 300L, 30L, 15L, 5000L, "4x-8x", isDefault = true,
+      "Default CL preset: resilient across moderate volatility and slot-zero routing"),
+    ClPreset("volatile", "Volatile", 500L, 50L, 20L, 5000L, "2x-4x", isDefault = false,
+      "Higher-volatility token pairs needing wider range and stronger public protection"),
+    ClPreset("trending", "Wide / Trending", 300L, 50L, 20L, 5000L, "1x-2x", isDefault = false,
+      "Directional pairs; prefer a full-range pool when sustained trend dominates")
+  )
+
+  val FullRangePresets: Vector[FullRangePreset] = Vector(
+    FullRangePreset("hub", "Hub / Standard", 100L, 45L, 20L, 15L, isDefault = true,
+      "Default launch hub and general full-range pool policy"),
+    FullRangePreset("stable", "Stable", 60L, 25L, 15L, 10L, isDefault = false,
+      "Tight-spread stable or correlated pairs"),
+    FullRangePreset("volatile", "Volatile", 150L, 45L, 30L, 15L, isDefault = false,
+      "Higher-volatility pairs needing a wider public spread")
+  )
+
   /** How far a V2 LIT/X pool's public fee sits above its protected fee by default, in bps. */
   val DefaultPublicFeeGapBps: Long = 55L
 

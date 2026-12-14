@@ -248,7 +248,8 @@ class ArbStage(nodeContext: NodeContext,
               basis = request.basis,
               until = protectedDeadline,
               maxTransactions = request.limit,
-              observation = observation
+              observation = observation,
+              budgetOverride = protectedWork.packageBudget
             )(completions)
           }).getOrElse(Vector.empty)
         }.recover { case ex =>
@@ -270,7 +271,7 @@ class ArbStage(nodeContext: NodeContext,
           work <- protectedRequest
           source <- protectedSource
           fees <- source.buildFees(work.parentId, blockHeight, work.genesis, request.basis, arbBundles,
-            request.limit - arbBundles.map(_.members.size).sum, buildDeadline, observation)
+            request.limit - arbBundles.map(_.members.size).sum, buildDeadline, observation, work.packageBudget)
         } yield fees
         ordinaryOutcome.copy(bundles = feeBundle.fold(arbBundles)(arbBundles :+ _))
       }(result => Built(blockHeight, replyTo, result))
