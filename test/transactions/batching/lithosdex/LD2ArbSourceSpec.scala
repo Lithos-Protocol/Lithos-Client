@@ -494,7 +494,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     }
   }
 
-  it should "clear large same-direction ERG/LIT orders via sequential V1+V2 then ErgoDEX+V2 batches, preserve page-1 orders on page-2 failure, and respect budgetOverride" in {
+  it should "list the V1 hub over a configured ErgoDEX pool on ERG/LIT, clear same-direction orders through it, preserve page-1 orders on page-2 failure, and respect budgetOverride" in {
     val (node, api, producer) = FakeNodeContext()
     when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
@@ -540,7 +540,6 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
           byteColls(Seq(Array.emptyByteArray, litId.getBytes, hubIds.vaultNft.getBytes,
             hubIds.provisionToken.getBytes, hubScripts.provisionGuard.hashedPropBytes)),
           ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY)))
-      // 20bp CL (Graph.scala seed 26 snapshot 2): single 24 ERG batch fails noGap against untouched ErgoDEX!
       val clUtxo = UTXO(scripts.cl.guard, 77L * erg + rent, Seq(Token(clId, 2L), Token(litId, 77L * litPerErg * erg)),
         Seq(longs(9700L, 9980L, 15L, LDHelpers.MIN_RENT, 5000L),
           ErgoValue.pairOf(ErgoValue.of(BigInt(5L * 77L * erg).bigInteger), ErgoValue.of(BigInt(5L * 77L * litPerErg * erg).bigInteger)),
@@ -568,9 +567,8 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         Seq(Token(scripts.protocol.emissionNft, 1L), Token(ErgoId.create("c9" * 32), 1000L)),
         Seq(ErgoValue.of(7), byteColls(Seq(contractOf(lenderKey).hashedPropBytes)), ErgoValue.of(0L), ErgoValue.of(0L))), ctx, 0, "e5" * 32)
       val cfgIn = configInput(ctx, configBox(ctx, enforcerScript(ctx), protocol.holding.hashedPropBytes))
-      // 8 same-direction 2.0 ERG orders (= 16 ERG total): combined residual crosses ErgoDEX's 60 bp
-      // no-arb band (single batch caps at ~3.9 ERG, Batch 2 on ErgoDEX+CL caps at ~2.2 ERG), so
-      // prefix shrinking + sequential same-direction batches leapfrog V1+V2 -> ErgoDEX+V2 -> V1+V2!
+      // 8 same-direction 2 ERG orders. Beside an untraded ErgoDEX pool a batch of them would stop at about
+      // 3.9 ERG, where the V2 pools leave its price band. With the V1 hub alone on the pair one batch takes all 16 ERG.
       val ords = (0 until 8).map { j =>
         inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
           LD2Orders.Terms(None, Some(litId), 2L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0,
@@ -641,7 +639,8 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), direction,
           MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       }
-      val orderedVenues = Vector(hubBox, clBox, v1Box, ergoDexBox).sortBy(_.tokens.head.id.toString)
+      // The proof covers the venues listed, which leave out the ErgoDEX pool.
+      val orderedVenues = Vector(hubBox, clBox, v1Box).sortBy(_.tokens.head.id.toString)
       val proofBytes = tree.lookUp(orderedVenues.map(_.id.getBytes): _*).proof.ergoValue.getValue.asInstanceOf[sigma.Coll[Byte]].toArray
       when(api.boxesBinaryProof(orderedVenues.map(_.id.toString)))
         .thenReturn(Success(Some(BoxesBinaryProof(Seq.empty, Hex.toHexString(proofBytes), Hex.toHexString(digest)))))
@@ -665,25 +664,24 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       prepMetrics.incompletePages shouldBe 1
       prepMetrics.revalidated should be >= 1
 
-      // Sequential same-direction batches: Batch 1 uses V1 + V2, Batch 2 uses ErgoDEX + V2!
       val bundles = source.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 10)
       bundles should have size 1
       val members = bundles.head.members
-      members.size should be >= 3 // init + at least 2 sequential same-direction batches
-      val batch1Inputs = members(1).inputIds
-      val batch2Inputs = members(2).inputIds
-      batch1Inputs should contain(v1Box.id.toString)
-      batch2Inputs should contain(ergoDexBox.id.toString)
-      val spentOrders = members.flatMap(_.inputIds).toSet
-      orders.count(o => spentOrders(o.id.toString)) should be >= 2
+      def filledBy(chain: Seq[CandidateTx]): Int = {
+        val spent = chain.flatMap(_.inputIds).toSet
+        orders.count(o => spent(o.id.toString))
+      }
+      members(1).inputIds should contain(v1Box.id.toString)
+      members.flatMap(_.inputIds) should not contain ergoDexBox.id.toString
+      filledBy(members.take(2)) shouldBe orders.size
 
       // Tight budgetOverride sizes the settlement chain to fit inside the override instead of exceeding it.
-      val tightCap = members.take(2).map(_.sizeBytes.toLong).sum + 256L
+      val tightCap = members.take(2).map(_.sizeBytes.toLong).sum - 1L
       val tightBundles = source.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow,
         maxTransactions = 10, budgetOverride = Some(CandidateBudget(tightCap, budget.maxCost)))
       tightBundles should have size 1
       tightBundles.head.members.map(_.sizeBytes.toLong).sum should be <= tightCap
-      tightBundles.head.members.size shouldBe 2
+      filledBy(tightBundles.head.members) should (be >= 1 and be < orders.size)
     }
   }
 

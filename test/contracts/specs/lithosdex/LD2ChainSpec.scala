@@ -23,7 +23,9 @@ import scala.collection.JavaConverters._
  *  - Deposit-only V2 legs off the batch's pair and off-pair surplus token auctions
  *  - Surplus box creation, partial release with successor, rollup-last enforcement, and 720-block timeout
  *  - Mid-route cancel (including malformed chain boxes) and expiry, and the exit fee past hop 0
- *  - Every exploit row in handoff 13's companion plus handoff 14's over-hold row, each with a control
+ *  - The exploit table's rows and the over-hold row, each with a control
+ *  - The routing fee: its rate and LP part across the V2 share, its independence from direct venues,
+ *    what a thin V2 pool can draw from it, and forged records
  */
 class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
   import LD2SettlementSpecBase._
@@ -115,6 +117,23 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
   private def producerChange(signed: SignedTransaction, producer: ErgoProver): Vector[InputUTXO] =
     allOutputs(signed).filter(_.contract == contractOf(producer))
+
+  /** Raw `token` the trader's chain payout holds. */
+  private def boughtBy(signed: SignedTransaction, trader: ErgoProver, token: ErgoId): Long =
+    allOutputs(signed).filter(o => o.contract == contractOf(trader) && o.registers.nonEmpty)
+      .flatMap(_.tokens).filter(_.id == token).map(_.amount).sum
+
+  /** Raw `token` a transaction puts up in the rollup's fee auctions. */
+  private def auctioned(signed: SignedTransaction, scripts: LD2Scripts.Compiled, token: ErgoId): Long =
+    allOutputs(signed).filter(_.contract == scripts.feeAuction).flatMap(_.tokens).filter(_.id == token).map(_.amount).sum
+
+  /** How `plan` settles `chain`'s route, from the batch's own last-hop record. */
+  private def settlementOf(state: LD2SettlementBuilder.ChainState, chain: LD2Chains.Chain,
+                           plan: LD2Settlement.Batch): LD2Settlement.RouteSettlement = {
+    val cOwed = plan.owedFor(BigInt(chain.amountIn), chain.sellsCanonicalX).toLong
+    LD2Settlement.settleRoute(state.singleton.params, state.entries, chain.chain.pathCanonBytes, chain.records,
+      plan.hopRecord(chain.amountIn, chain.sellsCanonicalX, cOwed, holdback = 0L))
+  }
 
   /** Build a candidate child context at arbitrary height `h` (for timeout and expiry boundary tests). */
   private def childAt(parent: BlockchainContext, h: Int, lender: ErgoProver,
@@ -604,7 +623,8 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
 
       // Two V2 pools on ERG/LIT so hop 0 splits and generates positive per-hop lpRouted & rollRouted advances!
       val vHub1 = makeFrVenue(bctx, ErgLit, 1000L * erg, 2000L * erg, 0x50)
-      val vHub2 = makeFrVenue(bctx, ErgLit, 1000L * erg, 2000L * erg, 0x54)
+      // The second is small, so the split saves less than the hub's share of the routing fee and a holdback remains.
+      val vHub2 = makeFrVenue(bctx, ErgLit, 100L * erg, 200L * erg, 0x54)
       val vLitA = makeFrVenue(bctx, LitA, 4000L * erg, 2000L * erg, 0x58)
       val vDir  = makeLegacyN2t(bctx, tokenA, 50L * erg, 50L * erg, legacyDirectNft, feeInt = 970, txTag = "98")
       val state0 = initialState(bctx, height, Vector(vHub1, vHub2, vLitA, vDir))
@@ -645,7 +665,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
-  property("Exploit 3 & 4: under-holding sends gap to rollup; over-holding keeps full S and returns excess (> 1 unit) in kind, 1-unit dust to largest pool") {
+  property("Exploit 3 & 4: under-holding sends gap to rollup; over-holding leaves the routing fee whole and returns excess (> 1 unit) in kind, 1-unit dust to largest pool") {
     withCtx { ctx =>
       val scripts  = v2(ctx)
       val lender   = miner(ctx)
@@ -692,7 +712,8 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
         } else o
       }))
 
-      // Exploit 4: over-hold by 5 LIT on hop 0 -> vHeld counts in S, and excess returns in kind (LIT) in the final payout!
+      // Exploit 4: over-hold by 5 LIT on hop 0 -> the holdback still counts toward the routing fee, and excess returns
+      // in kind (LIT) in the final payout!
       val (sOver0, _, stOver1, pOver1) = runBatch(child, scripts, state0, guard,
         LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(chain0), prod0, producer, height,
         holdbackOf = Some((_, _, _) => 5L * erg))
@@ -723,7 +744,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
         val owedAmt = lastBatch.plan.owedFor(BigInt(cx.amountIn), cx.sellsCanonicalX).toLong
         val lastRec = lastBatch.plan.hopRecord(cx.amountIn, cx.sellsCanonicalX, owedAmt, 0L)
         LD2Settlement.settleRoute(params, stx.entries, cx.chain.pathCanonBytes,
-          cx.chain.originalAmountIn, cx.records, lastRec).heldSplits.head.owed.toLong
+          cx.records, lastRec).heldSplits.head.owed.toLong
       }
       var fixedOwed = owedAtHoldback(0L)
       (0 until 4).foreach(_ => fixedOwed = owedAtHoldback(fixedOwed))
@@ -751,7 +772,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
-  property("Exploit 5, 6, 7 & 10: unlisted named venue, drained direct venue breaching maxDropBps, looping path, and tight minOut over-hold") {
+  property("Exploit 5, 6, 7 & 10: unlisted named venue, drained and better direct venues, looping path, and tight minOut over-hold") {
     withCtx { ctx =>
       val scripts  = v2(ctx)
       val lender   = miner(ctx)
@@ -817,7 +838,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
         })
       refused("Exploit 5: named venue unlisted", producer, missingTx)
 
-      // Exploit 6: draining direct venue earlier in the block raises S and pulls finalNet below directRef's maxDropBps!
+      // Exploit 6: draining the direct venue earlier in the block leaves the route's settlement untouched.
       val terms6 = terms5.copy(
         path = terms5.path.updated(2, LD2Chains.Step(Some(tokenA), 10L * erg)),
         maxDropBps = 200L // tight 2% maxDropBps against previous-block directRef
@@ -827,8 +848,8 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val (s6Hop0, _, st6After0, p6) = runBatch(child, scripts, state0, guard,
         LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(chain6), prod0, producer, height)
       val chain6Hop1 = LD2Chains.parse(findOutput(s6Hop0, _.contract == scripts.chainOrder).get, scripts).get
-      // Control: untouched direct venue -> small/zero S -> clears 2% maxDropBps against prev-block directRef!
-      runBatch(child, scripts, st6After0, guard,
+      // Control: untouched direct venue, clearing 2% maxDropBps against its previous-block quote.
+      val (s6Hop1, _, _, _) = runBatch(child, scripts, st6After0, guard,
         LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(chain6Hop1), p6, producer, height)
       // Now simulate draining vDir's current reserves (curY cut to 20 A while prevX/prevY stay 200/200):
       val drainedDirEntry = vDir.entry.copy(curX = 1200L * erg, curY = 20L * erg)
@@ -845,43 +866,40 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
         singleton = LD2SettlementBuilder.Singleton.parse(drainedSing, scripts).get,
         entries = drainedEntries
       )
-      // Draining direct venue inflates S and cuts finalNet by 35% of S, breaching the 200 bps directRef limit!
-      assert(LD2SettlementBuilder.buildBatch(bctx, scripts, stDrained, guard,
-        LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(chain6Hop1), p6, producer.getAddress, height,
+      val (s6Drained, _, _, _) = runBatch(child, scripts, stDrained, guard,
+        LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(chain6Hop1), p6, producer, height)
+      assert(boughtBy(s6Drained, trader, tokenA) == boughtBy(s6Hop1, trader, tokenA))
+      assert(auctioned(s6Drained, scripts, tokenA) == auctioned(s6Hop1, scripts, tokenA))
+
+      // maxDropBps still binds: a named direct pool whose previous-block quote beats the route by 5% refuses
+      // the chain at 200 bps, and the same batch settles for a chain signed at 10,000.
+      val vDirRich = makeLegacyN2t(bctx, tokenA, 200L * erg, 225L * erg, legacyDirectNft, feeInt = 995, txTag = "9a")
+      val stateRich = initialState(bctx, height, Vector(vHub, vLitA, vDirRich))
+      def richHop1(terms: LD2Chains.Terms) = {
+        val fresh = LD2Chains.parse(inputAt(
+          LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms), bctx, 3, "c8" * 32), scripts).get
+        val (signed, _, next, funds) = runBatch(child, scripts, stateRich, guard,
+          LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(fresh), prod0, producer, height,
+          holdbackOf = Some((_, _, _) => chain6Hop1.records.head.holdback))
+        (LD2Chains.parse(findOutput(signed, _.contract == scripts.chainOrder).get, scripts).get, next, funds)
+      }
+      val (tightHop1, stTight1, pTight1) = richHop1(terms6)
+      assert(LD2SettlementBuilder.buildBatch(bctx, scripts, stTight1, guard,
+        LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(tightHop1), pTight1, producer.getAddress, height,
         preHeader = Some(child.preHeader)).isFailure)
-      // Verify the contract itself rejects the drained-direct batch at signing when built with a relaxed maxDropBps=10000
-      // and then swapped back to chain6Hop1 (which requires maxDropBps=200):
-      val relaxed6 = LD2Chains.parse(inputAt(
-        LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms6.copy(maxDropBps = 10000L)),
-        bctx, 3, "c8" * 32), scripts).get
-      val (sRel0, _, stRel1, pRel1) = runBatch(child, scripts, state0, guard,
-        LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(relaxed6), prod0, producer, height,
-        holdbackOf = Some((_, _, _) => chain6Hop1.records.head.holdback))
-      val relHop1 = LD2Chains.parse(findOutput(sRel0, _.contract == scripts.chainOrder).get, scripts).get
-      val drainedRelEntries = stRel1.entries.map(e => if (e.sameVenue(vDir.entry)) drainedDirEntry else e)
-      val drainedRelSing = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
-        longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(bctx)),
-        bytes(scripts.settlementOpHashes),
-        ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(drainedRelEntries, stRel1.directions))),
-        bytes(Array.fill[Byte](32)(0))
-      )), bctx, 0, "70" * 32)
-      val stRelDrained = stRel1.copy(
-        singleton = LD2SettlementBuilder.Singleton.parse(drainedRelSing, scripts).get,
-        entries = drainedRelEntries
-      )
-      val builtDrainedRelaxed = LD2SettlementBuilder.buildBatch(bctx, scripts, stRelDrained, guard,
+      val (relHop1, stRel1, pRel1) = richHop1(terms6.copy(maxDropBps = 10000L))
+      val builtRelaxed = LD2SettlementBuilder.buildBatch(bctx, scripts, stRel1, guard,
         LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(relHop1), pRel1, producer.getAddress, height,
         preHeader = Some(child.preHeader)).get
-      // Control: relaxed maxDropBps=10000 accepts on drained direct venue; tight maxDropBps=200 rejects at signing!
-      accepts(producer, builtDrainedRelaxed.tx)
-      val tightChainSwap = chain6Hop1.input
+      accepts(producer, builtRelaxed.tx)
+      val tightChainSwap = tightHop1.input
         .withCtxVar(0.toByte, ErgoValue.of(0.toByte))
         .withCtxVar(1.toByte, ErgoValue.of(0))
-        .withCtxVar(2.toByte, ErgoValue.of(builtDrainedRelaxed.tx.getOutputs.asScala.indexWhere(_.getErgoTree == contractOf(trader).ergoTree)))
-      refused("Exploit 6: drained direct venue", producer, resignWith(child, builtDrainedRelaxed.tx, producer,
+        .withCtxVar(2.toByte, ErgoValue.of(builtRelaxed.tx.getOutputs.asScala.indexWhere(_.getErgoTree == contractOf(trader).ergoTree)))
+      refused("Exploit 6: direct venue beats the route past maxDropBps", producer, resignWith(child, builtRelaxed.tx, producer,
         mapInputs = ins => ins.map(in => if (in.contract == scripts.chainOrder) tightChainSwap else in),
         mapOutputs = outs => outs.map(o => if (o.contract == contractOf(trader) && o.registers.nonEmpty)
-          o.withRegNum(4, bytes(chain6Hop1.origin)) else o)))
+          o.withRegNum(4, bytes(tightHop1.origin)) else o)))
 
       // Exploit 7: looping path [ERG, LIT, ERG] is rejected by LD2_ChainOrder at signing!
       val loopPathType = ErgoType.pairType(ErgoType.collType(scalaByteType), scalaLongType)
@@ -1247,7 +1265,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       def settled(c: LD2Chains.Chain) = {
         val plan  = batchOf(c).plan
         val cOwed = plan.owedFor(BigInt(amountIn), sellsX = false).toLong
-        LD2Settlement.settleRoute(params, state0.entries, terms.pathCanonBytes, terms.originalAmountIn, c.records,
+        LD2Settlement.settleRoute(params, state0.entries, terms.pathCanonBytes, c.records,
           plan.hopRecord(amountIn, sellsX = false, cOwed, holdback = 0L))
       }
 
@@ -1262,6 +1280,309 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(LD2Chains.parse(negative.input, scripts).isFailure)
       assert(settled(negative).rollOwed < 0, s"rollOwed ${settled(negative).rollOwed} should be negative")
       refused("C1 chain half: negative record", producer, batchOf(negative).tx)
+    }
+  }
+
+  // ── Routing fee ──────────────────────────────────────────────────────────────────────────────
+
+  /** A chain box at its last hop whose earlier hops carry the given records, as anyone can create one. */
+  private def atLastHop(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, trader: ErgoProver, terms: LD2Chains.Terms,
+                        amountIn: Long, records: Vector[HopRecord], tag: String): LD2Chains.Chain = {
+    val hop     = terms.path.size - 2
+    val origin  = Array.fill[Byte](32)(0x44)
+    val sold    = terms.path(hop).asset
+    val bought  = terms.path(hop + 1).asset
+    val pathVal = ErgoValue.of(Colls.fromArray(terms.path.map(s => (Colls.fromArray(s.assetBytes), s.minAmount)).toArray),
+      ErgoType.pairType(ErgoType.collType(scalaByteType), scalaLongType))
+    val r9 = ErgoValue.pairOf(pathVal, ErgoValue.pairOf(bytes(origin), ErgoValue.pairOf(
+      ErgoValue.of(Colls.fromArray(records.map(r => Colls.fromArray(r.longs.toArray)).toArray), ErgoType.collType(scalaLongType)),
+      ErgoValue.of(Colls.fromArray(records.map(r => Colls.fromArray(r.poolIds.map(Colls.fromArray(_)).toArray)).toArray),
+        ErgoType.collType(ErgoType.collType(scalaByteType))))))
+    val reserve = terms.fundedReserveErg()
+    // Holdbacks stay in the box beside what the last hop sells.
+    val held = (records.indices.map(i => terms.path(i + 1).asset -> records(i).holdback) :+ (sold -> amountIn))
+      .groupBy(_._1).map { case (asset, amounts) => asset -> amounts.map(_._2).sum }
+    val box = inputAt(UTXO(scripts.chainOrder, reserve + held.getOrElse(None, 0L),
+      held.collect { case (Some(id), amount) if amount > 0L => Token(id, amount) }.toSeq, Seq(
+        bytes(contractOf(trader).propBytes),
+        byteColls(terms.venues.map(_.getBytes)),
+        longs(terms.r6Fields(amountIn, hop): _*),
+        ErgoValue.pairOf(bytes(sold.fold(Array.emptyByteArray)(_.getBytes)), bytes(bought.fold(Array.emptyByteArray)(_.getBytes))),
+        ErgoValue.of(trader.getAddress.getSigmaBoolean),
+        r9)), ctx, 3, tag * 32)
+    LD2Chains.Chain(box, contractOf(trader), box.registers(4), terms, amountIn, hop, origin, records, reserve, litId)
+  }
+
+  property("Routing fee: a direct pool, thin or deep, changes nothing a route pays") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      // tokenB -> ERG -> tokenA through two deep ErgoDEX pools, with no V2 pool on the route.
+      val vBE   = makeLegacyN2t(bctx, tokenB, 3000L * erg, 6000L * erg, legacyHopNft1, feeInt = 997, txTag = "b1")
+      val vEA   = makeLegacyN2t(bctx, tokenA, 3000L * erg, 1500L * erg, legacyHopNft2, feeInt = 997, txTag = "b2")
+      val prod0 = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 4, "b3" * 32))
+      val terms = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(Some(tokenB), 20L * erg), LD2Chains.Step(None, 1L), LD2Chains.Step(Some(tokenA), 1L)),
+        maxDropBps = 500L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = height + 100, venues = Vector(legacyHopNft1, legacyHopNft2))
+
+      def run(direct: Option[LD2SettlementBuilder.Venue]) = {
+        val state0 = initialState(bctx, height, Vector(vBE, vEA) ++ direct)
+        val chain0 = LD2Chains.parse(inputAt(
+          LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms), bctx, 3, "b4" * 32), scripts).get
+        val (s0, _, st1, p1) = runBatch(child, scripts, state0, guard,
+          LD2SettlementBuilder.canonicalPair(Some(tokenB), None), Seq(chain0), prod0, producer, height)
+        val chain1 = LD2Chains.parse(findOutput(s0, _.contract == scripts.chainOrder).get, scripts).get
+        val (s1, built1, _, _) = runBatch(child, scripts, st1, guard,
+          LD2SettlementBuilder.canonicalPair(None, Some(tokenA)), Seq(chain1), p1, producer, height)
+        (boughtBy(s1, trader, tokenA), auctioned(s1, scripts, tokenA), settlementOf(st1, chain1, built1.plan), built1, st1)
+      }
+      val (paid, rolled, settled, built, st1) = run(None)
+
+      // With no V2 pool on the route it owes 10 bps of its output, all of it to the rollup.
+      assert(settled.v2ShareBps == 0 && settled.lpShareAll == 0)
+      assert(settled.routingFee == settled.grossFinal * 10 / 10000 && settled.routingFee > 0)
+      assert(BigInt(rolled) == settled.routingFee && BigInt(paid) == settled.grossFinal - settled.routingFee)
+      refused("rollup's 10 bps one unit short", producer, resignWith(child, built.tx, producer, mapOutputs = outs => outs.map { o =>
+        if (o.contract == scripts.feeAuction)
+          LD2FeeAuctions.output(scripts, Token(tokenA, rolled - 1L),
+            LD2Settlement.auctionTerms(st1.entriesOnPair(ErgId, tokenA.getBytes), st1.entries,
+              ErgId, tokenA.getBytes, tokenA.getBytes, litId.getBytes, rolled - 1L, height), o.value).setCreationHeight(height)
+        else o
+      }))
+
+      // A pool holding 0.02 A against this 10 A trade, then one deep enough to beat the route.
+      Seq(
+        makeLegacyT2t(bctx, tokenA, tokenB, erg / 50, erg / 25, legacyDirectNft, txTag = "b5"),
+        makeLegacyT2t(bctx, tokenA, tokenB, 2000L * erg, 4000L * erg, legacyDirectNft, txTag = "b6")
+      ).foreach { direct =>
+        val (paidBeside, rolledBeside, settledBeside, _, _) = run(Some(direct))
+        assert((paidBeside, rolledBeside) == ((paid, rolled)), s"a direct pool of ${direct.entry.curX} changed the route's settlement")
+        assert(settledBeside.routingFee == settled.routingFee)
+      }
+    }
+  }
+
+  property("Routing fee: a thin V2 pool draws only for what it moved, on its hop and across hops") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+      val prod0    = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 4, "ba" * 32))
+
+      // Hop 0 sells 200 B into a deep ErgoDEX pool beside a V2 pool holding half an ERG.
+      val vBE   = makeLegacyN2t(bctx, tokenB, 3000L * erg, 6000L * erg, legacyHopNft1, feeInt = 997, txTag = "b7")
+      val vThin = makeFrVenue(bctx, Pair(None, tokenB), erg / 2, erg, 0xc0)
+      val terms = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(Some(tokenB), 200L * erg), LD2Chains.Step(None, 1L), LD2Chains.Step(Some(tokenA), 1L)),
+        maxDropBps = 1000L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = height + 100, venues = Vector(legacyHopNft1, legacyHopNft2))
+
+      def run(hop1: LD2SettlementBuilder.Venue, named: ErgoId, tag: String) = {
+        val state0 = initialState(bctx, height, Vector(vBE, vThin, hop1))
+        val chain0 = LD2Chains.parse(inputAt(LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
+          terms.copy(venues = Vector(legacyHopNft1, named))), bctx, 3, tag * 32), scripts).get
+        val (s0, _, st1, p1) = runBatch(child, scripts, state0, guard,
+          LD2SettlementBuilder.canonicalPair(Some(tokenB), None), Seq(chain0), prod0, producer, height)
+        val chain1 = LD2Chains.parse(findOutput(s0, _.contract == scripts.chainOrder).get, scripts).get
+        val (_, built1, _, _) = runBatch(child, scripts, st1, guard,
+          LD2SettlementBuilder.canonicalPair(None, Some(tokenA)), Seq(chain1), p1, producer, height)
+        val record = chain1.records.head
+        assert(record.legacy && record.pools.map(_.idHex) == Vector(vThin.idHex), "the thin pool must be a leg of hop 0")
+        (record, settlementOf(st1, chain1, built1.plan))
+      }
+
+      // Its weight is the part of the hop's X it moved, the ErgoDEX leg's included: under 1 part in 1,000.
+      val (record, settled) = run(makeLegacyN2t(bctx, tokenA, 3000L * erg, 1500L * erg, legacyHopNft2, feeInt = 997, txTag = "b8"),
+        legacyHopNft2, "bb")
+      assert(record.weightSum > 0 && record.weightSum < 100000)
+      // The route stays at the legacy rate and the rollup keeps practically all of it.
+      assert(settled.routingFee <= settled.grossFinal * 101 / 100000)
+      assert(settled.lpShareAll * 400 < settled.routingFee)
+
+      // Beside a V2 pool that carries all of hop 1, it gets its own part of the LPs' share, not half of it.
+      val vDeep = makeFrVenue(bctx, Pair(None, tokenA), 3000L * erg, 1500L * erg, 0xc4)
+      val (thinRecord, mixed) = run(vDeep, vDeep.pool.id, "bc")
+      assert(mixed.totalWeight == thinRecord.weightSum + 100000000L)
+      assert(mixed.lpShareAll > 0 && mixed.lpShareAll * thinRecord.weightSum * 1000 < mixed.lpShareAll * mixed.totalWeight)
+    }
+  }
+
+  property("Routing fee: rate and LP part across the V2 share, voted rates, and forged records") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      // B -> A -> ERG, the last hop through ErgoDEX alone, so the first hop's record sets the V2 share.
+      val vAB    = makeFrVenue(bctx, Pair(Some(tokenA), tokenB), 4000L * erg, 4000L * erg, 0xc8)
+      val vAE    = makeLegacyN2t(bctx, tokenA, 4000L * erg, 4000L * erg, legacyHopNft1, feeInt = 997, txTag = "bd")
+      val state0 = initialState(bctx, height, Vector(vAB, vAE))
+      val prod0  = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 4, "be" * 32))
+      val amount = 40L * erg
+      val held   = erg
+      val terms  = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(Some(tokenB), amount + held), LD2Chains.Step(Some(tokenA), 1L), LD2Chains.Step(None, 1L)),
+        maxDropBps = 10000L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = height + 100, venues = Vector(vAB.pool.id, legacyHopNft1))
+      val pair = LD2SettlementBuilder.canonicalPair(Some(tokenA), None)
+
+      def settle(state: LD2SettlementBuilder.ChainState, routedBps: Long, weight: Long, tag: String) = {
+        val chain = atLastHop(bctx, scripts, trader, terms, amount,
+          Vector(HopRecord(routedBps, legacy = false, amount + held, amount + held, 0L, held,
+            Vector(HopPool(vAB.pool.id.getBytes, 0L, weight)))), tag)
+        val built = LD2SettlementBuilder.buildBatch(bctx, scripts, state, guard, pair, Seq(chain), prod0,
+          producer.getAddress, height, preHeader = Some(child.preHeader)).get
+        (built, settlementOf(state, chain, built.plan))
+      }
+      def rollupErg(tx: UnsignedTransaction): Long =
+        tx.getOutputs.asScala.filter(_.getErgoTree == scripts.rollupFeeBox.ergoTree).map(_.getValue.toLong).sum
+      // What the rollup is paid beside the one execution fee tier's rollup part.
+      val tierErg = params.minLithosFeeErg - params.effectiveBuyLitErg
+
+      // A 2-hop route's V2 share is half hop 0's: (weight, share, fee and LP part per million of output).
+      // The rollup's 1,000 caps the LP part up to a share of 2,635.
+      val table = Seq(
+        (0L, 0, 1000.0, 0.0),
+        (2L * 10000L, 1, 1000.3, 0.3),
+        (1000L * 10000L, 500, 1150.0, 150.0),
+        (2000L * 10000L, 1000, 1300.0, 300.0),
+        (5270L * 10000L, 2635, 1790.5, 790.5),
+        (5272L * 10000L, 2636, 1790.8, 1790.8 * 55636 / 126000),
+        (10000L * 10000L, 5000, 2500.0, 2500.0 * 58000 / 126000),
+        (19998L * 10000L, 9999, 3999.7, 3999.7 * 62999 / 126000),
+        (20000L * 10000L, 10000, 4000.0, 2000.0),
+        // A record claiming more weight than its hop can hold stops at a wholly V2 route.
+        (Long.MaxValue, 10000, 4000.0, 2000.0)
+      )
+      table.foreach { case (weight, share, feePerMillion, lpPerMillion) =>
+        withClue(s"weight $weight: ") {
+          val (built, settled) = settle(state0, 10000L, weight, "d5")
+          assert(settled.v2ShareBps == share)
+          val fee = BigDecimal(settled.grossFinal) * BigDecimal(feePerMillion.toString) / 1000000
+          assert((BigDecimal(settled.routingFee) - fee).abs <= 1)
+          assert((BigDecimal(settled.lpShareAll) - BigDecimal(settled.grossFinal) * BigDecimal(lpPerMillion) / 1000000).abs <= 2)
+          assert(settled.rollShare + settled.lpShareAll == settled.routingFee)
+          assert(settled.rollShare >= settled.grossFinal * 10 / 10000)
+          accepts(producer, built.tx)
+          assert(BigInt(rollupErg(built.tx) - tierErg) == settled.rollOwed)
+          refused("rollup one nanoERG short", producer, resignWith(child, built.tx, producer, mapOutputs = outs => outs.map { o =>
+            if (o.contract == scripts.rollupFeeBox) o.copy(value = o.value - 1L) else o
+          }))
+        }
+      }
+
+      // Voted rates apply: 25 and 25 charge a flat 25 bps, and the launch rates refuse what they leave the rollup.
+      val flat = initialState(bctx, height, Vector(vAB, vAE), p = params.copy(chainLegacyTargetBps = 25L, chainAllV2TargetBps = 25L))
+      val (flatBuilt, flatSettled) = settle(flat, 10000L, 0L, "d6")
+      assert(flatSettled.routingFee == flatSettled.grossFinal * 25 / 10000)
+      accepts(producer, flatBuilt.tx)
+      // Equal rates leave LPs nothing even on a V2 route, and a V2 rate under the legacy one goes to the rollup whole.
+      Seq((25L, 25L), (40L, 10L)).foreach { case (legacyBps, allV2Bps) =>
+        withClue(s"$legacyBps to $allV2Bps bps: ") {
+          val voted = initialState(bctx, height, Vector(vAB, vAE), p = params.copy(chainLegacyTargetBps = legacyBps, chainAllV2TargetBps = allV2Bps))
+          val (votedBuilt, votedSettled) = settle(voted, 10000L, 20000L * 10000L, "d6")
+          assert(votedSettled.routingFee == votedSettled.grossFinal * allV2Bps / 10000)
+          assert(votedSettled.lpShareAll == 0 && votedSettled.rollShare == votedSettled.routingFee)
+          accepts(producer, votedBuilt.tx)
+        }
+      }
+      val free = initialState(bctx, height, Vector(vAB, vAE), p = params.copy(chainLegacyTargetBps = 0L, chainAllV2TargetBps = 0L))
+      val (freeBuilt, freeSettled) = settle(free, 10000L, 0L, "d6")
+      assert(freeSettled.routingFee == 0)
+      accepts(producer, freeBuilt.tx)
+      val launchSingleton = state0.singleton.input
+      def atLaunchRates(tx: UnsignedTransaction) = resignWith(child, tx, producer,
+        mapInputs = ins => ins.map(in =>
+          if (in.contract == scripts.settlement) launchSingleton.setCtxVars(in.ctxVars: _*) else in),
+        mapOutputs = outs => outs.map(o => if (o.contract == scripts.settlement)
+          o.withRegNum(4, longs(params.toSeq: _*)).withRegNum(9, bytes(launchSingleton.id.getBytes)) else o))
+      // Control: a batch built at rates that charge this route the same signs against the launch singleton.
+      val alike = initialState(bctx, height, Vector(vAB, vAE), p = params.copy(chainAllV2TargetBps = 50L))
+      accepts(producer, atLaunchRates(settle(alike, 10000L, 0L, "d6")._1.tx))
+      refused("no routing fee at the launch rates", producer, atLaunchRates(freeBuilt.tx))
+
+      // A record claiming a negative fraction counts as none: the hop that did route owes its half.
+      val (negBuilt, negSettled) = settle(state0, -10000L, 0L, "d7")
+      assert(negSettled.routedSum == 10000 && negSettled.routingFee == negSettled.grossFinal / 2 * 10 / 10000)
+      accepts(producer, negBuilt.tx)
+      refused("negative fraction cancelling the routed hop", producer, resignWith(child, negBuilt.tx, producer,
+        mapOutputs = outs => outs.map { o =>
+          if (o.contract == scripts.rollupFeeBox) o.copy(value = tierErg) else o
+        }))
+      // A route that crossed other traders' orders at every hop was routed nowhere and owes nothing.
+      val crossed = atLastHop(bctx, scripts, trader, terms, amount,
+        Vector(HopRecord(0L, legacy = false, amount + held, amount + held, 0L, held, Vector.empty)), "d4")
+      val buyer = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean,
+        LD2Orders.Terms(None, Some(tokenA), 80L * erg, 1L, 1000L, params.minLithosFeeErg, 0L, 0, height + 50,
+          Vector(legacyHopNft1))), bctx, 6, "d3" * 32), scripts).get
+      val crossedBuilt = LD2SettlementBuilder.buildBatch(bctx, scripts, state0, guard, pair, Seq(crossed, buyer), prod0,
+        producer.getAddress, height, preHeader = Some(child.preHeader)).get
+      val crossedSettled = settlementOf(state0, crossed, crossedBuilt.plan)
+      assert(crossedSettled.routedSum == 0 && crossedSettled.routingFee == 0 && crossedSettled.finalNet > 0)
+      accepts(producer, crossedBuilt.tx)
+
+      // A negative weight cannot push the fee below the legacy rate or pay LPs from it.
+      val (_, lightSettled) = settle(state0, 10000L, -100000000L, "d8")
+      assert(lightSettled.v2ShareBps == 0 && lightSettled.lpShareAll == 0)
+      assert(lightSettled.routingFee == lightSettled.grossFinal * 10 / 10000)
+      accepts(producer, settle(state0, 10000L, -100000000L, "d8")._1.tx)
+    }
+  }
+
+  property("Routing fee: hop advances count toward it, are never returned, and leave no top-up once they exceed it") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      // Two equal hubs halve hop 0's price impact, so its 20% and 15% of that saving exceed the routing fee.
+      val vHub1 = makeFrVenue(bctx, ErgLit, 1000L * erg, 2000L * erg, 0xd0)
+      val vHub2 = makeFrVenue(bctx, ErgLit, 1000L * erg, 2000L * erg, 0xd4)
+      val vLitA = makeFrVenue(bctx, LitA, 4000L * erg, 2000L * erg, 0xd8)
+      val state0 = initialState(bctx, height, Vector(vHub1, vHub2, vLitA))
+      val prod0  = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 5, "d9" * 32))
+      val terms = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(None, 60L * erg), LD2Chains.Step(Some(litId), 1L), LD2Chains.Step(Some(tokenA), 1L)),
+        maxDropBps = 500L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = height + 100, venues = Vector(vHub1.pool.id, vHub2.pool.id, vLitA.pool.id))
+      val chain0 = LD2Chains.parse(inputAt(
+        LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms), bctx, 3, "da" * 32), scripts).get
+      val (s0, _, st1, p1) = runBatch(child, scripts, state0, guard,
+        LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(chain0), prod0, producer, height)
+      val chain1 = LD2Chains.parse(findOutput(s0, _.contract == scripts.chainOrder).get, scripts).get
+      assert(chain1.records.head.holdback == 0L, "nothing to hold back for pools already paid more than their share")
+      val (s1, built1, _, _) = runBatch(child, scripts, st1, guard,
+        LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(chain1), p1, producer, height)
+      val settled = settlementOf(st1, chain1, built1.plan)
+      assert(settled.vRollAdv > settled.rollShare && settled.rollTop == 0 && settled.rollOwed == 0)
+      assert(settled.heldSplits.head.owed == 0)
+      // The last hop's pool is still owed its part, and the trader pays that beside the advances already taken.
+      assert(settled.finalDues.map(_._3).sum > 0)
+      assert(settled.routingCost == settled.vRollAdv + settled.vLpAdv + settled.finalDues.map(_._3).sum)
+      assert(BigInt(boughtBy(s1, trader, tokenA)) == settled.finalNet && auctioned(s1, scripts, tokenA) == 0L)
     }
   }
 
@@ -1283,7 +1604,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val stateNoDir = initialState(bctx, height, Vector(vHub, vLitA))
       val prod0 = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 4, "aa" * 32))
 
-      // No direct venue listed on ERG/tokenA: S = 0, chain settles paying only per-hop split + 1 fee tier!
+      // No direct venue listed on ERG/tokenA: the route owes its routing fee all the same, on the fraction it routed.
       val termsNoDir = LD2Chains.Terms(
         path = Vector(LD2Chains.Step(None, 10L * erg), LD2Chains.Step(Some(litId), 15L * erg), LD2Chains.Step(Some(tokenA), 7L * erg)),
         maxDropBps = 500L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
@@ -1303,11 +1624,15 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val chainNoDir1 = LD2Chains.parse(findOutput(sc0, _.contract == scripts.chainOrder).get, scripts).get
       assert(chainNoDir1.records.head.routedBps > 0L && chainNoDir1.records.head.routedBps < 10000L,
         s"expected partial CoW routedBps, got ${chainNoDir1.records.head.routedBps}")
-      assert(chainNoDir1.records.head.holdback == 0L, "with no direct venue S=0 so estimated holdback is 0")
+      assert(chainNoDir1.records.head.holdback > 0L, "hop 0's V2 pool is owed part of the routing fee with no direct venue listed")
 
-      val (sc1, _, _, _) = runBatch(child, scripts, stc1, guard,
+      val (sc1, builtc1, _, _) = runBatch(child, scripts, stc1, guard,
         LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(chainNoDir1), pc1, producer, height)
-      assert(allOutputs(sc1).forall(_.contract != scripts.feeAuction), "with no direct venue S=0 and no extra token rollup")
+      val settledNoDir = settlementOf(stc1, chainNoDir1, builtc1.plan)
+      // 40 bps on the mean of the two hops' routed fractions: what crossed another trader's order pays none.
+      val meanRouted = BigInt(chainNoDir1.records.head.routedBps + 10000L)
+      assert(settledNoDir.routingFee == settledNoDir.grossFinal * meanRouted / 20000 * 40 / 10000)
+      assert(BigInt(auctioned(sc1, scripts, tokenA)) == settledNoDir.rollOwed && settledNoDir.rollOwed > 0)
 
       // Cancel fresh, cancel malformed (reading R8 only), and expiry boundary (fails before expiry, passes at expiry).
       val tFund = inputAt(UTXO(contractOf(trader), erg), ctx, 7, "d1" * 32)

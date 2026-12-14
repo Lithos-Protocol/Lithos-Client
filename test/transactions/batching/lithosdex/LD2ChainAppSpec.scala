@@ -11,6 +11,7 @@ import lfsm.LFSMHelpers
 import lithosdex.LDHelpers
 import lithosdex.v2._
 import mining.CandidateTxBuilder
+import mutations.NodeWallet
 import node.MutationConversions._
 import node.model._
 import node.rest.NodeCodecs
@@ -24,7 +25,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatestplus.mockito.MockitoSugar
 import play.api.Configuration
-import play.api.libs.json.{JsString, Json}
+import play.api.libs.json.{JsObject, JsString, Json}
 import sigma.Colls
 import state.synchronization.CompleteMempool
 import support.FakeNodeContext
@@ -44,6 +45,7 @@ import scala.util.Success
 
 /**
  * App-layer specs for chained orders and surplus boxes:
+ *  - [[LD2VenueRoster]]: one ErgoDEX pool per pair, and the list's priority and cap
  *  - [[LD2ChainPlanner]]: 2-to-4-hop path search, equal-marginal-price direct/chain splitting,
  *    intermediate arrival minimums consistent with `minOutput`, and default named venues
  *  - [[LD2ArbSource]]: confirmed and mempool chain discovery, path-ordered multi-batch scheduling
@@ -104,6 +106,71 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     val lp = ErgoId.create("89" * 32)
     val box = UTXO(script, ergRes, Seq(Token(nft, 1L), Token(lp, 1000L), Token(token, tokRes)), Seq(ErgoValue.of(feeInt)))
     LD2SettlementBuilder.LegacyVenue.parse(inputAt(box, ctx, 0, txTag * 32), LD2Settlement.KindErgoDexN2T).get
+  }
+
+  // ── LD2VenueRoster ─────────────────────────────────────────────────────────────────────────────
+
+  "LD2VenueRoster" should "list one ErgoDEX pool per pair by configured order, reserve its place, and leave room for positions last" in {
+    val (node, _, _) = FakeNodeContext(numAddresses = 1)
+    val network = node.getNetwork
+    val litId   = LDHelpers.getTokenY(network)
+    val tokenA  = ErgoId.create("57" * 32)
+    val tokenB  = ErgoId.create("59" * 32)
+    val scripts = LD2Scripts(network, LD2Scripts.Protocol.forNetwork(network, ErgoId.create("71" * 32)))
+    val ergLit  = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+    def nft(n: Int): ErgoId = ErgoId.create(f"8$n%x" * 32)
+    val N2T = LD2Settlement.KindErgoDexN2T
+    val Mew = LD2Settlement.KindMewT2T
+
+    node.getClient.execute { ctx =>
+      val script = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 2) }", Seq.empty[Mutator])
+      def mew(id: ErgoId, tag: String): LD2SettlementBuilder.LegacyVenue = {
+        val box = UTXO(script, erg, Seq(Token(id, 1L), Token(ErgoId.create("89" * 32), 1000L),
+          Token(tokenA, 100L * erg), Token(tokenB, 100L * erg)), Seq(ErgoValue.of(9970)))
+        LD2SettlementBuilder.LegacyVenue.parse(inputAt(box, ctx, 0, tag * 32), Mew).get
+      }
+      val shallow = makeLegacyN2t(ctx, script, tokenA, 10L * erg, 10L * erg, nft(1), feeInt = 997, txTag = "a1")
+      val deep    = makeLegacyN2t(ctx, script, tokenA, 9000L * erg, 9000L * erg, nft(2), feeInt = 990, txTag = "a2")
+      val onLit   = makeLegacyN2t(ctx, script, litId, 9000L * erg, 9000L * erg, nft(3), feeInt = 997, txTag = "a3")
+      val mew1    = mew(nft(4), "a4")
+      val mew2    = mew(nft(5), "a5")
+      val boxes   = Seq(shallow, deep, onLit, mew1, mew2).map(v => new ErgoId(v.entry.id) -> v).toMap
+
+      val reads = scala.collection.mutable.ArrayBuffer.empty[ErgoId]
+      def load(pools: LD2VenueRoster.ConfiguredPools, hub: Option[(Array[Byte], Array[Byte])] = None,
+               missing: Set[ErgoId] = Set.empty): Vector[ErgoId] = {
+        reads.clear()
+        pools.load(hub) { (id, _) =>
+          reads += id
+          if (missing(id)) scala.util.Failure(new RuntimeException("index behind")) else Success(boxes(id))
+        }.map(v => new ErgoId(v.entry.id))
+      }
+
+      // The first pool configured on a pair is listed however much deeper the second is. Mew pools all pass.
+      val pools = new LD2VenueRoster.ConfiguredPools(Vector(nft(1) -> N2T, nft(2) -> N2T, nft(3) -> N2T, nft(4) -> Mew, nft(5) -> Mew))
+      load(pools) shouldBe Vector(nft(1), nft(3), nft(4), nft(5))
+      // Once its pair is known, the unlisted pool is not read again.
+      load(pools) shouldBe Vector(nft(1), nft(3), nft(4), nft(5))
+      reads should not contain nft(2)
+      // The listed pool failing to load leaves its pair without one, not with the other.
+      load(pools, missing = Set(nft(1))) shouldBe Vector(nft(3), nft(4), nft(5))
+      // The V1 hub takes ERG/LIT while it is listed, and gives it back when it is not.
+      load(pools, hub = Some(ergLit)) shouldBe Vector(nft(1), nft(4), nft(5))
+      load(pools) should contain(nft(3))
+      // Configured the other way round, the deep pool is the canonical one.
+      load(new LD2VenueRoster.ConfiguredPools(Vector(nft(2) -> N2T, nft(1) -> N2T))) shouldBe Vector(nft(2))
+
+      // Positions, which anyone can open, take only the places that the hubs and configured pools leave.
+      def range(n: Int): LD2SettlementBuilder.V2Venue = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts,
+        LD2Scripts.FullRangeIds(ErgoId.create(f"b1$n%02x" + "00" * 30), ErgoId.create(f"b2$n%02x" + "00" * 30),
+          ErgoId.create(f"b3$n%02x" + "00" * 30), None, ErgoId.create(f"b4$n%02x" + "00" * 30)), 100L * erg, 100L * erg, f"$n%02x"))
+      val hub   = range(0)
+      val many  = (1 to 40).map(range)
+      val roster = LD2VenueRoster.select(LD2Settlement.Params(), Some(hub), None, Seq(hub, many.head), Seq(mew2), Seq(deep, mew1, mew2), many.tail)
+      roster should have size LD2VenueRoster.MaxVenues
+      roster.take(5).map(_.idHex) shouldBe Vector(hub, many.head, mew2, deep, mew1).map(_.idHex)
+      roster.map(_.idHex).distinct should have size roster.size
+    }
   }
 
   // ── 1. LD2ChainPlanner unit tests ──────────────────────────────────────────────────────────────
@@ -203,6 +270,37 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       // A tier worth more than the gap between the routes takes the one paying fewest tiers
       val gap = BigInt(s) - BigInt(d)
       best((gap / hops + 1).toLong) should not be "split"
+      // 8. What the trader gets without Lithos: V2 pools at their public fee, one pool per swap, no routing fee.
+      val (directOut, directVia) = LD2ChainPlanner.bestPublicSwap(venues, None, Some(tokenA), 20L * erg).get
+      directVia shouldBe vDirShallow.input.tokens.head.id
+      directOut shouldBe vDirShallow.entry.quoteNow(BigInt(20L * erg), sellsX = true).toLong
+      val (manualOut, via) = LD2ChainPlanner.manualTwoSwap(entries, venues, None, Some(tokenA), 20L * erg).get
+      via shouldBe Some(litId)
+      val litOut = vHub.pool.quote(20L * erg, xIn = true).get.amountOut
+      manualOut shouldBe vLitA.pool.quote(litOut, xIn = vLitA.pool.tokenX.contains(litId)).get.amountOut
+      litOut should be < vHub.pool.quote(20L * erg, xIn = true, settle = true).get.amountOut
+      LD2ChainPlanner.manualTwoSwap(entries, venues, None, Some(tokenB), 20L * erg).map(_._2) shouldBe Some(Some(tokenA))
+      LD2ChainPlanner.manualTwoSwap(Seq(vDirShallow.entry), Vector(vDirShallow), None, Some(tokenA), erg) shouldBe None
+
+      // 9. The plan reports the routing fee it was quoted with. A chain through V2 pools alone pays the top rate.
+      chainOnly.chain.get.v2ShareBps shouldBe 10000L
+      chainOnly.chain.get.routingFeeBps shouldBe BigDecimal(40)
+      chainOnly.feeTiers shouldBe 1L
+      grossSplit.feeTiers shouldBe 1L + hops
+      val gross = chainOnly.chain.get.expectedFinalNet + chainOnly.chain.get.routingCost
+      BigDecimal(chainOnly.chain.get.routingCost) / gross * 10000 should (be >= BigDecimal(39.9) and be <= BigDecimal(40.1))
+
+      // 10. A longer route is taken only when it leaves the trader more. tokenA -> tokenB is direct here, and the
+      //     detour tokenA -> LIT -> ERG -> tokenB loses to ERG's own pool, so every plan keeps the shorter path.
+      val vErgB = makeLegacyN2t(ctx, legacyContract, tokenB, 2000L * erg, 2000L * erg, ErgoId.create("84" * 32), feeInt = 997, txTag = "a7")
+      val detour = venues :+ vErgB
+      val routed = LD2ChainPlanner.plan(params, detour.map(_.entry), detour, Some(litId), Some(tokenB), 20L * erg, 1L, splitDirect = false).get
+      val longer = LD2ChainPlanner.findPaths(detour.map(_.entry), Some(litId), Some(tokenB)).filter(_.size > 3)
+      longer should not be empty
+      routed.chain.get.path should have size 3
+      longer.flatMap(p => LD2ChainPlanner.quoteChain(params, detour.map(_.entry), detour, p, 20L * erg))
+        .foreach(_.expectedFinalNet should be <= routed.chain.get.expectedFinalNet)
+
       // A negative tier value is no quote at all
       LD2ChainPlanner.plan(params, entries, venues, None, Some(tokenA), 100L * erg, 1L, tierValueOut = -1L) shouldBe None
     }
@@ -301,6 +399,41 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
         preHeader = Some(child.preHeader)).get
       wallet.sign(built30.tx).getId should not be empty
 
+      // (a2) ERG/RSN as on mainnet: a deep 1% ErgoDEX pool and a shallow 0.3% one. The settlement takes whichever
+      //      starts at the better rate, so listing both sends a large order into the shallow pool. With the deep
+      //      pool alone, as the roster lists them, 250 and 500 ERG fill at its depth and sign.
+      val rsnId   = ErgoId.create("5d" * 32)
+      val deep    = makeLegacyN2t(ctx, legN2tContract, rsnId, 234957L * erg, 234957L * erg, ErgoId.create("85" * 32), feeInt = 990, txTag = "d1")
+      val shallow = makeLegacyN2t(ctx, legN2tContract, rsnId, 4338L * erg, 4338L * erg, ErgoId.create("86" * 32), feeInt = 997, txTag = "d2")
+      val rsnPool = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, LD2Scripts.FullRangeIds(ErgoId.create("4a" * 32),
+        ErgoId.create("4b" * 32), ErgoId.create("4c" * 32), None, rsnId), 200L * erg, 200L * erg, "d3"))
+      val listed = new LD2VenueRoster.ConfiguredPools(Vector(deep, shallow).map(v => new ErgoId(v.entry.id) -> v.entry.kind))
+        .load(None)((id, _) => Success(Vector(deep, shallow).find(_.entry.id.sameElements(id.getBytes)).get))
+      listed.map(_.idHex) shouldBe Vector(deep.idHex)
+      def outputOf(venues: Vector[LD2SettlementBuilder.Venue], ergIn: Long): Long =
+        LD2SettlementBuilder.splitResidual(params, venues.map(_.entry), venues, ergIn * erg, sellsX = true)
+          .fold(0L)(_.map(_.amountOut).sum)
+      val canonicalRsn = Vector[LD2SettlementBuilder.Venue](rsnPool) ++ listed
+      Seq(250L, 500L).foreach { size =>
+        withClue(s"$size ERG to RSN: ") {
+          outputOf(canonicalRsn, size) should be > outputOf(canonicalRsn :+ shallow, size) / 100L * 102L
+          val entries = canonicalRsn.map(_.entry)
+          val singRsn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+            longs(params.toSeq: _*), byteColls(Seq.empty), byteColls(vTypes), bytes(scripts.settlementOpHashes),
+            ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(entries, Seq.empty))), bytes(Array.fill[Byte](32)(0))
+          )), ctx, 0, "d4" * 32)
+          val state = LD2SettlementBuilder.ChainState(LD2SettlementBuilder.Singleton.parse(singRsn, scripts).get, entries,
+            canonicalRsn.map(v => v.idHex -> v).toMap, Vector.empty)
+          val order = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, wallet.contract, wallet.contract.sigmaBoolean.get,
+            LD2Orders.Terms(None, Some(rsnId), size * erg, 1L, 200L, params.minLithosFeeErg, 0L, 0, height + 50,
+              canonicalRsn.map(v => new ErgoId(v.entry.id)))), ctx, 0, "d5" * 32), scripts).get
+          val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard30,
+            LD2SettlementBuilder.canonicalPair(None, Some(rsnId)), Vector(order), Seq(prodIn), wallet.p2pk, height,
+            preHeader = Some(child.preHeader)).get
+          wallet.sign(built.tx).getId should not be empty
+        }
+      }
+
       // (b) On the exact 20bp CL + 30bp V1 + 40bp ErgoDEX case where directOnlyOut == 0 for 24 & 100 ERG
       //     (1,800 LIT), LD2ChainPlanner.plan(..., splitDirect = true) probes maxDirect inside the noGap band
       //     and splits direct + multi-hop (beating chain-only) while signing both legs cleanly!
@@ -377,6 +510,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     val litAIds = LD2Scripts.FullRangeIds(ErgoId.create("44" * 32), ErgoId.create("45" * 32),
       ErgoId.create("46" * 32), Some(litId), tokenA)
     val dirNft = ErgoId.create("81" * 32)
+    val spareNft = ErgoId.create("88" * 32)
 
     val settings = Configuration.from(Map(
       "batching.arb.lithosdexV2.settlementNft" -> settlementNft.toString,
@@ -384,13 +518,14 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       "batching.arb.lithosdexV2.vaultNft" -> hubIds.vaultNft.toString,
       "batching.arb.lithosdexV2.provisionToken" -> hubIds.provisionToken.toString,
       "lithosdex-v2.settlement.listV1Hub" -> false,
-      "lithosdex-v2.settlement.legacyVenues" -> Seq(s"$dirNft:2")
+      // The second shares the first's pair, and the init proof stubbed below covers only the venues without it.
+      "lithosdex-v2.settlement.legacyVenues" -> Seq(s"$dirNft:2", s"$spareNft:2")
     ))
     val scripts     = LD2ArbSource.configuredScripts(settings, network).get
     val hubScripts  = scripts.fullRangePool(hubIds)
     val litAScripts = scripts.fullRangePool(litAIds)
 
-    val (hubPool, litAPool, dirVenue, singBox, emBox, cfgBox, prodBox, traderFund,
+    val (hubPool, litAPool, dirVenue, spareVenue, singBox, emBox, cfgBox, prodBox, traderFund,
       litACreateTx, litACreateReq, tree) = node.getClient.execute { ctx =>
       val protocol  = ProtocolContracts(ctx)
       val lenderKey = lender(ctx)
@@ -401,6 +536,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       val hub  = makeFullRange(ctx, scripts, hubIds, 2000L * erg, 4000L * erg, "b1")
       val litA = makeFullRange(ctx, scripts, litAIds, 4000L * erg, 2000L * erg, "b2")
       val dir  = makeLegacyN2t(ctx, legN2t, tokenA, 50L * erg, 50L * erg, dirNft, feeInt = 970, txTag = "b3")
+      val spare = makeLegacyN2t(ctx, legN2t, tokenA, 500L * erg, 500L * erg, spareNft, feeInt = 970, txTag = "bd")
 
       val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(vTypes),
@@ -428,7 +564,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
         ctx.getHeight, 100, "ff" * 32, 0L, 0, 0L, 100)
 
       val t = treeWith(Seq(hub.input, litA.input, dir.input).map(in => in.id.getBytes -> in.bytes))
-      (hub, litA, dir, singIn, emIn, cfgIn, prodIn, tFund, stage0Tx, reqBox, t)
+      (hub, litA, dir, spare, singIn, emIn, cfgIn, prodIn, tFund, stage0Tx, reqBox, t)
     }
 
     val digest = tree.digest
@@ -463,6 +599,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       stubSingleton(hubIds.vaultNft, hubVault)
       stubSingleton(litAIds.vaultNft, litAVault)
       stubSingleton(dirNft, dirVenue.input)
+      stubSingleton(spareNft, spareVenue.input)
 
       when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubPool.input), toIndexed(litAPool.input))))
@@ -550,6 +687,42 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       members(2).inputIds should contain(hop0ContId)
       members(3).inputIds should contain(litAPool.input.id.toString)
       members(3).inputIds.exists(id => id != hubPool.input.id.toString && id != litAPool.input.id.toString) shouldBe true
+
+      // 1b. Time running out ends the block's work without undoing it. The wallet stalls past the deadline
+      //     while signing a chosen batch, and a later build of the same block starts again in full.
+      val signedInputs = scala.collection.mutable.ArrayBuffer.empty[Set[String]]
+      var stallOn      = Option.empty[(String, Deadline)]
+      val stalling = new NodeWallet(producer.prover) {
+        override def sign(uTx: UnsignedTransaction): SignedTransaction = {
+          val ins = uTx.getInputs.asScala.map(_.getId.toString).toSet
+          signedInputs += ins
+          stallOn.filter(s => ins(s._1)).foreach { case (_, until) =>
+            Thread.sleep(until.timeLeft.toMillis.max(0L) + 20L)
+          }
+          super.sign(uTx)
+        }
+      }
+      when(rootedNode.getNodeWallet).thenReturn(stalling)
+      val buyLitId = NodeCodecs.transaction(new JsonParser().parse(members(3).json).getAsJsonObject).outputs
+        .find(_.ergoTree == scripts.buyLit.ergoTreeHex).get.boxId
+      members(4).inputIds should contain(buyLitId)
+      Seq(buyLitId -> 4, hop0ContId -> 0).foreach { case (boxId, kept) =>
+        withClue(s"stalling on $boxId: ") {
+          val stalled = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
+          Await.result(stalled.prepare(parent), 10.seconds)
+          val until = 4.seconds.fromNow
+          stallOn = Some(boxId -> until)
+          signedInputs.clear()
+          val cut = stalled.build(parent, height, genesis, Seq.empty, until, maxTransactions = 8, observation = Some(chainObs))
+          signedInputs.exists(_(boxId)) shouldBe true
+          until.isOverdue() shouldBe true
+          cut.flatMap(_.members).map(_.id) shouldBe members.take(kept).map(_.id)
+          stallOn = None
+          stalled.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8,
+            observation = Some(chainObs)).flatMap(_.members).map(_.id) shouldBe members.map(_.id)
+        }
+      }
+      when(rootedNode.getNodeWallet).thenReturn(producer)
 
       // 2. Non-fitting cap: maxTransactions = 2 leaves only 1 batch slot after init -> 2-hop chain MUST NOT start!
       val tooTight = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
@@ -888,10 +1061,11 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     val hubIds        = LD2Scripts.FullRangeIds(ErgoId.create("64" * 32), ErgoId.create("65" * 32), ErgoId.create("66" * 32), None, litId)
     val litAIds       = LD2Scripts.FullRangeIds(ErgoId.create("67" * 32), ErgoId.create("68" * 32), ErgoId.create("69" * 32), Some(litId), tokenA)
     val dirNft        = ErgoId.create("81" * 32)
+    val spareNft      = ErgoId.create("88" * 32)
     val config = Configuration.from(Map(
       "lithosdex-v2.client.enabled" -> true,
       "lithosdex-v2.settlement.listV1Hub" -> false,
-      "lithosdex-v2.settlement.legacyVenues" -> Seq(s"$dirNft:2"),
+      "lithosdex-v2.settlement.legacyVenues" -> Seq(s"$dirNft:2", s"$spareNft:2"),
       "batching.arb.lithosdexV2.settlementNft" -> settlementNft.toString,
       "batching.arb.lithosdexV2.poolNft" -> hubIds.poolNft.toString,
       "batching.arb.lithosdexV2.vaultNft" -> hubIds.vaultNft.toString,
@@ -899,13 +1073,14 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     ))
     val scripts = LD2ArbSource.configuredScripts(config, network).get
 
-    val (hubPool, litAPool, dirVenue, singBox, fundBox) = node.getClient.execute { ctx =>
+    val (hubPool, litAPool, dirVenue, spareVenue, singBox, fundBox) = node.getClient.execute { ctx =>
       val legN2t = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 2) }", Seq.empty[Mutator])
       val legT2t = Contract.fromErgoScript(network, ConstantsBuilder.empty(), "{ sigmaProp(HEIGHT > 3) }", Seq.empty[Mutator])
       val vTypes = scripts.poolTypes ++ Vector(legN2t.hashedPropBytes, legT2t.hashedPropBytes)
       val h = makeFullRange(ctx, scripts, hubIds, 2000L * erg, 4000L * erg, "f1")
       val a = makeFullRange(ctx, scripts, litAIds, 4000L * erg, 2000L * erg, "f2")
       val d = makeLegacyN2t(ctx, legN2t, tokenA, 50L * erg, 50L * erg, dirNft, feeInt = 997, txTag = "f3")
+      val spare = makeLegacyN2t(ctx, legN2t, tokenA, 500L * erg, 500L * erg, spareNft, feeInt = 997, txTag = "f9")
       val s = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
         longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(vTypes),
         bytes(scripts.settlementOpHashes),
@@ -913,7 +1088,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
         bytes(Array.fill[Byte](32)(0))
       )), ctx, 0, "f4" * 32)
       val f = inputAt(UTXO(wallet.contract, 200L * erg, Seq(Token(litId, 500L * erg))), ctx, 0, "f5" * 32)
-      (h, a, d, s, f)
+      (h, a, d, spare, s, f)
     }
 
     val index = mock[LDPoolIndex]
@@ -927,6 +1102,8 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       .thenReturn(Success(Vector.empty[LD2Swaps.Pool] -> false))
     when(api.unspentBoxesByTokenId(dirNft.toString, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly))
       .thenReturn(Success(Seq(toIndexed(dirVenue.input))))
+    when(api.unspentBoxesByTokenId(spareNft.toString, Paging(0, 2), SortDirection.Desc, MempoolOptions.ConfirmedOnly))
+      .thenReturn(Success(Seq(toIndexed(spareVenue.input))))
 
     val sentTxs = scala.collection.mutable.ArrayBuffer.empty[String]
     when(api.info()).thenReturn(Success(support.ChainFixtures.infoAt(123413).copy(bestFullHeaderId = Some("00" * 32))))
@@ -961,6 +1138,35 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     (splitQuote \ "direct" \ "amountIn").as[String].toLong should be > 0L
     (splitQuote \ "chain" \ "amountIn").as[String].toLong should be > 0L
     sentTxs shouldBe empty
+
+    // The order names the pair's canonical ErgoDEX pool alone, as the batcher lists it, though the second is deeper.
+    val named = (splitQuote \ "chain" \ "venues").as[Seq[String]] ++ (splitQuote \ "direct" \ "venues").as[Seq[String]]
+    named should contain(dirNft.toString)
+    named should not contain spareNft.toString
+
+    // The quote sets the plan beside what the trader gets without it.
+    def raw(json: JsObject, field: String): BigInt = BigInt((json \ field).as[String])
+    (splitQuote \ "chain" \ "v2ShareBps").as[Long] shouldBe 10000L
+    (splitQuote \ "chain" \ "effectiveTargetBps").as[BigDecimal] shouldBe BigDecimal(40)
+    BigInt((splitQuote \ "chain" \ "routingCost").as[String]) should be > BigInt(0)
+    (splitQuote \ "feeTiers").as[Long] shouldBe 2L
+    raw(splitQuote, "lithosNetOut") shouldBe raw(splitQuote, "totalExpectedOut") - raw(splitQuote, "tierValueOut") * 2
+    raw(splitQuote, "bestDirectOut") shouldBe dirVenue.entry.quoteNow(BigInt(100L * erg), sellsX = true)
+    raw(splitQuote, "manualTwoSwapOut") should be > BigInt(0)
+    (splitQuote \ "manualTwoSwapVia").as[String] shouldBe litId.toString
+    raw(splitQuote, "lithosNetOut") should be > raw(splitQuote, "manualTwoSwapOut")
+    (splitQuote \ "warnings").as[Seq[String]] shouldBe empty
+
+    // A 1 ERG chain is warned about: one 0.022 ERG tier is about 2.2% of it, more than two swaps lose to fees.
+    val smallQuote = exec.placeChain(splitReq ++ Json.obj("amountIn" -> erg.toString, "minOutput" -> "1", "splitDirect" -> false), send = false)
+    (smallQuote \ "feeDragBps").as[Long] should (be >= 200L and be <= 240L)
+    raw(smallQuote, "lithosNetOut") should be < raw(smallQuote, "manualTwoSwapOut")
+    (smallQuote \ "warnings").as[Seq[String]] should have size 2
+
+    // The live rates are served beside the other settlement parameters.
+    val served = (exec.status() \ "params").as[JsObject]
+    (served \ "chainLegacyTargetBps").as[Long] shouldBe 10L
+    (served \ "chainAllV2TargetBps").as[Long] shouldBe 40L
 
     // 2. /chains with splitDirect = true signs and broadcasts TWO separate transactions (chain box + direct order box).
     val splitPlaced = exec.placeChain(splitReq, send = true)

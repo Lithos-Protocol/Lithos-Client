@@ -402,7 +402,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(sing1.exclusions.size == 1 && sing1.exclusions.head.sameElements(exclHash))
 
       // 2. Record a parameter change with voteChange and pendingR7
-      val nextParams = LD2Settlement.Params(bestExecutionBps = 15L).toSeq
+      val nextParams = LD2Settlement.Params(bestExecutionBps = 15L, chainLegacyTargetBps = 15L, chainAllV2TargetBps = 45L).toSeq
       val recTx = LD2SettlementBuilder.recordVote(
         ctx, scripts, sing1, votesIn, scripts.settlement, nextParams, sing1.venueTypes, sing1.opHashes, fundIn, voter.getAddress
       )
@@ -433,6 +433,11 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       )
       val enactedSing = LD2SettlementBuilder.Singleton.parse(InputUTXO(accepts(voter, enactTx).getOutputsToSpend.get(0)), scripts).get
       assert(enactedSing.params.bestExecutionBps == 15L && enactedSing.pendingVote.isEmpty)
+      // The routing fee rates are the last two of 18 parameters, and a vote moves them like any other.
+      assert(enactedSing.params.toSeq == nextParams && nextParams.size == 18 && nextParams.takeRight(2) == Seq(15L, 45L))
+      // A singleton holding fewer parameters is refused rather than read with the missing ones guessed.
+      val short = inputAt(sing0Box.toUTXO.withRegNum(4, longs(nextParams.take(16): _*)), ctx, 0, "c4" * 32)
+      assert(LD2SettlementBuilder.Singleton.parse(short, scripts).isFailure)
     }
   }
 

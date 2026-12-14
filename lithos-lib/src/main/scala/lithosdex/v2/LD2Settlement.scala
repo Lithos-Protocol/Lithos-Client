@@ -40,6 +40,9 @@ object LD2Settlement {
   /** Bytes of R7 while a change is pending: the op hashes, the change's hash and its 8-byte height. */
   final val PendingR7Size: Int = OpHashesSize + 40
 
+  /** Parameters in the singleton's R4. */
+  final val ParamCount: Int = 18
+
   /** Least ERG a fee auction holds: the minimum box value. A settlement's auction holds under twice it. */
   final val AuctionMinErg: Long = 1000000L
 
@@ -83,6 +86,11 @@ object LD2Settlement {
    * (0.010 ERG) at the listed ERG/LIT midpoint, priced only while that midpoint's ERG weight is at
    * least `minLitDepthErg` (100 ERG). An LD2_BuyLit group's rate may sit at most `buyLitLimitBps`
    * below the best previous-block ERG/LIT quote.
+   *
+   * A chained order pays a routing fee on its output: `chainLegacyTargetBps` when no V2 pool routed
+   * it, rising in proportion to the V2 share of the route to `chainAllV2TargetBps`. The rollup gets
+   * at least the `chainLegacyTargetBps` part, so the V2 pools share only what the fee adds to it, and
+   * half the fee at most: an even split of an all-V2 route needs the second rate at twice the first.
    */
   final case class Params(rebateBps: Long = 5000L, routedLpBps: Long = 1500L, routedRollupBps: Long = 2000L,
                           cowLpTenthBps: Long = 150L, cowRollupTenthBps: Long = 150L, compoundBps: Long = 5000L,
@@ -90,10 +98,17 @@ object LD2Settlement {
                           minLegacyDepthBps: Long = 1000L, minCowShareBps: Long = 1000L,
                           bestExecutionBps: Long = 10L, minLitTierErg: Long = 10000000L,
                           minLitFeeValueErg: Long = 10000000L, buyLitErg: Long = 10000000L,
-                          minLitDepthErg: Long = 100000000000L, buyLitLimitBps: Long = 500L) {
+                          minLitDepthErg: Long = 100000000000L, buyLitLimitBps: Long = 500L,
+                          chainLegacyTargetBps: Long = 10L, chainAllV2TargetBps: Long = 40L) {
     def toSeq: Seq[Long] = Seq(rebateBps, routedLpBps, routedRollupBps, cowLpTenthBps, cowRollupTenthBps,
       compoundBps, minLithosFeeErg, cowEligibleFeeBps, minLegacyDepthBps, minCowShareBps, bestExecutionBps,
-      minLitTierErg, minLitFeeValueErg, buyLitErg, minLitDepthErg, buyLitLimitBps)
+      minLitTierErg, minLitFeeValueErg, buyLitErg, minLitDepthErg, buyLitLimitBps,
+      chainLegacyTargetBps, chainAllV2TargetBps)
+
+    /** A chain's routing fee rate in bps of its routed output, at `v2ShareBps` routed by V2 pools. */
+    def chainTargetBps(v2ShareBps: Long): BigDecimal =
+      BigDecimal(chainLegacyTargetBps) +
+        BigDecimal(chainAllV2TargetBps - chainLegacyTargetBps) * v2ShareBps / 10000
 
     /** Does a venue's fee numerator fall within the CoW cap, so it sets the price and earns the fee? */
     def withinCowCap(feeNum: Long): Boolean = feeNum >= 10000L - cowEligibleFeeBps
@@ -389,10 +404,12 @@ object LD2Settlement {
       val hopRoll    = if (routedHere && sideTotal > 0) rollRouted * cIn / sideTotal else BigInt(0)
       val anyLegacy  = legs.exists(_.entry.onePerTx)
       val moved      = v2Moved
+      // Advances split among the V2 legs only; weights measure each one against every leg.
+      val totalMoved = legs.map(_.movedX).sum
       val poolLegs   = if (!routedHere) Vector.empty else legs.filter(l => l.entry.isV2 && l.movedX > 0).toVector
       val hopPools   = poolLegs.map { leg =>
         val lpPart = if (moved > 0 && sideTotal > 0) lpRouted * leg.movedX * cIn / (moved * sideTotal) else BigInt(0)
-        val weight = if (moved > 0) routedBps * leg.movedX * 10000 / moved else BigInt(0)
+        val weight = if (totalMoved > 0) routedBps * leg.movedX * 10000 / totalMoved else BigInt(0)
         HopPool(leg.entry.id, lpPart.toLong, weight.toLong)
       }
       HopRecord(routedBps.toLong, routedHere && anyLegacy, amountIn, amountOut, hopRoll.toLong, holdback, hopPools)
@@ -612,8 +629,12 @@ object LD2Settlement {
 
   /**
    * Whole-route settlement at a chained order's last hop, mirroring `LD2_SettlementLogic`:
-   * rates, valuations, saving over `bestDirect`, LP/rollup shares, top-ups, holdback splits,
-   * dues to earlier and final-hop V2 pools, rollup owed, net final asset to the trader, and fee tiers.
+   * rates, valuations, the routing fee and its LP/rollup shares, top-ups, holdback splits, dues to
+   * earlier and final-hop V2 pools, rollup owed, net final asset to the trader, and fee tiers.
+   *
+   * `grossFinal` is the route's whole output in the final asset, holdbacks and advances included.
+   * `v2ShareBps` is how much of the routed amount V2 pools carried, and `routingFee` what the route
+   * owes at that share. Advances already paid count toward it and are never returned.
    */
   final case class RouteSettlement(rates: Vector[(BigInt, BigInt)],
                                    vHeld: BigInt,
@@ -621,8 +642,9 @@ object LD2Settlement {
                                    vLpAdv: BigInt,
                                    totalWeight: BigInt,
                                    routedSum: BigInt,
-                                   bestDirect: BigInt,
-                                   routeSaving: BigInt,
+                                   grossFinal: BigInt,
+                                   v2ShareBps: BigInt,
+                                   routingFee: BigInt,
                                    lpShareAll: BigInt,
                                    rollShare: BigInt,
                                    rollTop: BigInt,
@@ -634,6 +656,10 @@ object LD2Settlement {
                                    finalNet: BigInt,
                                    legacyHops: Long,
                                    tiers: Long) {
+    /** What routing costs the trader in the final asset: the fee, or the advances where they exceed it. */
+    def routingCost: BigInt =
+      grossFinal - finalNet - heldSplits.map(h => valueToFinal(rates, h.hopIndex + 1, h.excess)).sum
+
     /** Earlier-hop pool dues whose pools are legs of this batch (`legPoolIds` as lowercase hex). */
     def deliveredEarlierDues(legPoolIds: Set[String]): Vector[(Array[Byte], Array[Byte], BigInt)] =
       earlierDues.filter { case (pid, _, _) => legPoolIds(new ErgoId(pid).toString) }
@@ -696,12 +722,11 @@ object LD2Settlement {
 
   /**
    * Compute the last hop's whole-route settlement for a chained order, matching
-   * `LD2_SettlementLogic` lines 806–895 bit-for-bit.
+   * `LD2_SettlementLogic` bit-for-bit.
    */
   def settleRoute(params: Params,
                   entries: Seq[Entry],
                   pathAssets: Vector[Array[Byte]],
-                  originalAmountIn: Long,
                   priorRecords: Vector[HopRecord],
                   lastRecord: HopRecord): RouteSettlement = {
     val hops = pathAssets.size - 1
@@ -717,19 +742,20 @@ object LD2Settlement {
     val vLpAdv    = allRecs.indices.map(ak => valueToFinal(rates, ak + 1, allRecs(ak).lpAdvanceSum)).sum
     val vAdvanced = vRollAdv + vLpAdv
     val totalWeight = allRecs.map(_.weightSum).sum
-    val routedSum   = allRecs.map(r => BigInt(r.routedBps)).sum
+    val routedSum   = allRecs.map(r => BigInt(math.max(0L, r.routedBps))).sum
 
-    val firstId    = pathAssets(0)
-    val directX    = canonical(firstId, lastId)
-    val (dpx, dpy) = if (directX) (firstId, lastId) else (lastId, firstId)
-    val bestDirect = entries.filter(_.onPair(dpx, dpy))
-      .map(_.quoteNow(BigInt(originalAmountIn), directX))
-      .foldLeft(BigInt(0))(_ max _)
-    val grossOut    = cOwed + vHeld + vAdvanced - bestDirect
-    val routeSaving = if (bestDirect > 0 && grossOut > 0) grossOut * routedSum / (BigInt(hops) * 10000) else BigInt(0)
-    val lpShareAll  = if (totalWeight > 0) routeSaving * params.routedLpBps / 10000 else BigInt(0)
-    val rollShare   = routeSaving * params.routedRollupBps / 10000 +
-      (if (totalWeight > 0) BigInt(0) else routeSaving * params.routedLpBps / 10000)
+    val grossFinal = cOwed + vHeld + vAdvanced
+    val v2ShareBps = if (routedSum > 0) (totalWeight / routedSum).max(BigInt(0)).min(BigInt(10000)) else BigInt(0)
+    val routedOut  = grossFinal * routedSum / (BigInt(hops) * 10000)
+    val routingFee = routedOut *
+      (v2ShareBps * (params.chainAllV2TargetBps - params.chainLegacyTargetBps) + params.chainLegacyTargetBps * 10000L) /
+      100000000L
+    // The LPs' part runs from 53,000 to 63,000 over 126,000. The rollup's legacy rate comes first,
+    // and takes the whole fee where a vote sets the all-V2 rate below it.
+    val lpPart      = routingFee * (v2ShareBps + 53000) / 126000
+    val lpMost      = routingFee - routedOut * params.chainLegacyTargetBps / 10000
+    val lpShareAll  = lpPart.min(lpMost).max(BigInt(0))
+    val rollShare   = routingFee - lpShareAll
     val rollTop     = (rollShare - vRollAdv).max(BigInt(0))
 
     def poolTop(hk: Int, pi: Int): BigInt = {
@@ -775,8 +801,8 @@ object LD2Settlement {
     val legacyHops = allRecs.count(_.legacy).toLong
     val tiers      = math.max(1L, legacyHops)
 
-    RouteSettlement(rates, vHeld, vRollAdv, vLpAdv, totalWeight, routedSum, bestDirect, routeSaving,
-      lpShareAll, rollShare, rollTop, heldSplits, earlierDues, finalDues, heldGaps, rollOwed,
+    RouteSettlement(rates, vHeld, vRollAdv, vLpAdv, totalWeight, routedSum, grossFinal, v2ShareBps,
+      routingFee, lpShareAll, rollShare, rollTop, heldSplits, earlierDues, finalDues, heldGaps, rollOwed,
       finalNet, legacyHops, tiers)
   }
 

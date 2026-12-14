@@ -61,6 +61,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private val parentProofs = new LD2ParentProofs(node.getNodeApi)
   // Final verdicts on which pools and positions a creation or mint contract made.
   private val verdicts     = new LDDeployments.ProvenanceCache()
+  private val configuredPools = new LD2VenueRoster.ConfiguredPools(legacyVenues)
   private val cachedArbIndex = new AtomicReference[Option[ArbIndex]](None)
 
   // Shared immutable script encodings and per-script bounded LRU parse caches + rotating cursors.
@@ -174,27 +175,15 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                 .exists(_.bestFullHeaderId.contains(parent))
 
             val (fullRanges, ergPrices) = discoverFullRanges(parentCtx, reads, hubIds.map(_.poolNft),
-              hubVenueOpt.map(_.pool), MaxPreparedVenues - hubVenueOpt.size, sameParent, deadline)
+              hubVenueOpt.map(_.pool), LD2VenueRoster.MaxVenues - hubVenueOpt.size, sameParent, deadline)
             fullRanges.foreach { case (_, box) => boxes += box.boxId -> box }
-            val positions = discoverPositions(parentCtx, reads, MaxPreparedVenues - hubVenueOpt.size - fullRanges.size,
+            val positions = discoverPositions(parentCtx, reads, LD2VenueRoster.MaxVenues - hubVenueOpt.size - fullRanges.size,
               ergPrices, sameParent, deadline)
             positions.foreach { case (v, box) => boxes += box.boxId -> box }
 
-            val legacyList = legacyVenues.flatMap { case (nft, kind) =>
-              Try {
-                val box = loadConfirmedSingleton(nft)
-                val in  = box.toInputUTXO(parentCtx)
-                require(kind >= 2 && kind < singleton.venueTypes.size &&
-                  in.contract.hashedPropBytes.sameElements(singleton.venueTypes(kind)),
-                  s"Legacy venue $nft script does not match singleton R6($kind)")
-                val venue = LD2SettlementBuilder.LegacyVenue.parse(in, kind).get
-                boxes += box.boxId -> box
-                venue
-              }.toOption
-            }
-
             // The V1 ERG/LIT hub, listed as kind 4 while liquidity moves to V2, when the singleton's
             // venue types name its script.
+            val hubListed = listV1Hub && LD2Settlement.KindV1Hub < singleton.venueTypes.size
             val v1Hub = if (!listV1Hub) None else {
               val loaded = Try {
                 val box = loadConfirmedSingleton(LDHelpers.getPoolNFT(parentCtx.getNetworkType))
@@ -210,6 +199,21 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               loaded.toOption
             }
 
+            val legacyList = configuredPools.load(
+              if (hubListed) Some(LD2SettlementBuilder.canonicalPair(None, Some(scripts.protocol.litId))) else None
+            ) { (nft, kind) =>
+              Try {
+                val box = loadConfirmedSingleton(nft)
+                val in  = box.toInputUTXO(parentCtx)
+                require(kind >= 2 && kind < singleton.venueTypes.size &&
+                  in.contract.hashedPropBytes.sameElements(singleton.venueTypes(kind)),
+                  s"Legacy venue $nft script does not match singleton R6($kind)")
+                val venue = LD2SettlementBuilder.LegacyVenue.parse(in, kind).get
+                boxes += box.boxId -> box
+                venue
+              }
+            }
+
             // Mew token/token pools with both tokens verified, when the singleton lists kind 5.
             val mewPools = LD2MewPools.discover(nodeApi, parentCtx, singleton,
               configs.VerifiedRegistry.forNetwork(parentCtx.getNetworkType), Some(reads)).recover { case ex =>
@@ -218,14 +222,9 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             }.get
             mewPools.foreach { case (_, box) => boxes += box.boxId -> box }
 
-            // The ERG/LIT hubs and full-range pools come first, so neither positions nor ErgoDEX
-            // pools can push them out of the venue cap: LIT fees and LD2_BuyLit boxes price on them.
-            // Mew pools follow them, ahead of positions, since a Mew pool may be a token's deepest market.
-            val prioritized = (hubVenueOpt.toVector ++ v1Hub.toVector ++ fullRanges.map(_._1) ++ mewPools.map(_._1) ++
-              positions.map(_._1) ++ legacyList)
-              .foldLeft(Vector.empty[LD2SettlementBuilder.Venue]) { (kept, v) => if (kept.exists(_.idHex == v.idHex)) kept else kept :+ v }
             val allVenues: Vector[LD2SettlementBuilder.Venue] =
-              listable(singleton.params, prioritized).take(MaxPreparedVenues).sortBy(_.idHex)
+              LD2VenueRoster.select(singleton.params, hubVenueOpt, v1Hub, fullRanges.map(_._1), mewPools.map(_._1),
+                legacyList, positions.map(_._1)).sortBy(_.idHex)
 
             // The protected path never needs a queue scan. Public quotes require a complete prefix.
             val publicGate = core match {
@@ -441,7 +440,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           activeBudget = activeBudget,
           until = until
         )
-        built.foreach(b => cachedBundle = Some((parent, genesis.txId, orderRevision, b)))
+        // One that time cut short is not reused: a later build of this block may fit more batches
+        if (until.hasTimeLeft()) built.foreach(b => cachedBundle = Some((parent, genesis.txId, orderRevision, b)))
         built.toVector
       }
     }
@@ -714,14 +714,16 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         val initBudget         = remainingBudget
         val initFunding        = funding
 
+        // Batches that leave no chain between hops, so a block can end after the last of them.
+        final case class FinishedBatches(accepted: Vector[CandidateTx],
+                                         receipts: Vector[CapitalEntry],
+                                         packageParents: Set[String],
+                                         claims: Set[String])
+
+        // finished: the run's batches up to the last one that left no chain between hops.
         // strandedRoots: the chain boxes this block took from the mempool or the UTXO set whose
         // chain it moved past a hop but did not finish.
-        final case class BatchRunResult(accepted: Vector[CandidateTx],
-                                        receipts: Vector[CapitalEntry],
-                                        packageParents: Set[String],
-                                        claims: Set[String],
-                                        batchesBuilt: Int,
-                                        strandedRoots: Set[String])
+        final case class BatchRunResult(finished: Option[FinishedBatches], strandedRoots: Set[String])
 
         // A chain is tracked by the box this block first spent, not by its origin, which a box made
         // directly at a later hop can copy from another chain.
@@ -743,6 +745,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           // the roots whose chain has moved past a hop and not yet finished.
           val rootOf         = scala.collection.mutable.HashMap.empty[String, String]
           val openRoots      = scala.collection.mutable.HashSet.empty[String]
+          var finished       = Option.empty[FinishedBatches]
 
           val waitingByPair = scala.collection.mutable.HashMap.empty[String, Vector[LD2OrderDiscovery.Prepared]]
           allOrders.foreach { item =>
@@ -788,8 +791,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               val missingUsedAnc = usedAnc.filterNot(tx => runCarried(tx.id))
               val totalBytes = member.sizeBytes.toLong + missingUsedAnc.map(_.sizeBytes.toLong).sum
               val totalCost  = member.cost + missingUsedAnc.map(_.cost).sum
+              require(until.hasTimeLeft(), s"signed ${-until.timeLeft.toMillis} ms past the build's deadline")
               require(
-                until.hasTimeLeft() &&
                 runAccepted.size + missingUsedAnc.size + 1 <= maxTransactions &&
                 totalBytes <= runBudget.maxBytes &&
                 totalCost <= runBudget.maxCost,
@@ -839,6 +842,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               }
               touchedPairs += key
               batchesBuilt += 1
+              if (openRoots.isEmpty)
+                finished = Some(FinishedBatches(runAccepted, runReceipts, runPkgParents, runClaims))
             } match {
               case Success(_) => true
               case Failure(ex) =>
@@ -953,6 +958,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                           .exists { case (fallbackBuilt, fallbackOrders, _) =>
                             commit(fallbackBuilt, fallbackOrders, selectedOrders, key)
                           }
+                      } || {
+                        // Larger than the block has room for: once more with half the orders, still netting this way.
+                        val netDir = reqDir.orElse(if (built.plan.routed) Some(built.plan.sellsX) else None)
+                        usedOrders.size > 1 && until.hasTimeLeft() &&
+                          tryBuildPairBatch(child, chainState, guardData, pair, usedOrders.take(usedOrders.size / 2), runFunding,
+                            wallet.p2pk, height, explicitArb = None, requiredDirection = netDir, dropOrders = false)
+                            .exists { case (halfBuilt, halfOrders, _) => commit(halfBuilt, halfOrders, selectedOrders, key) }
                       }
                       if (ok && built.plan.routed && committedDir.isEmpty) committedDir = Some(built.plan.sellsX)
                       ok
@@ -1075,41 +1087,49 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             }
           }
 
-          BatchRunResult(runAccepted, runReceipts, runPkgParents, runClaims, batchesBuilt, openRoots.toSet)
+          BatchRunResult(finished, openRoots.toSet)
         }
 
         // A chain moved past a hop and left there has traded with no fee and holds an intermediate
         // asset, so every chain a block starts must finish in it: drop the stranded ones and rebuild,
         // and in the last pass fill only chains at their last hop.
         var excludedRoots = Set.empty[String]
-        var finalPass     = runBatches(excludedRoots)
+        var lastPass      = runBatches(excludedRoots)
+        var finished      = lastPass.finished.toVector
         var rollbackTries = 0
-        while (finalPass.strandedRoots.nonEmpty && rollbackTries < 2 && until.hasTimeLeft()) {
-          excludedRoots ++= finalPass.strandedRoots
-          finalPass = runBatches(excludedRoots)
+        while (lastPass.strandedRoots.nonEmpty && rollbackTries < 2 && until.hasTimeLeft()) {
+          excludedRoots ++= lastPass.strandedRoots
+          lastPass = runBatches(excludedRoots)
+          finished ++= lastPass.finished
           rollbackTries += 1
         }
-        if (finalPass.strandedRoots.nonEmpty && until.hasTimeLeft()) {
+        if (lastPass.strandedRoots.nonEmpty && until.hasTimeLeft()) {
           val everyUnfinished = allOrders.iterator.collect {
             case p if p.order.isInstanceOf[LD2Chains.Chain] && !p.order.asInstanceOf[LD2Chains.Chain].lastHop =>
               p.order.input.id.toString
           }.toSet
-          finalPass = runBatches(everyUnfinished)
+          finished ++= runBatches(everyUnfinished).finished
         }
 
-        if (finalPass.batchesBuilt == 0 || finalPass.strandedRoots.nonEmpty || !until.hasTimeLeft()) {
+        // Running out of time ends the work, it does not undo it: batches signed in time are offered.
+        def unfilledBy(work: FinishedBatches): Int = allOrders.count(o => !work.claims(o.order.input.id.toString))
+        if (finished.isEmpty) {
           latestBuildDroppedEligible = allOrders.size
           None
         } else {
-          latestBuildDroppedEligible = allOrders.count(o => !finalPass.claims(o.order.input.id.toString))
+          val best = finished.minBy(work => (unfilledBy(work), -work.accepted.size))
+          latestBuildDroppedEligible = unfilledBy(best)
+          if (!until.hasTimeLeft())
+            logger.info(s"V2 settlement chain at height $height ran out of time with ${best.accepted.size} " +
+              s"transaction(s) finished and $latestBuildDroppedEligible order(s) left")
           allocation.foreach { alloc =>
-            alloc.holdForCandidate(until.timeLeft)
+            alloc.holdForCandidate(until.timeLeft max FundingHoldTimeout)
             heldFunding = Some((snapshot.parentHeaderId, genesis.txId, producerInputs))
           }
           val interactions =
-            finalPass.accepted.filter(_.kind == CandidateTx.MempoolAncestor).map(tx => ChainFromMempool(tx.id)) ++
-            finalPass.packageParents.toVector.sorted.map(ChainFromPackage)
-          Some(CandidateBundle(finalPass.accepted, interactions, finalPass.receipts.filterNot(r => finalPass.claims(r.outputId))))
+            best.accepted.filter(_.kind == CandidateTx.MempoolAncestor).map(tx => ChainFromMempool(tx.id)) ++
+            best.packageParents.toVector.sorted.map(ChainFromPackage)
+          Some(CandidateBundle(best.accepted, interactions, best.receipts.filterNot(r => best.claims(r.outputId))))
         }
       } finally {
         allocation.foreach(_.release())
@@ -1508,7 +1528,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     val prices = ergPricesOf(hub.toVector ++ proven.map(_._1))
     if (limit <= 0) return (Vector.empty, prices)
 
-    val listed = proven.sortBy { case (pool, _, _) => (-ergDepth(pool, prices), pool.id.toString) }.iterator
+    val listed = LD2VenueRoster.rankFullRanges(proven, prices)(_._1).iterator
       .filter { case (_, ids, _) =>
         deadline.hasTimeLeft() && Try(reads.standing(ids.vaultNft.toString,
           scripts.fullRangePool(ids).vault.ergoTreeHex)).getOrElse(false)
@@ -1537,33 +1557,10 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   }
 
   /**
-   * Drop V2 venues that would block their pair. A batch must leave every V2 pool it trades inside
-   * the no-arb band of every listed in-range venue on the pair, at any depth. A venue outside the
-   * band of the pair's deepest in-range venue therefore stays listed only if an arb can close its
-   * gap; a dust pool priced off market would otherwise fail every batch on the pair. A venue out
-   * of range, such as a one-sided range order, never binds the check and always stays, and so does
-   * every venue of a pair with none in range. The input order, and so the venue cap's priority, is
-   * kept.
-   */
-  private def listable(params: LD2Settlement.Params,
-                       venues: Vector[LD2SettlementBuilder.Venue]): Vector[LD2SettlementBuilder.Venue] = {
-    val deepestByPair = venues.groupBy(v => pairKey(v.pair)).flatMap { case (key, onPair) =>
-      onPair.filter(_.entry.inRange).sortBy(v => (-v.entry.curX, v.idHex)).headOption.map(key -> _)
-    }
-    venues.filter { venue =>
-      deepestByPair.get(pairKey(venue.pair)).forall { deepest =>
-        !venue.isV2 || !venue.entry.inRange || venue.idHex == deepest.idHex ||
-        (!LD2Settlement.bandAbove(venue.entry, deepest.entry) && !LD2Settlement.bandAbove(deepest.entry, venue.entry)) ||
-        LD2SettlementBuilder.planArbitrage(params, Seq(deepest.entry, venue.entry), Seq(deepest, venue), minSurplusX = 1L).nonEmpty
-      }
-    }
-  }
-
-  /**
    * Authenticate mint-proven CL positions before listing them in settlement initialization. Every
    * position shares one guard, so the scan covers all pairs, read as full-range pools are. Positions
    * rank by their real reserves valued in ERG, never at their own shifted price, which a position's
-   * offsets can set anywhere; at most [[MaxPositionsPerPair]] of each pair are kept, so no pair's
+   * offsets can set anywhere; at most [[LD2VenueRoster.MaxPositionsPerPair]] of each pair are kept, so no pair's
    * positions crowd out another's.
    */
   private def discoverPositions(ctx: BlockchainContext, reads: LD2CandidateReads,
@@ -1586,9 +1583,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       (-ergDepth(found._1.pool, prices), found._1.idHex)
     val proven = provenOnly(scanned.sortBy(depthOrder), deadline)(_._1.idHex)(found =>
       LDDeployments.classifyV2PositionMint(api, found._1.idHex, scripts))
-    proven.groupBy { case (v, _) => pairKey(v.pair) }.values.toVector
-      .flatMap(_.sortBy(depthOrder).take(MaxPositionsPerPair))
-      .sortBy(depthOrder).take(limit)
+    LD2VenueRoster.rankPositions(proven, prices)(_._1.pool).take(limit)
   }
 
   private def pairKey(pair: (Array[Byte], Array[Byte])): String = LD2ArbSource.pairKey(pair)
@@ -1628,15 +1623,15 @@ object LD2ArbSource {
   private val MaxOrdersPerBatch   = 12
   private[lithosdex] val MaxFinishingChainsPerBatch = 4
   private val MaxSurplusesPerBatch = 4
+  // The least time the wallet has to hold a finished chain's funding, which may end at the build's deadline.
+  private val FundingHoldTimeout = 100.milliseconds
   // A batch's rollup outputs: one ERG-only fee box and an auction for each of the pair's tokens.
   private val ProducerReservePerBatch = 3L
   private[lithosdex] val LargeOrderImpactBps = 100L
   private[lithosdex] val ImpactProbeDivisor  = 100
   // Genesis verdicts share the CL mint verdict cache under this prefix.
   private val FullRangeKey        = "full-range:"
-  private val MaxPositionsPerPair = 8
   private val MaxProvenanceChecks = 24
-  private val MaxPreparedVenues   = 32
   // LD2_BuyLit boxes settled in one batch, each one input and part of a payout.
   private val MaxBuyLitsPerBatch  = 8
   // How long a surplus or LD2_BuyLit box refused on its own is passed over, and how many such
@@ -1651,7 +1646,7 @@ object LD2ArbSource {
   type ErgPrices = Map[String, (BigInt, BigInt)]
 
   /** Prices from full-range ERG pools only, whose price their real reserves set. */
-  private[lithosdex] def ergPricesOf(pools: Seq[LD2Swaps.Pool]): ErgPrices =
+  def ergPricesOf(pools: Seq[LD2Swaps.Pool]): ErgPrices =
     pools.filter(p => p.isFullRange && p.xIsErg && p.reserves.realX > 0L && p.reserves.realY > 0L)
       .groupBy(_.tokenY.toString)
       .map { case (token, onToken) =>

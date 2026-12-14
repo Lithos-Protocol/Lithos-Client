@@ -3476,10 +3476,15 @@ paths:
       summary: Plan a V2 chained order
       description: >
         Plan a multi-hop chained order (`LD2_ChainOrder`, 2 to 4 hops) without signing or
-        broadcasting. Searches listed venues for the highest-output simple path, simulates each
-        hop's batch fill and the whole-route 65/20/15 split, splits between a direct order and a
-        chain at equal marginal price when enabled and profitable, and computes intermediate step
-        minimums consistent with `minOutput`. Requires `lithosdex-v2.client.enabled`.
+        broadcasting. Searches listed venues for the simple path that leaves the trader most after
+        execution fees, simulates each hop's batch fill, splits between a direct order and a chain
+        when that pays more, and computes intermediate step minimums consistent with `minOutput`.
+
+        A chain pays one routing fee on its final output. The rate rises with the share of the route
+        that V2 pools fill: 0.10% with none, 0.40% when they fill it all. Outputs here are after that
+        fee and before execution fees. The response also quotes one direct swap and two separate
+        swaps in public pools, to compare with `lithosNetOut`. Requires
+        `lithosdex-v2.client.enabled`.
       operationId: planLD2Chain
       tags:
         - lithosdex
@@ -3608,7 +3613,9 @@ paths:
         '200':
           description: >
             `enabled`, `executionHeight`, `singletonBoxId`, `hubPoolId`, `litTokenId`, `v1HubPoolId`,
-            `params` (raw nanoERG fee minimums, the CoW and routed splits in bps, `chainExitFeeErg`,
+            `params` (raw nanoERG fee minimums, the CoW and routed splits in bps, a chained order's
+            routing fee in bps with no V2 pools and with only V2 pools as `chainLegacyTargetBps` and
+            `chainAllV2TargetBps`, `chainExitFeeErg`,
             `maxStreamChunks` and order defaults), `litPerErgMidpoint` (raw LIT per nanoERG),
             `litTierQuoteLit`, `lithosBlockShare` (0 to 1), `avgLithosWaitBlocks` and
             `lithosBlockWindow`; the last three null until the mining collector has a reading.
@@ -15154,6 +15161,41 @@ components:
             One Lithos fee tier, its LIT part included, in raw `tokenOut` at the listed pools'
             midpoints. Routes are compared by output less this per tier they pay; 0 when `tokenOut`
             has no priced path from ERG, and routes are then compared gross.
+        lithosNetOut:
+          type: string
+          description: Raw `totalExpectedOut` less the execution fee of every tier the plan pays.
+        bestDirectOut:
+          type: string
+          nullable: true
+          description: >
+            Raw output of swapping all of `amountIn` in the best single pool on the pair, at its
+            public fee. Null when no listed pool trades the pair. Network fees are not deducted.
+        manualTwoSwapOut:
+          type: string
+          nullable: true
+          description: >
+            Raw output of two separate swaps, each in one pool at its public fee, through the best
+            intermediate asset. Nothing protects the price between the two. Null when no two listed
+            pools connect the pair. Network fees are not deducted.
+        manualTwoSwapVia:
+          type: string
+          nullable: true
+          description: The intermediate asset of `manualTwoSwapOut`, `ERG` or a token ID.
+        feeTiers:
+          type: integer
+          format: int64
+          description: Execution fee tiers the whole plan is expected to pay.
+        feeDragBps:
+          type: integer
+          format: int64
+          description: Execution fees as a share of `totalExpectedOut`, in bps.
+        warnings:
+          type: array
+          items:
+            type: string
+          description: >
+            Reasons this chain may not suit the trade, such as a small amount or two separate swaps
+            paying as much. Empty when there are none. They never stop a placement.
         direct:
           type: object
           nullable: true
@@ -15180,8 +15222,18 @@ components:
               type: string
             minOutput:
               type: string
-            routeSaving:
+            v2ShareBps:
+              type: integer
+              format: int64
+              description: Share of the route that V2 pools fill, in bps, averaged over its hops.
+            effectiveTargetBps:
+              type: number
+              description: The routing fee's rate at that share, in bps of the route's final output.
+            routingCost:
               type: string
+              description: >
+                Raw `tokenOut` the routing fee takes, already deducted from `expectedFinalNet`. It is
+                paid to liquidity providers and the Lithos rollup.
             estimatedFeeTiers:
               type: integer
               format: int64

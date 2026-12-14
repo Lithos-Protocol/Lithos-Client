@@ -61,7 +61,8 @@ object LD2SettlementBuilder {
         "Invalid settlement singleton box"
       )
       val rawParams = input.parseCollReg[Long](0)
-      require(rawParams.size == 16, "Settlement singleton R4 must hold 16 parameters")
+      require(rawParams.size == LD2Settlement.ParamCount,
+        s"Settlement singleton R4 must hold ${LD2Settlement.ParamCount} parameters, found ${rawParams.size}")
       val params = LD2Settlement.Params(
         rebateBps = rawParams(0),
         routedLpBps = rawParams(1),
@@ -78,7 +79,9 @@ object LD2SettlementBuilder {
         minLitFeeValueErg = rawParams(12),
         buyLitErg = rawParams(13),
         minLitDepthErg = rawParams(14),
-        buyLitLimitBps = rawParams(15)
+        buyLitLimitBps = rawParams(15),
+        chainLegacyTargetBps = rawParams(16),
+        chainAllV2TargetBps = rawParams(17)
       )
       val exclusions = input.parseCollReg[Coll[Byte]](1).toVector.map(_.toArray)
       val venueTypes = input.parseCollReg[Coll[Byte]](2).toVector.map(_.toArray)
@@ -170,6 +173,9 @@ object LD2SettlementBuilder {
      * `(amountOut, nextCanonicalRealX, nextCanonicalRealY)`.
      */
     def previewSwap(amountIn: Long, sellsX: Boolean): Option[(Long, Long, Long)]
+
+    /** What anyone gets for `amountIn` from this venue alone, outside a settlement. */
+    def publicQuote(amountIn: Long, sellsX: Boolean): Option[Long] = previewSwap(amountIn, sellsX).map(_._1)
   }
 
   /** A live V2 full-range pool or CL position venue. */
@@ -196,6 +202,10 @@ object LD2SettlementBuilder {
         (q.amountOut, nx, ny)
       }
     }
+
+    /** A V2 pool charges its public fee outside a settlement. */
+    override def publicQuote(amountIn: Long, sellsX: Boolean): Option[Long] =
+      if (amountIn <= 0L) None else pool.quote(amountIn, sellsX != flipped, settle = false).map(_.amountOut)
   }
 
   object V2Venue {
@@ -1371,8 +1381,7 @@ object LD2SettlementBuilder {
         case c: LD2Chains.Chain =>
           val cOwed   = owed.toLong
           val lastRec = basePlan.hopRecord(c.amountIn, sellsX, cOwed, holdback = 0L)
-          val settled = LD2Settlement.settleRoute(params, state.entries, c.chain.pathCanonBytes,
-            c.chain.originalAmountIn, c.records, lastRec)
+          val settled = LD2Settlement.settleRoute(params, state.entries, c.chain.pathCanonBytes, c.records, lastRec)
           require(settled.finalNet >= BigInt(c.chain.minOut),
             s"Chain ${c.input.id} finalNet ${settled.finalNet} < minOut ${c.chain.minOut}")
           val directRef = LD2Settlement.directReference(state.entries, c.chain.pathCanonBytes.head,

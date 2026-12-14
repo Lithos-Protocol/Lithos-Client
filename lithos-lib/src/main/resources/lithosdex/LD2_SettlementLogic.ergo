@@ -62,8 +62,8 @@
   //      hop. Every other hop checks the record its continuation appends: the chain's routed
   //      fraction, whether a legacy venue was a leg, what it sold and got, its share of the
   //      rollup's and each V2 leg's routed split (its advances), each such pool's weight (routed
-  //      fraction x the leg's share of the X moved) and the producer's holdback. The last hop
-  //      settles the route (SETTLING A ROUTE).
+  //      fraction x the leg's share of the X every leg moved, legacy legs included) and the
+  //      producer's holdback. The last hop settles the route (SETTLING A ROUTE).
   //  11. A V2 pool may be a leg of a batch on another pair when it trades nothing, to take a
   //      chain's or a surplus box's share as a deposit.
   //  12. An LD2_ChainSurplus box pays each owed pool that is a leg its share, keeps the rest in a
@@ -111,6 +111,9 @@
   //      (capped at parameter 6; disabled when at or below 1,000,000 nanoERG)
   //   14 least real ERG weight (refX) of the listed ERG/LIT venues for LIT to be priced
   //   15 LD2_BuyLit limit below the best previous-block ERG/LIT quote (bps)
+  //   16 routing fee on a chain's output when no V2 pool routed it (bps), and the rate the rollup is
+  //      paid before the LPs on every other route
+  //   17 routing fee on a chain's output when V2 pools routed all of it (bps)
 
   // FEE AUCTION TERMS (R4 of each auction: [opening, start height, halvingBlocks, maxHalvings])
   //   A token on an ERG pair, LIT on ERG/LIT included: 110% of the best quote for the auction's
@@ -121,13 +124,15 @@
 
   // SETTLING A ROUTE, at a chain's last hop, all amounts in the final asset unless named otherwise
   //   F, what the chain gets at this hop. v(), an amount's value carried along the rest of the path
-  //   at each pair's previous-block midpoint, or at the chain's own rate on a pair with none. B, the
-  //   best quote from one listed venue on the direct pair for the original amount at current
-  //   reserves. With no listed direct venue there is no saving.
-  //   saving S = (F + v(holdbacks) + v(advances) - B) x the mean routed fraction, at least 0.
-  //   The rollup's share is parameter 2 of S, the LPs' parameter 1 split by weight over every pool
-  //   of the route (the rollup's with none), the trader the rest. Each party is topped up to its
-  //   share less its advances, never below 0. A last-hop pool's top-up is a due of its leg; an
+  //   at each pair's previous-block midpoint, or at the chain's own rate on a pair with none.
+  //   G = (F + v(holdbacks) + v(advances)) x the mean routed fraction. No direct venue enters it.
+  //   w, the V2 share: the weights over the routed fractions, 0 to 1.
+  //   The routing fee is G at a rate running from parameter 16 at w = 0 to parameter 17 at w = 1.
+  //   The rollup gets G at parameter 16's rate first. The LPs get what the fee leaves above it, up
+  //   to a part of the fee running from 53/126 at w = 0 to 1/2 at w = 1, split by weight over every
+  //   pool of the route. The rollup gets the rest. Each party is topped up to its share less its
+  //   advances, never below 0, so advances beyond a share stay where they were paid and the trader
+  //   keeps the rest. A last-hop pool's top-up is a due of its leg; an
   //   earlier pool's comes out of its hop's holdback in that hop's output asset: the excess
   //   returns to the trader unless it is within 1 raw unit, which goes to the pool of the hop with
   //   the largest weight, as does the remainder of a short holdback's split; a short holdback's
@@ -790,6 +795,8 @@
   val noRoll    = Coll[(Coll[Byte], BigInt)]()
   def isLegId(legId: Coll[Byte]): Boolean = legEntries.exists { (legEntry: Coll[Byte]) => idOf(legEntry) == legId }
   def movedOf(movedLeg: Int): BigInt = { val mx = flows(movedLeg)(0); if (mx < 0) big0 - mx else mx }
+  // X moved by every leg, V2 or not.
+  val totalMoved = legs.indices.fold(big0, { (sum: BigInt, ml: Int) => sum + movedOf(ml) })
   // Fee tiers count hops through a one-per-transaction venue: a Mew hop chains for anyone.
   val anyLegacyLeg = legEntries.exists { (legacyEntry: Coll[Byte]) => onePerTx(kindOf(legacyEntry)) }
   // Does a box hold at least these shares, and 0.001 ERG beside them?
@@ -828,7 +835,7 @@
     val hopPools   = poolLegs.map { (pl: Int) => idOf(legEntries(pl)) }
     val poolNums   = poolLegs.fold(Coll[Long](), { (numsSoFar: Coll[Long], pl: Int) =>
       val lpPart = if (v2Moved > 0 && sideTotal > 0) lpRouted * movedOf(pl) * cIn / (v2Moved * sideTotal) else big0
-      val weight = if (v2Moved > 0) routedBps * movedOf(pl) * 10000 / v2Moved else big0
+      val weight = if (totalMoved > 0) routedBps * movedOf(pl) * 10000 / totalMoved else big0
       numsSoFar ++ Coll(lpPart.toLong, weight.toLong)
     })
     val recordHead = Coll(routedBps.toLong, if (routedHere && anyLegacyLeg) 1L else 0L, cTerms(0))
@@ -879,21 +886,28 @@
     val vLpAdv     = allRecs.indices.fold(big0, { (sum: BigInt, ak: Int) => sum + toFinal((ak + 1, recordSum((allRecs(ak), 6)))) })
     val vAdvanced  = vRollAdv + vLpAdv
     val totalWeight = allRecs.fold(big0, { (sum: BigInt, rec: Coll[Long]) => sum + recordSum((rec, 7)) })
-    val routedSum  = allRecs.fold(big0, { (sum: BigInt, rec: Coll[Long]) => sum + rec.getOrElse(0, 0L) })
+    // A record's creator may have written a negative fraction, which must not offset another hop's.
+    val routedSum  = allRecs.fold(big0, { (sum: BigInt, rec: Coll[Long]) =>
+      val fraction = rec.getOrElse(0, 0L)
+      if (fraction > 0L) sum + fraction else sum
+    })
     val firstId    = canon(path.getOrElse(0, (Coll[Byte](), 0L))._1)
     val directX    = canonical((firstId, lastId))
     val directSet  = entries.filter { (de: Coll[Byte]) =>
       xOf(de) == (if (directX) firstId else lastId) && yOf(de) == (if (directX) lastId else firstId)
     }
     val original   = cTerms(5).toBigInt
-    val bestDirect = directSet.fold(big0, { (best: BigInt, de: Coll[Byte]) =>
-      val offered = quoteAt((de, (original, (directX, 169))))
-      if (offered > best) offered else best
-    })
-    val grossOut   = cOwed + vHeld + vAdvanced - bestDirect
-    val routeSaving = if (bestDirect > 0 && grossOut > 0) grossOut * routedSum / (hops.toBigInt * 10000) else big0
-    val lpShareAll = if (totalWeight > 0) routeSaving * params(1) / 10000L else big0
-    val rollShare  = routeSaving * params(2) / 10000L + (if (totalWeight > 0) big0 else routeSaving * params(1) / 10000L)
+    // The V2 share in bps, held to 0 to 10,000 whatever an earlier record claims, and the fee it sets.
+    val meanV2     = if (routedSum > 0) totalWeight / routedSum else big0
+    val v2Share    = if (meanV2 > 10000) 10000L.toBigInt else if (meanV2 > 0) meanV2 else big0
+    val routedOut  = (cOwed + vHeld + vAdvanced) * routedSum / (hops.toBigInt * 10000)
+    val routingFee = routedOut * (v2Share * (params(17) - params(16)) + params(16) * 10000L) / 100000000L
+    // The LPs' part runs from 53,000 to 63,000 over 126,000. The rollup's parameter 16 rate comes
+    // first, and takes the whole fee where a vote sets parameter 17 below it.
+    val lpPart     = routingFee * (v2Share + 53000) / 126000
+    val lpMost     = routingFee - routedOut * params(16) / 10000L
+    val lpShareAll = if (lpMost < 0) big0 else if (lpPart < lpMost) lpPart else lpMost
+    val rollShare  = routingFee - lpShareAll
     val rollTop    = if (rollShare > vRollAdv) rollShare - vRollAdv else big0
     // A pool's top-up in its hop's output asset: its share of the LPs' part, less its advance.
     val poolTop = { (topAt: (Int, Int)) =>

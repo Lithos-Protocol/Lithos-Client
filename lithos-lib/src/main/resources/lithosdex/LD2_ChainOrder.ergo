@@ -6,8 +6,8 @@
   // hop fills inside a settlement batch of its pair, in this block or a later one, where the chain
   // sells its whole balance of the hop's asset as one more participant on its side. The settlement
   // logic records each hop's split as advances and what the producer holds back for the hop's
-  // pools, and the last hop settles the whole route's saving over the best direct quote. Fees are
-  // paid at the last hop: one tier, plus one per legacy hop after the first.
+  // pools, and the last hop settles the whole route's routing fee. Execution fees are paid at the
+  // last hop: one tier, plus one per legacy hop after the first.
   // This contract enforces what the trader signed, whatever the logic: the path, the least of each
   // asset carried on arrival, every holdback kept until the last hop, and minOut to the recipient.
   // A chain that leaves after a hop has traded without paying a fee, so cancelling or expiring a

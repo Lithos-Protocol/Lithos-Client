@@ -173,6 +173,9 @@ class LD2ScanSupportSpec extends AnyFlatSpec with Matchers with EmissionSpecBase
       val fp = LD2ScanSupport.BoxFingerprint.of(b, treeHash, b.additionalRegisters.ordered)
       cache.putPositive(fp, s"v-$i")
     }
+    // The cache evicts on a background thread, shortly after the writes
+    val settled = System.nanoTime() + 5000000000L
+    while (cache.estimatedPositiveSize > 16L && System.nanoTime() < settled) Thread.sleep(5L)
     cache.estimatedPositiveSize should be <= 16L
   }
 

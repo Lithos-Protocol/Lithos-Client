@@ -366,9 +366,9 @@ object LD2Chains {
 
   /**
    * Default holdback estimate at non-last hop `k`:
-   *  1. Simulate remaining hops `k + 1 .. hops - 1` at current single-venue quotes, treating later
-   *     hops with V2 venues as fully routed through V2 pools, and run [[LD2Settlement.settleRoute]]
-   *     against `entries` to estimate the top-up owed to hop `k`'s V2 pools.
+   *  1. Simulate remaining hops `k + 1 .. hops - 1` at current single-venue quotes, with each hop's V2
+   *     share estimated by [[estimateV2Share]], and run [[LD2Settlement.settleRoute]] against
+   *     `entries` to estimate the top-up owed to hop `k`'s V2 pools.
    *  2. Aim low ([[HoldbackDiscountBps]], 85% of the estimated top-up).
    *  3. Cap so `hopOut - holdback >= path(k + 1).minAmount` and the estimated final net output stays
    *     at least `minOut` raised by [[HoldbackMinOutMarginBps]] (2%).
@@ -399,10 +399,9 @@ object LD2Chains {
         val quoted = onHop.map(e => e -> e.quoteNow(cur, fromX))
         val bestQ  = quoted.map(_._2).foldLeft(BigInt(0))(_ max _)
         if (bestQ <= 0 || !bestQ.isValidLong || !cur.isValidLong) return None
-        val hasV2  = onHop.exists(_.isV2)
-        val pools  = if (hasV2) Vector(LD2Settlement.HopPool(SyntheticPoolId, 0L, FullRoutedWeight)) else Vector.empty
-        // A fee tier per hop through an ErgoDEX pool or the V1 hub; a Mew hop chains for anyone.
-        val hasLeg = !hasV2 && quoted.exists { case (e, q) => q == bestQ && e.onePerTx }
+        val (v2Share, hasLeg) = estimateV2Share(onHop, cur, fromX)
+        val weight = (v2Share * FullRoutedWeight).toLong
+        val pools  = if (weight > 0L) Vector(LD2Settlement.HopPool(SyntheticPoolId, 0L, weight)) else Vector.empty
         restBuilder += LD2Settlement.HopRecord(10000L, hasLeg, cur.toLong, bestQ.toLong, 0L, 0L, pools)
         cur = bestQ
         m += 1
@@ -410,7 +409,7 @@ object LD2Chains {
       val rest = restBuilder.result()
       val recK = hopRecordZero.copy(amountOut = hopOut, holdback = heldBack)
       val prior = chain.records ++ (recK +: rest.init)
-      Some(LD2Settlement.settleRoute(params, entries, pathAssets, chain.chain.originalAmountIn, prior, rest.last))
+      Some(LD2Settlement.settleRoute(params, entries, pathAssets, prior, rest.last))
     }
 
     val baseline = simulate(hopOut, 0L).getOrElse(return 0L)
@@ -435,6 +434,55 @@ object LD2Chains {
       tries += 1
     }
     0L
+  }
+
+  /**
+   * Estimate how a residual of `amountIn` splits over a pair's venues when every leg ends at the same
+   * marginal rate: the part of the X moved by V2 pools (0 to 1), and whether a one-per-transaction
+   * venue takes any of it. Only the best such venue can be a leg. In floating point, for estimates.
+   */
+  private[v2] def estimateV2Share(onPair: Seq[LD2Settlement.Entry], amountIn: BigInt, sellsX: Boolean): (Double, Boolean) = {
+    val usable = onPair.filter(e => e.usable(sellsX) && e.feeNum > 0L)
+    val (onePerTx, others) = usable.partition(_.onePerTx)
+    val slotZero = if (onePerTx.isEmpty) None else Some(onePerTx.maxBy(_.quoteNow(amountIn, sellsX)))
+    val legs     = (others ++ slotZero).toVector
+    val amount   = amountIn.toDouble
+    if (legs.isEmpty || amount <= 0.0) return (0.0, false)
+
+    final case class Curve(entry: LD2Settlement.Entry) {
+      private val x = entry.curX.toDouble + entry.virtualX.toDouble
+      private val y = entry.curY.toDouble + entry.virtualY.toDouble
+      private val fee     = entry.feeNum / 10000.0
+      private val (rIn, rOut) = if (sellsX) (x, y) else (y, x)
+      private val realOut = (if (sellsX) entry.curY else entry.curX).toDouble
+      private val depth   = math.sqrt(fee * rIn * rOut)
+      // A CL position stops at the input that takes its last real output.
+      private val cap     = if (rOut > realOut) rIn * realOut / (fee * (rOut - realOut)) else Double.MaxValue
+      /** Input at which the marginal rate has fallen to `1 / level²`. */
+      def input(level: Double): Double = math.min(cap, math.max(0.0, (level * depth - rIn) / fee))
+      def output(in: Double): Double = rOut * fee * in / (rIn + fee * in)
+    }
+    val curves = legs.map(Curve)
+    def total(level: Double): Double = curves.map(_.input(level)).sum
+
+    var high  = 1.0
+    var tries = 0
+    while (total(high) < amount && tries < 200) { high *= 2.0; tries += 1 }
+    while (total(high / 2.0) >= amount && tries < 400) { high /= 2.0; tries += 1 }
+    var low  = high / 2.0
+    var step = 0
+    while (step < 40) {
+      val mid = (low + high) / 2.0
+      if (total(mid) < amount) low = mid else high = mid
+      step += 1
+    }
+    val movedX = curves.map { c => val in = c.input(high); c.entry -> (if (sellsX) in else c.output(in)) }
+    val all    = movedX.map(_._2).sum
+    if (!(all > 0.0)) (0.0, false)
+    else {
+      val share = movedX.collect { case (e, x) if e.isV2 => x }.sum / all
+      (math.max(0.0, math.min(1.0, share)), movedX.exists { case (e, x) => e.onePerTx && x > 0.0 })
+    }
   }
 
   // ── Box builders & parsers ────────────────────────────────────────────────────────────────────

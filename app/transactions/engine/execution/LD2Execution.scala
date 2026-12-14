@@ -14,7 +14,7 @@ import org.ergoplatform.sdk.ErgoId
 import org.slf4j.LoggerFactory
 import play.api.Configuration
 import play.api.libs.json._
-import transactions.batching.lithosdex.{LD2ArbSource, LDBoxes, LDDeployments}
+import transactions.batching.lithosdex.{LD2ArbSource, LD2VenueRoster, LDBoxes, LDDeployments}
 import transactions.engine.{EngineBroadcast, PublicTxRetry}
 import transactions.engine.wallet.{EngineFunding, FundingAllocation}
 import work.lithos.mutations.{InputUTXO, Token, TxBuilder, UTXO}
@@ -46,6 +46,8 @@ class LD2Execution @Inject()(node: NodeContext,
   private val DefaultPublicOrderExpiryBlocks: Int = 720
   private val DefaultMaxDropBps: Long             = 200L
   private val LitFeeCushionBps: Long              = 400L
+  // Below this input value a chain's fixed execution fees usually outweigh what its route gains.
+  private val SmallChainErg: Long                 = 20L * Parameters.OneErg
   // A stream's chunks: each is one input and two outputs of some batch, so more only adds rent.
   private val MaxStreamChunks: Int                = 720
   /** Fills a limit order is split into when its caller names no minimum fill. */
@@ -68,7 +70,7 @@ class LD2Execution @Inject()(node: NodeContext,
   private lazy val hubIdsOpt: Option[LD2Scripts.FullRangeIds] = LD2ArbSource.configuredHubIds(config, node.getNetwork)
   private lazy val listV1Hub: Boolean =
     config.getOptional[Boolean]("lithosdex-v2.settlement.listV1Hub").getOrElse(LD2ArbSource.DefaultListV1Hub)
-  private lazy val legacyVenues: Vector[(ErgoId, Byte)] = LD2ArbSource.configuredLegacyVenues(config)
+  private lazy val configuredPools = new LD2VenueRoster.ConfiguredPools(LD2ArbSource.configuredLegacyVenues(config))
 
   private def nodeApi = node.getNodeApi
 
@@ -794,7 +796,9 @@ class LD2Execution @Inject()(node: NodeContext,
             "amountIn"          -> ct.originalAmountIn.toString,
             "expectedFinalNet"  -> cp.expectedFinalNet.toString,
             "minOutput"         -> ct.minOut.toString,
-            "routeSaving"       -> cp.routeSaving.toString,
+            "v2ShareBps"        -> cp.v2ShareBps,
+            "effectiveTargetBps" -> cp.routingFeeBps,
+            "routingCost"       -> cp.routingCost.toString,
             "estimatedFeeTiers" -> cp.feeTiers,
             "fundedFeeTiers"    -> ct.hops,
             "requiredErg"       -> ct.requiredErg().toString,
@@ -817,6 +821,23 @@ class LD2Execution @Inject()(node: NodeContext,
         case _ => JsNull
       }
 
+      // What the trader would get without Lithos: one swap in one pool, or two one after the other.
+      val bestDirect   = LD2ChainPlanner.bestPublicSwap(liveVenues, tokenInOpt, tokenOutOpt, amountIn)
+      val manualSwaps  = LD2ChainPlanner.manualTwoSwap(entries, liveVenues, tokenInOpt, tokenOutOpt, amountIn)
+      val executionOut = BigInt(splitPlan.feeTiers) * tierValueOut
+      val lithosNetOut = BigInt(splitPlan.totalExpectedOut) - executionOut
+      val feeDragBps   = if (splitPlan.totalExpectedOut > 0L) executionOut * 10000 / splitPlan.totalExpectedOut else BigInt(0)
+      val tradeErg     = values.get(tokenInOpt).map(_ * amountIn)
+      val warnings: Vector[String] =
+        if (splitPlan.chainAmountIn <= 0L) Vector.empty
+        else Vector(
+          tradeErg.filter(_ < SmallChainErg).map(_ =>
+            s"Execution fees take about $feeDragBps bps of a trade this small. Under " +
+              s"${SmallChainErg / Parameters.OneErg} ERG, swapping directly or in two steps often pays more."),
+          manualSwaps.filter(m => BigInt(m._1) >= lithosNetOut).map(_ =>
+            "Two separate swaps currently pay at least as much after fees, but nothing protects the price between them.")
+        ).flatten
+
       val summary = Json.obj(
         "executionHeight"  -> ctx.getHeight,
         "mode"             -> splitPlan.mode,
@@ -827,6 +848,13 @@ class LD2Execution @Inject()(node: NodeContext,
         "totalExpectedOut" -> splitPlan.totalExpectedOut.toString,
         "directOnlyOut"    -> splitPlan.directOnlyOut.toString,
         "chainOnlyOut"     -> splitPlan.chainOnlyOut.toString,
+        "lithosNetOut"     -> lithosNetOut.toString,
+        "bestDirectOut"    -> bestDirect.map(_._1.toString),
+        "manualTwoSwapOut" -> manualSwaps.map(_._1.toString),
+        "manualTwoSwapVia" -> manualSwaps.map(m => formatAsset(m._2)),
+        "feeTiers"         -> splitPlan.feeTiers,
+        "feeDragBps"       -> feeDragBps.toLong,
+        "warnings"         -> warnings,
         "maxDropBps"       -> maxDropBps,
         "expiryHeight"     -> expiryHeight,
         "lithosExecFeeErg" -> lithosExecFeeErg.toString,
@@ -1587,6 +1615,8 @@ class LD2Execution @Inject()(node: NodeContext,
     "routedTraderBps"   -> (10000L - p.routedLpBps - p.routedRollupBps),
     "routedRollupBps"   -> p.routedRollupBps,
     "routedLpBps"       -> p.routedLpBps,
+    "chainLegacyTargetBps" -> p.chainLegacyTargetBps,
+    "chainAllV2TargetBps"  -> p.chainAllV2TargetBps,
     "arbRebateBps"      -> p.rebateBps,
     "chainExitFeeErg"   -> LD2Settlement.ChainExitFeeErg.toString,
     "minRentNanoErg"    -> LDHelpers.MIN_RENT.toString,
@@ -2520,8 +2550,9 @@ class LD2Execution @Inject()(node: NodeContext,
   }
 
   /**
-   * Live V2 pools, the V1 hub, configured ErgoDEX venues and the Mew pools a settlement lists, used by
-   * the chain route planner.
+   * The venues a settlement would list now: live V2 pools, the V1 hub, configured ErgoDEX pools and
+   * Mew pools, through the same choice and cap as the batcher's, so an order never names a venue
+   * that blocks leave out. Without a singleton only the V2 pools are known.
    */
   private def planningVenues(ctx: BlockchainContext,
                              scripts: LD2Scripts.Compiled,
@@ -2529,10 +2560,15 @@ class LD2Execution @Inject()(node: NodeContext,
     val canonicalHub   = hubIdsOpt.flatMap(index.v2Hub(ctx, scripts, _).get).toVector
     val (fullRange, _) = index.v2FullRanges(ctx, scripts).get
     val (positions, _) = index.v2Positions(ctx, scripts).get
-    val v2List = deduplicateByPoolId(canonicalHub ++ fullRange ++ positions).map(LD2SettlementBuilder.V2Venue(_))
-    val v1List = v1Hub(ctx, scripts, singletonOpt).toVector
+    val fullRanges = deduplicateByPoolId(canonicalHub ++ fullRange).map(LD2SettlementBuilder.V2Venue(_))
+    val prices     = LD2ArbSource.ergPricesOf(fullRanges.map(_.pool))
+    val (hubs, otherRanges) = fullRanges.partition(v => hubIdsOpt.exists(_.poolNft == v.pool.id))
+    val v1Venue    = v1Hub(ctx, scripts, singletonOpt)
+    val hubListed  = listV1Hub && singletonOpt.exists(LD2Settlement.KindV1Hub < _.venueTypes.size)
     val legList = singletonOpt.toVector.flatMap { singleton =>
-      legacyVenues.flatMap { case (nft, kind) =>
+      configuredPools.load(
+        if (hubListed) Some(LD2SettlementBuilder.canonicalPair(None, Some(scripts.protocol.litId))) else None
+      ) { (nft, kind) =>
         Try {
           val matches = nodeApi.unspentBoxesByTokenId(nft.toString, Paging(0, 2),
             SortDirection.Desc, MempoolOptions.ConfirmedOnly).get
@@ -2542,7 +2578,7 @@ class LD2Execution @Inject()(node: NodeContext,
             in.contract.hashedPropBytes.sameElements(singleton.venueTypes(kind)),
             s"Legacy venue $nft script does not match singleton R6($kind)")
           LD2SettlementBuilder.LegacyVenue.parse(in, kind).get
-        }.toOption
+        }
       }
     }
     val mewList = singletonOpt.toVector.flatMap { singleton =>
@@ -2552,8 +2588,15 @@ class LD2Execution @Inject()(node: NodeContext,
           Vector.empty
         }.get.map(_._1)
     }
-    (v2List ++ v1List ++ mewList ++ legList)
-      .foldLeft(Vector.empty[LD2SettlementBuilder.Venue])((acc, v) => if (acc.exists(_.idHex == v.idHex)) acc else acc :+ v)
+    LD2VenueRoster.select(
+      params = singletonOpt.fold(LD2Settlement.Params())(_.params),
+      hub = hubs.headOption,
+      v1Hub = v1Venue,
+      fullRanges = LD2VenueRoster.rankFullRanges(otherRanges, prices)(_.pool),
+      mewPools = mewList,
+      configured = legList,
+      positions = LD2VenueRoster.rankPositions(positions, prices)(identity).map(LD2SettlementBuilder.V2Venue(_))
+    )
   }
 
   /** Include authenticated CL depth in the ERG/LIT fee midpoint, as settlement does. */
