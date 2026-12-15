@@ -1374,10 +1374,6 @@ class LD2Execution @Inject()(node: NodeContext,
         else None
       val coarsePrecision = rawUnitsPerErgOpt.exists(_ < CoarsePrecisionRawUnitsPerErg)
       val warnings = existingSamePair ++ (
-        if (tokenX.isEmpty && BigInt(amountX) * LDHelpers.MIN_SUPPLY / LDHelpers.GENESIS_SUPPLY <= LDHelpers.MIN_RENT)
-          Seq(s"initial ERG reserve leaves locked supply near ${LDHelpers.MIN_RENT} nanoERG minimum rent")
-        else Seq.empty
-      ) ++ (
         if (coarsePrecision)
           Seq(s"tokenY has fewer than $CoarsePrecisionRawUnitsPerErg raw units per ERG at the starting price; small swaps will suffer coarse rounding")
         else Seq.empty
