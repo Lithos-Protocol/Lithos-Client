@@ -31,9 +31,13 @@ object LD2Genesis {
   /**
    * Default 5-field Balanced CL policy:
    *   `[publicFeeNum = 9700 (3.00%), protectedFeeNum = 9970 (0.30%),
-   *     paidOutBps = 15 (0.15%), refreshBounty = MIN_RENT, compoundShareBps = 5000 (50%)]`.
+   *     paidOutBps = 15 (0.15%), minRentReserve = MIN_RENT, compoundShareBps = 0]`.
+   *
+   * A position's virtual offsets stay fixed, so compounding slowly widens its range, and its owner
+   * cannot change the share after the mint. Income beyond the swap fee is therefore paid out unless
+   * the owner asks for compounding.
    */
-  val DefaultClPolicy: Vector[Long] = Vector(9700L, 9970L, 15L, LDHelpers.MIN_RENT, 5000L)
+  val DefaultClPolicy: Vector[Long] = Vector(9700L, 9970L, 15L, LDHelpers.MIN_RENT, 0L)
 
   /** UI preset metadata for concentrated-liquidity positions. Every preset caps protected fee <= 100 bp. */
   final case class ClPreset(id: String,
@@ -63,13 +67,13 @@ object LD2Genesis {
   }
 
   val ClPresets: Vector[ClPreset] = Vector(
-    ClPreset("stable", "Stable / Pegged", 100L, 50L, 15L, 5000L, "6x-10x", isDefault = false,
+    ClPreset("stable", "Stable / Pegged", 100L, 50L, 15L, 0L, "6x-10x", isDefault = false,
       "Low-volatility or correlated pairs"),
-    ClPreset("balanced", "Balanced", 300L, 30L, 15L, 5000L, "4x-8x", isDefault = true,
+    ClPreset("balanced", "Balanced", 300L, 30L, 15L, 0L, "4x-8x", isDefault = true,
       "Default CL preset: resilient across moderate volatility and slot-zero routing"),
-    ClPreset("volatile", "Volatile", 500L, 50L, 20L, 5000L, "2x-4x", isDefault = false,
+    ClPreset("volatile", "Volatile", 500L, 50L, 20L, 0L, "2x-4x", isDefault = false,
       "Higher-volatility token pairs needing wider range and stronger public protection"),
-    ClPreset("trending", "Wide / Trending", 300L, 50L, 20L, 5000L, "1x-2x", isDefault = false,
+    ClPreset("trending", "Wide / Trending", 300L, 50L, 20L, 0L, "1x-2x", isDefault = false,
       "Directional pairs; prefer a full-range pool when sustained trend dominates")
   )
 

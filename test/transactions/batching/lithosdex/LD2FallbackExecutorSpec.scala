@@ -342,7 +342,7 @@ class LD2FallbackExecutorSpec extends TestKit(ActorSystem("LD2FallbackExecutorSp
 
     val exec = new LD2Execution(node, index, config, system, engineProbe)
 
-    // 1. Status exposes CL presets (300/30 Balanced default, all protected <= 100bp, no 0bp preset) and FR presets (100/45 Hub default)
+    // 1. Status exposes CL presets (300/30 Balanced default, all protected <= 100bp, no 0bp preset, none compounding) and FR presets (100/45 Hub default)
     val status = exec.status()
     val clPresets = (status \ "presets" \ "cl").as[Vector[JsObject]]
     val frPresets = (status \ "presets" \ "fullRange").as[Vector[JsObject]]
@@ -351,6 +351,8 @@ class LD2FallbackExecutorSpec extends TestKit(ActorSystem("LD2FallbackExecutorSp
     (defaultCl \ "publicFeeBps").as[Long] shouldBe 300L
     (defaultCl \ "protectedFeeBps").as[Long] shouldBe 30L
     clPresets.forall(p => (p \ "protectedFeeBps").as[Long] > 0L && (p \ "protectedFeeBps").as[Long] <= 100L) shouldBe true
+    clPresets.map(p => (p \ "compoundShareBps").as[Long]).toSet shouldBe Set(0L)
+    LD2Genesis.DefaultClPolicy shouldBe LD2Genesis.ClPresets.find(_.isDefault).get.policy
     val defaultFr = frPresets.find(p => (p \ "default").as[Boolean]).get
     (defaultFr \ "id").as[String] shouldBe "hub"
     (defaultFr \ "publicFeeBps").as[Long] shouldBe 100L
