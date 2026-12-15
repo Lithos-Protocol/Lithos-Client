@@ -20,6 +20,7 @@ class BoundStratumTcpServerSpec extends AnyFlatSpec with Matchers {
 
     def localAddress: InetAddress = getServerSocket.getInetAddress
     def localPort: Int            = getServerSocket.getLocalPort
+    def idleExpiryMinutes: Long   = getConnections.policy().expireAfterAccess().get().getExpiresAfter(TimeUnit.MINUTES)
 
     override protected def createConnection(socket: Socket): StratumTcpServerConnection = {
       accepted.countDown()
@@ -56,6 +57,11 @@ class BoundStratumTcpServerSpec extends AnyFlatSpec with Matchers {
 
     server.stopListening()
     noException should be thrownBy Await.result(run, 5.seconds)
+  }
+
+  // A rig reporting only super shares often stays silent for more than 5 minutes between submits.
+  it should "keep a silent rig for an hour, not JStratum's 5 minutes" in {
+    new CountingServer().idleExpiryMinutes shouldBe 60
   }
 
   it should "throw when the address is not one this machine holds, and not be listening" in {
