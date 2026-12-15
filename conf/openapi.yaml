@@ -3619,6 +3619,14 @@ paths:
             `maxStreamChunks` and order defaults), `litPerErgMidpoint` (raw LIT per nanoERG),
             `litTierQuoteLit`, `lithosBlockShare` (0 to 1), `avgLithosWaitBlocks` and
             `lithosBlockWindow`; the last three null until the mining collector has a reading.
+            `recommendedFallbackBlocks` is a suggested public-fallback delay: about three times the
+            recent wait for a Lithos block, 10 to 120 blocks, or 30 without a reading.
+            `smallSwapPublicThresholdErg` is the nanoERG size under which a direct swap defaults to
+            public. `presets` holds `cl` and `fullRange` fee presets, each with `id`, `name`, fee and
+            paid-out bps, `default`, `guidance` and the raw `policy`. A CL preset also has
+            `compoundShareBps` and `offsetRange`, the band of virtual-to-real reserve multiples it
+            suggests, such as `4x-8x`; a range centred on the price with multiple k is about k times
+            as deep as a full-range pool with the same funds.
           content:
             application/json:
               schema:
@@ -3766,7 +3774,8 @@ paths:
           description: >
             `amountOut`, `priceImpactBps`, `effectiveFeeBps`, `poolFeeAmountIn`, the Lithos fees the
             tier pays, `venues`, and `legs`, each with `poolId`, `kind`, `shareBps`, raw amounts and
-            fee bps.
+            fee bps. Also `avgLithosWaitBlocks`, `recommendedFallbackBlocks` as in `/dex/v2/status`,
+            and `recommendedPublicFallbackHeight`, the execution height plus that delay.
           content:
             application/json:
               schema:
@@ -4006,7 +4015,16 @@ paths:
             type: string
       responses:
         '200':
-          description: "`{executionHeight, positions, pendingMints}`"
+          description: >
+            `{executionHeight, positions, pendingMints}`. Each position also carries its range risk:
+            `rangePositionPct` (0 at the lower edge, 100 at the upper), `distanceToLowerBps`,
+            `distanceToUpperBps`, and `rangeEdgeStatus`: `in-range`, `approaching-lower`,
+            `approaching-upper` (within 5% of an edge), `out-of-range-lower` or `out-of-range-upper`.
+            `entryRealX`, `entryRealY`, `entryPrice` and `entryHeight` come from its mint box.
+            `valueVsHoldX` and `valueVsHoldBps` compare its reserves plus pending fees with holding
+            the mint reserves, both valued in tokenX at the current price. `timeInRangePct` is the
+            block-weighted share of recent history with both reserves non-zero. The entry and
+            value-vs-hold fields are null when the mint box cannot be read.
           content:
             application/json:
               schema:
@@ -4183,7 +4201,10 @@ paths:
                   items: { type: string }
       responses:
         '200':
-          description: Canonicalized creation quote and warnings
+          description: >
+            Canonicalized creation quote and `warnings`. For an ERG pair, `rawUnitsPerX` is raw tokenY
+            per ERG at the starting price, and `coarsePrecision` is true under 1,000, where small swaps
+            round coarsely.
           content:
             application/json:
               schema:
