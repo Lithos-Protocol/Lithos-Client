@@ -8157,9 +8157,10 @@ paths:
 
 
         This miner's blocks also fund their LithosDex V2 settlement from the stake: each splits off
-        the input the settlement needs, paid to this miner's own address, and folds other boxes at
-        the address into the stake. While arbitrage is on, the client tops the stake back up from
-        the wallet once it falls under 90% of `batching.arb.stakeNanoErg`.
+        the input the settlement needs, paid to this miner's own address, sends what the settlement
+        leaves back to the arb address, and folds other boxes there of at least 0.001 ERG into the
+        stake. While arbitrage is on, the client tops the stake back up from the wallet once it
+        falls under 90% of `batching.arb.stakeNanoErg`.
       operationId: getWalletArbStake
       tags:
         - wallet

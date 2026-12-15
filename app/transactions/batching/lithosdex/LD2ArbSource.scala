@@ -22,7 +22,7 @@ import transactions.batching.tracking.{PoolDeployment, PoolTracker}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital, CapitalEntry, CapitalOrigin}
 import transactions.engine.wallet.EngineFunding
-import work.lithos.mutations.{Contract, InputUTXO, TxBuilder, UTXO}
+import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.collection.JavaConverters._
@@ -741,10 +741,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         val initFunding        = funding
 
         // Batches that leave no chain between hops, so a block can end after the last of them.
+        // `change` is the last batch's producer change, and `budget` what the candidate has left after it.
         final case class FinishedBatches(accepted: Vector[CandidateTx],
                                          receipts: Vector[CapitalEntry],
                                          packageParents: Set[String],
-                                         claims: Set[String])
+                                         claims: Set[String],
+                                         change: Seq[InputUTXO],
+                                         budget: CandidateBudget)
 
         // finished: the run's batches up to the last one that left no chain between hops.
         // strandedRoots: the chain boxes this block took from the mempool or the UTXO set whose
@@ -869,7 +872,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               touchedPairs += key
               batchesBuilt += 1
               if (openRoots.isEmpty)
-                finished = Some(FinishedBatches(runAccepted, runReceipts, runPkgParents, runClaims))
+                finished = Some(FinishedBatches(runAccepted, runReceipts, runPkgParents, runClaims, runFunding,
+                  runBudget))
             } match {
               case Success(_) => true
               case Failure(ex) =>
@@ -1155,7 +1159,12 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           val interactions =
             best.accepted.filter(_.kind == CandidateTx.MempoolAncestor).map(tx => ChainFromMempool(tx.id)) ++
             best.packageParents.toVector.sorted.map(ChainFromPackage)
-          Some(CandidateBundle(best.accepted, interactions, best.receipts.filterNot(r => best.claims(r.outputId))))
+          // The stake funded the chain, so what its last batch hands back returns to the arb address
+          val sweep = split.flatMap(s => stakeSweep(child, best.change, s.stakeContract, producer))
+            .filter(tx => best.accepted.size < maxTransactions &&
+              tx.sizeBytes <= best.budget.maxBytes && tx.cost <= best.budget.maxCost)
+          Some(CandidateBundle(best.accepted ++ sweep, interactions,
+            best.receipts.filterNot(r => best.claims(r.outputId))))
         }
       } finally {
         allocation.foreach(_.release())
@@ -1318,7 +1327,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         lastSplitRefusal = ""
         logger.info(s"V2 settlement producer input is split off the arb stake again from ${stake.box.boxId}")
       }
-      StakeSplit(CandidateTx.signed(signed, SettlementKind), producerInput)
+      StakeSplit(CandidateTx.signed(signed, SettlementKind), producerInput, inputs.head.contract)
     } match {
       case Success(split) => Some(split)
       case Failure(ex) =>
@@ -1328,6 +1337,39 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           logger.info(s"The arb stake ${stake.box.boxId} cannot fund the V2 settlement producer input, so the " +
             s"wallet does: $reason")
         }
+        None
+    }
+
+  /**
+   * The chain's last transaction when the stake funded it: the last batch's producer change, its ERG back to
+   * the arb address and any LIT to the producer, with no fee. It spends only boxes this chain created and
+   * nothing in the block spends what it makes, so if it is refused nothing else goes with it. The box it leaves
+   * at the arb address is folded into the stake by a later split. None when there is no change, or too little
+   * ERG to be worth folding.
+   */
+  private def stakeSweep(child: LD2CandidateContext.Child,
+                         change: Seq[InputUTXO],
+                         stakeContract: Contract,
+                         producer: Contract): Option[CandidateTx] =
+    Try {
+      val ctx   = child.context
+      val total = change.foldLeft(0L)((sum, in) => Math.addExact(sum, in.value))
+      val lit   = change.flatMap(_.tokens).groupBy(_.id.toString).toSeq.sortBy(_._1).map {
+        case (_, held) => Token(held.head.id, held.foldLeft(0L)((sum, t) => Math.addExact(sum, t.amount)))
+      }
+      val litBox  = if (lit.isEmpty) None else Some(UTXO(producer, UTXO.MIN_CHANGE, lit))
+      val toStake = total - litBox.fold(0L)(_.value)
+      require(change.nonEmpty && toStake >= transactions.batching.arb.ArbStake.MinFoldNanoErg,
+        s"$toStake nanoERG of change is too little to fold into the stake")
+      val outputs = UTXO(stakeContract, toStake) +: litBox.toSeq
+      val builder = TxBuilder(ctx).setInputs(change: _*).setOutputs(outputs: _*).setPreHeader(child.preHeader)
+      val signed  = Batcher.withNodeMinimums(ctx, node.getNodeWallet.sign(builder.buildTx(0L, node.getNodeWallet.p2pk)))
+      require(signed.getOutputsToSpend.size == outputs.size, "the sweep made change")
+      CandidateTx.signed(signed, SettlementKind)
+    } match {
+      case Success(sweep) => Some(sweep)
+      case Failure(ex) =>
+        logger.debug(s"V2 settlement change stays at the producer: ${ex.getMessage}")
         None
     }
 
@@ -1688,8 +1730,8 @@ object LD2ArbSource {
    */
   final case class StakeFunding(box: NodeBox, extras: Vector[NodeBox], handOn: String => Boolean)
 
-  /** A signed split: `member` spends the stake into `producerInput` and the stake's successor. */
-  private final case class StakeSplit(member: CandidateTx, producerInput: InputUTXO)
+  /** A signed split: `member` spends the stake into `producerInput` and the stake's successor at `stakeContract`. */
+  private final case class StakeSplit(member: CandidateTx, producerInput: InputUTXO, stakeContract: Contract)
 
   /** Settlement batches per block when the config does not say: a pair takes at most three. */
   final val DefaultMaxBatchesPerBlock = 16

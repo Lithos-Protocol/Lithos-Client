@@ -11,9 +11,10 @@ import scala.util.Try
  * What the DEX batchers' admitted bundles leave for the arb stage: every box they spend, which a cycle must
  * never spend, and every box they create that none of them spends, which a cycle may build on as a pool's
  * latest state. `txIds` are the transactions those bundles carry, which a cycle building on one of their
- * outputs names as its package parent.
+ * outputs names as its package parent. `spentBy` names the transaction that spends each box in `spent`.
  */
-final case class ArbBasis(spent: Set[String], created: Vector[ArbBasis.Created], txIds: Set[String])
+final case class ArbBasis(spent: Set[String], created: Vector[ArbBasis.Created], txIds: Set[String],
+                          spentBy: Map[String, String] = Map.empty)
 
 object ArbBasis {
 
@@ -33,7 +34,8 @@ object ArbBasis {
     val spent = members.iterator.flatMap(_.inputIds).toSet
     val created = members.flatMap(tx => decoded(tx).toSeq.flatMap(_.outputs.map(Created(tx.id, _))))
       .filterNot(c => c.box.boxId.isEmpty || spent.contains(c.box.boxId))
-    ArbBasis(spent, created, members.iterator.map(_.id).toSet)
+    ArbBasis(spent, created, members.iterator.map(_.id).toSet,
+      members.iterator.flatMap(tx => tx.inputIds.iterator.map(_ -> tx.id)).toMap)
   }
 
   private def decoded(tx: CandidateTx): Option[NodeTransaction] =

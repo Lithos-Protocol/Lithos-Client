@@ -154,15 +154,17 @@ class ArbStakeSpec extends AnyFlatSpec with Matchers with MockitoSugar {
   it should "never be the stake itself, dust, a token box or another script's box" in {
     val chain = new Chain
     val first = chain.arrive(box(1, 10 * Erg))
-    val boxes = Seq(first, chain.arrive(box(2, ArbStake.MinStakeNanoErg - 1)),
+    val boxes = Seq(first, chain.arrive(box(2, ArbStake.MinFoldNanoErg - 1)),
       chain.arrive(box(3, 2 * Erg, assets = Seq(NodeAsset(id(900), 1L)))),
       chain.arrive(box(4, 2 * Erg, tree = Contract.SIGMA_TRUE.ergoTreeHex)))
     val good = chain.arrive(box(5, 2 * Erg))
+    // Producer change a settlement block swept back: under a stake's size, still folded in
+    val swept = chain.arrive(box(6, ArbStake.MinStakeNanoErg / 2))
     val stake = chain.stake()
     stake.at(100, "p100").map(_.boxId) shouldBe Some(first.boxId)
-    stake.noteExtras(boxes :+ good)
+    stake.noteExtras(boxes :+ good :+ swept)
     stake.at(101, "p101")
-    stake.extrasAt(101, "p101").map(_.boxId) shouldBe Vector(good.boxId)
+    stake.extrasAt(101, "p101").map(_.boxId) shouldBe Vector(good.boxId, swept.boxId)
   }
 
   "Cycles after a split of the stake" should "start from the one stake box the basis leaves, naming its transaction" in {
@@ -176,6 +178,16 @@ class ArbStakeSpec extends AnyFlatSpec with Matchers with MockitoSugar {
     ArbCycles.stakeStart(split.copy(created = Vector.empty), first) shouldBe None
     ArbCycles.stakeStart(split.copy(created = split.created :+ ArbBasis.Created("bb" * 32, box(4, 2 * Erg))),
       first) shouldBe None
+  }
+
+  it should "start from the split's successor, not a box a later sweep leaves at the stake script" in {
+    val first = box(1, 10 * Erg)
+    val successor = box(2, 9 * Erg)
+    val swept = box(3, 2 * Erg)
+    val basis = ArbBasis(Set(first.boxId, "cc" * 32), Vector(ArbBasis.Created("aa" * 32, successor),
+      ArbBasis.Created("bb" * 32, swept)), Set("aa" * 32, "bb" * 32),
+      spentBy = Map(first.boxId -> "aa" * 32, "cc" * 32 -> "bb" * 32))
+    ArbCycles.stakeStart(basis, first) shouldBe Some(successor -> Some("aa" * 32))
   }
 
   "A cycle's stake output" should "become the stake once a block spends the stake, with no read of the address" in {

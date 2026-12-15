@@ -171,13 +171,15 @@ object ArbCycles {
 
   /**
    * Where cycles start on `stake`, the stake confirmed at the parent: the stake itself while the basis leaves it
-   * unspent, else the one box at the stake's script that a basis transaction created and none spent, with that
-   * transaction. The settlement chain splits its producer input off the stake this way. None when the basis spent
-   * the stake and left no single usable successor, which ends the stake's use in this block.
+   * unspent, else the one usable box at the stake's script that the transaction spending the stake created and
+   * none spent, with that transaction. The settlement chain splits its producer input off the stake this way, and
+   * may sweep its change to the stake's script in a later transaction, which is not the successor. None when the
+   * basis spent the stake and left no single usable successor, which ends the stake's use in this block.
    */
   def stakeStart(basis: ArbBasis, stake: NodeBox): Option[(NodeBox, Option[String])] =
     if (!basis.spent.contains(stake.boxId)) Some(stake -> None)
-    else basis.created.filter(c => ArbStake.usable(c.box, stake.ergoTree)) match {
+    else basis.created.filter(c => ArbStake.usable(c.box, stake.ergoTree) &&
+      basis.spentBy.get(stake.boxId).forall(_ == c.txId)) match {
       case Seq(only) => Some(only.box -> Some(only.txId))
       case _ => None
     }

@@ -245,6 +245,19 @@ class ArbReserveExecutionSpec extends TestKit(ActorSystem("arb-reserve-spec"))
     f.stakes.extrasAt(100, "p100").map(_.boxId) shouldBe Vector(topUp.boxId)
   }
 
+  it should "note change a settlement block swept back, though under a stake's size, and never dust" in {
+    val f = fixture(spendable = 100 * Erg)
+    val stake = stakeBox(f, 19 * Erg / 2, 1)
+    val swept = stakeBox(f, 4 * Erg / 100, 2)
+    val dust = stakeBox(f, ArbStake.MinFoldNanoErg - 1, 3)
+    f.atAddress.set(Seq(stake, swept, dust))
+    f.execution.execute(() => true).outcome shouldBe OutcomeHeld
+    when(f.api.boxById(anyString())).thenAnswer(inv =>
+      Success(Seq(stake, swept, dust).find(_.boxId == inv.getArgument[String](0))))
+    f.stakes.at(100, "p100").map(_.boxId) shouldBe Some(stake.boxId)
+    f.stakes.extrasAt(100, "p100").map(_.boxId) shouldBe Vector(swept.boxId)
+  }
+
   it should "send nothing while the boxes at the address hold 90% of the stake between them" in {
     val f = fixture(spendable = 100 * Erg)
     f.atAddress.set(Seq(stakeBox(f, 6 * Erg, 1), stakeBox(f, 3 * Erg, 2)))

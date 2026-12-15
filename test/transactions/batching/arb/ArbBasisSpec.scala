@@ -42,6 +42,8 @@ class ArbBasisSpec extends AnyFlatSpec with Matchers with MockitoSugar {
       CandidateTx.signed(second, "dex-batch")))))
     basis.spent shouldBe CandidateTx.inputIds(first) ++ CandidateTx.inputIds(second)
     basis.txIds shouldBe Set(CandidateTx.txId(first), CandidateTx.txId(second))
+    basis.spentBy shouldBe (CandidateTx.inputIds(first).map(_ -> CandidateTx.txId(first)) ++
+      CandidateTx.inputIds(second).map(_ -> CandidateTx.txId(second))).toMap
     // The first leg's outputs are both spent by the second, so only the second's are left
     basis.created.map(_.box.boxId) shouldBe outputIds(second)
     basis.created.map(_.txId).distinct shouldBe Seq(CandidateTx.txId(second))

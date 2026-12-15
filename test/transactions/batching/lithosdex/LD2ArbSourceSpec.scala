@@ -383,9 +383,9 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         maxTransactions = 8, stake = Some(funding))
       bundles should have size 1
 
-      // [split, init, arb, order batch], all settlement transactions offered as one bundle
+      // [split, init, arb, order batch, sweep], all settlement transactions offered as one bundle
       val members = bundles.head.members
-      members.map(_.kind) shouldBe Vector.fill(4)(LD2ArbSource.SettlementKind)
+      members.map(_.kind) shouldBe Vector.fill(5)(LD2ArbSource.SettlementKind)
       members.head.inputIds shouldBe Set(stake.id.toString, topUp.id.toString)
       val split = NodeCodecs.transaction(new JsonParser().parse(members.head.json).getAsJsonObject)
       val Seq(producerOut, successor) = split.outputs
@@ -397,6 +397,28 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       members.flatMap(_.inputIds) should not contain run.producerBox.id.toString
       noted shouldBe Vector(successor.boxId)
       run.selections.get shouldBe 0
+
+      // The sweep spends the last batch's producer change, sends its ERG back to the arb address and any LIT
+      // to the producer, and nothing in the block spends what it makes
+      def decoded(tx: CandidateTx) = NodeCodecs.transaction(new JsonParser().parse(tx.json).getAsJsonObject)
+      val lastBatch = decoded(members(3))
+      val change = lastBatch.outputs.drop(1).filter(_.ergoTree == run.producer.contract.ergoTreeHex)
+      change should not be empty
+      val sweep = decoded(members.last)
+      sweep.inputs.map(_.boxId).toSet shouldBe change.map(_.boxId).toSet
+      val (toStake, toProducer) = sweep.outputs.partition(_.ergoTree == stake.contract.ergoTreeHex)
+      toStake should have size 1
+      toStake.head.assets shouldBe empty
+      toProducer.foreach(_.ergoTree shouldBe run.producer.contract.ergoTreeHex)
+      (toStake ++ toProducer) shouldBe sweep.outputs
+      sweep.outputs.map(_.value).sum shouldBe change.map(_.value).sum
+      def tokensOf(boxes: Seq[NodeBox]): Map[String, Long] =
+        boxes.flatMap(_.assets).groupBy(_.tokenId).map { case (id, held) => id -> held.map(_.amount).sum }
+      tokensOf(sweep.outputs) shouldBe tokensOf(change)
+      members.dropRight(1).flatMap(_.inputIds).toSet.intersect(sweep.outputs.map(_.boxId).toSet) shouldBe empty
+      // Cycles in the same block still start from the split's successor, not from the swept box
+      transactions.batching.arb.ArbCycles.stakeStart(transactions.batching.arb.ArbBasis.of(bundles), toIndexed(stake).box)
+        .map(_._1.boxId) shouldBe Some(successor.boxId)
     }
 
   it should "fund the producer input from the wallet, avoiding boxes already spent, when the stake cannot" in

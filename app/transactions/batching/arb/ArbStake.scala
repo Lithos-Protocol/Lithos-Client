@@ -23,8 +23,8 @@ import scala.util.{Failure, Success, Try}
  * node, so none may run on an actor's thread.
  *
  * A block of this miner's also splits the input its LithosDex V2 settlement needs off the stake, since only the
- * miner's own P2PK can authorize one. Top-ups sent to the address are noted as extras and folded in by that
- * split, so the stake stays one box.
+ * miner's own P2PK can authorize one, and sweeps the settlement's leftover change back to the address. Top-ups
+ * and swept change are noted as extras and folded in by the next split, so the stake stays one box.
  *
  * @param target `batching.arb.stakeNanoErg` while arb is active, else 0, which hands out no stake and reads nothing
  */
@@ -133,11 +133,12 @@ class ArbStake(api: () => NodeApi, val contract: Contract, network: NetworkType,
 
   /**
    * Notes boxes an address read found at the arb address besides the stake, so the next stake check looks them up.
-   * Usable boxes only, largest first, at most [[MaxExtras]]: dust sent to the address is never folded in.
+   * Foldable boxes only, largest first, at most [[MaxExtras]]: top-ups and swept producer change are folded in,
+   * dust sent to the address never is.
    */
   def noteExtras(boxes: Seq[NodeBox]): Unit = lock.synchronized {
     val stakeId = held.map(_.box.boxId)
-    noted = boxes.filter(b => usable(b, tree) && !stakeId.contains(b.boxId)).sortBy(b => (-b.value, b.boxId))
+    noted = boxes.filter(b => foldable(b, tree) && !stakeId.contains(b.boxId)).sortBy(b => (-b.value, b.boxId))
       .map(_.boxId).distinct.take(MaxExtras).toVector
   }
 
@@ -149,7 +150,7 @@ class ArbStake(api: () => NodeApi, val contract: Contract, network: NetworkType,
   /** The noted boxes still unspent in the confirmed UTXO set, other than the stake. A failed read skips the box. */
   private def confirmedExtras(stakeId: String): Vector[NodeBox] =
     noted.filterNot(_ == stakeId).flatMap { id =>
-      Try(api().boxById(id).get).toOption.flatten.filter(box => box.boxId == id && usable(box, tree))
+      Try(api().boxById(id).get).toOption.flatten.filter(box => box.boxId == id && foldable(box, tree))
     }.sortBy(b => (-b.value, b.boxId))
 
   /** Stops handing out the stake and forgets it, so a reclaim can spend it. Lasts until `resume` or a restart. */
@@ -267,4 +268,15 @@ object ArbStake {
   /** A box cycles can start from: at the stake script, ERG only, and not dust. */
   def usable(box: NodeBox, tree: String): Boolean =
     box.ergoTree == tree && box.assets.isEmpty && box.value >= MinStakeNanoErg
+
+  /**
+   * The least a box at the arb address must hold to be folded into the stake. Below a stake's minimum, so the
+   * producer change a settlement block sweeps back there is folded in; at a change box's minimum, so dust
+   * anyone sends there is left alone.
+   */
+  final val MinFoldNanoErg: Long = 1000000L
+
+  /** A box the stake's next split may fold in: at the stake script, ERG only, at least [[MinFoldNanoErg]]. */
+  def foldable(box: NodeBox, tree: String): Boolean =
+    box.ergoTree == tree && box.assets.isEmpty && box.value >= MinFoldNanoErg
 }

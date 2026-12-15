@@ -121,7 +121,8 @@ private[engine] class ArbReserveExecution(node: NodeContext, api: NodeApi, owner
       val atAddress = stakes.boxes().get
       val there = (known.toVector ++ atAddress.filter(ArbStake.usable(_, stakes.tree)))
         .groupBy(_.boxId).values.map(_.head).toVector
-      stakes.noteExtras(there)
+      // Swept producer change too, which is under a stake's size: the next split folds all of it in
+      stakes.noteExtras(there ++ atAddress)
       val held = there.foldLeft(BigInt(0))((sum, box) => sum + box.value)
       val refill = there.nonEmpty
       if (refill && held * 10000 >= BigInt(stake) * RefillBelowBps) Status(OutcomeHeld, 0L, stake)
