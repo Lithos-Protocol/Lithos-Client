@@ -3752,6 +3752,67 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
+  /dex/v2/market:
+    get:
+      summary: ErgoDEX and Mew pools on a pair
+      description: >
+        Every ErgoDEX AMM pool and Mew token/token pool trading `tokenA` against `tokenB`, deepest
+        first, at most 16. Use it to price a pair no V2 pool holds, such as a new CL position's
+        starting price.
+
+
+        ErgoDEX pools come from the client's pool tracker, which follows the node's tip. Mew pools
+        are read once per block, and only on token/token pairs. A pool's `price` is its mid price
+        before fees, `tokenB` per `tokenA` in display units. `depthErg` values both sides at the mid
+        price of the deepest ErgoDEX ERG pool of a side's token, and is null when neither side has
+        one. Anyone can make a pool at any price, so weigh a price by its depth.
+      operationId: getLD2Market
+      tags:
+        - lithosdex
+      parameters:
+        - in: query
+          name: tokenA
+          required: true
+          description: A token ID, or `ERG`
+          schema:
+            type: string
+        - in: query
+          name: tokenB
+          required: true
+          description: A token ID, or `ERG`
+          schema:
+            type: string
+      responses:
+        '200':
+          description: >
+            `tokenA`, `tokenB`, `tokenAMeta`, `tokenBMeta`, `ergoDexHeight` (the tracker's height,
+            null before its first scan), `complete` (false when a scan cap may have left a pool out),
+            and `pools`, each with `source` (`ergodex` or `mew`), `kind` (`ergodex-n2t`,
+            `ergodex-t2t` or `mew-t2t`), `poolId`, `boxId`, raw `reserveA` and `reserveB`, `feeBps`,
+            `price` and `depthErg` as decimal strings.
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: A malformed token ID, or the same token twice.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: LithosDex V2 client routes are disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Node unavailable. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
   /dex/v2/orders/check:
     post:
       summary: Quote a V2 order
@@ -8093,6 +8154,12 @@ paths:
         The address is this wallet's first key under a script of its own. Only that key spends it,
         but the node wallet does not list boxes there, so this ERG is not in `/wallet/balances`.
         ERG sent to the address is used as the stake.
+
+
+        This miner's blocks also fund their LithosDex V2 settlement from the stake: each splits off
+        the input the settlement needs, paid to this miner's own address, and folds other boxes at
+        the address into the stake. While arbitrage is on, the client tops the stake back up from
+        the wallet once it falls under 90% of `batching.arb.stakeNanoErg`.
       operationId: getWalletArbStake
       tags:
         - wallet
@@ -8191,7 +8258,8 @@ paths:
       description: >
         Turn arbitrage back on after a reclaim paused it, without restarting the client. With
         `batching.arb.autoReserve` on, the client sends a new stake to the arb address once the
-        wallet holds twice `batching.arb.stakeNanoErg`; otherwise arbitrage runs on ERG sent there.
+        wallet holds twice `batching.arb.stakeNanoErg`; otherwise arbitrage runs on ERG sent there,
+        topped up as it runs.
 
 
         Refused while the reclaim is still in the mempool, since a block of this miner's built on the
@@ -8224,6 +8292,125 @@ paths:
         '503':
           description: >
             The arb address could not be read, or a reclaim is still running. Nothing changed; retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /wallet/consolidate/check:
+    post:
+      summary: Check a wallet consolidation
+      security:
+        - ApiKeyAuth: []
+      description: >
+        What `POST /wallet/consolidate` would send now, sending nothing: the boxes it merges, the ERG
+        and tokens it moves, the miner fee, and the wallet's box count after it.
+
+
+        One consolidation is one transaction of at most `wallet.max-inputs` boxes, oldest first,
+        merged into one box at the primary address, plus one more per 50 token IDs. It merges only
+        confirmed boxes no transaction of this client's owns, so it never touches the arb stake or
+        boxes in flight, and only what takes the wallet down to `targetUtxos`. A wallet further over
+        needs another. `wallet.consolidation.enabled` governs the periodic pass only.
+      operationId: checkWalletConsolidation
+      tags:
+        - wallet
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WalletConsolidationRequest'
+      responses:
+        '200':
+          description: >
+            What a consolidation would merge. `outcome` is `eligible` when there is something to
+            merge.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletConsolidationCheck'
+        '400':
+          description: A malformed body, or `targetUtxos` under 1.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Node unavailable, or the wallet did not answer. Retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /wallet/consolidate:
+    post:
+      summary: Consolidate the wallet
+      security:
+        - ApiKeyAuth: []
+      description: >
+        Merge wallet boxes in one transaction, as `POST /wallet/consolidate/check` describes, paying
+        the 0.001 ERG fee out of them. Runs in the client's transaction queue, after work already
+        waiting there, and never beside another consolidation. Answers with the transaction and
+        what it merged.
+      operationId: consolidateWallet
+      tags:
+        - wallet
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WalletConsolidationRequest'
+      responses:
+        '200':
+          description: The consolidation that was sent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletConsolidationResult'
+        '400':
+          description: A malformed body, or `targetUtxos` under 1.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Missing or wrong api_key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: >
+            Nothing to merge: the wallet is at or under `targetUtxos`, or fewer than two of its boxes
+            can be spent now. Or the node refused the transaction. `detail` says which.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: >
+            An earlier consolidation is not confirmed yet, the queue is full, or the node is
+            unavailable. Nothing was sent; retry.
           content:
             application/json:
               schema:
@@ -11907,7 +12094,7 @@ components:
         targetNanoErgs:
           type: string
           description: >
-            `batching.arb.stakeNanoErg`, the size `batching.arb.autoReserve` sends and the most one
+            `batching.arb.stakeNanoErg`, the size `batching.arb.autoReserve` sends and tops up to, and the most one
             cycle puts in. `0` while `enabled` is false. Decimal string.
           example: '10000000000'
         stakeNanoErgs:
@@ -11960,6 +12147,121 @@ components:
           format: int32
           description: Boxes left at the address for another call
           example: 0
+
+    WalletConsolidationRequest:
+      description: Optional body of both consolidation routes. Send none for the default target.
+      type: object
+      x-tags: wallet
+      properties:
+        targetUtxos:
+          type: integer
+          format: int32
+          minimum: 1
+          description: >
+            Wallet boxes to aim for. Defaults to `wallet.seed.target-utxos`, so the boxes the
+            client spends in parallel stay.
+          example: 32
+
+    WalletConsolidationCheck:
+      description: What one consolidation merges, and the wallet after it
+      type: object
+      x-tags: wallet
+      required:
+        - outcome
+        - targetUtxos
+        - boxesNow
+        - eligibleBoxes
+        - boxesMerged
+        - boxesCreated
+        - boxesAfter
+        - nanoErgs
+        - tokens
+        - minerFeeNanoErgs
+        - reemissionNanoErgs
+      properties:
+        outcome:
+          type: string
+          enum: [eligible, no-work, awaiting-reconciliation]
+          description: >
+            `eligible` when there is something to merge. `no-work` when the wallet is at or under
+            `targetUtxos`, or fewer than two of its boxes can be spent now.
+            `awaiting-reconciliation` while an earlier consolidation is unconfirmed; the counts are
+            then 0.
+        targetUtxos:
+          type: integer
+          format: int32
+          example: 32
+        boxesNow:
+          type: integer
+          format: int64
+          description: The wallet's boxes, those it cannot merge included
+          example: 40
+        eligibleBoxes:
+          type: integer
+          format: int64
+          description: >
+            Confirmed boxes no transaction in flight owns, unlocked mining rewards included
+          example: 38
+        boxesMerged:
+          type: integer
+          format: int32
+          description: Inputs of the transaction, oldest first
+          example: 9
+        boxesCreated:
+          type: integer
+          format: int32
+          description: Its outputs at the primary address, one plus one per further 50 token IDs
+          example: 1
+        boxesAfter:
+          type: integer
+          format: int64
+          description: The wallet's boxes once it confirms
+          example: 32
+        nanoErgs:
+          type: string
+          description: ERG of the merged boxes, before the fee. Decimal string.
+          example: '4500000000'
+        tokens:
+          type: array
+          description: Every token they hold, summed per ID, all moved to the new boxes
+          items:
+            $ref: '#/components/schemas/WalletToken'
+        minerFeeNanoErgs:
+          type: string
+          description: The miner fee. Decimal string.
+          example: '1000000'
+        reemissionNanoErgs:
+          type: string
+          description: >
+            ERG paid to the re-emission contract for re-emission tokens burnt, mainnet only.
+            Decimal string.
+          example: '0'
+        blocksUntilRent:
+          type: integer
+          format: int64
+          nullable: true
+          description: Blocks before the oldest eligible box owes storage rent
+          example: 1000
+
+    WalletConsolidationResult:
+      description: A consolidation that was sent
+      type: object
+      x-tags: wallet
+      required:
+        - txId
+        - outcome
+        - check
+      properties:
+        txId:
+          type: string
+        outcome:
+          type: string
+          enum: [accepted, uncertain]
+          description: >
+            `accepted` when the node took the transaction. `uncertain` when its answer was lost:
+            check the wallet before calling again.
+        check:
+          $ref: '#/components/schemas/WalletConsolidationCheck'
 
     WalletCollateralStatus:
       description: >

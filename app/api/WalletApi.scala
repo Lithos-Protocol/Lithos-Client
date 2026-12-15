@@ -32,6 +32,12 @@ trait WalletApi {
 
   /** POST /wallet/arb/resume */
   def resumeArbStake: WalletArbStake
+
+  /** POST /wallet/consolidate/check */
+  def checkConsolidation(request: WalletConsolidationRequest): WalletConsolidationCheck
+
+  /** POST /wallet/consolidate */
+  def consolidate(request: WalletConsolidationRequest): WalletConsolidationResult
 }
 
 object WalletApi {

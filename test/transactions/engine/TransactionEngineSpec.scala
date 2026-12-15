@@ -336,7 +336,7 @@ class TransactionEngineSpec extends TestKit(ActorSystem("transaction-engine-spec
     val (stakes, engine) = reservingWith(10000000000L, events, paused = false)
     def reserved(): Any = events.fishForMessage(25.seconds) { case "arb-reserve" => true; case _ => false }
     try {
-      // The first attempt finds a stake, which ends attempts for good until a resume re-arms them
+      // A reclaim pauses the stake, which ends attempts for good until a resume re-arms them
       reserved()
       stakes.pause()
       val caller = TestProbe()
@@ -348,20 +348,23 @@ class TransactionEngineSpec extends TestKit(ActorSystem("transaction-engine-spec
     } finally system.stop(engine)
   }
 
-  it should "stop once an attempt finds a stake held, and keep trying while the wallet is short" in {
-    import transactions.engine.execution.ArbReserveExecution.{OutcomeHeld, OutcomeShort}
-    val (heldEvents, shortEvents) = (TestProbe(), TestProbe())
+  it should "keep checking while a stake is held or the wallet is short, and stop once a reclaim paused the stake" in {
+    import transactions.engine.execution.ArbReserveExecution.{OutcomeHeld, OutcomePaused, OutcomeShort}
+    val (heldEvents, shortEvents, pausedEvents) = (TestProbe(), TestProbe(), TestProbe())
     val held = reservingWith(10000000000L, heldEvents, paused = false, outcome = OutcomeHeld, quick = true)._2
     val short = reservingWith(10000000000L, shortEvents, paused = false, outcome = OutcomeShort, quick = true)._2
+    val paused = reservingWith(10000000000L, pausedEvents, paused = false, outcome = OutcomePaused, quick = true)._2
     try {
-      // Maintenance ticks once a second, so four seconds hold three or four attempts where nothing ends them
+      // Maintenance ticks once a second, so four seconds hold three or four attempts where nothing ends them.
+      // A held stake is checked again, since this miner's blocks draw it down and a check refills it.
       attempts(shortEvents, 4.seconds) should be >= 3
-      attempts(heldEvents, 4.seconds) shouldBe 1
-    } finally { system.stop(held); system.stop(short) }
+      attempts(heldEvents, 4.seconds) should be >= 3
+      attempts(pausedEvents, 4.seconds) shouldBe 1
+    } finally { system.stop(held); system.stop(short); system.stop(paused) }
   }
 
-  "The real arb reserve and reclaim" should "run through the engine: a stake found ends attempts, and a reclaim of " +
-    "an empty address answers nothing and leaves arb running" in {
+  "The real arb reserve and reclaim" should "run through the engine: a full stake is checked again and never added " +
+    "to, and a reclaim of an empty address answers nothing and leaves arb running" in {
     import _root_.node.model.{IndexedBox, MempoolOptions, NodeBox, Paging, SortDirection}
     import org.mockito.ArgumentMatchers.{any, anyString}
     import org.mockito.Mockito.{atLeastOnce, verify, when}
@@ -391,8 +394,9 @@ class TransactionEngineSpec extends TestKit(ActorSystem("transaction-engine-spec
     val events = TestProbe()
     val (stakes, engine) = reservingWith(target, events, paused = false, quick = true, real = true, api = api)
     stakes.tree shouldBe idle.tree
-    try withClue("a stake of full size at the address is found held by the first attempt, and none follows: ") {
-      attempts(events, 3.seconds) shouldBe 1
+    try withClue("a stake of full size at the address is found held by every attempt, and nothing is sent: ") {
+      attempts(events, 3.seconds) should be >= 2
+      verify(api, org.mockito.Mockito.never()).sendTransaction(anyString())
     } finally system.stop(engine)
   }
 

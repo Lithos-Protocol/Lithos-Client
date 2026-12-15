@@ -2,6 +2,7 @@ package controllers
 
 import akka.actor.ActorSystem
 import api.{ApiHelper, LithosApiErrors, WalletApi}
+import api.models.WalletConsolidationRequest
 import configs.Contexts
 import play.api.Configuration
 import play.api.libs.json._
@@ -61,6 +62,23 @@ class WalletApiController @Inject()(cc: ControllerComponents,
   def resumeArbStake(): Action[AnyContent] = withApiKey {
     Action.async { _ => offPool(respond(api.resumeArbStake)) }
   }
+
+  /** POST /wallet/consolidate/check */
+  def checkConsolidation(): Action[AnyContent] = withApiKey {
+    Action.async { request => offPool(respond(api.checkConsolidation(consolidationBody(request)))) }
+  }
+
+  /** POST /wallet/consolidate */
+  def consolidate(): Action[AnyContent] = withApiKey {
+    Action.async { request => offPool(respond(api.consolidate(consolidationBody(request)))) }
+  }
+
+  /** An empty body asks for the default target. */
+  private def consolidationBody(request: Request[AnyContent]): WalletConsolidationRequest =
+    request.body.asJson.fold(WalletConsolidationRequest(None)) { json =>
+      json.validate[WalletConsolidationRequest].getOrElse(
+        throw LithosApiErrors.LithosBadRequest("expected {\"targetUtxos\": n} or an empty body"))
+    }
 
   /** Same mapping as the other controllers, minus the cases these endpoints cannot raise. */
   private def respond[A](result: => A)(implicit writes: Writes[A]): Result =

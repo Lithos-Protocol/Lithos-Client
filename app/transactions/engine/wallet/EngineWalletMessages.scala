@@ -73,6 +73,8 @@ object EngineWalletMessages {
    *                       own candidate, which cannot carry an unconfirmed parent it was not told of
    * @param avoidTokens    skip boxes carrying these tokens, preserving a bond's separate circulating unit
    * @param requiredTree   require this exact spending script when a contract checks the co-spend's identity
+   * @param avoidIds       skip these boxes: ones the caller knows are taken though the node's wallet still
+   *                       lists them, such as boxes its candidate or the mempool spends
    */
   private[transactions] case class SelectInputs(erg: Long,
                                           tokens: Seq[Token] = Seq.empty,
@@ -81,7 +83,8 @@ object EngineWalletMessages {
                                           single: Boolean = false,
                                           confirmedOnly: Boolean = false,
                                           avoidTokens: Set[String] = Set.empty,
-                                          requiredTree: Option[String] = None)
+                                          requiredTree: Option[String] = None,
+                                          avoidIds: Set[String] = Set.empty)
 
   /**
    * Reserve exact plain wallet outputs or matured rewards selected for consolidation.

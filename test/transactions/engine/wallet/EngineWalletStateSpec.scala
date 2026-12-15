@@ -160,6 +160,19 @@ class EngineWalletStateSpec extends TestKit(ActorSystem("wallet-manager-spec", E
     system.stop(f.mgr)
   }
 
+  "A one-box confirmed selection" should "pass over boxes the caller says are already spent" in {
+    val f = fixture(w => Seq(walletBox(w, 2 * erg), walletBox(w, 3 * erg)))
+    def pick(avoid: Set[String]): Seq[InputUTXO] =
+      selected(f, SelectInputs(erg, single = true, confirmedOnly = true, avoidIds = avoid))
+    // The smallest covering box, every time it is asked for alone
+    val first = pick(Set.empty)
+    values(first) shouldBe Seq(2 * erg)
+    values(pick(Set.empty)) shouldBe Seq(2 * erg)
+    // A mempool or candidate spend the node's wallet does not yet show moves the choice on
+    values(pick(first.map(_.id.toString).toSet)) shouldBe Seq(3 * erg)
+    system.stop(f.mgr)
+  }
+
   // ─── the property the whole mechanism exists for ──────────────────────────
 
   "Engine input ownership" should "survive ordinary refresh and refuse stale-attempt reconciliation" in {

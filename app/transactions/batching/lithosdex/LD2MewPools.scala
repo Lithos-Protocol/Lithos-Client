@@ -36,22 +36,28 @@ object LD2MewPools {
   def discover(api: NodeApi,
                ctx: BlockchainContext,
                singleton: LD2SettlementBuilder.Singleton,
-               verified: VerifiedRegistry, reads: Option[LD2CandidateReads] = None): Try[Vector[(LD2SettlementBuilder.LegacyVenue, NodeBox)]] = Try {
-    if (!listed(singleton)) Vector.empty
-    else {
-      val (found, _) = utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
-        reads.map(_.byTree(LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, filterSpent = false))
-          .getOrElse(utils.PagedScan.byTree(api, LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, MempoolOptions.ConfirmedOnly))) { indexed =>
-        val raw = indexed.box
-        if (raw.assets.size < 4) None
-        else LD2ScanSupport.toInputWithContract(raw, LD2Scripts.mewT2TPool, LD2Scripts.MewT2TPoolTreeHex,
-          raw.additionalRegisters.ordered, ctx)
-          .flatMap(LD2SettlementBuilder.LegacyVenue.parse(_, LD2Settlement.KindMewT2T).toOption)
-          .filter(v => bothVerified(v.entry, verified))
-          .map(_ -> raw)
-      }
-      select(found)
+               verified: VerifiedRegistry, reads: Option[LD2CandidateReads] = None): Try[Vector[(LD2SettlementBuilder.LegacyVenue, NodeBox)]] =
+    if (!listed(singleton)) Try(Vector.empty)
+    else scan(api, ctx, reads).map(found => select(found._1.filter { case (v, _) => bothVerified(v.entry, verified) }))
+
+  /**
+   * Every confirmed Mew token/token pool that parses as kind 5, whatever its tokens, up to the batcher's
+   * ceiling, and whether that ceiling cut the scan short.
+   */
+  def scan(api: NodeApi,
+           ctx: BlockchainContext,
+           reads: Option[LD2CandidateReads] = None): Try[(Vector[(LD2SettlementBuilder.LegacyVenue, NodeBox)], Boolean)] = Try {
+    val (found, exhausted) = utils.PagedScan.collect(Batcher.MaxScannedPerTemplate)(
+      reads.map(_.byTree(LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, filterSpent = false))
+        .getOrElse(utils.PagedScan.byTree(api, LD2Scripts.MewT2TPoolTreeHex, SortDirection.Desc, MempoolOptions.ConfirmedOnly))) { indexed =>
+      val raw = indexed.box
+      if (raw.assets.size < 4) None
+      else LD2ScanSupport.toInputWithContract(raw, LD2Scripts.mewT2TPool, LD2Scripts.MewT2TPoolTreeHex,
+        raw.additionalRegisters.ordered, ctx)
+        .flatMap(LD2SettlementBuilder.LegacyVenue.parse(_, LD2Settlement.KindMewT2T).toOption)
+        .map(_ -> raw)
     }
+    (found, !exhausted)
   }
 
   /** The deepest [[MaxPerPair]] pools of each pair, by canonical X reserve, ties by pool ID. */

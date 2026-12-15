@@ -421,6 +421,20 @@ class LDPoolIndex(nodeContext: NodeContext, ioContext: => scala.concurrent.Execu
       case e: ExecutionException if e.getCause != null => throw e.getCause
     }
 
+  /**
+   * The pool tracker's state at the node's tip, every ErgoDEX pool, LithosDex pool and ErgoDEX CL position, for a
+   * reader that prices them itself. Tells the tracker the tip and waits up to `wait` for it; when the tracker has
+   * not reached the tip in time, its newest state, which may trail by a block or be None before its first scan.
+   */
+  def trackedPools(wait: FiniteDuration = 1.second): Option[TrackedPools] = {
+    val tip = Try(nodeApi.info().get).toOption.flatMap(info =>
+      for (height <- info.fullHeight; id <- info.bestFullHeaderId) yield height -> id)
+    tip.foreach { case (height, id) => Try(follow(height, id)) }
+    tip.flatMap { case (height, id) =>
+      tracked().filter(_.headerId == id).orElse(awaitTracked(height, wait).filter(_.headerId == id))
+    }.orElse(tracked())
+  }
+
   /** The last snapshot, starting a rebuild in the background when the tracker has moved past it or retries are due. */
   def snapshot(): PoolIndexSnapshot = {
     Try(nodeApi.info().get).toOption.foreach(info =>

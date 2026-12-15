@@ -135,6 +135,49 @@ class ArbStakeSpec extends AnyFlatSpec with Matchers with MockitoSugar {
     stake.at(101, "p101").map(_.boxId) shouldBe Some(arrived.boxId)
   }
 
+  "A top-up at the arb address" should "be handed out beside the stake once the UTXO set holds it" in {
+    val chain = new Chain
+    val first = chain.arrive(box(1, 10 * Erg))
+    val topUp = box(2, 3 * Erg)
+    val stake = chain.stake()
+    stake.noteExtra(topUp.boxId)
+    stake.at(100, "p100").map(_.boxId) shouldBe Some(first.boxId)
+    // Sent, not yet in a block: nothing to fold in
+    stake.extrasAt(100, "p100") shouldBe empty
+    chain.arrive(topUp)
+    stake.at(101, "p101")
+    stake.extrasAt(101, "p101").map(_.boxId) shouldBe Vector(topUp.boxId)
+    // Only for the block it was checked against
+    stake.extrasAt(101, "other") shouldBe empty
+  }
+
+  it should "never be the stake itself, dust, a token box or another script's box" in {
+    val chain = new Chain
+    val first = chain.arrive(box(1, 10 * Erg))
+    val boxes = Seq(first, chain.arrive(box(2, ArbStake.MinStakeNanoErg - 1)),
+      chain.arrive(box(3, 2 * Erg, assets = Seq(NodeAsset(id(900), 1L)))),
+      chain.arrive(box(4, 2 * Erg, tree = Contract.SIGMA_TRUE.ergoTreeHex)))
+    val good = chain.arrive(box(5, 2 * Erg))
+    val stake = chain.stake()
+    stake.at(100, "p100").map(_.boxId) shouldBe Some(first.boxId)
+    stake.noteExtras(boxes :+ good)
+    stake.at(101, "p101")
+    stake.extrasAt(101, "p101").map(_.boxId) shouldBe Vector(good.boxId)
+  }
+
+  "Cycles after a split of the stake" should "start from the one stake box the basis leaves, naming its transaction" in {
+    val first = box(1, 10 * Erg)
+    val successor = box(2, 9 * Erg)
+    ArbCycles.stakeStart(ArbBasis.Empty, first) shouldBe Some(first -> None)
+    val split = ArbBasis(Set(first.boxId), Vector(ArbBasis.Created("aa" * 32, successor),
+      ArbBasis.Created("aa" * 32, box(3, Erg, tree = Contract.SIGMA_TRUE.ergoTreeHex))), Set("aa" * 32))
+    ArbCycles.stakeStart(split, first) shouldBe Some(successor -> Some("aa" * 32))
+    // Spent with no successor, or two candidates for one: no cycles on it
+    ArbCycles.stakeStart(split.copy(created = Vector.empty), first) shouldBe None
+    ArbCycles.stakeStart(split.copy(created = split.created :+ ArbBasis.Created("bb" * 32, box(4, 2 * Erg))),
+      first) shouldBe None
+  }
+
   "A cycle's stake output" should "become the stake once a block spends the stake, with no read of the address" in {
     val chain = new Chain
     val first = chain.arrive(box(1, 10 * Erg))

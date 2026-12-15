@@ -9,8 +9,8 @@ import play.api.{ConfigLoader, Configuration}
  * @param enabled                 whether the arb stage runs at all. Off, no arb code runs and the arb address is not read
  * @param stakeNanoErg            the ERG auto-reserve sends to the arb address, and the most one cycle can put in
  * @param minProfitNanoErg        the least profit a cycle must leave to be built
- * @param autoReserve             with no box of the stake's size at the arb address, send one from the wallet, given
- *                                twice the stake spendable
+ * @param autoReserve             with nothing at the arb address, send a stake there from the wallet, given twice the
+ *                                stake spendable. A stake already there is topped up under 90% either way
  * @param zcEnabled               whether the arb stage also evaluates and arbitrages SigmaFi ZC lots, Dutch/Selective
  *                                vault auctions and AMM-priced sale orders on the arb stake
  * @param zcMinProfitNanoErg      the least confirmed ERG profit a ZC collateral arb bundle must leave

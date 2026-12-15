@@ -202,6 +202,11 @@ class LDPoolsApiController @Inject()(cc: ControllerComponents, api: LDPoolsApi, 
     pos ++ Json.obj("timeInRangePct" -> pct)
   }
 
+  /** GET /dex/v2/market: ErgoDEX and Mew pools on one pair, deepest first. Open, like the quotes. */
+  def getV2Market(tokenA: String, tokenB: String): Action[AnyContent] = Action.async { _ =>
+    offPool(respond(v2.market(tokenA, tokenB)))
+  }
+
   /** POST /dex/v2/orders/check */
   def quoteV2Order(): Action[AnyContent] = Action.async { request =>
     offPool(respond {

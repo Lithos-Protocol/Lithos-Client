@@ -127,17 +127,6 @@ class ArbReserveExecutionSpec extends TestKit(ActorSystem("arb-reserve-spec"))
 
   // ─── when the reserve sends ───────────────────────────────────────────────
 
-  "A stake of full size at the arb address" should "be told apart from a smaller box, a token box and another script's" in {
-    val tree = "aa"
-    def at(value: Long, assets: Seq[NodeAsset] = Seq.empty, script: String = tree) =
-      Seq(NodeBox("01" * 32, "02" * 32, value, 0, 100, script, assets))
-    funded(at(Stake), tree, Stake) shouldBe true
-    funded(at(Stake - 1), tree, Stake) shouldBe false
-    funded(at(Stake, Seq(NodeAsset(tokenId, 1L))), tree, Stake) shouldBe false
-    funded(at(Stake, script = "bb"), tree, Stake) shouldBe false
-    funded(Seq.empty, tree, Stake) shouldBe false
-  }
-
   "The reserve" should "send nothing while a box of the stake's size is at the arb address" in {
     val f = fixture(spendable = 100 * Erg)
     f.atAddress.set(Seq(stakeBox(f, Stake, 1)))
@@ -180,8 +169,8 @@ class ArbReserveExecutionSpec extends TestKit(ActorSystem("arb-reserve-spec"))
 
   it should "send one box of exactly the stake to the arb address, with the change and every token back at the wallet" in {
     val f = fixture(spendable = 2 * Stake, walletValues = Seq(6 * Erg, 6 * Erg), tokenBox = true)
-    // A smaller box someone sent there does not stand in for the stake
-    f.atAddress.set(Seq(stakeBox(f, Stake - 1, 1)))
+    // Dust someone sent there does not stand in for the stake
+    f.atAddress.set(Seq(stakeBox(f, ArbStake.MinStakeNanoErg - 1, 1)))
     val status = f.execution.execute(() => true)
     status.outcome shouldBe EngineBroadcast.Accepted
     f.selections.get shouldBe 1
@@ -234,6 +223,50 @@ class ArbReserveExecutionSpec extends TestKit(ActorSystem("arb-reserve-spec"))
     an[IllegalArgumentException] should be thrownBy f.execution.execute(() => true)
     f.selections.get shouldBe 0
     verify(f.api, never()).sendTransaction(anyString())
+  }
+
+  // ─── the refill ───────────────────────────────────────────────────────────
+
+  "The refill" should "top a stake under 90% of its size back up with a second box, noted for the next stake check" in {
+    val f = fixture(spendable = 100 * Erg)
+    val stake = stakeBox(f, 7 * Erg, 1)
+    f.atAddress.set(Seq(stake))
+    val status = f.execution.execute(() => true)
+    status.outcome shouldBe EngineBroadcast.Accepted
+    status.stake shouldBe 3 * Erg
+    val topUp = f.sent.get.head.outputs.head
+    topUp.ergoTree shouldBe f.stakeTree
+    topUp.value shouldBe 3 * Erg
+    // The stake stays where it is: only this miner's block spends it, folding the top-up in
+    f.sent.get.head.inputs.map(_.boxId) should not contain stake.boxId
+    when(f.api.boxById(anyString())).thenAnswer(inv =>
+      Success(Seq(stake, topUp).find(_.boxId == inv.getArgument[String](0))))
+    f.stakes.at(100, "p100").map(_.boxId) shouldBe Some(stake.boxId)
+    f.stakes.extrasAt(100, "p100").map(_.boxId) shouldBe Vector(topUp.boxId)
+  }
+
+  it should "send nothing while the boxes at the address hold 90% of the stake between them" in {
+    val f = fixture(spendable = 100 * Erg)
+    f.atAddress.set(Seq(stakeBox(f, 6 * Erg, 1), stakeBox(f, 3 * Erg, 2)))
+    f.execution.execute(() => true).outcome shouldBe OutcomeHeld
+    f.selections.get shouldBe 0
+    verify(f.api, never()).sendTransaction(anyString())
+  }
+
+  it should "send nothing from a wallet that would keep less than the stake" in {
+    val f = fixture(spendable = 13 * Erg - 1)
+    f.atAddress.set(Seq(stakeBox(f, 7 * Erg, 1)))
+    f.execution.execute(() => true) shouldBe Status(OutcomeShort, 13 * Erg - 1, 3 * Erg)
+    verify(f.api, never()).sendTransaction(anyString())
+  }
+
+  it should "top up a stake with auto-reserve off, but send none to an empty address" in {
+    val empty = fixture(spendable = 100 * Erg)
+    empty.execution.execute(() => true, create = false).outcome shouldBe OutcomeEmpty
+    verify(empty.api, never()).sendTransaction(anyString())
+    val low = fixture(spendable = 100 * Erg)
+    low.atAddress.set(Seq(stakeBox(low, 7 * Erg, 1)))
+    low.execution.execute(() => true, create = false).outcome shouldBe EngineBroadcast.Accepted
   }
 
   // ─── the reclaim ──────────────────────────────────────────────────────────

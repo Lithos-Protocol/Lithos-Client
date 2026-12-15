@@ -241,15 +241,23 @@ class ArbStage(nodeContext: NodeContext,
             protectedWork <- protectedRequest
             v2ArbSource   <- protectedSource
           } yield {
+            // The settlement chain splits its producer input off the stake, which only this miner's blocks
+            // spend, and cycles then start from what it leaves. The check is the one the cycles reuse.
+            val parent = protectedWork.parentId
+            val stake = stakes.at(blockHeight, parent).map { box =>
+              LD2ArbSource.StakeFunding(box, stakes.extrasAt(blockHeight, parent),
+                id => stakes.handOn(box.boxId, id, blockHeight))
+            }
             v2ArbSource.build(
-              parent = protectedWork.parentId,
+              parent = parent,
               height = blockHeight,
               genesis = protectedWork.genesis,
               basis = request.basis,
               until = protectedDeadline,
               maxTransactions = request.limit,
               observation = observation,
-              budgetOverride = protectedWork.packageBudget
+              budgetOverride = protectedWork.packageBudget,
+              stake = stake
             )(completions)
           }).getOrElse(Vector.empty)
         }.recover { case ex =>
@@ -335,13 +343,18 @@ class ArbStage(nodeContext: NodeContext,
             math.max(arb.zcMinProfitNanoErg, MinProfitOutput), arb.zcMinLegProceedsNanoErg,
             skippedZc() ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes), refuseZc)
         }
-        def built(stake: Option[NodeBox], maxIn: Long, reserve: String => Boolean): Seq[CandidateBundle] =
+        def built(stake: Option[NodeBox], stakeParent: Option[String], maxIn: Long,
+                  reserve: String => Boolean): Seq[CandidateBundle] =
           nodeContext.getClient.execute(ctx => ArbCycles.build(ctx, wallet, found, basis, stake, orders, minFill,
             blockHeight, limit, maxIn, minProfit, CandidateCapital.collectionContract(wallet, useTrueProp),
-            selectUntil, buildUntil, reserve, machina.refuse, zcCtx, pending, reopening = None))
-        val outcome = stakes.at(blockHeight, tracked.headerId) match {
-          case Some(stake) =>
-            val maxIn = math.min(arb.stakeNanoErg, stake.value - ArbLeg.MinCarryValue)
+            selectUntil, buildUntil, reserve, machina.refuse, zcCtx, pending, reopening = None,
+            stakeParent = stakeParent))
+        // Successors are noted against the confirmed stake, whichever box the cycles start from
+        val stakeAt = stakes.at(blockHeight, tracked.headerId)
+          .flatMap(stake => ArbCycles.stakeStart(basis, stake).map(start => (stake, start._1, start._2)))
+        val outcome = stakeAt match {
+          case Some((stake, start, startParent)) =>
+            val maxIn = math.min(arb.stakeNanoErg, start.value - ArbLeg.MinCarryValue)
             val key = BuildKey(blockHeight, tracked.headerId, stake.boxId, basis, limit, maxIn, minProfit,
               orders.map(o => o.boxId -> o.poolNft), zcBook.map(_.headerId).getOrElse(""),
               zcResolver.map(_.generation).getOrElse(0L), pending.key, None)
@@ -350,7 +363,8 @@ class ArbStage(nodeContext: NodeContext,
               case Some(same) => Outcome(Some(found), Some(same), same.bundles)
               case None =>
                 var reserved = Vector.empty[String]
-                val bundles = built(Some(stake), maxIn, id => { val held = reserve(id); if (held) reserved :+= id; held })
+                val bundles = built(Some(start), startParent, maxIn,
+                  id => { val held = reserve(id); if (held) reserved :+= id; held })
                 if (bundles.nonEmpty)
                   logger.info(s"Arb offers ${bundles.size} bundle(s) for block $blockHeight, " +
                     s"${bundles.map(_.capital.map(_.value).sum).sum} nanoERG of takings and profit")
@@ -361,7 +375,7 @@ class ArbStage(nodeContext: NodeContext,
             }
           case None if orders.nonEmpty =>
             logger.debug(s"No arb stake to build on for block $blockHeight; offering Machina fills only")
-            Outcome(Some(found), None, built(None, 0L, _ => false))
+            Outcome(Some(found), None, built(None, None, 0L, _ => false))
           case None =>
             logger.debug(s"No arb stake to build on for block $blockHeight; offering no cycles")
             Outcome(Some(found), None, Seq.empty)

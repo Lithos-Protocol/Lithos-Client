@@ -309,3 +309,127 @@ class ConsolidationExecutionSpec extends AnyFlatSpec with Matchers with MockitoS
     ConsolidationExecution.unspendable(Seq.empty, Set.empty, Set("aa" * 32)) shouldBe None
   }
 }
+
+class ConsolidationRequestSpec extends akka.testkit.TestKit(akka.actor.ActorSystem("consolidation-request-spec"))
+  with org.scalatest.flatspec.AnyFlatSpecLike with Matchers with MockitoSugar with org.scalatest.BeforeAndAfterAll
+  with org.scalatest.LoneElement {
+  import akka.actor.{Actor, Props}
+  import node.MutationConversions._
+  import org.ergoplatform.appkit.Parameters
+  import org.ergoplatform.sdk.ErgoId
+  import state.synchronization.CompleteMempool
+  import transactions.engine.wallet.EngineWalletMessages._
+  import work.lithos.mutations.{Token, UTXO}
+
+  import java.util.concurrent.atomic.AtomicReference
+
+  override def afterAll(): Unit = akka.testkit.TestKit.shutdownActorSystem(system)
+
+  private val Erg = Parameters.OneErg
+  private val anchor = "cc" * 32
+  private val tokenId = "5e" * 32
+
+  /** Stands in for the engine: its holds, the inputs it owns, the mempool's spends, and every reservation granted. */
+  private class Engine(holds: Vector[EngineHold], owned: Set[String], spent: Set[String]) extends Actor {
+    override def receive: Receive = {
+      case GetEngineHolds => sender() ! EngineHolds(holds)
+      case GetOwnedInputIds => sender() ! owned
+      case CompleteMempool.Refresh =>
+        sender() ! CompleteMempool.Observation(1L,
+          Some(CompleteMempool.Snapshot(anchor, Set.empty, spent, System.nanoTime())), None)
+      case ReserveKnownInputs(inputs, id, _) => sender() ! WalletInputs(inputs, id)
+      case _: PinEngineInputs => sender() ! true
+      case _ => ()
+    }
+  }
+
+  private case class Wallet(pass: ConsolidationExecution, byValue: Map[Long, NodeBox],
+                            sent: AtomicReference[Vector[NodeTransaction]])
+
+  /**
+   * Boxes of 1, 2, 3 and 4 ERG at the wallet's first address, the 3 ERG box holding a token. The engine owns
+   * the 1 ERG box and the mempool spends the 4 ERG one, so only the 2 and 3 ERG boxes can be merged.
+   */
+  private def wallet(holds: Vector[EngineHold] = Vector.empty): Wallet = {
+    val api = mock[NodeApi]
+    val (ctx, _, w) = support.FakeNodeContext(api, numAddresses = 1)
+    val boxes = ctx.getClient.execute { c =>
+      Seq(1L, 2L, 3L, 4L).map { n =>
+        val tokens = if (n == 3L) Seq(Token(ErgoId.create(tokenId), 7L)) else Seq.empty
+        support.LDNodeFixtures.nodeBox(c, UTXO(w.contract, n * Erg, tokens), n.toInt, f"$n%064x")
+      }
+    }
+    val byValue = boxes.map(b => b.value / Erg -> b).toMap
+    val entries = boxes.map(b => WalletBox(b, "", Some(5), b.transactionId, b.index, Some(b.creationHeight), None,
+      None, spent = false, onchain = true, Seq.empty)).toVector
+    when(api.indexerEnabled).thenReturn(false)
+    when(api.walletUnspentBoxes(any[ConfirmationRange], any[Paging])).thenAnswer { inv =>
+      val p = inv.getArgument[Paging](1)
+      Success(entries.slice(p.offset, p.offset + p.limit))
+    }
+    when(api.info()).thenReturn(Success(support.ChainFixtures.infoAt(100000).copy(bestFullHeaderId = Some(anchor))))
+    when(api.boxesWithPoolByIds(any[Seq[String]])).thenAnswer { inv =>
+      Success(boxes.filter(b => inv.getArgument[Seq[String]](0).contains(b.boxId)))
+    }
+    val sent = new AtomicReference(Vector.empty[NodeTransaction])
+    when(api.sendTransaction(anyString())).thenAnswer { inv =>
+      val tx = node.rest.NodeCodecs.transaction(
+        new com.google.gson.JsonParser().parse(inv.getArgument[String](0)).getAsJsonObject)
+      sent.set(sent.get :+ tx)
+      Success(tx.id)
+    }
+    val engine = system.actorOf(Props(new Engine(holds, Set(byValue(1L).boxId), Set(byValue(4L).boxId))))
+    Wallet(new ConsolidationExecution(ctx, api, engine)(system.dispatcher), byValue, sent)
+  }
+
+  "A requested consolidation's check" should "merge only boxes nothing else holds, carry their tokens and count the wallet after" in {
+    val w = wallet()
+    val preview = w.pass.preview(1)
+    preview.status.outcome shouldBe ConsolidationExecution.OutcomeEligible
+    preview.status.total shouldBe 4
+    preview.status.eligible shouldBe 2
+    preview.inputs shouldBe 2
+    preview.nanoErgs shouldBe 5 * Erg
+    preview.tokens.map(t => t.id.toString -> t.amount) shouldBe Seq(tokenId -> 7L)
+    preview.outputs shouldBe 1
+    preview.fee shouldBe transactions.engine.wallet.EngineWalletState.MaintenanceFee
+    preview.burn shouldBe 0L
+    preview.after shouldBe 3
+    w.sent.get shouldBe empty
+  }
+
+  it should "find nothing to do at or under the target" in {
+    val preview = wallet().pass.preview(4)
+    preview.status.outcome shouldBe ConsolidationExecution.OutcomeNoWork
+    preview.inputs shouldBe 0
+    preview.after shouldBe 4
+  }
+
+  it should "wait out an earlier consolidation that is not confirmed" in {
+    val hold = EngineHold("consolidation", "r", "ab" * 32, Set.empty, Set.empty)
+    val preview = wallet(Vector(hold)).pass.preview(1)
+    preview.status.outcome shouldBe ConsolidationExecution.OutcomeAwaitingReconciliation
+    preview.inputs shouldBe 0
+  }
+
+  "A requested consolidation" should "send the transaction its check describes, every token and the rest of the ERG to the wallet" in {
+    val w = wallet()
+    val requested = w.pass.request(1, () => true)
+    requested.outcome shouldBe transactions.engine.EngineBroadcast.Accepted
+    val tx = w.sent.get.loneElement
+    requested.txId shouldBe Some(tx.id)
+    tx.inputs.map(_.boxId).toSet shouldBe Set(w.byValue(2L).boxId, w.byValue(3L).boxId)
+    val change = tx.outputs.filter(_.ergoTree == w.byValue(2L).ergoTree)
+    change.map(_.value).sum shouldBe 5 * Erg - transactions.engine.wallet.EngineWalletState.MaintenanceFee
+    change.flatMap(_.assets) shouldBe Seq(NodeAsset(tokenId, 7L))
+    requested.preview.inputs shouldBe 2
+  }
+
+  it should "send nothing when there is nothing to merge" in {
+    val w = wallet()
+    val requested = w.pass.request(4, () => true)
+    requested.txId shouldBe None
+    requested.outcome shouldBe ConsolidationExecution.OutcomeNoWork
+    w.sent.get shouldBe empty
+  }
+}

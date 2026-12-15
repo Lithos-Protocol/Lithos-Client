@@ -14,7 +14,7 @@ import org.ergoplatform.sdk.ErgoId
 import org.slf4j.LoggerFactory
 import play.api.Configuration
 import play.api.libs.json._
-import transactions.batching.lithosdex.{LD2ArbSource, LD2VenueRoster, LDBoxes, LDDeployments}
+import transactions.batching.lithosdex.{LD2ArbSource, LD2MewPools, LD2VenueRoster, LDBoxes, LDDeployments}
 import transactions.engine.{EngineBroadcast, PublicTxRetry}
 import transactions.engine.wallet.{EngineFunding, FundingAllocation}
 import work.lithos.mutations.{InputUTXO, Token, TxBuilder, UTXO}
@@ -1791,6 +1791,63 @@ class LD2Execution @Inject()(node: NodeContext,
         "legs"                -> legsJson(quote.legs, amountIn)
       )
     }
+  }
+
+  // ── Other markets on a pair ──
+
+  /** Pools one market answer lists at most, deepest first. */
+  private val MaxMarketPools: Int = 16
+  /** Mew pools as of one block, since every pair's answer at that block reads the same scan. */
+  private val mewScan = new java.util.concurrent.atomic.AtomicReference(
+    Option.empty[(Int, Vector[LD2SettlementBuilder.LegacyVenue], Boolean)])
+
+  /**
+   * `GET /dex/v2/market`: every ErgoDEX AMM pool and Mew token/token pool trading `tokenA` against `tokenB`,
+   * deepest first, to price a pair that no V2 pool holds.
+   *
+   * ErgoDEX pools come from the pool tracker, which follows the node's tip and reads no pool box per request.
+   * Mew pools come from one scan of their tree per block; Mew lists token/token pools only. A pool's `price` is
+   * its mid price before fees, `tokenB` per `tokenA` in display units. Its `depthErg` values both sides at the mid
+   * price of the deepest ErgoDEX ERG pool of a side's token, and is null when neither side has one. Anyone can
+   * make a pool at any price, so weigh a price by its depth.
+   */
+  def market(tokenA: String, tokenB: String): JsObject = withUpcomingContext { ctx =>
+    val a = parseAssetOpt(tokenA)
+    val b = parseAssetOpt(tokenB)
+    if (a == b) throw LithosBadRequest("tokenA and tokenB must differ")
+    val tracked = index.trackedPools()
+    val ergoDex = tracked.fold(Vector.empty[transactions.batching.ergodex.ErgoDexPool])(t => LD2Market.ergoDexPools(t.pools))
+    val (mew, mewCut) =
+      if (a.isEmpty || b.isEmpty) (Vector.empty[LD2SettlementBuilder.LegacyVenue], false)
+      else {
+        val height = ctx.getHeight
+        mewScan.get.collect { case (h, v, c) if h == height => (v, c) }.getOrElse {
+          val (found, cut) = LD2MewPools.scan(nodeApi, ctx).get
+          val venues = found.map(_._1)
+          mewScan.set(Some((height, venues, cut)))
+          (venues, cut)
+        }
+      }
+    val pools = LD2Market.list(a.map(_.toString), b.map(_.toString), decimalsOf(a), decimalsOf(b), ergoDex, mew,
+      MaxMarketPools)
+    Json.obj(
+      "tokenA"        -> formatAsset(a),
+      "tokenB"        -> formatAsset(b),
+      "tokenAMeta"    -> assetMeta(a),
+      "tokenBMeta"    -> assetMeta(b),
+      "ergoDexHeight" -> tracked.map(_.height),
+      "complete"      -> (tracked.exists(!_.cut) && !mewCut),
+      "pools"         -> pools.map(p => Json.obj(
+        "source"   -> p.source,
+        "kind"     -> p.kind,
+        "poolId"   -> p.poolId,
+        "boxId"    -> p.boxId,
+        "reserveA" -> p.reserveA.toString,
+        "reserveB" -> p.reserveB.toString,
+        "feeBps"   -> p.feeBps,
+        "price"    -> p.price.map(_.round(new java.math.MathContext(12)).bigDecimal.stripTrailingZeros.toPlainString),
+        "depthErg" -> p.depthErg.map(_.toString)))
+    )
   }
 
   // ── This wallet's orders ──

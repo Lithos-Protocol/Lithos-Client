@@ -104,13 +104,15 @@ object ArbCycles {
    * @param pending     pending pool spends: a pool the batchers left alone stands where its carried chain leaves it,
    *                    and that chain goes ahead of the first bundle through it
    * @param reopening   the close that lets cycles through a V2 pool the basis leaves in a protected session
+   * @param stakeParent the basis transaction that created `stake`, when the stake is not confirmed but left
+   *                    by one, which the first cycle names as its package parent; see [[stakeStart]]
    */
   def build(ctx: BlockchainContext, wallet: NodeWallet, index: ArbIndex, basis: ArbBasis, stake: Option[NodeBox],
             machina: Seq[MachinaOrder], minFill: Long, blockHeight: Int, slots: Int, maxIn: Long, minProfit: Long,
             profitTo: Contract, selectUntil: Deadline, buildUntil: Deadline,
             reserve: String => Boolean, refuse: String => Unit = _ => (),
             zc: Option[ZcArbContext] = None, pending: ArbPending = ArbPending.Empty,
-            reopening: Option[Reopening] = None): Vector[CandidateBundle] = {
+            reopening: Option[Reopening] = None, stakeParent: Option[String] = None): Vector[CandidateBundle] = {
     val (grids, fills) = machina.partition(_.kind == MachinaKind.TokenGrid)
     val fillPools = fills.map(_.poolNft).toSet
     // A token/token grid may go through any pool trading its base token; ZC collateral arb may sell through any
@@ -164,8 +166,21 @@ object ArbCycles {
     bundles ++ stake.toVector.flatMap(box =>
       cycles(ctx, wallet, index, basis, box, grids, states, at, blockHeight, slots - bundles.map(_.members.size).sum,
         maxIn, minProfit,
-        profitTo, selectUntil, buildUntil, reserve, refuse, zc, pending))
+        profitTo, selectUntil, buildUntil, reserve, refuse, zc, pending, stakeParent))
   }
+
+  /**
+   * Where cycles start on `stake`, the stake confirmed at the parent: the stake itself while the basis leaves it
+   * unspent, else the one box at the stake's script that a basis transaction created and none spent, with that
+   * transaction. The settlement chain splits its producer input off the stake this way. None when the basis spent
+   * the stake and left no single usable successor, which ends the stake's use in this block.
+   */
+  def stakeStart(basis: ArbBasis, stake: NodeBox): Option[(NodeBox, Option[String])] =
+    if (!basis.spent.contains(stake.boxId)) Some(stake -> None)
+    else basis.created.filter(c => ArbStake.usable(c.box, stake.ergoTree)) match {
+      case Seq(only) => Some(only.box -> Some(only.txId))
+      case _ => None
+    }
 
   /**
    * Cycles on `stake`, from the pool states and boxes `states` and `places` hold, in the order they spend it: the
@@ -175,7 +190,8 @@ object ArbCycles {
                      grids: Seq[MachinaOrder], initial: Map[String, ArbPool], places: Map[String, At],
                      blockHeight: Int, slots: Int, maxIn: Long, minProfit: Long, profitTo: Contract,
                      selectUntil: Deadline, buildUntil: Deadline, reserve: String => Boolean,
-                     refuse: String => Unit, zc: Option[ZcArbContext], pending: ArbPending): Vector[CandidateBundle] = {
+                     refuse: String => Unit, zc: Option[ZcArbContext], pending: ArbPending,
+                     stakeParent: Option[String]): Vector[CandidateBundle] = {
     val stakeInput = stake.toInputUTXO(ctx)
     if (basis.spent.contains(stake.boxId) || stakeInput.id.toString != stake.boxId) {
       logger.warn(s"The arb stake ${stake.boxId} is spent by a batcher's bundle or does not read back; no arb " +
@@ -185,7 +201,7 @@ object ArbCycles {
       var states = initial
       var at = places
       var carry = stakeInput
-      var carryCreatedBy = Option.empty[String]
+      var carryCreatedBy = stakeParent
       var bundles = Vector.empty[CandidateBundle]
       var stopped = false
       var costlyLegs = 0

@@ -63,6 +63,7 @@ GET  /dex/v2/pools                              controllers.LDPoolsApiController
 GET  /dex/v2/pools/:poolId                      controllers.LDPoolsApiController.getV2Pool(poolId: String)
 GET  /dex/v2/pools/:poolId/price/history        controllers.LDPoolsApiController.getV2PoolPriceHistory(poolId: String, range: Option[String])
 GET  /dex/v2/pools/:poolId/activity/recent      controllers.LDPoolsApiController.getV2PoolRecentActivity(poolId: String, limit: Option[Int])
+GET  /dex/v2/market                             controllers.LDPoolsApiController.getV2Market(tokenA: String, tokenB: String)
 + nocsrf
 POST /dex/v2/pools/create/check                 controllers.LDPoolsApiController.quoteV2PoolCreate()
 + nocsrf
@@ -367,6 +368,10 @@ GET  /wallet/arb                                controllers.WalletApiController.
 POST /wallet/arb/reclaim                        controllers.WalletApiController.reclaimArbStake()
 + nocsrf
 POST /wallet/arb/resume                         controllers.WalletApiController.resumeArbStake()
++ nocsrf
+POST /wallet/consolidate/check                  controllers.WalletApiController.checkConsolidation()
++ nocsrf
+POST /wallet/consolidate                        controllers.WalletApiController.consolidate()
 
 # Routes for Payments API
 

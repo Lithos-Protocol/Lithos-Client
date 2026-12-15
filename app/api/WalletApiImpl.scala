@@ -19,9 +19,16 @@ import scala.util.Try
  * and wallet asks, so they run off the request pool; the verified list is read once per process.
  */
 @Singleton
-class WalletApiImpl @Inject()(nodeContext: NodeContext,
-                              @Named("transaction-engine") walletManager: ActorRef,
-                              arbStakes: transactions.batching.arb.ArbStake) extends WalletApi {
+class WalletApiImpl(nodeContext: NodeContext,
+                    walletManager: ActorRef,
+                    arbStakes: transactions.batching.arb.ArbStake,
+                    walletConfig: configs.WalletConfig = configs.WalletConfig.Default) extends WalletApi {
+
+  @Inject def this(nodeContext: NodeContext,
+                   @Named("transaction-engine") walletManager: ActorRef,
+                   arbStakes: transactions.batching.arb.ArbStake,
+                   config: play.api.Configuration) =
+    this(nodeContext, walletManager, arbStakes, configs.WalletConfig(config))
 
   /** Ask timeout for the fast wallet replies; the claim covers a multi-broadcast sweep. */
   private val QuickAsk = Timeout(5 seconds)
@@ -155,6 +162,74 @@ class WalletApiImpl @Inject()(nodeContext: NodeContext,
         throw LithosApiErrors.LithosUnavailable(s"the reclaim was not started: ${deferred.reason}")
       case other =>
         throw new IllegalStateException(s"the engine answered a reclaim with ${other.getClass.getSimpleName}")
+    }
+  }
+
+  /** A requested consolidation's wait: the engine's deadline for queued work, and the sends after it. */
+  private val ConsolidateAsk = Timeout(330 seconds)
+
+  /** Reads only, so it runs here rather than in the engine's queue. */
+  private lazy val consolidation = new transactions.engine.execution.ConsolidationExecution(
+    nodeContext, nodeContext.getNodeApi, walletManager, walletConfig)(scala.concurrent.ExecutionContext.global)
+
+  private def targetOf(request: WalletConsolidationRequest): Int = {
+    val target = request.targetUtxos.getOrElse(walletConfig.seed.targetUtxos)
+    if (target < 1) throw LithosApiErrors.LithosBadRequest("targetUtxos must be at least 1")
+    target
+  }
+
+  private def checkOf(preview: transactions.engine.execution.ConsolidationExecution.Preview): WalletConsolidationCheck =
+    WalletConsolidationCheck(
+      outcome = preview.status.outcome,
+      targetUtxos = preview.status.target,
+      boxesNow = preview.status.total,
+      eligibleBoxes = preview.status.eligible,
+      boxesMerged = preview.inputs,
+      boxesCreated = preview.outputs,
+      boxesAfter = preview.after,
+      nanoErgs = preview.nanoErgs.toString,
+      tokens = preview.tokens.map { t =>
+        val id = t.id.toString
+        registry.token(id) match {
+          case Some(v) => WalletToken(id, Some(v.name), Some(v.ticker), Some(v.decimals), t.amount.toString, verified = true)
+          case None => WalletToken(id, None, None, None, t.amount.toString, verified = false)
+        }
+      },
+      minerFeeNanoErgs = preview.fee.toString,
+      reemissionNanoErgs = preview.burn.toString,
+      blocksUntilRent = preview.status.blocksUntilRent)
+
+  /** @inheritdoc */
+  override def checkConsolidation(request: WalletConsolidationRequest): WalletConsolidationCheck = {
+    val target = targetOf(request)
+    checkOf(try consolidation.preview(target) catch {
+      case e: IllegalArgumentException => throw LithosApiErrors.LithosUnprocessable(e.getMessage)
+    })
+  }
+
+  /** @inheritdoc */
+  override def consolidate(request: WalletConsolidationRequest): WalletConsolidationResult = {
+    import transactions.engine.execution.ConsolidationExecution._
+    import transactions.engine.{EngineBroadcast, EngineIntent, TransactionEngine}
+    val target = targetOf(request)
+    val answer = try Await.result((walletManager ? TransactionEngine.Submit(EngineIntent.ConsolidateRequest(target)))(
+      ConsolidateAsk), ConsolidateAsk.duration) catch {
+      case e: IllegalArgumentException => throw LithosApiErrors.LithosUnprocessable(e.getMessage)
+    }
+    answer match {
+      case Requested(_, _, OutcomeAwaitingReconciliation) =>
+        throw LithosApiErrors.LithosUnavailable("an earlier consolidation is not confirmed yet; try again once it is")
+      case Requested(preview, None, _) =>
+        throw LithosApiErrors.LithosUnprocessable(s"nothing to consolidate: the wallet holds ${preview.status.total} " +
+          s"box(es), ${preview.status.eligible} of them spendable now, against a target of $target")
+      case Requested(_, Some(txId), EngineBroadcast.Rejected) =>
+        throw LithosApiErrors.LithosUnprocessable(s"the node refused consolidation $txId; try again shortly")
+      case Requested(preview, Some(txId), outcome) =>
+        WalletConsolidationResult(txId, outcome, checkOf(preview))
+      case deferred: TransactionEngine.Deferred =>
+        throw LithosApiErrors.LithosUnavailable(s"the consolidation was not started: ${deferred.reason}")
+      case other =>
+        throw new IllegalStateException(s"the engine answered a consolidation with ${other.getClass.getSimpleName}")
     }
   }
 

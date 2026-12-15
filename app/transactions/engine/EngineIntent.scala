@@ -66,6 +66,11 @@ object EngineIntent {
   final case class Register(diff: String) extends EngineIntent { def key: String = "register-miner" }
   final case class Commit(diff: String) extends EngineIntent { def key: String = "difficulty-commitment" }
   case object Consolidate extends EngineIntent { val key = "consolidation" }
+  /**
+   * One consolidation an API caller asked for, towards `target` boxes. In the optional lane with the
+   * periodic pass, so the two never run at once; a second request while one runs gets its answer.
+   */
+  final case class ConsolidateRequest(target: Int) extends EngineIntent { val key = "consolidation-request" }
   /** Split the wallet into seed boxes after this miner's first registration confirms. */
   case object Seed extends EngineIntent { val key = "seed" }
   /** Send the arb stake from the wallet to the arb address, when none is there. */

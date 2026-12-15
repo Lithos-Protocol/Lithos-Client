@@ -9,7 +9,7 @@ import lithosdex.LDHelpers
 import lithosdex.v2.{LD2Deployment, LD2Scripts}
 import org.ergoplatform.appkit.NetworkType
 import org.ergoplatform.sdk.ErgoId
-import org.mockito.Mockito.{verifyNoInteractions, when}
+import org.mockito.Mockito.{never, verify, verifyNoInteractions, when}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
@@ -18,8 +18,8 @@ import play.api.Configuration
 import transactions.engine.execution.LD2Execution
 
 /**
- * Verifies per-network deployment constant resolution, config override precedence, and zero-I/O
- * no-op behavior for V2 maintenance when no deployment exists on the active network.
+ * Verifies per-network deployment constant resolution, config override precedence, the shipped mainnet
+ * settlement, and zero-I/O provision maintenance while a network ships no hub.
  */
 class LD2DeploymentFallbackSpec extends TestKit(ActorSystem("LD2DeploymentFallbackSpec"))
   with AnyFlatSpecLike with Matchers with BeforeAndAfterAll with MockitoSugar {
@@ -77,18 +77,28 @@ class LD2DeploymentFallbackSpec extends TestKit(ActorSystem("LD2DeploymentFallba
     LD2ArbSource.configuredHubIds(customHub, NetworkType.TESTNET, Some(shippedNft), Some(shippedHub)) shouldBe Some(overrideHub)
   }
 
-  "LD2Execution maintenance" should "return None without touching the node when no deployment exists" in {
-    LD2Deployment.settlementNft(NetworkType.MAINNET) shouldBe None
+  private val mainnetSettlementNft = "5cfadd8a09a53c556d61b2a9ccd13ab5079056c52c6dce5e497f15175a97c2d9"
+
+  "The mainnet deployment" should "ship the launched settlement NFT and no hub until one is created" in {
+    LD2Deployment.settlementNft(NetworkType.MAINNET).map(_.toString) shouldBe Some(mainnetSettlementNft)
+    LD2Deployment.hubIds(NetworkType.MAINNET) shouldBe None
+    LD2ArbSource.configuredScripts(Configuration.empty, NetworkType.MAINNET)
+      .map(_.protocol.settlementNft.toString) shouldBe Some(mainnetSettlementNft)
+    LD2ArbSource.configuredHubIds(Configuration.empty, NetworkType.MAINNET) shouldBe None
+  }
+
+  "LD2Execution provision maintenance" should "do nothing and read nothing on mainnet while no hub is shipped" in {
     val node = mock[NodeContext]
     val index = mock[LDPoolIndex]
     val engine = TestProbe()
     when(node.getNetwork).thenReturn(NetworkType.MAINNET)
-    val shipped = Configuration(ConfigFactory.parseResources("application.conf").resolve())
+    // Client routes on, so only the missing hub can stop the pass
+    val shipped = Configuration.from(Map("lithosdex-v2.client.enabled" -> true))
+      .withFallback(Configuration(ConfigFactory.parseResources("application.conf").resolve()))
     val exec = new LD2Execution(node, index, shipped, system, engine.ref)
 
-    exec.maintain(Some(1L), None, refresh = true) shouldBe None
     exec.maintainProvisions() shouldBe None
-    exec.advanceCreations() shouldBe None
     verifyNoInteractions(index)
+    verify(node, never()).getNodeApi
   }
 }

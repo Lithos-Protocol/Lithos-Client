@@ -22,6 +22,10 @@ import scala.util.{Failure, Success, Try}
  * is read only when no id is known, which is at start and after a stake is lost. Every method here reads the
  * node, so none may run on an actor's thread.
  *
+ * A block of this miner's also splits the input its LithosDex V2 settlement needs off the stake, since only the
+ * miner's own P2PK can authorize one. Top-ups sent to the address are noted as extras and folded in by that
+ * split, so the stake stays one box.
+ *
  * @param target `batching.arb.stakeNanoErg` while arb is active, else 0, which hands out no stake and reads nothing
  */
 @Singleton
@@ -43,6 +47,10 @@ class ArbStake(api: () => NodeApi, val contract: Contract, network: NetworkType,
   @volatile private var held: Option[Held] = None
   /** The height and parent block the stake was last checked for. */
   @volatile private var checked: Option[(Int, String)] = None
+  /** Other boxes at the arb address to fold into the stake, by id, as the last address read found them. */
+  @volatile private var noted: Vector[String] = Vector.empty
+  /** The noted boxes the last check found unspent, for the height and parent in `checked`. */
+  @volatile private var extras: Vector[NodeBox] = Vector.empty
   @volatile private var stopped = false
   private var warnedEmpty = false
   private var warnedNoIndex = false
@@ -79,6 +87,7 @@ class ArbStake(api: () => NodeApi, val contract: Contract, network: NetworkType,
         case Success(next) =>
           held = next
           checked = Some(height -> parentId)
+          extras = next.fold(Vector.empty[NodeBox])(h => confirmedExtras(h.box.boxId))
           if (next.isEmpty && !warnedEmpty) {
             warnedEmpty = true
             logger.warn(s"No box of at least $MinStakeNanoErg nanoERG without tokens is at the arb address $address, " +
@@ -114,11 +123,41 @@ class ArbStake(api: () => NodeApi, val contract: Contract, network: NetworkType,
     }
   }
 
+  /**
+   * The other boxes at the arb address that the stake check for `height` on `parentId` found in the confirmed UTXO
+   * set, largest first. The first transaction of a block to spend the stake may spend these with it, folding a
+   * top-up into the stake. Empty unless that check ran and found a stake.
+   */
+  def extrasAt(height: Int, parentId: String): Vector[NodeBox] =
+    if (active && checked.contains(height -> parentId)) extras else Vector.empty
+
+  /**
+   * Notes boxes an address read found at the arb address besides the stake, so the next stake check looks them up.
+   * Usable boxes only, largest first, at most [[MaxExtras]]: dust sent to the address is never folded in.
+   */
+  def noteExtras(boxes: Seq[NodeBox]): Unit = lock.synchronized {
+    val stakeId = held.map(_.box.boxId)
+    noted = boxes.filter(b => usable(b, tree) && !stakeId.contains(b.boxId)).sortBy(b => (-b.value, b.boxId))
+      .map(_.boxId).distinct.take(MaxExtras).toVector
+  }
+
+  /** Notes one box this client just sent to the arb address, ahead of the next address read. */
+  def noteExtra(boxId: String): Unit = lock.synchronized {
+    if (boxId.matches("[0-9a-f]{64}") && !noted.contains(boxId)) noted = (boxId +: noted).take(MaxExtras)
+  }
+
+  /** The noted boxes still unspent in the confirmed UTXO set, other than the stake. A failed read skips the box. */
+  private def confirmedExtras(stakeId: String): Vector[NodeBox] =
+    noted.filterNot(_ == stakeId).flatMap { id =>
+      Try(api().boxById(id).get).toOption.flatten.filter(box => box.boxId == id && usable(box, tree))
+    }.sortBy(b => (-b.value, b.boxId))
+
   /** Stops handing out the stake and forgets it, so a reclaim can spend it. Lasts until `resume` or a restart. */
   def pause(): Unit = lock.synchronized {
     stopped = true
     held = None
     checked = None
+    extras = Vector.empty
   }
 
   /** Undoes `pause`: for a reclaim that found nothing to spend, or when asked to run arb again after one. */
@@ -215,6 +254,9 @@ object ArbStake {
 
   /** Boxes from an address read confirmed by id before giving up on finding a stake among them. */
   private final val MaxVerified = 8
+
+  /** Boxes at the arb address besides the stake that one stake check looks up and one block may fold in. */
+  final val MaxExtras = 4
 
   /**
    * @param successors outputs of cycles built on `box` and the height each was built for, oldest first

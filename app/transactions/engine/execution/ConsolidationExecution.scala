@@ -31,6 +31,23 @@ object ConsolidationExecution {
   private[engine] final case class Selection(boxes: Vector[NodeBox], status: Status)
 
   /**
+   * What one requested consolidation does: the boxes it merges, what they hold, and the wallet after it.
+   *
+   * @param inputs    boxes merged, zero when the outcome is not [[OutcomeEligible]]
+   * @param nanoErgs  ERG of the merged boxes, before the fee
+   * @param tokens    every token they hold, summed per id, all carried to the outputs
+   * @param outputs   boxes the merge creates: one, plus one per further 50 token ids
+   * @param fee       the miner fee
+   * @param burn      ERG paid to the re-emission contract for the re-emission tokens burnt, on mainnet
+   * @param after     wallet boxes once it confirms
+   */
+  final case class Preview(status: Status, inputs: Int, nanoErgs: Long, tokens: Seq[Token], outputs: Int,
+                           fee: Long, burn: Long, after: Long)
+
+  /** A requested consolidation: what it did, and its transaction when one was sent. */
+  final case class Requested(preview: Preview, txId: Option[String], outcome: String)
+
+  /**
    * How one batch's value and tokens are laid out across its outputs.
    *
    * Tokens are summed per id and cut into groups of at most [[MaxTokensPerBox]], one output each,
@@ -163,7 +180,7 @@ object ConsolidationExecution {
  * UTXO count using the ordinary selection, signing, broadcast and reconciliation path, and never
  * runs while higher-priority work is queued.
  */
-private[engine] class ConsolidationExecution(node: NodeContext, api: NodeApi, owner: ActorRef,
+class ConsolidationExecution(node: NodeContext, api: NodeApi, owner: ActorRef,
                                              limits: configs.WalletConfig = configs.WalletConfig.Default)
                                             (implicit ec: ExecutionContext) {
   import ConsolidationExecution._
@@ -180,14 +197,17 @@ private[engine] class ConsolidationExecution(node: NodeContext, api: NodeApi, ow
    * Build, sign and send one batch. Every bound is checked per transaction rather than per pass,
    * because each is submitted on its own and a batch that breaches one must not stop the others.
    */
-  private def sendOne(ctx: org.ergoplatform.appkit.BlockchainContext,
-                      batch: Vector[NodeBox], alive: () => Boolean): String = {
-    val inputs = batch.map { box =>
+  private def inputsOf(ctx: org.ergoplatform.appkit.BlockchainContext, batch: Vector[NodeBox]): Vector[InputUTXO] =
+    batch.map { box =>
       val input = box.toInputUTXO(ctx)
       require(input.id.toString == box.boxId && input.bytes.length <= limits.maxInputBytes,
         "consolidation input identity or byte budget is invalid")
       input
     }
+
+  private def sendOne(ctx: org.ergoplatform.appkit.BlockchainContext,
+                      batch: Vector[NodeBox], alive: () => Boolean): EngineBroadcast.Result = {
+    val inputs = inputsOf(ctx, batch)
     val fee = EngineWalletState.MaintenanceFee
     val obligation = Eip27Adjustment.obligation(inputs, node.getNetwork)
     val plan = outputPlan(inputs, fee, obligation)
@@ -212,8 +232,69 @@ private[engine] class ConsolidationExecution(node: NodeContext, api: NodeApi, ow
       val result = new EngineBroadcast(owner, api, timeout.duration).send(signed, Seq(allocation), "consolidation", alive)
       logger.info(s"Sent transaction ${result.txId} to consolidate ${inputs.size} wallet box(es) " +
         s"into ${outputs.size} holding ${merged.size} token id(s): ${result.outcome}")
-      result.outcome
+      result
     } finally allocation.release()
+  }
+
+  /** Whether an earlier consolidation still owns inputs, which a new one must wait out. */
+  private def settling(): Boolean =
+    Await.result((owner ? GetEngineHolds).mapTo[EngineHolds], timeout.duration)
+      .holds.exists(_.operation == "consolidation")
+
+  /** The one batch a requested consolidation takes: the oldest eligible boxes, two at least, one transaction's worth. */
+  private def chooseOne(ctx: org.ergoplatform.appkit.BlockchainContext, target: Int): (Status, Vector[NodeBox]) = {
+    val observed = observation()
+    val owned = Await.result((owner ? GetOwnedInputIds).mapTo[Set[String]], timeout.duration)
+    val plan = select(api, node.getNodeWallet.signableTrees, owned ++ observed.snapshot.get.spent, ctx.getHeight,
+      target, minInputs = 2, limits, transactions = 1, node.getNodeWallet.rewardTrees.keySet)
+    val batch = plan.boxes.take(math.max(0, limits.maxOptionalInputs - owned.size))
+    if (batch.size < 2) (plan.status.copy(outcome = OutcomeNoWork), Vector.empty) else (plan.status, batch)
+  }
+
+  private def previewOf(ctx: org.ergoplatform.appkit.BlockchainContext, status: Status,
+                        batch: Vector[NodeBox]): Preview =
+    if (batch.isEmpty) Preview(status, 0, 0L, Seq.empty, 0, 0L, 0L, status.total)
+    else {
+      val inputs = inputsOf(ctx, batch)
+      val fee = EngineWalletState.MaintenanceFee
+      val burn = Eip27Adjustment.obligation(inputs, node.getNetwork)
+      val plan = outputPlan(inputs, fee, burn)
+      Preview(status, inputs.size, inputs.foldLeft(0L)((sum, in) => Math.addExact(sum, in.value)),
+        plan.flatMap(_._1), plan.size, fee, burn, status.total - inputs.size + plan.size)
+    }
+
+  /**
+   * What [[request]] would send now, sending nothing. Moves the wallet towards `target` boxes in one
+   * transaction of at most `wallet.max-inputs` boxes, the oldest first, whatever `wallet.consolidation` says.
+   */
+  def preview(target: Int): Preview = {
+    require(target > 0, "targetUtxos must be positive")
+    if (settling()) {
+      val status = Status(0, target, 0, None, None, None, targetUnreachable = false, OutcomeAwaitingReconciliation)
+      Preview(status, 0, 0L, Seq.empty, 0, 0L, 0L, 0L)
+    } else node.getClient.execute { ctx =>
+      val (status, batch) = chooseOne(ctx, target)
+      previewOf(ctx, status, batch)
+    }
+  }
+
+  /** One consolidation on request: the batch [[preview]] describes, signed and sent. */
+  def request(target: Int, alive: () => Boolean): Requested = {
+    require(target > 0, "targetUtxos must be positive")
+    if (settling()) {
+      val status = Status(0, target, 0, None, None, None, targetUnreachable = false, OutcomeAwaitingReconciliation)
+      Requested(Preview(status, 0, 0L, Seq.empty, 0, 0L, 0L, 0L), None, OutcomeAwaitingReconciliation)
+    } else node.getClient.execute { ctx =>
+      val (status, batch) = chooseOne(ctx, target)
+      val preview = previewOf(ctx, status, batch)
+      if (batch.isEmpty) Requested(preview, None, status.outcome)
+      else {
+        require(alive(), "consolidation attempt expired")
+        requireStillSpendable(batch.map(_.boxId))
+        val sent = sendOne(ctx, batch, alive)
+        Requested(preview, Some(sent.txId), sent.outcome)
+      }
+    }
   }
 
   /** Read back exactly the chosen boxes and refuse the pass if any is no longer spendable. */
@@ -227,8 +308,7 @@ private[engine] class ConsolidationExecution(node: NodeContext, api: NodeApi, ow
   def execute(target: Int, alive: () => Boolean, minInputs: Int = 2, transactions: Int = 1): Status = {
     // One consolidation at a time. Chaining a second onto an unconfirmed first would build a run of
     // unconfirmed spends that a single rejection invalidates end to end.
-    val holds = Await.result((owner ? GetEngineHolds).mapTo[EngineHolds], timeout.duration)
-    if (holds.holds.exists(_.operation == "consolidation"))
+    if (settling())
       return Status(0, target, 0, None, None, None, false, OutcomeAwaitingReconciliation)
 
     val observed = observation()
@@ -258,7 +338,7 @@ private[engine] class ConsolidationExecution(node: NodeContext, api: NodeApi, ow
       if (affordable.isEmpty) plan.status.copy(outcome = OutcomeNoWork)
       else {
         // Per batch, so one that cannot be built or sent does not discard the ones already away.
-        val outcomes = affordable.map(batch => Try(sendOne(ctx, batch, alive)))
+        val outcomes = affordable.map(batch => Try(sendOne(ctx, batch, alive).outcome))
         outcomes.foreach(_.failed.foreach(ex =>
           logger.warn(s"One consolidation transaction failed: ${ex.getMessage}")))
         val sent = outcomes.flatMap(_.toOption)

@@ -9,6 +9,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
 import play.api.Configuration
+import play.api.libs.json.Json
 import play.api.mvc.{Action, AnyContent, Result}
 import play.api.test.Helpers._
 import play.api.test.{FakeRequest, Helpers}
@@ -47,13 +48,24 @@ class WalletApiControllerSpec
   private val arbStake = WalletArbStake("arbAddress", enabled = true, paused = false, "10000000000", "10000000000",
     1, "10000000000")
 
+  private val consolidationCheck = WalletConsolidationCheck("eligible", 32, 40, 38, 9, 1, 32, "4500000000",
+    Seq(WalletToken(litId, Some("LIT"), Some("LIT"), Some(9), "7", verified = true)), "1000000", "0", Some(1000L))
+
   private class StubApi(onBalances: => WalletBalances = balances,
                         onClaim: => WalletRewardClaimResult = WalletRewardClaimResult(Seq.empty, "0"),
                         onArb: => WalletArbStake = arbStake,
                         onReclaim: => WalletArbReclaimResult =
                           WalletArbReclaimResult("ab" * 32, 1, "10000000000", "accepted", 0),
-                        onResume: => WalletArbStake = arbStake)
+                        onResume: => WalletArbStake = arbStake,
+                        onConsolidate: WalletConsolidationRequest => WalletConsolidationResult =
+                          _ => WalletConsolidationResult("cd" * 32, "accepted", consolidationCheck))
     extends WalletApi {
+    @volatile var consolidationAsked = Vector.empty[WalletConsolidationRequest]
+    override def checkConsolidation(request: WalletConsolidationRequest): WalletConsolidationCheck = {
+      consolidationAsked :+= request
+      consolidationCheck
+    }
+    override def consolidate(request: WalletConsolidationRequest): WalletConsolidationResult = onConsolidate(request)
     override def getArbStake: WalletArbStake = onArb
     override def resumeArbStake: WalletArbStake = onResume
     override def reclaimArbStake: WalletArbReclaimResult = onReclaim
@@ -193,6 +205,44 @@ class WalletApiControllerSpec
     val refused = call(pending.resumeArbStake(), POST, "/wallet/arb/resume", Some(apiKey))
     status(refused) shouldBe UNPROCESSABLE_ENTITY
     contentAsString(refused) should include("pending transaction")
+  }
+
+  "POST /wallet/consolidate/check" should "need the api_key, and pass the body's target or none" in {
+    val stub = new StubApi()
+    val c = controller(stub)
+    status(call(c.checkConsolidation(), POST, "/wallet/consolidate/check", None)) shouldBe FORBIDDEN
+    stub.consolidationAsked shouldBe empty
+    val result = call(c.checkConsolidation(), POST, "/wallet/consolidate/check", Some(apiKey))
+    status(result) shouldBe OK
+    (contentAsJson(result) \ "boxesMerged").as[Int] shouldBe 9
+    (contentAsJson(result) \ "minerFeeNanoErgs").as[String] shouldBe "1000000"
+    val targeted = c.checkConsolidation().apply(FakeRequest(POST, "/wallet/consolidate/check")
+      .withHeaders("api_key" -> apiKey).withJsonBody(Json.obj("targetUtxos" -> 8)))
+    status(targeted) shouldBe OK
+    stub.consolidationAsked shouldBe Vector(WalletConsolidationRequest(None), WalletConsolidationRequest(Some(8)))
+    val malformed = c.checkConsolidation().apply(FakeRequest(POST, "/wallet/consolidate/check")
+      .withHeaders("api_key" -> apiKey).withJsonBody(Json.obj("targetUtxos" -> "many")))
+    status(malformed) shouldBe BAD_REQUEST
+  }
+
+  "POST /wallet/consolidate" should "need the api_key, answer the transaction, and be 422 with nothing to merge" in {
+    var sent = 0
+    val c = controller(new StubApi(onConsolidate = _ => {
+      sent += 1; WalletConsolidationResult("cd" * 32, "accepted", consolidationCheck)
+    }))
+    status(call(c.consolidate(), POST, "/wallet/consolidate", None)) shouldBe FORBIDDEN
+    sent shouldBe 0
+    val result = call(c.consolidate(), POST, "/wallet/consolidate", Some(apiKey))
+    status(result) shouldBe OK
+    (contentAsJson(result) \ "txId").as[String] shouldBe "cd" * 32
+    (contentAsJson(result) \ "outcome").as[String] shouldBe "accepted"
+    (contentAsJson(result) \ "check" \ "boxesAfter").as[Long] shouldBe 32L
+    sent shouldBe 1
+    val idle = controller(new StubApi(onConsolidate = _ =>
+      throw LithosApiErrors.LithosUnprocessable("nothing to consolidate: the wallet holds 12 box(es)")))
+    val refused = call(idle.consolidate(), POST, "/wallet/consolidate", Some(apiKey))
+    status(refused) shouldBe UNPROCESSABLE_ENTITY
+    contentAsString(refused) should include("nothing to consolidate")
   }
 
   "GET /wallet/tokens/verified" should "be open, so a page can draw it before a key is entered" in {

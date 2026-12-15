@@ -7,7 +7,7 @@ import configs.NodeContext
 import mutations.NodeWallet
 import node.MutationConversions._
 import node.NodeApi
-import node.model.{MempoolOptions, NodeBox}
+import node.model.MempoolOptions
 import org.ergoplatform.appkit.{BlockchainContext, NetworkType, UnsignedTransaction}
 import transactions.batching.arb.ArbStake
 import transactions.engine.EngineBroadcast
@@ -25,14 +25,23 @@ object ArbReserveExecution {
    */
   final case class Status(outcome: String, walletValue: Long, stake: Long, txId: Option[String] = None)
 
-  /** A confirmed box of at least the stake is at the arb address, so nothing is sent and nothing more is due. */
+  /** The confirmed boxes at the arb address hold enough of the stake, so nothing is sent until the next check. */
   final val OutcomeHeld = "held"
-  /** The wallet's spendable ERG is under twice the stake. */
+  /** Sending would leave the wallet's spendable ERG under the stake. */
   final val OutcomeShort = "short"
-  /** A box of at least the stake is in the mempool on its way there, so nothing is sent until it is seen again. */
+  /** A box that could serve as stake or top-up is in the mempool on its way there, so nothing is sent yet. */
   final val OutcomePending = "pending"
   /** A reclaim paused arb, so none is sent until arb is resumed or the client restarts. */
   final val OutcomePaused = "paused"
+  /** The arb address holds no stake, and this attempt may only top one up. */
+  final val OutcomeEmpty = "empty"
+
+  /**
+   * A stake below this share of `stakeNanoErg` is topped back up to it. Each of this miner's blocks with a V2
+   * settlement takes the chain's producer input from the stake, so the stake shrinks a little at a time; the
+   * slack keeps one top-up, and its fee, for many such blocks.
+   */
+  final val RefillBelowBps: Long = 9000L
 
   /** What a reclaim sent: `boxes` holding `nanoErgs` back to the first address, with `left` boxes still there. */
   final case class Reclaimed(txId: String, boxes: Int, nanoErgs: Long, outcome: String, reason: Option[String],
@@ -48,10 +57,6 @@ object ArbReserveExecution {
   final val ChangeFloor: Long = 10L * UTXO.MIN_CHANGE
 
   final val RequestTimeout: FiniteDuration = 40.seconds
-
-  /** Whether `boxes` hold a stake of full size: ERG only, at `tree`, of at least `stake`. */
-  def funded(boxes: Seq[NodeBox], tree: String, stake: Long): Boolean =
-    boxes.exists(box => ArbStake.usable(box, tree) && box.value >= stake)
 
   /** The reserve: `inputs` to one box of exactly `stake` at `stakeTo`, the fee, and the change to the first address. */
   def reserveTx(ctx: BlockchainContext, wallet: NodeWallet, inputs: Seq[InputUTXO], stakeTo: Contract, stake: Long,
@@ -86,8 +91,10 @@ object ArbReserveExecution {
 
 /**
  * Moves the arb stake between the wallet and the arb address. The reserve sends one box of the stake's size
- * there, funded by an ordinary wallet selection, when the address holds none; the reclaim sends everything at
- * the address back to the first address. Both keep the ERG under this wallet's own key: only the fees leave.
+ * there, funded by an ordinary wallet selection, when the address holds none, and tops a stake that has fallen
+ * under [[ArbReserveExecution.RefillBelowBps]] of its size back up with a second box, which the next block of
+ * this miner's to spend the stake folds into it. The reclaim sends everything at the address back to the first
+ * address. All of it keeps the ERG under this wallet's own key: only the fees leave.
  */
 private[engine] class ArbReserveExecution(node: NodeContext, api: NodeApi, owner: ActorRef, stakes: ArbStake,
                           limits: configs.WalletConfig = configs.WalletConfig.Default,
@@ -99,38 +106,64 @@ private[engine] class ArbReserveExecution(node: NodeContext, api: NodeApi, owner
   private implicit val timeout: Timeout = Timeout(requestTimeout)
 
   /**
-   * Sends the stake to the arb address unless one of full size is there, known by id or on its way, the stake
-   * was reclaimed, or the wallet holds under twice the stake. A failed read throws, so nothing is sent on a
-   * guess.
+   * Keeps the stake at the arb address. With no usable box there it sends a whole stake, when `create` allows;
+   * with boxes there holding under [[RefillBelowBps]] of the stake between them it sends the shortfall. Either
+   * way nothing is sent while a box is on its way there, after a reclaim, or when the wallet would keep less than
+   * a stake's worth. The boxes found are noted so the next stake check folds them in. A failed read throws, so
+   * nothing is sent on a guess.
    */
-  def execute(alive: () => Boolean): Status = {
+  def execute(alive: () => Boolean, create: Boolean = true): Status = {
     val stake = stakes.target
     require(stake > 0L, "arb is not active")
     if (stakes.paused) Status(OutcomePaused, 0L, stake)
-    else if (stakes.known().get.exists(_.value >= stake) || funded(stakes.boxes().get, stakes.tree, stake))
-      Status(OutcomeHeld, 0L, stake)
-    else if (funded(stakes.boxes(MempoolOptions.WithMempool).get, stakes.tree, stake)) Status(OutcomePending, 0L, stake)
     else {
-      val spendable = Await.result((owner ? EngineWalletMessages.GetSpendableBalance)
-        .mapTo[EngineWalletMessages.SpendableBalance], requestTimeout).nanoErgs
-      if (BigInt(spendable) < BigInt(stake) * ReserveMultiple) Status(OutcomeShort, spendable, stake)
+      val known = stakes.known().get
+      val atAddress = stakes.boxes().get
+      val there = (known.toVector ++ atAddress.filter(ArbStake.usable(_, stakes.tree)))
+        .groupBy(_.boxId).values.map(_.head).toVector
+      stakes.noteExtras(there)
+      val held = there.foldLeft(BigInt(0))((sum, box) => sum + box.value)
+      val refill = there.nonEmpty
+      if (refill && held * 10000 >= BigInt(stake) * RefillBelowBps) Status(OutcomeHeld, 0L, stake)
+      else if (!refill && !create) Status(OutcomeEmpty, 0L, stake)
       else {
-        require(alive(), "arb reserve attempt expired")
-        val wallet = node.getNodeWallet
-        val allocation = EngineFunding(owner, limits.reservationTimeoutMs.milliseconds, ec)
-          .reserve(Math.addExact(Math.addExact(stake, Fee), ChangeFloor), Seq.empty)
-        // Released however the send ends; a broadcast input stays owned until reconciliation resolves it
-        try node.getClient.execute { ctx =>
-          val unsigned = reserveTx(ctx, wallet, allocation.inputs, stakes.contract, stake, Fee)
-          require(alive() && !stakes.paused, "arb reserve attempt expired")
-          val result = new EngineBroadcast(owner, api, requestTimeout)
-            .send(wallet.sign(unsigned), Seq(allocation), "arb-reserve", alive)
-          logger.info(s"Sent transaction ${result.txId} moving $stake nanoERG from ${allocation.inputs.size} wallet " +
-            s"box(es) to the arb address ${stakes.address}: ${result.outcome}")
-          Status(result.outcome, spendable, stake, Some(result.txId))
-        } finally allocation.release()
+        // A top-up is never under a stake's minimum, so the stake check takes it rather than passing it as dust
+        val amount = if (refill) (BigInt(stake) - held).max(BigInt(ArbStake.MinStakeNanoErg)).toLong else stake
+        // Only a box that could serve as stake or top-up is on its way; dust sent there is not
+        val confirmed = (there ++ atAddress).map(_.boxId).toSet
+        val incoming = stakes.boxes(MempoolOptions.WithMempool).get
+          .exists(box => ArbStake.usable(box, stakes.tree) && !confirmed.contains(box.boxId))
+        if (incoming) Status(OutcomePending, 0L, amount)
+        else {
+          val spendable = Await.result((owner ? EngineWalletMessages.GetSpendableBalance)
+            .mapTo[EngineWalletMessages.SpendableBalance], requestTimeout).nanoErgs
+          // The wallet keeps a stake's worth outside the arb address: twice the stake for a whole one
+          if (BigInt(spendable) < BigInt(amount) + BigInt(stake) * (ReserveMultiple - 1))
+            Status(OutcomeShort, spendable, amount)
+          else send(alive, amount, spendable, if (refill) "arb-refill" else "arb-reserve")
+        }
       }
     }
+  }
+
+  /** One box of `amount` from the wallet to the arb address, noted for the next stake check once it is accepted. */
+  private def send(alive: () => Boolean, amount: Long, spendable: Long, operation: String): Status = {
+    require(alive(), "arb reserve attempt expired")
+    val wallet = node.getNodeWallet
+    val allocation = EngineFunding(owner, limits.reservationTimeoutMs.milliseconds, ec)
+      .reserve(Math.addExact(Math.addExact(amount, Fee), ChangeFloor), Seq.empty)
+    // Released however the send ends; a broadcast input stays owned until reconciliation resolves it
+    try node.getClient.execute { ctx =>
+      val unsigned = reserveTx(ctx, wallet, allocation.inputs, stakes.contract, amount, Fee)
+      require(alive() && !stakes.paused, "arb reserve attempt expired")
+      val signed = wallet.sign(unsigned)
+      val result = new EngineBroadcast(owner, api, requestTimeout).send(signed, Seq(allocation), operation, alive)
+      if (result.outcome == EngineBroadcast.Accepted)
+        stakes.noteExtra(InputUTXO(signed.getOutputsToSpend.get(0)).id.toString)
+      logger.info(s"Sent transaction ${result.txId} moving $amount nanoERG from ${allocation.inputs.size} wallet " +
+        s"box(es) to the arb address ${stakes.address} ($operation): ${result.outcome}")
+      Status(result.outcome, spendable, amount, Some(result.txId))
+    } finally allocation.release()
   }
 
   /**

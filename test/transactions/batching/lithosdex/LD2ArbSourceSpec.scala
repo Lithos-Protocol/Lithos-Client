@@ -360,7 +360,76 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     }
   }
 
-  it should "close an opening gap with an order-less arb batch before the pair's orders" in {
+  it should "close an opening gap with an order-less arb batch before the pair's orders" in
+    withOpeningGap() { run =>
+      val bundles = run.source.build(run.parent, run.height, run.genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8)
+      bundles should have size 1
+
+      // [init, arb, order batch]: the arb spends no order, the next batch spends the order.
+      val members = bundles.head.members
+      members.map(_.kind) shouldBe Vector.fill(3)(LD2ArbSource.SettlementKind)
+      members(1).inputIds should not contain run.orderBox.id.toString
+      members(2).inputIds should contain(run.orderBox.id.toString)
+      members(1).inputIds should contain allOf (run.hubBox.id.toString, run.clBox.id.toString)
+    }
+
+  it should "split the producer input off the arb stake, folding in a top-up, and ask the wallet for nothing" in
+    withOpeningGap(stakeValues = Seq(10L * Parameters.OneErg, 2L * Parameters.OneErg)) { run =>
+      val Seq(stake, topUp) = run.stakes
+      var noted = Vector.empty[String]
+      val funding = LD2ArbSource.StakeFunding(toIndexed(stake).box, Vector(toIndexed(topUp).box),
+        id => { noted :+= id; true })
+      val bundles = run.source.build(run.parent, run.height, run.genesis, Seq.empty, 15.seconds.fromNow,
+        maxTransactions = 8, stake = Some(funding))
+      bundles should have size 1
+
+      // [split, init, arb, order batch], all settlement transactions offered as one bundle
+      val members = bundles.head.members
+      members.map(_.kind) shouldBe Vector.fill(4)(LD2ArbSource.SettlementKind)
+      members.head.inputIds shouldBe Set(stake.id.toString, topUp.id.toString)
+      val split = NodeCodecs.transaction(new JsonParser().parse(members.head.json).getAsJsonObject)
+      val Seq(producerOut, successor) = split.outputs
+      producerOut.ergoTree shouldBe run.producer.contract.ergoTreeHex
+      successor.ergoTree shouldBe stake.contract.ergoTreeHex
+      producerOut.value + successor.value shouldBe 12L * Parameters.OneErg
+      // The initialization spends the split's producer output, never a wallet box
+      members(1).inputIds should contain(producerOut.boxId)
+      members.flatMap(_.inputIds) should not contain run.producerBox.id.toString
+      noted shouldBe Vector(successor.boxId)
+      run.selections.get shouldBe 0
+    }
+
+  it should "fund the producer input from the wallet, avoiding boxes already spent, when the stake cannot" in
+    withOpeningGap(stakeValues = Seq(ArbStakeFloor)) { run =>
+      val funding = LD2ArbSource.StakeFunding(toIndexed(run.stakes.head).box, Vector.empty, _ => true)
+      val bundles = run.source.build(run.parent, run.height, run.genesis, Seq.empty, 15.seconds.fromNow,
+        maxTransactions = 8, stake = Some(funding))
+      bundles should have size 1
+      val members = bundles.head.members
+      members should have size 3
+      members.head.inputIds should contain(run.producerBox.id.toString)
+      members.flatMap(_.inputIds) should not contain run.stakes.head.id.toString
+      run.selections.get shouldBe 1
+      // The candidate's own spends go to the wallet as boxes to pass over
+      run.avoided.get should contain(run.genesis.collateralId)
+    }
+
+  /** A stake at the floor a stake must keep, which cannot also give up a producer input. */
+  private val ArbStakeFloor = transactions.batching.arb.ArbStake.MinStakeNanoErg
+
+  /**
+   * The opening-gap scenario: the hub prices LIT at 2 per ERG and a CL position at 2.375, one order
+   * waits on the pair, and the wallet answers every selection with one 8 ERG producer box. `stakeValues`
+   * are boxes at the producer's arb stake script.
+   */
+  private final case class GapRun(source: LD2ArbSource, parent: String, height: Int,
+                                  genesis: stratum.CollateralData, producer: mutations.NodeWallet,
+                                  producerBox: InputUTXO, orderBox: InputUTXO, hubBox: InputUTXO, clBox: InputUTXO,
+                                  stakes: Seq[InputUTXO],
+                                  selections: java.util.concurrent.atomic.AtomicInteger,
+                                  avoided: java.util.concurrent.atomic.AtomicReference[Set[String]])
+
+  private def withOpeningGap(stakeValues: Seq[Long] = Seq.empty)(check: GapRun => Unit): Unit = {
     val (node, api, producer) = FakeNodeContext()
     when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
@@ -472,25 +541,28 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       when(status.bestFullHeaderId).thenReturn(Some(parent))
       when(api.info()).thenReturn(Success(status))
 
+      val selections = new java.util.concurrent.atomic.AtomicInteger(0)
+      val avoided = new java.util.concurrent.atomic.AtomicReference(Set.empty[String])
       val walletActor = system.actorOf(Props(new Actor {
         override def receive: Receive = {
-          case s: SelectInputs => sender() ! WalletInputs(Seq(producerBox), s.reservationId)
+          case s: SelectInputs =>
+            selections.incrementAndGet()
+            avoided.set(s.avoidIds)
+            sender() ! WalletInputs(Seq(producerBox), s.reservationId)
           case h: HoldReservationForCandidate => sender() ! ReservationHeldForCandidate(h.reservationId, accepted = true)
           case _: ReleaseInputs => ()
         }
       }))
 
+      val stakeContract = arbitrage.contracts.ArbStakeContract.forKey(producer.p2pk.getPublicKey)
+      val stakes = stakeValues.zipWithIndex.map { case (value, i) =>
+        inputAt(UTXO(stakeContract, value), ctx, i, "b7" * 32)
+      }
+
       val source = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(source.prepare(parent), 10.seconds)
-      val bundles = source.build(parent, height, genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8)
-      bundles should have size 1
-
-      // [init, arb, order batch]: the arb spends no order, the next batch spends the order.
-      val members = bundles.head.members
-      members.map(_.kind) shouldBe Vector.fill(3)(LD2ArbSource.SettlementKind)
-      members(1).inputIds should not contain orderBox.id.toString
-      members(2).inputIds should contain(orderBox.id.toString)
-      members(1).inputIds should contain allOf (hubBox.id.toString, clBox.id.toString)
+      check(GapRun(source, parent, height, genesis, producer, producerBox, orderBox, hubBox, clBox, stakes,
+        selections, avoided))
     }
   }
 

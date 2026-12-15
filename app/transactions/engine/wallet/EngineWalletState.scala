@@ -122,7 +122,8 @@ class EngineWalletState @Inject()(nodeContext: NodeContext,
                            deadline: Long, single: Boolean, confirmedOnly: Boolean,
                            reply: ActorRef = sender(), critical: Boolean = criticalMessage,
                            avoidTokens: Set[String] = Set.empty,
-                           requiredTree: Option[String] = None): Unit = {
+                           requiredTree: Option[String] = None,
+                           avoidIds: Set[String] = Set.empty): Unit = {
     val busy = if (critical) criticalSelecting.nonEmpty else selecting.nonEmpty
     val ownershipLimit = if (critical) MAX_ENGINE_INPUTS else MAX_OPTIONAL_INPUTS
     // Worst-case ownership, not the eventual selection size: a request that could not be honoured
@@ -133,7 +134,7 @@ class EngineWalletState @Inject()(nodeContext: NodeContext,
     if (busy && now() < deadline && waitingSelections.count(_.critical == critical) < MaxQueuedSelections &&
       validRequest)
       waitingSelections :+= SelectionRequest(erg, tokens, reservationId, deadline, single, reply,
-        critical, confirmedOnly, avoidTokens, requiredTree)
+        critical, confirmedOnly, avoidTokens, requiredTree, avoidIds)
     else if (busy || now() >= deadline || !validRequest ||
       usedInputs.size + worstCaseInputs > ownershipLimit) {
       val unavailable =
@@ -146,7 +147,9 @@ class EngineWalletState @Inject()(nodeContext: NodeContext,
       val attempt = UUID.randomUUID()
       if (critical) { criticalSelecting = Some(attempt); criticalSelectingSince = now() }
       else { selecting = Some(attempt); selectingSince = now() }
-      val excluded = usedInputs.keySet
+      // Boxes the caller knows are taken join the reserved ones. The caller's set can hold a whole
+      // mempool's inputs, so the reserved set, the smaller one, is added to it.
+      val excluded = if (avoidIds.isEmpty) usedInputs.keySet else avoidIds ++ usedInputs.keySet
       val chainedChange = knownOutputs
       Try(Future(client.execute { ctx =>
         inventory.select(ctx, erg, tokens, excluded, single, chainedChange,
@@ -171,7 +174,8 @@ class EngineWalletState @Inject()(nodeContext: NodeContext,
       val request = waitingSelections(ready)
       waitingSelections = waitingSelections.patch(ready, Nil, 1)
       selectWallet(request.erg, request.tokens, request.id, request.deadline,
-        request.single, request.confirmedOnly, request.reply, request.critical, request.avoidTokens, request.requiredTree)
+        request.single, request.confirmedOnly, request.reply, request.critical, request.avoidTokens, request.requiredTree,
+        request.avoidIds)
       ready = nextReady
     }
   }
@@ -593,12 +597,12 @@ class EngineWalletState @Inject()(nodeContext: NodeContext,
       sweepRewardsIfDue()
       finishRefresh()
 
-    case SelectInputs(_, _, reservationId, deadlineMillis, _, _, _, _) if now() >= deadlineMillis =>
+    case SelectInputs(_, _, reservationId, deadlineMillis, _, _, _, _, _) if now() >= deadlineMillis =>
       sender() ! WalletInputs(Seq.empty, reservationId, Some(SelectionExpired))
 
-    case SelectInputs(erg, tokens, reservationId, deadline, single, confirmedOnly, avoidTokens, requiredTree) =>
+    case SelectInputs(erg, tokens, reservationId, deadline, single, confirmedOnly, avoidTokens, requiredTree, avoidIds) =>
       selectWallet(erg, tokens, reservationId, deadline, single, confirmedOnly,
-        avoidTokens = avoidTokens, requiredTree = requiredTree)
+        avoidTokens = avoidTokens, requiredTree = requiredTree, avoidIds = avoidIds)
     case ReserveKnownInputs(_, reservationId, deadlineMillis) if now() >= deadlineMillis =>
       sender() ! WalletInputs(Seq.empty, reservationId, Some(SelectionExpired))
 
@@ -946,5 +950,6 @@ object EngineWalletState {
   private case object SweepFinished
   private case class SelectionRequest(erg: Long, tokens: Seq[Token], id: String,
                                       deadline: Long, single: Boolean, reply: ActorRef, critical: Boolean,
-                                      confirmedOnly: Boolean, avoidTokens: Set[String], requiredTree: Option[String])
+                                      confirmedOnly: Boolean, avoidTokens: Set[String], requiredTree: Option[String],
+                                      avoidIds: Set[String])
 }
