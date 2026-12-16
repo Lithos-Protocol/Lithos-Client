@@ -20,9 +20,9 @@ object LD2Deployment {
 
   // -- Mainnet deployment IDs -------------------------------------------------------------------
   final val SETTLEMENT_NFT_MAINNET: String      = "5cfadd8a09a53c556d61b2a9ccd13ab5079056c52c6dce5e497f15175a97c2d9"
-  final val HUB_POOL_NFT_MAINNET: String        = ""
-  final val HUB_VAULT_NFT_MAINNET: String       = ""
-  final val HUB_PROVISION_TOKEN_MAINNET: String = ""
+  final val HUB_POOL_NFT_MAINNET: String        = "b46443d8483517c523df17b31283f4f48816a1550f2a0e1574370bd784b097ee"
+  final val HUB_VAULT_NFT_MAINNET: String       = "dcaef15a234d2fbfb094bd0491578b97addf5c0a22c6650ca33cd346b03f8c4c"
+  final val HUB_PROVISION_TOKEN_MAINNET: String = "a628cf1183f4046ba31823d5ff24ab9b80ba2a91a32436ad43eeb94af51a61d5"
 
   /** Shipped settlement singleton NFT for `network`, or `None` until that network is deployed. */
   def settlementNft(network: NetworkType): Option[ErgoId] =
