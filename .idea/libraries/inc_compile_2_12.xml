@@ -1,9 +1,0 @@
-<component name="libraryTable">
-  <library name="inc_compile_2.12">
-    <CLASSES>
-      <root url="jar://$PROJECT_DIR$/lithos-lib/target/scala-2.12/zinc/inc_compile_2.12.zip!/" />
-    </CLASSES>
-    <JAVADOC />
-    <SOURCES />
-  </library>
-</component>

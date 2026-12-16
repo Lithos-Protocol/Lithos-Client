@@ -1,12 +1,17 @@
 /.idea/
 /.bsp/
 /.lithos/
-/.claude/
-ERGOSCRIPT_RULES.MD
+/.cache/
+/.ergo/
 
-/lithos-lib/target
-/test/contracts/sandbox/
-/test/contracts/old/
-/target
+/target/
 /lithos-lib/target/
 /project/target/
+/project/project/target/
+/test/contracts/sandbox/
+/test/contracts/old/
+
+/RUNNING_PID
+/logs/
+/ergo.log
+hs_err_pid*.log
