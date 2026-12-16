@@ -407,9 +407,17 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
     shipped.get[Int]("lithosdex-v2.settlement.maxBatchesPerBlock") shouldBe
       transactions.batching.lithosdex.LD2ArbSource.DefaultMaxBatchesPerBlock
 
-    // Mainnet stays inactive until its deployment IDs exist.
-    lithosdex.v2.LD2Deployment.settlementNft(org.ergoplatform.appkit.NetworkType.MAINNET) shouldBe None
+    // Mainnet ships its settlement singleton and no hub yet.
+    lithosdex.v2.LD2Deployment.settlementNft(org.ergoplatform.appkit.NetworkType.MAINNET).map(_.toString) shouldBe
+      Some(lithosdex.v2.LD2Deployment.SETTLEMENT_NFT_MAINNET)
     lithosdex.v2.LD2Deployment.hubIds(org.ergoplatform.appkit.NetworkType.MAINNET) shouldBe None
+
+    // Every shipped venue parses, once: a malformed entry would be dropped without a warning.
+    val shippedVenues = shipped.get[Seq[String]]("lithosdex-v2.settlement.legacyVenues")
+    shippedVenues should not be empty
+    shippedVenues.distinct shouldEqual shippedVenues
+    transactions.batching.lithosdex.LD2ArbSource.configuredLegacyVenues(shipped)
+      .map { case (nft, kind) => s"$nft:$kind" } shouldEqual shippedVenues
 
     // ConfigValidation rejects malformed lithosdex-v2.* and batching.arb.lithosdexV2.* keys.
     def withOverrides(hocon: String): Configuration =
