@@ -19,10 +19,10 @@ object LD2Deployment {
   final val HUB_PROVISION_TOKEN_TESTNET: String = "dc964bf258e07b78f4eb2c2c1848200a33c8886f920671c96b090c7962cf6b3c"
 
   // -- Mainnet deployment IDs -------------------------------------------------------------------
-  final val SETTLEMENT_NFT_MAINNET: String      = "5cfadd8a09a53c556d61b2a9ccd13ab5079056c52c6dce5e497f15175a97c2d9"
-  final val HUB_POOL_NFT_MAINNET: String        = "b46443d8483517c523df17b31283f4f48816a1550f2a0e1574370bd784b097ee"
-  final val HUB_VAULT_NFT_MAINNET: String       = "dcaef15a234d2fbfb094bd0491578b97addf5c0a22c6650ca33cd346b03f8c4c"
-  final val HUB_PROVISION_TOKEN_MAINNET: String = "a628cf1183f4046ba31823d5ff24ab9b80ba2a91a32436ad43eeb94af51a61d5"
+  final val SETTLEMENT_NFT_MAINNET: String      = "6a1080233390fc1c76682fbe40c83d042b124a77b0a46b78d37138031fc6a4ac"
+  final val HUB_POOL_NFT_MAINNET: String        = "ed8ef09f85f235cab62f83b183a5c0a38725ecf3ab786d90ad63cbe20a491f5b"
+  final val HUB_VAULT_NFT_MAINNET: String       = "b99fba19f68c7fe6008515989ebcadcc9a7abd95a837fedd8fccc18fa2456386"
+  final val HUB_PROVISION_TOKEN_MAINNET: String = "7392bf816b89742a792b6ba8593f2407d4550ef22fc5c2b00d7d83e1ddd8c3fb"
 
   /** Shipped settlement singleton NFT for `network`, or `None` until that network is deployed. */
   def settlementNft(network: NetworkType): Option[ErgoId] =
