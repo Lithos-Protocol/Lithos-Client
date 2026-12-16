@@ -64,7 +64,7 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
     val config = inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)),
       Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)), ctx, 9, "76" * 32)
     val holding = inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-      Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 6)
+      Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 0)
     LD2SettlementBuilder.GuardData(emission, beacon, config, holding)
   }
 

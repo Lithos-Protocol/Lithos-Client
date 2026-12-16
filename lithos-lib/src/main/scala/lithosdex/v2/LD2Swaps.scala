@@ -327,9 +327,10 @@ object LD2Swaps {
     val expectedTokens = if (xIsErg) 3 else 4
     require(input.tokens.size == expectedTokens && input.tokens.head.amount == 1L, "Invalid full-range token layout")
     val poolNft = input.tokens.head.id
+    // The vault NFT is in the set too, so `fullRangeIds` can never refuse a pool this accepts.
     require(
-      Set(Some(poolNft), tokenX, Some(tokenY), Some(provisionToken)).flatten.size == expectedTokens,
-      "Full-range token slots must be distinct"
+      Set(Some(poolNft), tokenX, Some(tokenY), Some(provisionToken), Some(vaultNft)).flatten.size == expectedTokens + 1,
+      "Full-range identities must be distinct"
     )
     require(
       (xIsErg || input.tokens(1).id == tokenX.get) &&

@@ -700,9 +700,12 @@ object LD2Settlement {
       if (ri >= assetIdx && rates(ri)._2 > 0) valued * rates(ri)._1 / rates(ri)._2 else valued
     }
 
-  /** Convert `amount` of the final asset back to `pathAssets(assetIdx)` with the contract's exact fold order. */
+  /**
+   * Convert `amount` of the final asset back to `pathAssets(assetIdx)`, undoing the last hop first as
+   * the contract does, so no step floors an amount still counted in another asset's units.
+   */
   def valueToAsset(rates: Vector[(BigInt, BigInt)], assetIdx: Int, amount: BigInt): BigInt =
-    rates.indices.foldLeft(amount) { (valued, ri) =>
+    rates.indices.reverse.foldLeft(amount) { (valued, ri) =>
       if (ri >= assetIdx && rates(ri)._1 > 0) valued * rates(ri)._2 / rates(ri)._1 else valued
     }
 
@@ -758,10 +761,11 @@ object LD2Settlement {
     val rollShare   = routingFee - lpShareAll
     val rollTop     = (rollShare - vRollAdv).max(BigInt(0))
 
+    // Converted before dividing by the total weight, so the share is floored once, in the hop's own units.
     def poolTop(hk: Int, pi: Int): BigInt = {
       val pool  = allRecs(hk).pools(pi)
-      val share = if (totalWeight > 0) lpShareAll * pool.weight / totalWeight else BigInt(0)
-      (valueToAsset(rates, hk + 1, share) - pool.lpAdvance).max(BigInt(0))
+      val share = if (totalWeight > 0) valueToAsset(rates, hk + 1, lpShareAll * pool.weight) / totalWeight else BigInt(0)
+      (share - pool.lpAdvance).max(BigInt(0))
     }
 
     val heldSplits = priorRecords.indices.map { hk =>

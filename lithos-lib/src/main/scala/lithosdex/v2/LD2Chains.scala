@@ -38,11 +38,15 @@ object LD2Chains {
   final val SurplusBoxErg: Long = LD2Settlement.SurplusBoxErg
 
   /**
-   * Default holdback policy: aim low (85% of the estimated top-up for hop k's V2 pools) and cap so
-   * the estimated final net output clears `minOut` by at least 200 bps (2%).
+   * Default holdback policy: hold back 99.9% of hop k's V2 pools' top-up, re-estimated up to
+   * [[HoldbackRounds]] times since holding back changes what later hops carry. The 0.1% keeps an
+   * estimate error from returning intermediate change to the trader; the trader's minimum caps it.
    */
-  final val HoldbackDiscountBps: Long     = 8500L
-  final val HoldbackMinOutMarginBps: Long = 200L
+  final val HoldbackDiscountBps: Long = 9990L
+  final val HoldbackRounds: Int       = 4
+
+  /** The holdback aimed at for an estimated top-up of `owed`. */
+  def aimHoldback(owed: BigInt): BigInt = (owed * HoldbackDiscountBps / 10000L).max(BigInt(0))
 
   /** Maximum V2 pool weight on a fully-routed hop: `10000 bps * 10000`. */
   private val FullRoutedWeight: Long = 100000000L
@@ -369,9 +373,10 @@ object LD2Chains {
    *  1. Simulate remaining hops `k + 1 .. hops - 1` at current single-venue quotes, with each hop's V2
    *     share estimated by [[estimateV2Share]], and run [[LD2Settlement.settleRoute]] against
    *     `entries` to estimate the top-up owed to hop `k`'s V2 pools.
-   *  2. Aim low ([[HoldbackDiscountBps]], 85% of the estimated top-up).
-   *  3. Cap so `hopOut - holdback >= path(k + 1).minAmount` and the estimated final net output stays
-   *     at least `minOut` raised by [[HoldbackMinOutMarginBps]] (2%).
+   *  2. Aim at [[aimHoldback]] of that top-up, re-estimated with the holdback in place up to
+   *     [[HoldbackRounds]] times, capped so `hopOut - holdback >= path(k + 1).minAmount`.
+   *  3. Halve until the estimated final net still clears `minOut`. A holdback barely moves the final
+   *     net, since a short one is charged to the final payout as a gap.
    */
   def estimateHoldback(chain: Chain,
                        hopOut: Long,
@@ -412,24 +417,25 @@ object LD2Chains {
       Some(LD2Settlement.settleRoute(params, entries, pathAssets, prior, rest.last))
     }
 
+    def aimedAt(settled: LD2Settlement.RouteSettlement): Long =
+      aimHoldback(settled.heldSplits(k).owed).min(BigInt(maxByNextMin)).toLong
+
     val baseline = simulate(hopOut, 0L).getOrElse(return 0L)
-    val estTopUp = baseline.heldSplits(k).owed
-    if (estTopUp <= 0) return 0L
-
-    val targetFinal = (BigInt(chain.chain.minOut) * (10000L + HoldbackMinOutMarginBps) + 9999L) / 10000L
-    val headroom    = baseline.finalNet - targetFinal
-    if (headroom <= 0) return 0L
-
-    val capByMinOut = LD2Settlement.valueToAsset(baseline.rates, k + 1, headroom)
-    val aimed       = estTopUp * HoldbackDiscountBps / 10000L
-    var candidate   = aimed.min(BigInt(maxByNextMin)).min(capByMinOut).max(BigInt(0)).toLong
+    var candidate = aimedAt(baseline)
+    var rounds = 1
+    var settledAt = false
+    while (!settledAt && candidate > 0L && rounds < HoldbackRounds) {
+      val next = simulate(hopOut - candidate, candidate).map(aimedAt).getOrElse(0L)
+      settledAt = next == candidate
+      candidate = next
+      rounds += 1
+    }
     if (candidate <= 0L) return 0L
 
-    // Verify nonlinear impact on remaining hops still clears `targetFinal`; shrink if needed.
+    val minOut = BigInt(chain.chain.minOut)
     var tries = 0
     while (candidate > 0L && tries < 8) {
-      val ok = simulate(hopOut - candidate, candidate).exists(_.finalNet >= targetFinal)
-      if (ok) return candidate
+      if (simulate(hopOut - candidate, candidate).exists(_.finalNet >= minOut)) return candidate
       candidate /= 2L
       tries += 1
     }

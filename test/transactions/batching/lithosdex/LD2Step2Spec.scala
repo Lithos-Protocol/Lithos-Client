@@ -150,7 +150,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
     val cfg = inputAt(UTXO(gate, erg, Seq(Token(scripts.protocol.configNft, 1L)),
       Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(protocol.holding.hashedPropBytes)), cctx, 0, "e3" * 32)
     val holding = inputAt(UTXO(protocol.holding, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-      Seq(longs(height, height, 0L), bytes(producer.contract.hashedPropBytes))).setCreationHeight(height - 1), cctx, 2, "e2" * 32)
+      Seq(longs(height, height, 0L), bytes(producer.contract.hashedPropBytes))).setCreationHeight(height - 1), cctx, 0, "e2" * 32)
     val entries = venues.map(_.entry)
     val singIn = inputAt(UTXO(scripts.settlement, erg, Seq(Token(scripts.protocol.settlementNft, 1L)), Seq(
       longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(poolTypes.getOrElse(scripts.poolTypes)),

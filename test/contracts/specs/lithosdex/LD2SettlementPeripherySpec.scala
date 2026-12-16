@@ -47,31 +47,34 @@ class LD2SettlementPeripherySpec extends AnyPropSpec with LD2SettlementSpecBase 
   property("Settle pays ERG-only fee boxes into the current Holding") {
     withCtx { ctx =>
       val b = Block(ctx)
-      val holding = inputAt(b.holdingBox, ctx, 6)
+      val holding = inputAt(b.holdingBox, ctx, 0)
       def fees(op: Byte) = Seq(feeBox(ctx, erg), feeBox(ctx, 2L * erg)).zipWithIndex.map { case (fee, i) =>
         grouped(inputAt(fee, ctx, i, "79" * 32), op, 1, 3 -> 0, 4 -> 1)
       }
-      def settle(feeInputs: Seq[InputUTXO], added: Long) =
-        TxBuilder(ctx).setInputs((holding +: feeInputs) :+ inputAt(UTXO(b.holdingScript, erg), ctx, 7, "7c" * 32): _*)
+      def settle(feeInputs: Seq[InputUTXO], added: Long, into: InputUTXO = holding) =
+        TxBuilder(ctx).setInputs((into +: feeInputs) :+ inputAt(UTXO(b.holdingScript, erg), ctx, 7, "7c" * 32): _*)
           .setDataInputs(b.beacon, b.config)
           .setOutputs(b.holdingBox.addValue(added).setCreationHeight(b.height)).buildTx(Parameters.MinFee, b.producer.getAddress)
       accepts(b.producer, settle(fees(0), 3L * erg))
       rejectsAtSigning(b.producer, settle(fees(0), 2L * erg))
+      // A second Holding-script output of the genesis transaction cannot take the fees.
+      rejectsAtSigning(b.producer, settle(fees(0), 3L * erg, into = inputAt(b.holdingBox, ctx, 6)))
     }
   }
 
   property("Merge combines ERG-only fee boxes into one, conserving every nanoERG, and takes no token") {
     withCtx { ctx =>
       val b = Block(ctx)
-      val holding = inputAt(b.holdingBox, ctx, 6)
+      val holding = inputAt(b.holdingBox, ctx, 0)
       def fees(boxes: Seq[UTXO]) = boxes.zipWithIndex.map { case (box, i) =>
         grouped(inputAt(box, ctx, i, "79" * 32), 1, 0, 2 -> 0, 3 -> 0, 4 -> 1, 5 -> 2)
       }
-      def merge(inputs: Seq[InputUTXO], out: UTXO) =
-        TxBuilder(ctx).setInputs(inputs: _*).setDataInputs(b.beacon, b.config, holding)
+      def merge(inputs: Seq[InputUTXO], out: UTXO, readHolding: InputUTXO = holding) =
+        TxBuilder(ctx).setInputs(inputs: _*).setDataInputs(b.beacon, b.config, readHolding)
           .setOutputs(out).buildTx(0L, b.producer.getAddress)
       val two = Seq(feeBox(ctx, erg), feeBox(ctx, 2L * erg))
       accepts(b.producer, merge(fees(two), feeBox(ctx, 3L * erg)))
+      rejectsAtSigning(b.producer, merge(fees(two), feeBox(ctx, 3L * erg), readHolding = inputAt(b.holdingBox, ctx, 6)))
       rejectsAtSigning(b.producer, merge(fees(two), feeBox(ctx, 3L * erg - Parameters.MinFee)))
       rejectsAtSigning(b.producer, merge(fees(two) :+ b.funding(erg), feeBox(ctx, 4L * erg)))
       // A fee box holding a token, which no settlement makes, merges with nothing.

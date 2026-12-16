@@ -7,7 +7,7 @@ import com.typesafe.config.ConfigFactory
 import configs.NodeContext
 import lithosdex.LDHelpers
 import lithosdex.v2.{LD2Deployment, LD2Scripts}
-import org.ergoplatform.appkit.NetworkType
+import org.ergoplatform.appkit.{ErgoClient, NetworkType}
 import org.ergoplatform.sdk.ErgoId
 import org.mockito.Mockito.{never, verify, verifyNoInteractions, when}
 import org.scalatest.BeforeAndAfterAll
@@ -19,7 +19,7 @@ import transactions.engine.execution.LD2Execution
 
 /**
  * Verifies per-network deployment constant resolution, config override precedence, the shipped mainnet
- * settlement, and zero-I/O provision maintenance while a network ships no hub.
+ * constants, and provision maintenance with and without a hub, independent of which IDs are shipped.
  */
 class LD2DeploymentFallbackSpec extends TestKit(ActorSystem("LD2DeploymentFallbackSpec"))
   with AnyFlatSpecLike with Matchers with BeforeAndAfterAll with MockitoSugar {
@@ -77,28 +77,51 @@ class LD2DeploymentFallbackSpec extends TestKit(ActorSystem("LD2DeploymentFallba
     LD2ArbSource.configuredHubIds(customHub, NetworkType.TESTNET, Some(shippedNft), Some(shippedHub)) shouldBe Some(overrideHub)
   }
 
-  private val mainnetSettlementNft = "5cfadd8a09a53c556d61b2a9ccd13ab5079056c52c6dce5e497f15175a97c2d9"
+  private def shippedId(raw: String): Option[String] = Option(raw.trim).filter(_.nonEmpty).map(_.toLowerCase)
 
-  "The mainnet deployment" should "ship the launched settlement NFT and no hub until one is created" in {
-    LD2Deployment.settlementNft(NetworkType.MAINNET).map(_.toString) shouldBe Some(mainnetSettlementNft)
-    LD2Deployment.hubIds(NetworkType.MAINNET) shouldBe None
+  "The mainnet deployment" should "resolve exactly the shipped settlement NFT and hub, without config" in {
+    val settlement = shippedId(LD2Deployment.SETTLEMENT_NFT_MAINNET)
+    LD2Deployment.settlementNft(NetworkType.MAINNET).map(_.toString) shouldBe settlement
     LD2ArbSource.configuredScripts(Configuration.empty, NetworkType.MAINNET)
-      .map(_.protocol.settlementNft.toString) shouldBe Some(mainnetSettlementNft)
-    LD2ArbSource.configuredHubIds(Configuration.empty, NetworkType.MAINNET) shouldBe None
+      .map(_.protocol.settlementNft.toString) shouldBe settlement
+
+    val hub = LD2Deployment.hubIds(NetworkType.MAINNET)
+    hub.map(_.poolNft.toString) shouldBe shippedId(LD2Deployment.HUB_POOL_NFT_MAINNET)
+    hub.map(_.vaultNft.toString) shouldBe shippedId(LD2Deployment.HUB_VAULT_NFT_MAINNET)
+    hub.map(_.provisionToken.toString) shouldBe shippedId(LD2Deployment.HUB_PROVISION_TOKEN_MAINNET)
+    LD2ArbSource.configuredHubIds(Configuration.empty, NetworkType.MAINNET) shouldBe hub
   }
 
-  "LD2Execution provision maintenance" should "do nothing and read nothing on mainnet while no hub is shipped" in {
+  // Client routes on, so only the hub decides whether maintenance runs.
+  private def mainnetExecution(overrides: Map[String, Any]): (NodeContext, LDPoolIndex, LD2Execution) = {
     val node = mock[NodeContext]
     val index = mock[LDPoolIndex]
-    val engine = TestProbe()
     when(node.getNetwork).thenReturn(NetworkType.MAINNET)
-    // Client routes on, so only the missing hub can stop the pass
-    val shipped = Configuration.from(Map("lithosdex-v2.client.enabled" -> true))
+    val config = Configuration.from(overrides + ("lithosdex-v2.client.enabled" -> true))
       .withFallback(Configuration(ConfigFactory.parseResources("application.conf").resolve()))
-    val exec = new LD2Execution(node, index, shipped, system, engine.ref)
+    (node, index, new LD2Execution(node, index, config, system, TestProbe().ref))
+  }
+
+  "LD2Execution provision maintenance" should "do nothing and read nothing while no hub is configured" in {
+    // A foreign settlement NFT with no hub override leaves the network without a hub.
+    val (node, index, exec) = mainnetExecution(Map("batching.arb.lithosdexV2.settlementNft" -> otherNft.toString))
 
     exec.maintainProvisions() shouldBe None
     verifyNoInteractions(index)
     verify(node, never()).getNodeApi
+    verify(node, never()).getClient
+  }
+
+  it should "reach the node once a hub is configured" in {
+    val (node, _, exec) = mainnetExecution(Map(
+      "batching.arb.lithosdexV2.settlementNft" -> otherNft.toString,
+      "batching.arb.lithosdexV2.poolNft" -> overrideHub.poolNft.toString,
+      "batching.arb.lithosdexV2.vaultNft" -> overrideHub.vaultNft.toString,
+      "batching.arb.lithosdexV2.provisionToken" -> overrideHub.provisionToken.toString
+    ))
+    when(node.getClient).thenReturn(mock[ErgoClient])
+
+    exec.maintainProvisions()
+    verify(node).getClient
   }
 }

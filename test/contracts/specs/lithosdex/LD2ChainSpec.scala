@@ -60,7 +60,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       config   = inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)),
         Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)), ctx, 9, "76" * 32),
       holding  = inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 6, "74" * 32)
+        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 0, "74" * 32)
     )
   }
 
@@ -941,7 +941,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
         else o)))
 
       // Exploit 10 (Handoff 14 over-hold row): tight minOut chain stalls if producer deliberately over-holds,
-      // while default estimateHoldback caps holdback to 0 so the tight chain succeeds!
+      // while the default holdback still pays hop 0's pool and the tight chain succeeds!
       val vDirSlow = makeLegacyN2t(bctx, tokenA, 50L * erg, 50L * erg, legacyDirectNft, feeInt = 970, txTag = "9b")
       val stateTight = initialState(bctx, height, Vector(vHub, vLitA, vDirSlow))
       // Probe achievable finalNet with holdback = 0 to pick a genuinely tight minOut (within 0.1% of max).
@@ -965,13 +965,18 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val tightTerms = looseTerms.copy(path = looseTerms.path.updated(2, LD2Chains.Step(Some(tokenA), tightMinOut)))
       val tight0 = LD2Chains.parse(inputAt(
         LD2Chains.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, tightTerms), bctx, 3, "cb" * 32), scripts).get
-      // Default producer's estimateHoldback caps holdback to 0 for tight minOut -> settles cleanly!
+      // A holdback is charged to the final payout as a gap when short, so holding it back costs the
+      // tight minimum nothing: the default holds back hop 0's top-up and the chain settles cleanly!
       val (ts0, _, tst1, tp1) = runBatch(child, scripts, stateTight, guard,
         LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(tight0), prod0, producer, height)
       val tight1 = LD2Chains.parse(findOutput(ts0, _.contract == scripts.chainOrder).get, scripts).get
-      assert(tight1.records.head.holdback == 0L, "estimateHoldback must cap tight minOut chain to 0 holdback")
-      runBatch(child, scripts, tst1, guard,
+      assert(tight1.records.head.holdback > 0L, "the default holdback must pay hop 0's pool even under a tight minOut")
+      val (tightLast, tightBuilt, _, _) = runBatch(child, scripts, tst1, guard,
         LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenA)), Seq(tight1), tp1, producer, height)
+      assert(boughtBy(tightLast, trader, tokenA) >= tightMinOut)
+      val tightRoute = settlementOf(tst1, tight1, tightBuilt.plan)
+      assert(tightRoute.heldSplits.head.excess == 0 && tightRoute.heldSplits.head.gapFinal <= tightRoute.heldSplits.head.owed / 500,
+        s"holdback ${tight1.records.head.holdback} against top-up ${tightRoute.heldSplits.head.owed}")
       // Deliberate over-hold of 2 LIT at hop 0 reduces hop 1 output below tightMinOut -> hop 1 fails!
       val (os0, _, ost1, op1) = runBatch(child, scripts, stateTight, guard,
         LD2SettlementBuilder.canonicalPair(None, Some(litId)), Seq(tight0), prod0, producer, height,
@@ -1280,6 +1285,107 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(LD2Chains.parse(negative.input, scripts).isFailure)
       assert(settled(negative).rollOwed < 0, s"rollOwed ${settled(negative).rollOwed} should be negative")
       refused("C1 chain half: negative record", producer, batchOf(negative).tx)
+    }
+  }
+
+  property("The last hop's final net meets the signed minimum on its own: no refund of the trader's reserve pads it") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      // Path tokenA -> LIT -> ERG, all V2, so one fee tier is charged while the chain reserves one per hop.
+      val vLitA  = makeFrVenue(bctx, LitA, 4000L * erg, 2000L * erg, 0xc0)
+      val vHub   = makeFrVenue(bctx, ErgLit, 2000L * erg, 4000L * erg, 0xc4)
+      val state0 = initialState(bctx, height, Vector(vLitA, vHub))
+      val prod0  = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 4, "c8" * 32))
+      val amountIn = 10L * erg
+      val records = Vector(HopRecord(10000L, legacy = false, 20L * erg, amountIn, 0L, 0L,
+        Vector(HopPool(vLitA.pool.id.getBytes, 0L, 100000000L))))
+      def terms(minOut: Long) = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(Some(tokenA), 20L * erg), LD2Chains.Step(Some(litId), 1L), LD2Chains.Step(None, minOut)),
+        maxDropBps = 10000L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = height + 100, venues = Vector(vLitA.pool.id, vHub.pool.id))
+      def chainAt(minOut: Long, tag: String) = atLastHop(bctx, scripts, trader, terms(minOut), amountIn, records, tag)
+
+      val low     = chainAt(1L, "c9")
+      val built   = LD2SettlementBuilder.buildBatch(bctx, scripts, state0, guard, LD2SettlementBuilder.canonicalPair(None, Some(litId)),
+        Seq(low), prod0, producer.getAddress, height, preHeader = Some(child.preHeader)).get
+      accepts(producer, built.tx)
+      val finalNet = settlementOf(state0, low, built.plan).finalNet.toLong
+      // The same batch for a chain whose minimum is `minOut`: only the chain box changes.
+      def withMinimum(minOut: Long, tag: String) = resignWith(child, built.tx, producer, mapInputs = ins => ins.map(in =>
+        if (in.contract == scripts.chainOrder) InputUTXO(chainAt(minOut, tag).input.input, in.ctxVars) else in))
+
+      accepts(producer, withMinimum(finalNet, "ca"))
+      refused("T1: final net one nanoERG under the minimum", producer, withMinimum(finalNet + 1L, "cb"))
+      // The chain reserves a fee per hop and a surplus box, so its own check counts 0.023 ERG of refund as bought.
+      refused("T1: refund padding a final net 0.022 ERG short", producer, withMinimum(finalNet + params.minLithosFeeErg, "cc"))
+    }
+  }
+
+  property("An earlier pool's top-up converts back from a coarse final asset without flooring it away") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+
+      // tokenB -> ERG -> LIT -> tokenC, all V2. LIT trades at 190 per ERG with ERG's nine decimals, and
+      // tokenC's raw unit is worth 0.25 LIT, so the whole route's LP part is a few dozen raw tokenC.
+      val vBE    = makeFrVenue(bctx, Pair(None, tokenB), 1000L * erg, 500L * erg, 0xe0)
+      val vHub   = makeFrVenue(bctx, ErgLit, 1000L * erg, 190000L * erg, 0xe4)
+      val vLitC  = makeFrVenue(bctx, Pair(Some(litId), tokenC), 190000L * erg, 760000L, 0xe8)
+      val state0 = initialState(bctx, height, Vector(vBE, vHub, vLitC))
+      val prod0  = Vector(inputAt(UTXO(contractOf(producer), 10L * erg), bctx, 4, "ec" * 32))
+
+      // Both holdbacks exceed what is owed, so each earlier pool is paid exactly its computed top-up.
+      val heldErg = erg / 10
+      val heldLit = 10L * erg
+      val records = Vector(
+        HopRecord(10000L, legacy = false, 10L * erg, 20L * erg, 0L, heldErg, Vector(HopPool(vBE.pool.id.getBytes, 0L, 100000000L))),
+        HopRecord(10000L, legacy = false, 20L * erg - heldErg, 3800L * erg, 0L, heldLit, Vector(HopPool(vHub.pool.id.getBytes, 0L, 100000000L))))
+      val terms = LD2Chains.Terms(
+        path = Vector(LD2Chains.Step(Some(tokenB), 10L * erg), LD2Chains.Step(None, 1L), LD2Chains.Step(Some(litId), 1L),
+          LD2Chains.Step(Some(tokenC), 1L)),
+        maxDropBps = 10000L, lithosExecFeeErg = params.minLithosFeeErg, lithosExecFeeLit = 0L,
+        expiryHeight = height + 100, venues = Vector(vBE.pool.id, vHub.pool.id, vLitC.pool.id))
+      val chain = atLastHop(bctx, scripts, trader, terms, 3800L * erg - heldLit, records, "ed")
+
+      val built = LD2SettlementBuilder.buildBatch(bctx, scripts, state0, guard, LD2SettlementBuilder.canonicalPair(Some(litId), Some(tokenC)),
+        Seq(chain), prod0, producer.getAddress, height, preHeader = Some(child.preHeader)).get
+      // The script computes every pool's due as the builder does, or the deposit legs would not sign.
+      accepts(producer, built.tx)
+
+      val route = settlementOf(state0, chain, built.plan)
+      val share = route.lpShareAll * 100000000L
+      // Converted exactly, floored once at the end.
+      def exact(assetIdx: Int): BigInt = {
+        val (num, den) = route.rates.indices.filter(_ >= assetIdx).foldLeft((share, route.totalWeight)) {
+          case ((n, d), ri) => (n * route.rates(ri)._2, d * route.rates(ri)._1)
+        }
+        num / den
+      }
+      // Floored per pool in tokenC and undone first hop first, as the logic did before.
+      val frontFirst = route.rates.indices.foldLeft(share / route.totalWeight) { (v, ri) =>
+        if (ri >= 1 && route.rates(ri)._1 > 0) v * route.rates(ri)._2 / route.rates(ri)._1 else v
+      }
+      assert(route.lpShareAll > 0 && route.lpShareAll < 100, s"LP part ${route.lpShareAll} raw tokenC")
+      assert(frontFirst == 0, s"front-first conversion should floor the ERG top-up to 0, got $frontFirst")
+      val ergDue = route.heldSplits(0).owed
+      val litDue = route.heldSplits(1).owed
+      assert(ergDue > 0 && exact(1) - ergDue <= 2, s"ERG top-up $ergDue against exact ${exact(1)}")
+      assert(litDue > 0 && exact(2) - litDue <= 1, s"LIT top-up $litDue against exact ${exact(2)}")
+      assert(route.heldSplits.forall(_.gapFinal == 0) && route.heldSplits.forall(_.excess > 0))
     }
   }
 

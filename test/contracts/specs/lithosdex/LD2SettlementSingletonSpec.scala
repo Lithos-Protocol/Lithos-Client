@@ -37,9 +37,10 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
       inputAt(UTXO(gate, erg, Seq(Token(collatToken, 1L))).setCreationHeight(created), ctx, 5)
     val config: InputUTXO = inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)),
       Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)), ctx, 9, "76" * 32)
-    def holding(producerHash: Array[Byte] = contractOf(producer).hashedPropBytes): InputUTXO =
+    /** The genesis Holding: output 0 of the beacon's transaction unless `index` says otherwise. */
+    def holding(producerHash: Array[Byte] = contractOf(producer).hashedPropBytes, index: Int = 0): InputUTXO =
       inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-        Seq(longs(height, height, 0L), bytes(producerHash))).setCreationHeight(height - 1), ctx, 6)
+        Seq(longs(height, height, 0L), bytes(producerHash))).setCreationHeight(height - 1), ctx, index)
     def data: Seq[InputUTXO] = Seq(emission, beacon(), config, holding())
 
     def box(excluded: Seq[Array[Byte]] = Seq.empty, r7: Array[Byte] = opHashes,
@@ -99,7 +100,9 @@ class LD2SettlementSingletonSpec extends AnyPropSpec with LD2SettlementSpecBase 
       val successor = b.next(spent)
       rejectsAtSigning(b.producer, b.settle(spent, successor, dataInputs = b.data.updated(1, b.beacon(b.height - 1))))
       rejectsAtSigning(b.producer, b.settle(spent, successor,
-        dataInputs = b.data.updated(3, inputAt(b.holding().toUTXO, ctx, 6, "77" * 32))))
+        dataInputs = b.data.updated(3, inputAt(b.holding().toUTXO, ctx, 0, "77" * 32))))
+      // A second Holding-script output of the genesis transaction is not the Holding.
+      rejectsAtSigning(b.producer, b.settle(spent, successor, dataInputs = b.data.updated(3, b.holding(index = 6))))
       val stranger = inputAt(UTXO(contractOf(b.outsider), erg), ctx, 1, "73" * 32)
       rejectsAtSigning(b.outsider, b.settle(spent, successor, others = Seq(stranger)))
       rejectsAtSigning(b.producer, b.settle(spent, successor,

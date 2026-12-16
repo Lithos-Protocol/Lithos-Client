@@ -603,13 +603,13 @@
   val orderIdx = INPUTS.indices.filter { (oi: Int) => orderLike(blake2b256(INPUTS(oi).propositionBytes)) }
   val orders   = orderIdx.map { (om: Int) => INPUTS(om) }
   def sellsX(orderBox: Box): Boolean = canon(orderBox.R7[(Coll[Byte], Coll[Byte])].get._1) == tokenX
-  // What the order at an input sells: R6(0), or a limit order's fill, which its own CTX(4) holds and
-  // its script checks. Any other order reads absent variable 127.
+  // What the order at an input sells: a limit order's fill, which its own CTX(4) holds and its script
+  // checks, or else the signed R6(0). No context variable can change a fixed amount.
   def soldBy(soldIdx: Int): Long = {
     val soldBox   = INPUTS(soldIdx)
     val soldTerms = soldBox.R6[Coll[Long]].get
     val limitFill = soldTerms.size == 10 && blake2b256(soldBox.propositionBytes) == CONST_STREAM_HASH
-    CONTEXT.getVarFromInput[Long](soldIdx.toShort, (if (limitFill) 4 else 127).toByte).getOrElse(soldTerms(0))
+    if (limitFill) CONTEXT.getVarFromInput[Long](soldIdx.toShort, 4.toByte).getOrElse(0L) else soldTerms(0)
   }
   val pairedOrders = orders.forall { (pairedIn: Box) =>
     val orderPair = pairedIn.R7[(Coll[Byte], Coll[Byte])].get
@@ -870,15 +870,17 @@
       if (hopRef._1 > 0 && hopRef._2 > 0) (if (fromX) (hopRef._2, hopRef._1) else (hopRef._1, hopRef._2))
       else (rec.getOrElse(3, 0L).toBigInt, rec.getOrElse(2, 0L).toBigInt)
     }
-    // An amount of asset `index` carried to the final asset, and the reverse.
+    // An amount of asset `index` carried to the final asset, and the reverse. The reverse undoes the
+    // last hop first, so no step floors an amount still counted in another asset's units.
     val toFinal = { (carriedAt: (Int, BigInt)) =>
       rates.indices.fold(carriedAt._2, { (valued: BigInt, ri: Int) =>
         if (ri >= carriedAt._1 && rates(ri)._2 > 0) valued * rates(ri)._1 / rates(ri)._2 else valued
       })
     }
     val toAsset = { (returnedAt: (Int, BigInt)) =>
-      rates.indices.fold(returnedAt._2, { (valued: BigInt, ri: Int) =>
-        if (ri >= returnedAt._1 && rates(ri)._1 > 0) valued * rates(ri)._2 / rates(ri)._1 else valued
+      rates.indices.fold(returnedAt._2, { (unvalued: BigInt, undoStep: Int) =>
+        val backAt = rates.size - 1 - undoStep
+        if (backAt >= returnedAt._1 && rates(backAt)._1 > 0) unvalued * rates(backAt)._2 / rates(backAt)._1 else unvalued
       })
     }
     val vHeld      = records.indices.fold(big0, { (sum: BigInt, hk: Int) => sum + toFinal((hk + 1, records(hk).getOrElse(5, 0L).toBigInt)) })
@@ -909,11 +911,12 @@
     val lpShareAll = if (lpMost < 0) big0 else if (lpPart < lpMost) lpPart else lpMost
     val rollShare  = routingFee - lpShareAll
     val rollTop    = if (rollShare > vRollAdv) rollShare - vRollAdv else big0
-    // A pool's top-up in its hop's output asset: its share of the LPs' part, less its advance.
+    // A pool's top-up in its hop's output asset: its share of the LPs' part, less its advance. The
+    // share is converted before it is divided, so it is floored once, in the hop's own units.
     val poolTop = { (topAt: (Int, Int)) =>
       val rec   = allRecs.getOrElse(topAt._1, Coll[Long]())
-      val share = if (totalWeight > 0) lpShareAll * rec.getOrElse(7 + 2 * topAt._2, 0L) / totalWeight else big0
-      val top   = toAsset((topAt._1 + 1, share)) - rec.getOrElse(6 + 2 * topAt._2, 0L)
+      val share = if (totalWeight > 0) toAsset((topAt._1 + 1, lpShareAll * rec.getOrElse(7 + 2 * topAt._2, 0L))) / totalWeight else big0
+      val top   = share - rec.getOrElse(6 + 2 * topAt._2, 0L)
       if (top > 0) top else big0
     }
     // Each earlier hop's holdback: its pools' payments, the excess back to the trader and the
@@ -995,12 +998,14 @@
       if (offered > best) offered else best
     })
     // Records on a chain box are whatever its creator wrote, and a negative rate in one turns a
-    // short holdback's gap negative, which would lower what the batch owes the rollup.
+    // short holdback's gap negative, which would lower what the batch owes the rollup. The final net
+    // meets the signed minimum on its own: refunds of the trader's reserve or fees never count.
     val routeValid =
       rollOwed >= 0 &&
       feeTier(cTerms) &&
       surplusOk &&
       paidBack &&
+      finalNet >= path.getOrElse(hops, (Coll[Byte](), 0L))._2 &&
       finalNet * 10000L >= directRef * (10000L - cTerms(2))
 
     if (lastHop)

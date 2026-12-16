@@ -38,7 +38,7 @@ class LD2LimitOrderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       config   = inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)),
         Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)), ctx, 9, "76" * 32),
       holding  = inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 6, "74" * 32)
+        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 0, "74" * 32)
     )
   }
 

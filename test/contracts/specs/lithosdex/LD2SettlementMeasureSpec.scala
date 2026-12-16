@@ -93,7 +93,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
       inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)), Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)),
         ctx, 9, "76" * 32),
       inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 6))
+        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 0))
 
     def producerInput(value: Long, tokens: Seq[Token] = Seq.empty): InputUTXO =
       inputAt(UTXO(contractOf(producer), value, tokens), ctx, 1, "73" * 32)
@@ -626,7 +626,7 @@ class LD2SettlementMeasureSpec extends AnyPropSpec with LD2SettlementSpecBase {
         config   = inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)),
           Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)), bctx, 9, "76" * 32),
         holding  = inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-          Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), bctx, 6, "74" * 32)
+          Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), bctx, 0, "74" * 32)
       )
 
       val tokenB = ErgoId.create("59" * 32)

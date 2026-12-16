@@ -78,7 +78,7 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       inputAt(UTXO(gate, erg, Seq(Token(configNft, 1L)), Seq.fill(3)(ErgoValue.of(0L)) :+ bytes(holdingScript.hashedPropBytes)),
         ctx, 9, "76" * 32),
       inputAt(UTXO(holdingScript, erg, registers = Seq.fill(3)(ErgoValue.of(0L)) ++
-        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 6))
+        Seq(longs(height, height, 0L), bytes(contractOf(producer).hashedPropBytes))).setCreationHeight(height - 1), ctx, 0))
     def producerInput(value: Long, tokens: Seq[Token] = Seq.empty): InputUTXO =
       inputAt(UTXO(contractOf(producer), value, tokens), ctx, 1, "73" * 32)
 
@@ -447,7 +447,7 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
                        pair: (Array[Byte], Array[Byte]) = (ErgId, lit), offPair: Boolean = false,
                        offPairNamed: Boolean = false, rollupTweak: Seq[UTXO] => Seq[UTXO] = identity,
                        withAuction: Boolean = false, lastHeight: Int = -1,
-                       subOp: Byte = LD2Scripts.SubOpPlain): UnsignedTransaction = {
+                       subOp: Byte = LD2Scripts.SubOpPlain, understated: Long = 0L): UnsignedTransaction = {
     val ctx = b.ctx
     val pool = hub
     val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
@@ -455,7 +455,9 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
     val others = if (offPair) Seq(offPairEntry) else Seq.empty
     val firstVenues = Seq(poolNft) ++ (if (offPairNamed) Seq(ergANft) else Seq.empty)
     val amounts = Seq(10L * erg, 5L * erg, 6L * erg)
-    val orders = Seq(ergLitOrder(b, amounts(0), sellsErg = true, 1000L, 2, firstVenues),
+    // `understated`: the first order signs and holds that much more than the batch says it sold,
+    // claiming the planned amount in variable 127; the extra ERG falls to the producer's change.
+    val orders = Seq(ergLitOrder(b, amounts(0) + understated, sellsErg = true, 1000L, 2, firstVenues),
       ergLitOrder(b, amounts(1), sellsErg = true, maxDropSmall, 3),
       ergLitOrder(b, amounts(2), sellsErg = false, 1000L, 4, cancelKey = if (cancelled == 2) Some(b.producer) else None))
 
@@ -478,7 +480,10 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val owed = plan.owedFor(BigInt(amounts(i)), sellsErg) - (if (payShort == i) 1 else 0)
       paid(b, o, if (sellsErg) Some(litId) else None, owed)
     }
-    val fills = orders.zipWithIndex.map { case (o, i) => filled(o, 2 + i, if (i == cancelled) 1.toByte else 0.toByte) }
+    val fills = orders.zipWithIndex.map { case (o, i) =>
+      val fill = filled(o, 2 + i, if (i == cancelled) 1.toByte else 0.toByte)
+      if (i == 0 && understated > 0L) fill.withCtxVar(127.toByte, ErgoValue.of(amounts(0))) else fill
+    }
     val (rollX, rollY) = plan.rollup
     val rollup = rollupTweak(rollupOuts(b, Seq(entry), 3L * rollFee + rollX - (if (rollupShort) 1 else 0), litId -> rollY)) ++ buyLitOut(b, 3)
     val outputs = Seq(b.successor(spent, stateHash(nextEntry +: others, dirsAfter(plan))), nextBox) ++ payouts ++ rollup
@@ -528,6 +533,16 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       rejectsAtSigning(b.producer, hubBatch(b, payShort = 2))
       // At one rate per side, the 5 ERG order pays the 10 ERG order's slippage: 4% off its own quote.
       rejectsAtSigning(b.producer, hubBatch(b, maxDropSmall = 100L))
+    }
+  }
+
+  property("A fixed order sells exactly its signed amount: no context variable understates it") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      // An order of 10.5 ERG settled as if it sold 10 ERG, the producer keeping 0.5 ERG. The order's own
+      // floor still holds, so only the logic can refuse it.
+      refused("order understated through variable 127", b.producer, hubBatch(b, understated = erg / 2))
+      accepts(b.producer, hubBatch(b))
     }
   }
 

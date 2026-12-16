@@ -231,23 +231,33 @@ object LD2ChainPlanner {
       Some((quotesBuf.result(), recs, settled))
     }
 
-    val (_, _, baseSettled) = runPass(Vector.fill(hops)(0L)).getOrElse(return None)
-    // Pass 2: apply the default producer's 85% holdback aim on non-last V2 hops (capped by minOut headroom).
-    val targetFinal = (BigInt(minOut) * (10000L + LD2Chains.HoldbackMinOutMarginBps) + 9999L) / 10000L
-    val headroom    = (baseSettled.finalNet - targetFinal).max(BigInt(0))
-    val aimedHbs: Vector[Long] = (0 until hops).map { h =>
+    val noHoldbacks = Vector.fill(hops)(0L)
+    val (_, _, baseSettled) = runPass(noHoldbacks).getOrElse(return None)
+    // Pass 2: the default producer's holdback on each non-last hop, re-estimated with the holdbacks in
+    // place, then halved until the final net clears minOut, as LD2Chains.estimateHoldback does per hop.
+    def aimedAt(settled: LD2Settlement.RouteSettlement): Vector[Long] = (0 until hops).map { h =>
       if (h == hops - 1) 0L
-      else {
-        val estTopUp = baseSettled.heldSplits(h).owed
-        val aimed    = estTopUp * LD2Chains.HoldbackDiscountBps / 10000L
-        val cap      = if (headroom > 0) LD2Settlement.valueToAsset(baseSettled.rates, h + 1, headroom) else BigInt(0)
-        aimed.min(cap).max(BigInt(0)).toLong
-      }
+      else LD2Chains.aimHoldback(settled.heldSplits(h).owed).min(BigInt(Long.MaxValue)).toLong
     }.toVector
+    var aimedHbs = aimedAt(baseSettled)
+    var rounds = 1
+    var settledAt = false
+    while (!settledAt && aimedHbs.exists(_ > 0L) && rounds < LD2Chains.HoldbackRounds) {
+      val next = runPass(aimedHbs).map(pass => aimedAt(pass._3)).getOrElse(noHoldbacks)
+      settledAt = next == aimedHbs
+      aimedHbs = next
+      rounds += 1
+    }
+    var held: Option[(Vector[HopQuote], Vector[LD2Settlement.HopRecord], LD2Settlement.RouteSettlement)] = None
+    var tries = 0
+    while (held.isEmpty && aimedHbs.exists(_ > 0L) && tries < 8) {
+      held = runPass(aimedHbs).filter(pass => pass._3.finalNet > 0 && pass._3.finalNet >= minOut)
+      aimedHbs = aimedHbs.map(_ / 2L)
+      tries += 1
+    }
 
-    val (hopQuotes, _, settled) = runPass(aimedHbs)
-      .filter(_._3.finalNet > 0)
-      .orElse(runPass(Vector.fill(hops)(0L)))
+    val (hopQuotes, _, settled) = held
+      .orElse(runPass(noHoldbacks))
       .getOrElse(return None)
 
     if (settled.finalNet <= 0 || !settled.finalNet.isValidLong) return None

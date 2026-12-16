@@ -57,14 +57,15 @@
         else if (merging) CONTEXT.dataInputs(getVar[Int](5).getOrElse(-1))
         else SELF
 
-      // The current height's genesis beacon and its sibling Holding, authenticated via the config.
+      // The current height's genesis beacon and the Holding at output 0 of the same transaction,
+      // where the collateral contract puts the genuine one, authenticated via the config.
       val authentic =
         beacon.tokens(0) == (CONST_COLLAT_TOKEN, 1L) &&
         blake2b256(beacon.propositionBytes) == CONST_GATE_HASH &&
         beacon.creationInfo._1 == HEIGHT &&
         config.tokens(0) == (CONST_CONFIG_NFT, 1L) &&
         blake2b256(holding.propositionBytes) == config.R7[Coll[Byte]].get &&
-        holding.creationInfo._2.slice(0, 32) == beacon.creationInfo._2.slice(0, 32) &&
+        holding.creationInfo._2 == beacon.creationInfo._2.slice(0, 32) ++ Coll(0.toByte, 0.toByte) &&
         holding.R7[Coll[Long]].get == Coll(HEIGHT.toLong, HEIGHT.toLong, 0L)
 
       val settled = if (settling) {

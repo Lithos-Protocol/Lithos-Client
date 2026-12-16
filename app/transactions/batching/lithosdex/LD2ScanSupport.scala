@@ -436,6 +436,8 @@ private[transactions] object LD2ScanSupport {
     var exhausted = false
     var revalidated = 0
     var recovered   = 0
+    var rejected    = 0
+    var firstRejection: Option[String] = None
     while (!exhausted && offset < maxBoxes && deadline.hasTimeLeft()) {
       def attempt(): Try[Seq[IndexedBox]] =
         Option(read(Paging(offset, pageSize))).getOrElse(Failure(new IllegalStateException(s"Null page at offset $offset")))
@@ -454,10 +456,20 @@ private[transactions] object LD2ScanSupport {
         case Failure(ex) =>
           throw new IllegalStateException(s"V2 $kind scan failed at offset $offset: ${ex.getMessage}", ex)
       }
-      page.foreach(indexed => parse(indexed.box).foreach(found += _))
+      // A box whose parse throws is skipped alone, so one malformed record cannot sink the scan.
+      page.foreach { indexed =>
+        Try(parse(indexed.box)) match {
+          case Success(parsed) => parsed.foreach(found += _)
+          case Failure(ex) =>
+            rejected += 1
+            if (firstRejection.isEmpty) firstRejection = Some(s"${indexed.box.boxId}: ${ex.getMessage}")
+        }
+      }
       exhausted = page.size < pageSize
       offset += page.size
     }
+    if (rejected > 0)
+      logger.warn(s"V2 $kind scan skipped $rejected box(es) whose parse threw, first ${firstRejection.getOrElse("")}")
     if (!exhausted && !deadline.hasTimeLeft())
       throw new IllegalStateException(s"V2 $kind scan hit deadline after $offset boxes")
     if (!exhausted)

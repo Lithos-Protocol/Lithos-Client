@@ -76,8 +76,9 @@
     val minerExcluded = exclusionList.exists { (excludedHash: Coll[Byte]) => excludedHash == minerEntry }
     val lithosBlock   = emissionBox.tokens(0)._1 == CONST_EMISSION_NFT && minerIsLender && !minerExcluded
 
-    // 2. The producer: this height's genesis beacon and its sibling Holding box, authenticated
-    //    through the emission config, and an input at the producer script the Holding names.
+    // 2. The producer: this height's genesis beacon and the Holding at output 0 of the same
+    //    transaction, where the collateral contract puts the genuine one, authenticated through the
+    //    emission config, and an input at the producer script the Holding names.
     val producerCoSpent = INPUTS.exists { (producerInput: Box) =>
       producerInput.id != SELF.id && blake2b256(producerInput.propositionBytes) == producerHash
     }
@@ -85,7 +86,7 @@
       beaconBox.tokens(0) == (CONST_COLLAT_TOKEN, 1L) &&
       blake2b256(beaconBox.propositionBytes) == CONST_GATE_HASH &&
       beaconBox.creationInfo._1 == HEIGHT &&
-      beaconBox.creationInfo._2.slice(0, 32) == holdingBox.creationInfo._2.slice(0, 32) &&
+      holdingBox.creationInfo._2 == beaconBox.creationInfo._2.slice(0, 32) ++ Coll(0.toByte, 0.toByte) &&
       configBox.tokens(0) == (CONST_CONFIG_NFT, 1L) &&
       blake2b256(holdingBox.propositionBytes) == configBox.R7[Coll[Byte]].get &&
       holdingState == Coll(HEIGHT.toLong, HEIGHT.toLong, 0L) &&
