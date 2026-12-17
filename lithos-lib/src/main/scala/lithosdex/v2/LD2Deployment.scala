@@ -13,16 +13,16 @@ import org.ergoplatform.sdk.ErgoId
 object LD2Deployment {
 
   // -- Testnet deployment IDs ------------
-  final val SETTLEMENT_NFT_TESTNET: String      = "e2fa02b721d3241d031268d0252b2ab9f7b2be4578185dffb28a56a3266a89cb"
-  final val HUB_POOL_NFT_TESTNET: String        = "8aa498ee32d7680d95e2eb81e5fd3233432cb5a58805e6f20daa1f6f65de7513"
-  final val HUB_VAULT_NFT_TESTNET: String       = "ba3c05c7f7d23b30ec5f7d3d3e208bcc8a2be5c54ff7061beb8becb3bd5518a4"
-  final val HUB_PROVISION_TOKEN_TESTNET: String = "dc964bf258e07b78f4eb2c2c1848200a33c8886f920671c96b090c7962cf6b3c"
+  final val SETTLEMENT_NFT_TESTNET: String      = "d3e61b443c3245ef7f48c07257d5faee153c841f19a17aee04b94155834e11d2"
+  final val HUB_POOL_NFT_TESTNET: String        = "e902bd55638d2b9506f0dffd9b6429563210b388fce089722edf8a10d53270b0"
+  final val HUB_VAULT_NFT_TESTNET: String       = "106aa96249bef8df43970f7e3c0c84b171ad868028d6b5fe592bf1733135c555"
+  final val HUB_PROVISION_TOKEN_TESTNET: String = "1d4e9133dd4c21869e153a0b5f04b5bb6f283c6bb5e12ed44619039b3cb97c8e"
 
   // -- Mainnet deployment IDs -------------------------------------------------------------------
-  final val SETTLEMENT_NFT_MAINNET: String      = "6a1080233390fc1c76682fbe40c83d042b124a77b0a46b78d37138031fc6a4ac"
-  final val HUB_POOL_NFT_MAINNET: String        = "ed8ef09f85f235cab62f83b183a5c0a38725ecf3ab786d90ad63cbe20a491f5b"
-  final val HUB_VAULT_NFT_MAINNET: String       = "b99fba19f68c7fe6008515989ebcadcc9a7abd95a837fedd8fccc18fa2456386"
-  final val HUB_PROVISION_TOKEN_MAINNET: String = "7392bf816b89742a792b6ba8593f2407d4550ef22fc5c2b00d7d83e1ddd8c3fb"
+  final val SETTLEMENT_NFT_MAINNET: String      = "43937511e1f9c534f8bd717a9e5c531f9942096a7b62cb647e82a11874ae07c9"
+  final val HUB_POOL_NFT_MAINNET: String        = "f4ecf0a08e12605a42251ed47ee377c052a620cce544a14939d86ce3d0c63479"
+  final val HUB_VAULT_NFT_MAINNET: String       = "6dd3b99fa1bc7f813e46dbd054a8cbb3cca21b2997bff6a6f268ea6c938d057b"
+  final val HUB_PROVISION_TOKEN_MAINNET: String = "e454b3cbde7da19824ad9013ba659a03b6baa878815b1d4da1da193a35661867"
 
   /** Shipped settlement singleton NFT for `network`, or `None` until that network is deployed. */
   def settlementNft(network: NetworkType): Option[ErgoId] =

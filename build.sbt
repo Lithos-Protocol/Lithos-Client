@@ -1,11 +1,9 @@
 
 name := """lithos-client"""
 organization := "work.lithos"
-version := "1.1.0-OPTIONAL-BETA"
+version := "1.1.0"
 scalaVersion := "2.12.20"
 libraryDependencies ++= Seq(
-  //"org.ergoplatform" %% "ergo-appkit" % "5.0.4",
-  //"io.github.k-singh" %% "plasma-toolkit" % "1.0.3", sl4j error due to logging dependency, please fix later
   "org.scalatest" %% "scalatest" % "3.2.14" % "test",
   "com.typesafe.akka" %% "akka-testkit" % "2.6.19" % Test,
   "org.ergoplatform" %% "ergo-appkit" % "6.0.1" % Test classifier "tests",
