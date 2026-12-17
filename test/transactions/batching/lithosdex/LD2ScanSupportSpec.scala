@@ -30,6 +30,27 @@ class LD2ScanSupportSpec extends AnyFlatSpec with Matchers with EmissionSpecBase
     )
   }
 
+  private def referenceBytes(box: NodeBox, digest: Array[Byte], regs: Seq[String]): Array[Byte] = {
+    val bytes = new java.io.ByteArrayOutputStream()
+    val out = new java.io.DataOutputStream(bytes)
+    def field(s: String): Unit = {
+      val raw = s.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      out.writeInt(raw.length)
+      out.write(raw)
+    }
+    out.write(digest)
+    field(box.boxId)
+    field(box.transactionId)
+    out.writeInt(box.index)
+    out.writeInt(box.creationHeight)
+    out.writeLong(box.value)
+    out.writeInt(box.assets.size)
+    box.assets.foreach { a => field(a.tokenId); out.writeLong(a.amount) }
+    out.writeInt(regs.size)
+    regs.foreach(field)
+    bytes.toByteArray
+  }
+
   "LD2ScanSupport raw pre-filters" should "match full parse + expiry equivalence across valid, malformed, wrong-ID and expired boxes" in {
     val (node, _, _) = FakeNodeContext()
     val network = node.getNetwork
@@ -133,6 +154,20 @@ class LD2ScanSupportSpec extends AnyFlatSpec with Matchers with EmissionSpecBase
 
       // BuyLit
       val validBuyLit = inputAt(LD2BuyLits.made(scripts, recipient, 1L, LD2Settlement.Params()), ctx, 0, "13" * 32)
+      val surplus = inputAt(LD2Chains.surplusBox(scripts,
+        Vector(LD2Chains.SurplusShare(venueId, tokenY.getBytes, 100L)), tokenZ.getBytes, 5L,
+        validChain.id.getBytes, height), ctx, 0, "14" * 32)
+      Vector(validOrder, validStream, validLimit, validChain, validBuyLit, surplus).foreach { input =>
+        val box = toIndexed(input).box
+        val digest = input.contract.hashedPropBytes
+        val fields = box.additionalRegisters.ordered
+        val encoded = LD2ScanSupport.BoxFingerprint.encoded(box, digest, fields)
+        encoded.toVector shouldBe referenceBytes(box, digest, fields).toVector
+        // A non-ASCII field grows beyond the initial estimate and must leave no trailing capacity.
+        val expanded = fields :+ "\u00e9"
+        LD2ScanSupport.BoxFingerprint.encoded(box, digest, expanded).toVector shouldBe
+          referenceBytes(box, digest, expanded).toVector
+      }
       val dustBuyLit = inputAt(UTXO(scripts.buyLit, LD2Settlement.BuyLitKeepErg, Seq.empty, validBuyLit.registers), ctx, 1, "13" * 32)
       val tokenBuyLit = inputAt(UTXO(scripts.buyLit, validBuyLit.value, Seq(Token(tokenY, 1L)), validBuyLit.registers), ctx, 2, "13" * 32)
       LD2ScanSupport.prefilterBuyLit(toIndexed(validBuyLit).box, scripts.buyLit.ergoTreeHex, toIndexed(validBuyLit).box.additionalRegisters.ordered) shouldBe true

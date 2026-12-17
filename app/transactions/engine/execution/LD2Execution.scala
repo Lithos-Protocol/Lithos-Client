@@ -724,16 +724,21 @@ class LD2Execution @Inject()(node: NodeContext,
       val explicitVenuesOpt = optionalField[Vector[String]](body, "venues").map(_.map(parseHexId))
       if (explicitVenuesOpt.exists(_.isEmpty)) throw LithosBadRequest("venues cannot be empty")
 
-      // One fee tier in raw tokenOut, LIT part included, so routes are compared by what the trader keeps.
-      // Zero when tokenOut has no priced path from ERG: routes are then compared gross.
-      val values = LD2ChainPlanner.ergValues(entries)
-      val tierValueOut: Long = values.get(tokenOutOpt).filter(_ > 0).fold(0L) { outValue =>
-        val litValue = values.getOrElse(Some(defaultLit), BigDecimal(0))
-        val tierErg  = BigDecimal(lithosExecFeeErg) + BigDecimal(lithosExecFeeLit) * litValue
-        (tierErg / outValue).setScale(0, BigDecimal.RoundingMode.CEILING).min(BigDecimal(Long.MaxValue / 8)).toLong
-      }
+      if (lithosExecFeeErg < 0L || lithosExecFeeLit < 0L)
+        throw LithosBadRequest("Execution fees must be nonnegative")
 
-      val splitPlan = LD2ChainPlanner.plan(
+      val values = LD2ChainPlanner.ergValues(entries)
+      val fees = for {
+        outValue <- values.get(tokenOutOpt).filter(_ > 0)
+        litValue <- if (lithosExecFeeLit == 0L) Some(BigDecimal(0)) else values.get(Some(defaultLit)).filter(_ > 0)
+      } yield {
+        val tierNanoErg = BigDecimal(lithosExecFeeErg) + BigDecimal(lithosExecFeeLit) * litValue
+        LD2ChainPlanner.RouteFees(tierNanoErg, minerFee, outValue)
+      }
+      // Keep the execution-only quote's per-tier rounding for existing consumers.
+      val tierValueOut = fees.fold(0L)(_.costOut(1L, 0).min(BigInt(Long.MaxValue / 8)).toLong)
+
+      val splitPlan = LD2ChainPlanner.planWithFees(
         params = params,
         entries = entries,
         liveVenues = liveVenues,
@@ -744,7 +749,7 @@ class LD2Execution @Inject()(node: NodeContext,
         splitDirect = splitDirect,
         explicitPath = explicitPathOpt,
         explicitStepMins = explicitStepMinsOpt,
-        tierValueOut = tierValueOut
+        fees = fees
       ).getOrElse(throw LithosUnprocessable("No executable route found between tokenIn and tokenOut"))
 
       val chainTermsOpt = splitPlan.chain.map { cp =>
@@ -828,10 +833,13 @@ class LD2Execution @Inject()(node: NodeContext,
       val manualSwaps  = LD2ChainPlanner.manualTwoSwap(entries, liveVenues, tokenInOpt, tokenOutOpt, amountIn)
       val executionOut = BigInt(splitPlan.feeTiers) * tierValueOut
       val lithosNetOut = BigInt(splitPlan.totalExpectedOut) - executionOut
+      val placementFee = Math.multiplyExact(minerFee, splitPlan.placements.toLong)
+      val walletNetOut = fees.map(f => BigInt(splitPlan.totalExpectedOut) - f.costOut(splitPlan.feeTiers, splitPlan.placements))
       val feeDragBps   = if (splitPlan.totalExpectedOut > 0L) executionOut * 10000 / splitPlan.totalExpectedOut else BigInt(0)
       val tradeErg     = values.get(tokenInOpt).map(_ * amountIn)
       val warnings: Vector[String] =
-        if (splitPlan.chainAmountIn <= 0L) Vector.empty
+        if (fees.isEmpty) Vector("No listed price for fee conversion. Routes are compared before execution and placement fees.")
+        else if (splitPlan.chainAmountIn <= 0L) Vector.empty
         else Vector(
           tradeErg.filter(_ < SmallChainErg).map(_ =>
             s"Execution fees take about $feeDragBps bps of a trade this small. Under " +
@@ -851,6 +859,9 @@ class LD2Execution @Inject()(node: NodeContext,
         "directOnlyOut"    -> splitPlan.directOnlyOut.toString,
         "chainOnlyOut"     -> splitPlan.chainOnlyOut.toString,
         "lithosNetOut"     -> lithosNetOut.toString,
+        "placementCount"   -> splitPlan.placements,
+        "placementFeeNanoErg" -> placementFee.toString,
+        "walletNetOut"     -> walletNetOut.map(_.toString),
         "bestDirectOut"    -> bestDirect.map(_._1.toString),
         "manualTwoSwapOut" -> manualSwaps.map(_._1.toString),
         "manualTwoSwapVia" -> manualSwaps.map(m => formatAsset(m._2)),
@@ -899,13 +910,12 @@ class LD2Execution @Inject()(node: NodeContext,
           journalPlacement(result, "chainBoxId", chainEntry(_, (result \ "txId").as[String], None))
           result
         } else {
-          // Equal-marginal-price split: sign the chain box and direct order box in separate transactions,
-          // chaining Tx 2 off Tx 1's wallet change so a single wallet UTXO can fund both atomically.
+          // Both transactions sign before broadcast. The direct order spends the chain placement's change.
           val dt = directTermsOpt.get
           val directBox = LD2Orders.fund(scripts, wallet.contract, cancelProp, dt)
           val totalErg = Math.addExact(
             Math.addExact(chainBox.value, directBox.value),
-            Math.addExact(Math.multiplyExact(2L, minerFee), UTXO.MIN_CHANGE)
+            Math.addExact(placementFee, UTXO.MIN_CHANGE)
           )
           val mergedTokens = (chainBox.tokens ++ directBox.tokens)
             .groupBy(_.id)
@@ -951,6 +961,7 @@ class LD2Execution @Inject()(node: NodeContext,
           val result = summary ++ Json.obj(
             "txId"        -> r1.txId,
             "outcome"     -> overallOutcome,
+            "chainOutcome" -> r1.outcome,
             "reason"      -> overallReason,
             "chainBoxId"  -> chainBoxId,
             "directOrder" -> directResult

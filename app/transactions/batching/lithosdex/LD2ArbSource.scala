@@ -293,8 +293,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             final case class OrderOutcome(idx: Int, items: Vector[LD2Orders.Fill], m: LD2ScanSupport.ScriptMetrics) extends ScanOutcome
             final case class SurplusOutcome(items: Vector[LD2Chains.Surplus], m: LD2ScanSupport.ScriptMetrics) extends ScanOutcome
             final case class BuyLitOutcome(items: Vector[LD2BuyLits.BuyLitBox], m: LD2ScanSupport.ScriptMetrics) extends ScanOutcome
-            final case class FeeOutcome(items: Vector[InputUTXO]) extends ScanOutcome
-            final case class AuctionOutcome(items: Vector[InputUTXO]) extends ScanOutcome
+            final case class FeeOutcome(scan: LD2FeeCollection.ScanResult) extends ScanOutcome
+            final case class AuctionOutcome(scan: LD2FeeCollection.ScanResult) extends ScanOutcome
 
             val parallelResults = LD2ScanSupport.runParallel[ScanOutcome](Vector(
               () => {
@@ -319,8 +319,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                   buyLitCache, buyLitCursor, LD2ScanSupport.prefilterBuyLit)(LD2BuyLits.parse(_, scripts))
                 BuyLitOutcome(items, m)
               },
-              () => FeeOutcome(LD2FeeCollection.confirmedFeeBoxes(nodeApi, parentCtx, scripts, Some(reads))),
-              () => AuctionOutcome(LD2FeeCollection.confirmedAuctions(nodeApi, parentCtx, scripts, Some(reads)))
+              () => FeeOutcome(LD2FeeCollection.scanFeeBoxes(nodeApi, parentCtx, scripts, Some(reads))),
+              () => AuctionOutcome(LD2FeeCollection.scanAuctions(nodeApi, parentCtx, scripts, Some(reads)))
             ))
 
             val orderOutcomes = parallelResults.collect { case o: OrderOutcome => o }.sortBy(_.idx)
@@ -329,8 +329,10 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val confirmedSurpluses = surplusOutcome.items
             val buyLitOutcome      = parallelResults.collectFirst { case b: BuyLitOutcome => b }.get
             val buyLits            = buyLitOutcome.items
-            val feeBoxes           = parallelResults.collectFirst { case f: FeeOutcome => f.items }.get
-            val auctions           = parallelResults.collectFirst { case a: AuctionOutcome => a.items }.get
+            val feeScan            = parallelResults.collectFirst { case FeeOutcome(scan) => scan }.get
+            val auctionScan        = parallelResults.collectFirst { case AuctionOutcome(scan) => scan }.get
+            val feeBoxes           = feeScan.items
+            val auctions           = auctionScan.items
 
             val (externalBase, resalePools) = prepareExternalSources(parentCtx, auctions)
             require(sameParent(), "Candidate parent changed during preparation")
@@ -346,20 +348,24 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               proofMs = (proofEnd - proofStart) / 1000000L,
               ordersAndFeesMs = (finishedAt - proofEnd) / 1000000L,
               totalMs = (finishedAt - started) / 1000000L,
-              scripts = scriptMetrics
+              scripts = scriptMetrics,
+              feeReads = feeScan.reads,
+              auctionReads = auctionScan.reads
             )
             latestMetrics = Some(prepMetrics)
+            lazy val feeSummary = s"fees=[${feeScan.reads.map(_.summary).mkString(", ")}] " +
+              s"auctions=[${auctionScan.reads.map(_.summary).mkString(", ")}]"
             if (prepMetrics.incompletePages > 0 || prepMetrics.capExhausted > 0) {
               logger.warn(s"V2 scan degraded at $parent: incompletePages=${prepMetrics.incompletePages} " +
                 s"capExhausted=${prepMetrics.capExhausted} parseRejected=${prepMetrics.parseRejected} " +
-                s"revalidated=${prepMetrics.revalidated} recovered=${prepMetrics.recovered}")
+                s"revalidated=${prepMetrics.revalidated} recovered=${prepMetrics.recovered} $feeSummary")
             }
-            logger.debug(s"V2 parent=$parent trackedProtocol=${core.isDefined} trackedMarket=${market.isDefined} " +
+            if (logger.isDebugEnabled) logger.debug(s"V2 parent=$parent trackedProtocol=${core.isDefined} trackedMarket=${market.isDefined} " +
               s"venues=${allVenues.size} venuesMs=${prepMetrics.venuesMs} proofMs=${prepMetrics.proofMs} " +
               s"ordersAndFeesMs=${prepMetrics.ordersAndFeesMs} cacheHits=${prepMetrics.cacheHits} " +
               s"cacheMisses=${prepMetrics.cacheMisses} rejected=${prepMetrics.parseRejected} " +
               s"incomplete=${prepMetrics.incompletePages} capped=${prepMetrics.capExhausted} " +
-              s"revalidated=${prepMetrics.revalidated} recovered=${prepMetrics.recovered}")
+              s"revalidated=${prepMetrics.revalidated} recovered=${prepMetrics.recovered} $feeSummary")
 
             PreparedSnapshot(
               parentHeaderId = parent,

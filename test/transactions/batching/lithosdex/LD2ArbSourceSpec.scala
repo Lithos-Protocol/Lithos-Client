@@ -795,6 +795,9 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
 
       // Page-1 failure was surfaced via telemetry AND all 3 page-0 orders survived!
       val prepMetrics = source.lastPreparationMetrics.get
+      prepMetrics.feeReads.map(_.pages) shouldBe Vector(1, 1)
+      prepMetrics.auctionReads.map(_.pages) shouldBe Vector(1, 1)
+      (prepMetrics.feeReads ++ prepMetrics.auctionReads).forall(_.complete) shouldBe true
       prepMetrics.incompletePages shouldBe 1
       prepMetrics.revalidated should be >= 1
 

@@ -301,6 +301,20 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       longer.flatMap(p => LD2ChainPlanner.quoteChain(params, detour.map(_.entry), detour, p, 20L * erg))
         .foreach(_.expectedFinalNet should be <= routed.chain.get.expectedFinalNet)
 
+      // The extra placement changes close decisions only. A single placement wins the exact tie.
+      val reverse = LD2ChainPlanner.plan(params, entries, venues, Some(tokenA), None, 17L * erg, 1L,
+        tierValueOut = params.minLithosFeeErg).get
+      reverse.mode shouldBe "split"
+      val margin = reverse.totalExpectedOut - reverse.chainOnlyOut - params.minLithosFeeErg
+      margin shouldBe 40714L
+      def priced(placement: Long) = LD2ChainPlanner.planWithFees(params, entries, venues, Some(tokenA), None,
+        17L * erg, 1L, true, None, None, Some(LD2ChainPlanner.RouteFees(params.minLithosFeeErg, placement, 1))).get
+      priced(margin - 1L).mode shouldBe "split"
+      priced(margin).mode shouldBe "chain-only"
+      priced(Parameters.MinFee).placements shouldBe 1
+      LD2ChainPlanner.planWithFees(params, entries, venues, Some(tokenA), None, 17L * erg, 1L,
+        true, None, None, None) shouldBe LD2ChainPlanner.plan(params, entries, venues, Some(tokenA), None, 17L * erg, 1L)
+
       // A negative tier value is no quote at all
       LD2ChainPlanner.plan(params, entries, venues, None, Some(tokenA), 100L * erg, 1L, tierValueOut = -1L) shouldBe None
     }
@@ -1014,6 +1028,13 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     }
   }
 
+  "Route fees" should "round once in raw output units even for fractional tiers and large values" in {
+    val fees = LD2ChainPlanner.RouteFees(BigDecimal("1.25"), 1L, BigDecimal(5))
+    fees.costOut(2L, 2) shouldBe BigInt(1)
+    fees.costOut(3L, 2) shouldBe BigInt(2)
+    LD2ChainPlanner.RouteFees(Long.MaxValue, Long.MaxValue, 1).costOut(4L, 2) shouldBe BigInt(Long.MaxValue) * 6
+  }
+
   "LD2FeeCollection" should "read past a page of fee boxes holding a token, and of auctions on other schedules, to the real ones" in {
     val (fake, api, _) = FakeNodeContext()
     val settings = Configuration.from(Map("batching.arb.lithosdexV2.settlementNft" -> ("71" * 32)))
@@ -1047,6 +1068,37 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
         Seq(erg, 0L, LD2Settlement.FastHalvingBlocks, LD2Settlement.FastMaxHalvings), erg), ctx, 0, "5f" * 32)
       pages(scripts.feeAuction.ergoTreeHex, offSchedule, auction)
       LD2FeeCollection.confirmedAuctions(api, ctx, scripts).map(_.id.toString) shouldBe Vector(auction.id.toString)
+
+      val both = LD2FeeCollection.scanAuctions(api, ctx, scripts)
+      both.reads.map(_.direction) shouldBe Vector(SortDirection.Asc, SortDirection.Desc)
+      both.reads.forall(m => m.complete && m.kept == 1 && m.pages == 2 && m.elapsedNanos >= 0L) shouldBe true
+      val size = utils.PagedScan.PageSize
+      val opts = MempoolOptions(excludeMempoolSpent = true)
+      val tree = scripts.rollupFeeBox.ergoTreeHex
+      val first = toIndexed(feeBox) +: stuckFees.tail.map(toIndexed)
+      when(api.unspentBoxesByErgoTree(tree, Paging(0, size), SortDirection.Asc, opts)).thenReturn(Success(first))
+      when(api.unspentBoxesByErgoTree(tree, Paging(size, size), SortDirection.Asc, opts))
+        .thenReturn(scala.util.Failure(new java.io.IOException("page unavailable")))
+      when(api.unspentBoxesByErgoTree(tree, Paging(0, size), SortDirection.Desc, opts)).thenReturn(Success(Seq.empty))
+      val partial = LD2FeeCollection.scanFeeBoxes(api, ctx, scripts)
+      partial.items.map(_.id) shouldBe Vector(feeBox.id)
+      partial.reads.map(_.pages) shouldBe Vector(2, 1)
+      partial.reads.map(_.failed) shouldBe Vector(true, false)
+      partial.reads.map(_.complete) shouldBe Vector(false, true)
+      partial.reads.exists(_.capped) shouldBe false
+
+      val auctionTree = scripts.feeAuction.ergoTreeHex
+      val maxRows = transactions.batching.Batcher.MaxScannedPerTemplate
+      val page = offSchedule.map(toIndexed)
+      (0 until maxRows by size).foreach { offset =>
+        when(api.unspentBoxesByErgoTree(auctionTree, Paging(offset, size), SortDirection.Desc, opts))
+          .thenReturn(Success(page))
+      }
+      val capped = LD2FeeCollection.scanAuctions(api, ctx, scripts)
+      capped.items.map(_.id) shouldBe Vector(auction.id)
+      capped.reads.map(_.capped) shouldBe Vector(false, true)
+      capped.reads.last.failed shouldBe false
+      capped.reads.last.pages shouldBe maxRows / size
     }
   }
 
@@ -1106,12 +1158,14 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
       .thenReturn(Success(Seq(toIndexed(spareVenue.input))))
 
     val sentTxs = scala.collection.mutable.ArrayBuffer.empty[String]
+    var secondFailure = Option.empty[Throwable]
     when(api.info()).thenReturn(Success(support.ChainFixtures.infoAt(123413).copy(bestFullHeaderId = Some("00" * 32))))
     when(api.sendTransaction(any[String])).thenAnswer { inv =>
       val body = inv.getArgument[String](0)
       val id = NodeCodecs.transaction(new JsonParser().parse(body).getAsJsonObject).id
       sentTxs += body
-      Success(id)
+      if (sentTxs.size == 2 && secondFailure.nonEmpty) scala.util.Failure(secondFailure.get)
+      else Success(id)
     }
 
     val engineProbe = system.actorOf(Props(new Actor {
@@ -1151,6 +1205,9 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     BigInt((splitQuote \ "chain" \ "routingCost").as[String]) should be > BigInt(0)
     (splitQuote \ "feeTiers").as[Long] shouldBe 2L
     raw(splitQuote, "lithosNetOut") shouldBe raw(splitQuote, "totalExpectedOut") - raw(splitQuote, "tierValueOut") * 2
+    (splitQuote \ "placementCount").as[Int] shouldBe 2
+    raw(splitQuote, "placementFeeNanoErg") shouldBe BigInt(Parameters.MinFee) * 2
+    raw(splitQuote, "walletNetOut") shouldBe raw(splitQuote, "lithosNetOut") - 2L * Parameters.MinFee
     raw(splitQuote, "bestDirectOut") shouldBe dirVenue.entry.quoteNow(BigInt(100L * erg), sellsX = true)
     raw(splitQuote, "manualTwoSwapOut") should be > BigInt(0)
     (splitQuote \ "manualTwoSwapVia").as[String] shouldBe litId.toString
@@ -1162,6 +1219,19 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     (smallQuote \ "feeDragBps").as[Long] should (be >= 200L and be <= 240L)
     raw(smallQuote, "lithosNetOut") should be < raw(smallQuote, "manualTwoSwapOut")
     (smallQuote \ "warnings").as[Seq[String]] should have size 2
+
+    def reverseQuote(amount: Long) = exec.placeChain(Json.obj("tokenIn" -> tokenA.toString, "tokenOut" -> "ERG",
+      "amountIn" -> amount.toString, "minOutput" -> "1"), send = false)
+    val close = reverseQuote(17L * erg)
+    (close \ "mode").as[String] shouldBe "chain-only"
+    (close \ "placementCount").as[Int] shouldBe 1
+    raw(close, "placementFeeNanoErg") shouldBe BigInt(Parameters.MinFee)
+    raw(close, "walletNetOut") shouldBe BigInt(16478667884L)
+    raw(close, "minOutput") shouldBe BigInt(1)
+    val clear = reverseQuote(20L * erg)
+    (clear \ "mode").as[String] shouldBe "split"
+    raw(clear, "walletNetOut") - (raw(clear, "chainOnlyOut") - raw(clear, "tierValueOut") - Parameters.MinFee) shouldBe BigInt(5288554L)
+    sentTxs shouldBe empty
 
     // The live rates are served beside the other settlement parameters.
     val served = (exec.status() \ "params").as[JsObject]
@@ -1175,6 +1245,31 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     (splitPlaced \ "directOrder" \ "outcome").as[String] shouldBe "accepted"
     (splitPlaced \ "directOrder" \ "orderBoxId").as[String] should have length 64
     sentTxs should have size 2
+
+    // A split can have an accepted chain even when its direct transaction is refused or uncertain.
+    Seq("rejected" -> _root_.node.NodeError.Rejected("direct refused"),
+        "uncertain" -> new java.io.IOException("response lost")).foreach { case (outcome, failure) =>
+      sentTxs.clear()
+      secondFailure = Some(failure)
+      val partial = exec.placeChain(splitReq, send = true)
+      (partial \ "chainOutcome").as[String] shouldBe "accepted"
+      (partial \ "outcome").as[String] shouldBe outcome
+      (partial \ "directOrder" \ "outcome").as[String] shouldBe outcome
+      sentTxs should have size 2
+      val chainTx = NodeCodecs.transaction(new JsonParser().parse(sentTxs.head).getAsJsonObject)
+      (partial \ "txId").as[String] shouldBe chainTx.id
+      Vector(scripts.order, scripts.streamOrder, scripts.chainOrder).foreach { guard =>
+        val rows = if (guard == scripts.chainOrder) Seq(IndexedBox(chainTx.outputs.head, "", 0, 0L)) else Seq.empty
+        when(api.unspentBoxesByErgoTree(guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+          SortDirection.Desc, MempoolOptions.WithMempool)).thenReturn(Success(rows))
+      }
+      val open = (exec.listOrders("open", 10) \ "orders").as[Vector[JsObject]]
+      open should have size 1
+      raw(open.head, "expectedOut") shouldBe raw((partial \ "chain").as[JsObject], "expectedFinalNet")
+      (open.head \ "companionOrderId").asOpt[String] shouldBe
+        (if (outcome == "rejected") None else (partial \ "directOrder" \ "orderBoxId").asOpt[String])
+    }
+    secondFailure = None
 
     // 3. /chains with splitDirect = false signs and broadcasts ONE chain-only transaction.
     sentTxs.clear()

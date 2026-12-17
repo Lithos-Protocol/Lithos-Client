@@ -33,27 +33,40 @@ private[transactions] object LD2FeeCollection {
   private val ScanPerDirection = 32
   private val MaxInputs = 16
 
+  /** Counts page attempts, including a failed last read. The target is 32 eligible boxes per direction. */
+  final case class ReadMetrics(direction: SortDirection, pages: Int, kept: Int, elapsedNanos: Long,
+                               failed: Boolean, capped: Boolean) {
+    def complete: Boolean = !failed && !capped
+    def summary: String = {
+      val status = if (failed) "failed" else if (capped) "capped" else "complete"
+      s"${direction.value}=$status pages=$pages kept=$kept elapsedUs=${elapsedNanos / 1000L}"
+    }
+  }
+  final case class ScanResult(items: Vector[InputUTXO], reads: Vector[ReadMetrics])
+
   /**
    * Read from both ends of the index so old fee boxes are collected under ongoing order flow, keeping
    * [[ScanPerDirection]] boxes `keep` accepts from each end. Anyone can make boxes under either script,
    * and some of them can never be spent, so the read passes over those rather than stopping at a
    * fixed window of them, up to the batcher's ceiling.
    */
-  def confirmed(api: NodeApi, ctx: BlockchainContext, guard: Contract,
-                keep: InputUTXO => Boolean = _ => true, reads: Option[LD2CandidateReads] = None,
-                recoverable: Boolean = false,
-                rawFilter: NodeBox => Boolean = _ => true): Vector[InputUTXO] = {
+  private def confirmed(api: NodeApi, ctx: BlockchainContext, guard: Contract,
+                        keep: InputUTXO => Boolean, reads: Option[LD2CandidateReads],
+                        recoverable: Boolean, rawFilter: NodeBox => Boolean): ScanResult = {
     val guardHex = guard.ergoTreeHex
-    Vector(SortDirection.Asc, SortDirection.Desc).flatMap { direction =>
-      val read = reads.map(r => if (recoverable) r.recoverable(guardHex, direction)
-        else r.byTree(guardHex, direction)).getOrElse(
-        utils.PagedScan.byTree(api, guardHex, direction, MempoolOptions(excludeMempoolSpent = true)))
-      val kept = Vector.newBuilder[InputUTXO]
+    val kept = Vector.newBuilder[InputUTXO]
+    val metrics = Vector(SortDirection.Asc, SortDirection.Desc).map { direction =>
+      val started = System.nanoTime()
+      var pages = 0
       var count = 0
       var offset = 0
       var exhausted = false
-      Try {
+      val attempt = Try {
+        val read = reads.map(r => if (recoverable) r.recoverable(guardHex, direction)
+          else r.byTree(guardHex, direction)).getOrElse(
+          utils.PagedScan.byTree(api, guardHex, direction, MempoolOptions(excludeMempoolSpent = true)))
         while (!exhausted && count < ScanPerDirection && offset < Batcher.MaxScannedPerTemplate) {
+          pages += 1
           val page = read(Paging(offset, utils.PagedScan.PageSize)).get
           page.iterator.takeWhile(_ => count < ScanPerDirection).foreach { indexed =>
             val raw = indexed.box
@@ -67,15 +80,22 @@ private[transactions] object LD2FeeCollection {
           offset += page.size
         }
       }
-      kept.result()
-    }.groupBy(_.id).values.map(_.head).toVector
+      val capped = attempt.isSuccess && !exhausted && count < ScanPerDirection
+      ReadMetrics(direction, pages, count, System.nanoTime() - started, attempt.isFailure, capped)
+    }
+    val items = kept.result().groupBy(_.id).values.map(_.head).toVector
       .sortBy(box => (box.input.getCreationHeight, box.id.toString))
+    ScanResult(items, metrics)
   }
 
   /** ERG-only rollup fee boxes: one holding a token can never be spent. */
   def confirmedFeeBoxes(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled,
                         reads: Option[LD2CandidateReads] = None): Vector[InputUTXO] =
-    confirmed(api, ctx, scripts.rollupFeeBox, _.tokens.isEmpty, reads, rawFilter = _.assets.isEmpty)
+    scanFeeBoxes(api, ctx, scripts, reads).items
+
+  def scanFeeBoxes(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled,
+                   reads: Option[LD2CandidateReads] = None): ScanResult =
+    confirmed(api, ctx, scripts.rollupFeeBox, _.tokens.isEmpty, reads, recoverable = false, rawFilter = _.assets.isEmpty)
 
   /**
    * Fee auctions on one of the two schedules a settlement pins. Anyone can make an auction box with
@@ -84,6 +104,10 @@ private[transactions] object LD2FeeCollection {
    */
   def confirmedAuctions(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled,
                         reads: Option[LD2CandidateReads] = None): Vector[InputUTXO] =
+    scanAuctions(api, ctx, scripts, reads).items
+
+  def scanAuctions(api: NodeApi, ctx: BlockchainContext, scripts: LD2Scripts.Compiled,
+                   reads: Option[LD2CandidateReads] = None): ScanResult =
     confirmed(api, ctx, scripts.feeAuction, box => LD2FeeAuctions.parse(box, scripts).toOption.exists { a =>
       val schedule = (a.terms(2), a.terms(3))
       schedule == ((LD2Settlement.FastHalvingBlocks, LD2Settlement.FastMaxHalvings)) ||

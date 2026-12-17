@@ -70,6 +70,9 @@ object LD2ChainPlanner {
                              totalExpectedOut: Long,
                              directOnlyOut: Long,
                              chainOnlyOut: Long) {
+    /** The wallet places a split in two transactions and either single order in one. */
+    def placements: Int = if (directAmountIn > 0L && chainAmountIn > 0L) 2 else 1
+
     /** Execution fee tiers the plan pays: one for a direct order, and the chain's own. */
     def feeTiers: Long =
       (if (directAmountIn > 0L) 1L else 0L) + (if (chainAmountIn > 0L) chain.fold(0L)(_.feeTiers) else 0L)
@@ -241,7 +244,8 @@ object LD2ChainPlanner {
     val pathCanon = pathAssets.map(LD2Settlement.canon)
 
     // Pass 1: simulate with zero holdback to estimate baseline hop outputs and per-hop top-ups.
-    def runPass(holdbacks: Vector[Long]): Option[(Vector[HopQuote], Vector[LD2Settlement.HopRecord], LD2Settlement.RouteSettlement)] = {
+    type Pass = (Vector[HopQuote], Vector[LD2Settlement.HopRecord], LD2Settlement.RouteSettlement)
+    def runPass(holdbacks: Vector[Long]): Option[Pass] = {
       var curIn = amountIn
       val quotesBuf = Vector.newBuilder[HopQuote]
       val recsBuf   = Vector.newBuilder[LD2Settlement.HopRecord]
@@ -268,33 +272,34 @@ object LD2ChainPlanner {
     }
 
     val noHoldbacks = Vector.fill(hops)(0L)
-    val (_, _, baseSettled) = runPass(noHoldbacks).getOrElse(return None)
+    val baseline = runPass(noHoldbacks).getOrElse(return None)
     // Pass 2: the default producer's holdback on each non-last hop, re-estimated with the holdbacks in
     // place, then halved until the final net clears minOut, as LD2Chains.estimateHoldback does per hop.
     def aimedAt(settled: LD2Settlement.RouteSettlement): Vector[Long] = (0 until hops).map { h =>
       if (h == hops - 1) 0L
       else LD2Chains.aimHoldback(settled.heldSplits(h).owed).min(BigInt(Long.MaxValue)).toLong
     }.toVector
-    var aimedHbs = aimedAt(baseSettled)
+    var aimedHbs = aimedAt(baseline._3)
     var rounds = 1
-    var settledAt = false
-    while (!settledAt && aimedHbs.exists(_ > 0L) && rounds < LD2Chains.HoldbackRounds) {
-      val next = runPass(aimedHbs).map(pass => aimedAt(pass._3)).getOrElse(noHoldbacks)
-      settledAt = next == aimedHbs
+    var converged = Option.empty[Pass]
+    while (converged.isEmpty && aimedHbs.exists(_ > 0L) && rounds < LD2Chains.HoldbackRounds) {
+      val quoted = runPass(aimedHbs)
+      val next = quoted.map(pass => aimedAt(pass._3)).getOrElse(noHoldbacks)
+      if (next == aimedHbs) converged = quoted
       aimedHbs = next
       rounds += 1
     }
-    var held: Option[(Vector[HopQuote], Vector[LD2Settlement.HopRecord], LD2Settlement.RouteSettlement)] = None
+    var held = Option.empty[Pass]
     var tries = 0
     while (held.isEmpty && aimedHbs.exists(_ > 0L) && tries < 8) {
-      held = runPass(aimedHbs).filter(pass => pass._3.finalNet > 0 && pass._3.finalNet >= minOut)
+      // A converged pass used exactly this vector. A halved vector needs a fresh simulation.
+      held = converged.orElse(runPass(aimedHbs)).filter(_._3.finalNet >= minOut)
+      converged = None
       aimedHbs = aimedHbs.map(_ / 2L)
       tries += 1
     }
 
-    val (hopQuotes, _, settled) = held
-      .orElse(runPass(noHoldbacks))
-      .getOrElse(return None)
+    val (hopQuotes, _, settled) = held.getOrElse(baseline)
 
     if (settled.finalNet <= 0 || !settled.finalNet.isValidLong) return None
     val expFinalNet = settled.finalNet.toLong
@@ -379,13 +384,14 @@ object LD2ChainPlanner {
     val deepest = entries.filter(e => e.curX > 0L && e.curY > 0L && e.virtualX >= 0L && e.virtualY >= 0L)
       .groupBy(e => (fromCanon(e.tokenX), fromCanon(e.tokenY)))
       .map { case (pair, es) => pair -> es.maxBy(e => (BigInt(e.curX) * BigInt(e.curY), new ErgoId(e.id).toString)) }
+    val sortedPairs = deepest.toVector.sortBy { case ((x, y), _) => (assetSortKey(x), assetSortKey(y)) }
     val values = mutable.LinkedHashMap[Option[ErgoId], BigDecimal](None -> BigDecimal(1))
     var frontier = Vector[Option[ErgoId]](None)
     while (frontier.nonEmpty) {
       val next = Vector.newBuilder[Option[ErgoId]]
       frontier.foreach { asset =>
         val known = values(asset)
-        deepest.toVector.sortBy { case ((x, y), _) => (assetSortKey(x), assetSortKey(y)) }.foreach { case ((x, y), e) =>
+        sortedPairs.foreach { case ((x, y), e) =>
           // Spot price on the shifted curve: Y per X is (realY + virtualY) / (realX + virtualX).
           val sx = BigDecimal(e.curX) + BigDecimal(e.virtualX)
           val sy = BigDecimal(e.curY) + BigDecimal(e.virtualY)
@@ -396,6 +402,16 @@ object LD2ChainPlanner {
       frontier = next.result()
     }
     values.toMap
+  }
+
+  /** Value the complete fee in raw output units, rounding up once per plan. */
+  final case class RouteFees(tierNanoErg: BigDecimal, placementNanoErg: Long, nanoErgPerOutput: BigDecimal) {
+    require(tierNanoErg >= 0 && placementNanoErg >= 0L && nanoErgPerOutput > 0)
+
+    def costOut(tiers: Long, placements: Int): BigInt = {
+      val total = tierNanoErg * tiers + BigDecimal(placementNanoErg) * placements
+      BigInt(total.bigDecimal.divide(nanoErgPerOutput.bigDecimal, 0, java.math.RoundingMode.CEILING).toBigInteger)
+    }
   }
 
   /**
@@ -419,8 +435,27 @@ object LD2ChainPlanner {
            explicitPath: Option[Vector[Option[ErgoId]]] = None,
            explicitStepMins: Option[Vector[Long]] = None,
            tierValueOut: Long = 0L): Option[SplitPlan] = {
-    if (amountIn <= 0L || minOutput <= 0L || tokenIn == tokenOut || tierValueOut < 0L) return None
-    def net(out: Long, tiers: Long): BigInt = BigInt(out) - BigInt(tiers) * tierValueOut
+    if (tierValueOut < 0L) return None
+    val fees = if (tierValueOut == 0L) None else Some(RouteFees(BigDecimal(tierValueOut), 0L, BigDecimal(1)))
+    planWithFees(params, entries, liveVenues, tokenIn, tokenOut, amountIn, minOutput,
+      splitDirect, explicitPath, explicitStepMins, fees)
+  }
+
+  /** Wallet ranking includes one placement per order. Without a price, compare gross payouts. */
+  def planWithFees(params: LD2Settlement.Params,
+                   entries: Seq[LD2Settlement.Entry],
+                   liveVenues: Seq[LD2SettlementBuilder.Venue],
+                   tokenIn: Option[ErgoId],
+                   tokenOut: Option[ErgoId],
+                   amountIn: Long,
+                   minOutput: Long,
+                   splitDirect: Boolean,
+                   explicitPath: Option[Vector[Option[ErgoId]]],
+                   explicitStepMins: Option[Vector[Long]],
+                   fees: Option[RouteFees]): Option[SplitPlan] = {
+    if (amountIn <= 0L || minOutput <= 0L || tokenIn == tokenOut) return None
+    def net(out: Long, tiers: Long, placements: Int = 1): BigInt =
+      BigInt(out) - fees.fold(BigInt(0))(_.costOut(tiers, placements))
 
     val directOnlyOpt = quoteDirect(params, entries, liveVenues, tokenIn, tokenOut, amountIn)
     val directOnlyOut = directOnlyOpt.map(_._1).getOrElse(0L)
@@ -482,7 +517,7 @@ object LD2ChainPlanner {
     // a smaller direct slice `d <= maxDirect` can still clear directly alongside a multi-hop leg.
     val minLeg = math.max(1L, (BigInt(amountIn) * MinSplitLegBps / 10000L).toLong)
     final case class Split(directIn: Long, directOut: Long, total: Long, tiers: Long, path: Vector[Option[ErgoId]]) {
-      def netOut: BigInt = net(total, tiers)
+      def netOut: BigInt = net(total, tiers, placements = 2)
     }
     var bestSplit: Option[Split] = None
 

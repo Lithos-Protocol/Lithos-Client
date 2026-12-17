@@ -3477,7 +3477,7 @@ paths:
       description: >
         Plan a multi-hop chained order (`LD2_ChainOrder`, 2 to 4 hops) without signing or
         broadcasting. Searches listed venues for the simple path that leaves the trader most after
-        execution fees, simulates each hop's batch fill, splits between a direct order and a chain
+        execution and placement fees, simulates each hop's fill, splits between a direct order and a chain
         when that pays more, and computes intermediate step minimums consistent with `minOutput`.
 
         A chain pays one routing fee on its final output. The rate rises with the share of the route
@@ -15450,7 +15450,7 @@ components:
           description: >
             When true (default) and no explicit `path` is given, split `amountIn` between a direct
             protected order and a chained order at equal marginal price whenever the split beats
-            either alone.
+            either alone after execution and wallet placement fees. Ties favor a single placement.
         expiryHeight:
           type: integer
           description: First height at which no hop fills and the chain can be expired. Default `executionHeight + 720`.
@@ -15526,11 +15526,23 @@ components:
           type: string
           description: >
             One Lithos fee tier, its LIT part included, in raw `tokenOut` at the listed pools'
-            midpoints. Routes are compared by output less this per tier they pay; 0 when `tokenOut`
-            has no priced path from ERG, and routes are then compared gross.
+            midpoints, rounded up. Zero when fee conversion is unavailable.
         lithosNetOut:
           type: string
-          description: Raw `totalExpectedOut` less the execution fee of every tier the plan pays.
+          description: Raw `totalExpectedOut` less `tierValueOut` per tier, excluding placement fees.
+        placementCount:
+          type: integer
+          description: One wallet transaction for a single order, two for a split.
+        placementFeeNanoErg:
+          type: string
+          description: Total miner fees for the planned wallet transactions in nanoERG.
+        walletNetOut:
+          type: string
+          nullable: true
+          description: >
+            Estimated raw output after execution and placement fees, converted together and rounded
+            up once for ranking. The signed minimum remains in payout units. Null if conversion is
+            unavailable, in which case the planner compares gross payouts and returns a warning.
         bestDirectOut:
           type: string
           nullable: true
@@ -15672,6 +15684,12 @@ components:
               type: string
             chainBoxId:
               type: string
+            chainOutcome:
+              type: string
+              enum: [accepted, rejected, uncertain]
+              description: >
+                For a split, the chain transaction's own status. Check this and directOrder.outcome
+                before retrying. The chain can be accepted even if the direct order is rejected.
             directOrder:
               type: object
               nullable: true

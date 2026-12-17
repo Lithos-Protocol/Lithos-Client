@@ -61,9 +61,11 @@ private[transactions] object LD2ScanSupport {
                                       proofMs: Long,
                                       ordersAndFeesMs: Long,
                                       totalMs: Long,
-                                      scripts: Vector[ScriptMetrics]) {
-    def incompletePages: Int = scripts.map(_.incompletePages).sum
-    def capExhausted: Int    = scripts.count(_.capExhausted)
+                                      scripts: Vector[ScriptMetrics],
+                                      feeReads: Vector[LD2FeeCollection.ReadMetrics],
+                                      auctionReads: Vector[LD2FeeCollection.ReadMetrics]) {
+    def incompletePages: Int = scripts.map(_.incompletePages).sum + feeReads.count(_.failed) + auctionReads.count(_.failed)
+    def capExhausted: Int    = scripts.count(_.capExhausted) + feeReads.count(_.capped) + auctionReads.count(_.capped)
     def droppedEligible: Int = scripts.map(_.droppedEligible).sum
     def parseRejected: Int   = scripts.map(_.parseRejected).sum
     def revalidated: Int     = scripts.map(_.revalidated).sum
@@ -96,8 +98,20 @@ private[transactions] object LD2ScanSupport {
   }
 
   object BoxFingerprint {
+    private final class Buffer(size: Int) extends ByteArrayOutputStream(size) {
+      def resultBytes: Array[Byte] = if (count == buf.length) buf else toByteArray
+    }
+
     def of(box: NodeBox, treeDigest: Array[Byte], orderedRegs: Seq[String]): BoxFingerprint = {
-      val baos = new ByteArrayOutputStream(256)
+      val digest = Blake2b256.hash(encoded(box, treeDigest, orderedRegs))
+      new BoxFingerprint(box.boxId, digest, 96 + box.boxId.length * 2)
+    }
+
+    private[lithosdex] def encoded(box: NodeBox, treeDigest: Array[Byte], orderedRegs: Seq[String]): Array[Byte] = {
+      // Hex fields are ASCII. Allow the stream to grow for other UTF-8 input and bound the initial allocation.
+      val expected = treeDigest.length + 32L + box.boxId.length + box.transactionId.length +
+        box.assets.iterator.map(a => 12L + a.tokenId.length).sum + orderedRegs.iterator.map(r => 4L + r.length).sum
+      val baos = new Buffer(math.min(expected, 16L * 1024).toInt)
       val out  = new DataOutputStream(baos)
       def writeStr(s: String): Unit = {
         val bytes = s.getBytes(StandardCharsets.UTF_8)
@@ -118,8 +132,7 @@ private[transactions] object LD2ScanSupport {
       out.writeInt(orderedRegs.size)
       orderedRegs.foreach(writeStr)
       out.flush()
-      val raw = baos.toByteArray
-      new BoxFingerprint(box.boxId, Blake2b256.hash(raw), 96 + box.boxId.length * 2)
+      baos.resultBytes
     }
   }
 
