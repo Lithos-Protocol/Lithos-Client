@@ -573,13 +573,21 @@ object LD2SettlementBuilder {
    * the batch as [[buildBatch]] does, without building it; [[buildBatch]] then checks it in full. A
    * partial fill leaves at least the minimum fill behind, so no fill is ever smaller than the
    * minimum unless the order was. With `buyLitX`, the ERG that LD2_BuyLit boxes may sell beside it,
-   * the fill meets its limit both with and without them.
+   * the fill meets its limit both with and without them. A fill whose minimum output is larger than
+   * a Long never meets it, so a smaller one may, and an order that throws is left out rather than the batch.
    */
   def sizeLimitFill(state: ChainState,
                     pair: (Array[Byte], Array[Byte]),
                     others: Seq[LD2Orders.Fill],
                     limit: LD2Streams.LimitOrder,
-                    buyLitX: BigInt = BigInt(0)): Option[LD2Streams.LimitOrder] = {
+                    buyLitX: BigInt = BigInt(0)): Option[LD2Streams.LimitOrder] =
+    Try(sizeLimitFillUnchecked(state, pair, others, limit, buyLitX)).toOption.flatten
+
+  private def sizeLimitFillUnchecked(state: ChainState,
+                                     pair: (Array[Byte], Array[Byte]),
+                                     others: Seq[LD2Orders.Fill],
+                                     limit: LD2Streams.LimitOrder,
+                                     buyLitX: BigInt): Option[LD2Streams.LimitOrder] = {
     val params = state.singleton.params
     val onPair = state.entriesOnPair(pair._1, pair._2)
     val live   = state.liveOnPair(pair._1, pair._2)
@@ -589,7 +597,8 @@ object LD2SettlementBuilder {
     val baseY  = others.filterNot(_.sellsCanonicalX).map(o => BigInt(o.terms.amountIn)).sum
     val named  = terms.venues.map(_.toString).toSet
 
-    def meets(fill: Long): Boolean = meetsBeside(fill, BigInt(0)) && (buyLitX <= 0 || meetsBeside(fill, buyLitX))
+    def meets(fill: Long): Boolean =
+      terms.fits(fill) && meetsBeside(fill, BigInt(0)) && (buyLitX <= 0 || meetsBeside(fill, buyLitX))
 
     def meetsBeside(fill: Long, extraX: BigInt): Boolean = Try {
       val ox    = (if (sellsX) baseX + fill else baseX) + extraX
@@ -604,7 +613,7 @@ object LD2SettlementBuilder {
       val ref = onPair.foldLeft(BigInt(0)) { (best, e) =>
         if (named(new ErgoId(e.id).toString)) best.max(e.quote(BigInt(fill), sellsX)) else best
       }
-      owed >= terms.minOutFor(fill) && owed * 10000L >= ref * (10000L - terms.maxDropBps)
+      owed >= terms.minOutBig(fill) && owed * 10000L >= ref * (10000L - terms.maxDropBps)
     }.getOrElse(false)
 
     if (meets(terms.left)) Some(limit.withFill(terms.left))

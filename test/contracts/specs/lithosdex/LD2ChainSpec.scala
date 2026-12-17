@@ -1797,4 +1797,71 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       assert(payout.tokens.find(_.id == tokenA).exists(_.amount >= terms.minOut))
     }
   }
+
+  property("Suggested minimum: each output-0 venue quoted alone at full size, not the best starting rate; the public fallback holds only the minimum") {
+    withCtx { ctx =>
+      val scripts  = v2(ctx)
+      val lender   = miner(ctx)
+      val producer = proverWith(ctx, funderSecret)
+      val trader   = proverWith(ctx, otherSecret)
+      val maker    = proverWith(ctx, BigInteger.valueOf(4777L))
+      val height   = ctx.getHeight + 1
+      val child    = LD2CandidateContext.child(ctx, height, lender.getAddress.getPublicKeyGE)
+      val bctx     = child.context
+      val guard    = guardBlock(bctx, height, lender, producer)
+      val amountIn = 100L * erg
+      val pair     = LD2SettlementBuilder.canonicalPair(None, Some(tokenA))
+      val prod     = Vector(inputAt(UTXO(contractOf(producer), 100L * erg), bctx, 4, "f0" * 32))
+
+      // The shallow pool starts at 2.1 A per ERG and the deep one at 2.0, but the deep one returns more for 100 ERG
+      val shallow  = makeLegacyN2t(bctx, tokenA, 100L * erg, 210L * erg, legacyHopNft1, feeInt = 997, txTag = "f1")
+      val deep     = makeLegacyN2t(bctx, tokenA, 10000L * erg, 20000L * erg, legacyHopNft2, feeInt = 997, txTag = "f2")
+      val both     = initialState(bctx, height, Vector(shallow, deep))
+      val deepOnly = initialState(bctx, height, Vector(deep))
+      val live     = both.venuesById.values.toSeq
+
+      val alternatives = LD2ChainPlanner.directAlternatives(params, both.entries, live, None, Some(tokenA), amountIn)
+      assert(alternatives.map(a => a.slotZero.get.idHex -> a.amountOut).toMap ==
+        Map(shallow.idHex -> 104842263395L, deep.idHex -> 197431606879L))
+      assert(LD2ChainPlanner.directLegs(params, both.entries, live, None, Some(tokenA), amountIn).map(_._1).contains(104842263395L))
+      val best      = alternatives.map(_.amountOut).max
+      val suggested = LD2ChainPlanner.suggestedMinOutput(best, 50L, Some(100L * erg))
+      assert(suggested == 196444448844L)
+      assert(LD2ChainPlanner.suggestedMinOutput(best, 50L, Some(197000000000L)) == 197000000000L)
+      assert(LD2ChainPlanner.suggestedMinOutput(best, 0L, None) == best)
+
+      def order(minOut: Long, fallback: Int, venues: Vector[ErgoId], tag: String) = {
+        val terms = LD2Orders.Terms(None, Some(tokenA), amountIn, minOut, 5000L, params.minLithosFeeErg, 3000000L,
+          fallback, height + 100, venues)
+        LD2Orders.parse(inputAt(LD2Orders.fund(scripts, contractOf(trader), trader.getAddress.getSigmaBoolean, terms),
+          bctx, 3, tag * 32), scripts).get
+      }
+
+      // Control: with the loose minimum the listed pair trades the shallow pool
+      val (looseTx, _, _, _) = runBatch(child, scripts, both, guard, pair,
+        Seq(order(100L * erg, 0, Vector(legacyHopNft1, legacyHopNft2), "f3")), prod, producer, height)
+      assert(boughtBy(looseTx, trader, tokenA) == 104842263395L)
+
+      // Naming only the deep pool does not stop the shallow one trading while both are listed: the minimum does.
+      // A block listing only the deep pool fills the same order.
+      val tight    = order(suggested, 0, Vector(legacyHopNft2), "f4")
+      val underMin = LD2SettlementBuilder.buildBatch(bctx, scripts, both, guard, pair, Seq(tight), prod, producer.getAddress,
+        height, preHeader = Some(child.preHeader))
+      assert(underMin.failed.get.getMessage.contains(s"payout 104842263395 < minOut $suggested"))
+      val (deepTx, _, _, _) = runBatch(child, scripts, deepOnly, guard, pair, Seq(tight), prod, producer, height)
+      assert(boughtBy(deepTx, trader, tokenA) == 197431606879L)
+
+      // A public fallback is held to the signed minimum alone: it pays exactly that and not one unit less
+      val h      = ctx.getHeight
+      val public = order(suggested, h - 1, Vector(legacyHopNft1, legacyHopNft2), "f5")
+      val data   = Seq(inputAt(emissionBox(ctx, Seq.empty), ctx, 0, "7a" * 32), inputAt(singletonStandIn(ctx), ctx, 1, "7b" * 32))
+      val in     = public.input.withCtxVar(0, ErgoValue.of(LD2Orders.ModeFallback)).withCtxVar(2, ErgoValue.of(0))
+        .withCtxVar(3, ErgoValue.of(0)).withCtxVar(4, ErgoValue.of(1)).withCtxVar(5, queueVar())
+      val funds  = inputAt(UTXO(contractOf(maker), erg, Seq(Token(tokenA, suggested))), ctx, 0, "f6" * 32)
+      def fill(paid: Long) = buildMined(ctx, maker, Seq(in, funds),
+        Seq(public.payoutBox(suggested, publicFill = true).copy(tokens = Seq(Token(tokenA, paid)))), maker.getAddress, data)
+      accepts(maker, fill(suggested))
+      refused("public fill one unit under the minimum", maker, fill(suggested - 1))
+    }
+  }
 }

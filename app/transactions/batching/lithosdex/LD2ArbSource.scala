@@ -113,6 +113,9 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   def ready(parent: String): Boolean =
     preparedSnapshot.exists(s => s.parentHeaderId == parent && (s.venues.isEmpty || s.initProof.nonEmpty))
 
+  /** Drop the prepared snapshot, so the next prepare reads every box again through the parse caches. */
+  private[lithosdex] def forgetPrepared(): Unit = preparedSnapshot = None
+
   /**
    * Prepare confirmed singleton, emission boxes, authenticated venues, combined parent-UTXO proof,
    * confirmed orders and confirmed fee boxes on `worker`.
@@ -584,17 +587,26 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         .filterNot(o => mempoolSpent(o.input.id.toString))
         .map(LD2OrderDiscovery.Prepared(_)).toVector
       val pendingIds = pendingOrders.iterator.map(_.order.input.id).toSet
+      // An order whose terms throw is left out on its own; the rest still settle.
+      def admits(id: String)(check: => Boolean): Boolean = Try(check) match {
+        case Success(ok) => ok
+        case Failure(ex) =>
+          logger.info(s"V2 order $id passed over: ${ex.getMessage}")
+          false
+      }
       val gathered = (pendingOrders ++ confirmedOrders.filterNot(p => pendingIds(p.order.input.id)))
         .filter { item =>
           val o = item.order
-          !spentInputIds(o.input.id.toString) &&
-          o.fillableAt(height) &&
-          o.settles(params, initialEntries) &&
-          o.terms.venues.forall(v => listedVenueIds(v.toString)) &&
-          (o match {
-            case c: LD2Chains.Chain => chainAdmissible(c)
-            case _                  => true
-          })
+          admits(o.input.id.toString) {
+            !spentInputIds(o.input.id.toString) &&
+            o.fillableAt(height) &&
+            o.settles(params, initialEntries) &&
+            o.terms.venues.forall(v => listedVenueIds(v.toString)) &&
+            (o match {
+              case c: LD2Chains.Chain => chainAdmissible(c)
+              case _                  => true
+            })
+          }
         }
       // A limit order resting away from the price is skipped on a quote check alone, unless an order
       // on the other side of its pair could cross it at the midpoint.
@@ -602,8 +614,10 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         .map(p => (pairKey(p.order.canonicalPair), p.order.sellsCanonicalX)).toSet
       val allOrders = gathered.filter(_.order match {
         case l: LD2Streams.LimitOrder =>
-          crossSides((pairKey(l.canonicalPair), !l.sellsCanonicalX)) ||
-            l.quotedAtLimit(initialEntries.filter(_.onPair(l.canonicalPair._1, l.canonicalPair._2)))
+          admits(l.input.id.toString) {
+            crossSides((pairKey(l.canonicalPair), !l.sellsCanonicalX)) ||
+              l.quotedAtLimit(initialEntries.filter(_.onPair(l.canonicalPair._1, l.canonicalPair._2)))
+          }
         case _ => true
       })
 
@@ -1506,8 +1520,19 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
     (LD2ExternalOrders.Snapshot(parsedAuctions, sigmaUsd, ergoDexCl, v1T2T, zcBook, zcScripts), resalePools)
   }
 
-  /** An unconfirmed order, stream, or chain, live past the next block, whose settlement payout fits. */
-  private def parseFill(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Fill] = {
+  /**
+   * An unconfirmed order, stream, or chain, live past the next block, whose settlement payout fits.
+   * A box whose checks throw is passed over on its own.
+   */
+  private def parseFill(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Fill] =
+    Try(parseFillUnchecked(box, ctx)) match {
+      case Success(fill) => fill
+      case Failure(ex) =>
+        logger.info(s"V2 mempool order ${box.boxId} passed over: ${ex.getMessage}")
+        None
+    }
+
+  private def parseFillUnchecked(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Fill] = {
     val orderedRegs = box.additionalRegisters.ordered
     val minExpiry   = ctx.getHeight + 1
     if (LD2ScanSupport.prefilterOrder(box, orderHex, orderedRegs, minExpiry)) {

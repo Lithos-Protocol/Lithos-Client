@@ -46,6 +46,8 @@ class LD2Execution @Inject()(node: NodeContext,
   private val DefaultPublicOrderExpiryBlocks: Int = 720
   private val DefaultMaxDropBps: Long             = 200L
   private val LitFeeCushionBps: Long              = 400L
+  /** Slippage a suggested order minimum allows below the best executable quote, when the caller names none. */
+  private val DefaultSlippageBps: Long            = 50L
   // Below this input value a chain's fixed execution fees usually outweigh what its route gains.
   private val SmallChainErg: Long                 = 20L * Parameters.OneErg
   // A stream's chunks: each is one input and two outputs of some batch, so more only adds rent.
@@ -1091,10 +1093,16 @@ class LD2Execution @Inject()(node: NodeContext,
     var closesPool = false
     val custodyPlan = operation match {
       case "deposit" =>
-        LD2Custody.deposit(ctx, loadExpectedHub(), requirePositiveLong(body, "shares"), change)
+        val livePool = loadExpectedHub()
+        val shares   = requirePositiveLong(body, "shares")
+        refuseZeroReturn(livePool, shares)
+        LD2Custody.deposit(ctx, livePool, shares, change)
       case "resize" =>
-        LD2Custody.resize(ctx, loadExpectedHub(), loadAuthenticatedVault(),
-          loadTargetProvision(), requirePositiveLong(body, "shares"), change)
+        val livePool = loadExpectedHub()
+        val target   = loadTargetProvision()
+        val shares   = requirePositiveLong(body, "shares")
+        if (shares > target.shares) refuseZeroReturn(livePool, shares - target.shares)
+        LD2Custody.resize(ctx, livePool, loadAuthenticatedVault(), target, shares, change)
       case "claim" =>
         LD2Custody.claim(ctx, poolScripts, ids, loadAuthenticatedVault(), loadTargetProvision(), change)
       case "redeem" =>
@@ -1774,6 +1782,24 @@ class LD2Execution @Inject()(node: NodeContext,
       val (ergFee, litFee) = lithosFees(body, singleton.params, ergLit, lit, paysLit)
       val quote = directQuote(live, singleton, tokenInOpt, tokenOutOpt, amountIn, named)
         .getOrElse(throw LithosUnprocessable("No listed venue on this pair can fill the order"))
+      // Each output-0 venue on the pair quoted alone at full size: the listed set admits only the best start
+      val entries      = live.map(_.entry)
+      val alternatives = LD2ChainPlanner.directAlternatives(singleton.params, entries, live, tokenInOpt, tokenOutOpt, amountIn)
+      val bestAlt      = alternatives.filter(_.amountOut > quote.amountOut).sortBy(a => (-a.amountOut, a.slotZero.map(_.idHex)))
+        .headOption
+      val bestOut      = bestAlt.fold(quote.amountOut)(_.amountOut)
+      val slippageBps  = optionalField[Long](body, "slippageBps").getOrElse(DefaultSlippageBps)
+      if (slippageBps < 0L || slippageBps > 10000L) throw LithosBadRequest("slippageBps must be between 0 and 10000")
+      val entered      = optionalField[String](body, "minOutput").map(parseRawLong(_, "minOutput"))
+      val suggestedMin = LD2ChainPlanner.suggestedMinOutput(bestOut, slippageBps, entered)
+      val warnings =
+        (if (quote.amountOut >= suggestedMin) Vector.empty
+        else Vector(s"Through the listed venues this order fills ${quote.amountOut}, under the suggested minimum $suggestedMin" +
+          bestAlt.flatMap(_.slotZero).fold("")(v => s" from ${v.idHex}, which returns $bestOut at this size") +
+          ". With that minimum the order waits for a settlement that can meet it")) ++
+        (if (fallback <= 0) Vector.empty
+        else Vector("From its fallback height any executor may fill this order at minOutput: public fills are held to that " +
+          "minimum only, not to the protected quote tolerance"))
       Json.obj(
         "executionHeight"     -> ctx.getHeight,
         "tokenIn"             -> formatAsset(tokenInOpt),
@@ -1788,9 +1814,30 @@ class LD2Execution @Inject()(node: NodeContext,
         "publicExecFeeErg"    -> (if (fallback > 0) DefaultPublicExecFeeErg else 0L).toString,
         "defaultExpiryHeight" -> (ctx.getHeight + DefaultPublicOrderExpiryBlocks),
         "venues"              -> quote.venues.map(_.toString),
-        "legs"                -> legsJson(quote.legs, amountIn)
+        "legs"                -> legsJson(quote.legs, amountIn),
+        "alternatives"        -> alternatives.map { a =>
+          Json.obj(
+            "slotZeroVenue"  -> a.slotZero.map(_.idHex),
+            "kind"           -> a.slotZero.map(venueKind),
+            "amountOut"      -> a.amountOut.toString,
+            "priceImpactBps" -> impactBps(singleton.params, entries, tokenInOpt, tokenOutOpt, amountIn, a.amountOut,
+              legsFeeBps(a.legs)),
+            "legs"           -> legsJson(a.legs, amountIn)
+          )
+        },
+        "bestExecutableOut"   -> bestOut.toString,
+        "slippageBps"         -> slippageBps,
+        "suggestedMinOutput"  -> suggestedMin.toString,
+        "warnings"            -> warnings
       )
     }
+  }
+
+  /** Input-weighted protected fee of `legs`, in basis points. */
+  private def legsFeeBps(legs: Vector[LD2SettlementBuilder.PlannedLeg]): Long = {
+    val traded = legs.filter(_.amountIn > 0L)
+    val in     = BigInt(traded.map(_.amountIn).sum)
+    if (in <= 0) 0L else (traded.map(l => BigInt(l.amountIn) * (10000L - l.venue.entry.feeNum)).sum / in).toLong
   }
 
   // ── Other markets on a pair ──
@@ -1934,7 +1981,7 @@ class LD2Execution @Inject()(node: NodeContext,
         "status"         -> (if (unconfirmed && root == boxId) LD2OrderJournal.Pending
                              else if (limit.limit.left < total) LD2OrderJournal.Filling else LD2OrderJournal.Open),
         "amountIn"       -> total.toString,
-        "minOutput"      -> limit.limit.minOutFor(total).toString,
+        "minOutput"      -> limit.limit.minOutBig(total).toString,
         "amountLeft"     -> limit.limit.left.toString,
         "minFill"        -> limit.limit.minFill.toString,
         "minInterval"    -> limit.limit.minInterval,
@@ -2171,6 +2218,8 @@ class LD2Execution @Inject()(node: NodeContext,
       fetchAuthenticatedProvision(ctx, scripts, ids, requireField[String](body, "provisionBoxId"))
     // ERG the payout takes when this redeem closes the pool, which pays out every box it deletes.
     var closePayoutErg = Option.empty[Long]
+    // Shares a deposit or a growing resize adds, whose immediate redemption the check quotes
+    var added = Option.empty[(Long, Long)]
     val (shares, dX, dY, feeX, feeY, warnings): (Long, Long, Long, Long, Long, Vector[String]) = operation match {
       case "redeem" if LD2Custody.isLastProvision(pool) =>
         val p     = target()
@@ -2186,6 +2235,7 @@ class LD2Execution @Inject()(node: NodeContext,
       case "deposit" =>
         val s = requirePositiveLong(body, "shares")
         val (x, y) = LD2Custody.shareAmounts(pool, s)
+        added = Some((s, 0L))
         (s, x, y, 0L, 0L, Vector.empty)
       case "resize" =>
         val p = target()
@@ -2193,6 +2243,7 @@ class LD2Execution @Inject()(node: NodeContext,
         if (s == p.shares) throw LithosBadRequest("A resize must change the provision's size")
         val (x, y) = LD2Custody.shareAmounts(pool, s - p.shares)
         val (fx, fy) = p.feesThrough(accX, accY)
+        if (s > p.shares) added = Some((s - p.shares, p.shares))
         (s, x, y, fx, fy, Vector.empty)
       case "redeem" =>
         val p = target()
@@ -2211,6 +2262,11 @@ class LD2Execution @Inject()(node: NodeContext,
           if (pool.balances(0) == 0L && pool.balances(1) == 0L) Vector("The pool holds no pending fees") else Vector.empty)
       case _ => throw LithosNotFound(s"Unknown V2 hub check $operation")
     }
+    val protection = added.fold(Json.obj()) { case (extra, held) =>
+      depositProtection(pool, extra, held, optionalField[String](body, "budgetX").map(parseRawLong(_, "budgetX")),
+        optionalField[String](body, "budgetY").map(parseRawLong(_, "budgetY")))
+    }
+    val protectionWarnings = (protection \ "warnings").asOpt[Vector[String]].getOrElse(Vector.empty)
     Json.obj(
       "operation"       -> operation,
       "executionHeight" -> ctx.getHeight,
@@ -2227,10 +2283,54 @@ class LD2Execution @Inject()(node: NodeContext,
       "accruedX"        -> feeX.toString,
       "accruedY"        -> feeY.toString,
       "minerFeeNanoErg" -> minerFee.toString,
-      "warnings"        -> warnings
-    ) ++ (if (operation == "redeem") Json.obj("closesPool" -> closePayoutErg.isDefined) else Json.obj()) ++
+      "warnings"        -> (warnings ++ protectionWarnings)
+    ) ++ (protection - "warnings") ++ (if (operation == "redeem") Json.obj("closesPool" -> closePayoutErg.isDefined) else Json.obj()) ++
       closePayoutErg.fold(Json.obj())(erg => Json.obj("payoutNanoErg" -> erg.toString))
   }
+
+  /**
+   * What redeeming `extra` newly added shares at once would return per side, a share count within the budget
+   * that loses less, and warnings. `held` is a resized provision's shares before the resize: a suggested count
+   * is reported as the provision's new total, like the request's `shares`.
+   */
+  private def depositProtection(pool: LD2Swaps.Pool, extra: Long, held: Long,
+                                budgetX: Option[Long], budgetY: Option[Long]): JsObject = {
+    val (_, _, supply) = pool.hubAccounting
+    val rt     = LD2Custody.roundTrip(pool, extra)
+    val better = LD2Custody.betterDepositShares(pool.reserves.realX, pool.reserves.realY, supply, extra, budgetX, budgetY)
+    def warning(side: String, paid: Long, back: Long, bps: Long): Option[String] =
+      if (paid > 0L && back == 0L)
+        Some(s"Redeemed at once, these shares would return none of the $paid raw $side they pay in: the client refuses them")
+      else if (bps >= LD2Custody.MaterialLossBps)
+        Some(f"Redeemed at once, these shares would return ${paid - back} raw $side less than they pay in (${bps / 100.0}%.2f%%)")
+      else None
+    Json.obj(
+      "roundTrip"       -> roundTripJson(rt),
+      "materialLossBps" -> LD2Custody.MaterialLossBps.toString,
+      "warnings"        -> (warning("X", rt.paidX, rt.returnX, rt.lossBpsX).toVector ++
+        warning("Y", rt.paidY, rt.returnY, rt.lossBpsY))
+    ) ++ better.fold(Json.obj())(n => Json.obj(
+      "suggestedShares"    -> Math.addExact(held, n).toString,
+      "suggestedRoundTrip" -> roundTripJson(LD2Custody.roundTrip(pool, n))))
+  }
+
+  private def roundTripJson(rt: LD2Custody.RoundTrip): JsObject = Json.obj(
+    "shares"     -> rt.shares.toString,
+    "paidX"      -> rt.paidX.toString,
+    "paidY"      -> rt.paidY.toString,
+    "returnX"    -> rt.returnX.toString,
+    "returnY"    -> rt.returnY.toString,
+    "lossX"      -> rt.lossX.toString,
+    "lossY"      -> rt.lossY.toString,
+    "lossBpsX"   -> rt.lossBpsX.toString,
+    "lossBpsY"   -> rt.lossBpsY.toString,
+    "zeroReturn" -> rt.zeroReturn,
+    "material"   -> rt.material
+  )
+
+  /** Refuses adding `shares` to `pool` when redeeming them at once would return nothing of a side they pay in. */
+  private def refuseZeroReturn(pool: LD2Swaps.Pool, shares: Long): Unit =
+    if (LD2Custody.roundTrip(pool, shares).zeroReturn) throw LithosUnprocessable(LD2Custody.ZeroReturnRefusal)
 
   // ── This wallet's CL positions ──
 

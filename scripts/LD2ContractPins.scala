@@ -1,6 +1,6 @@
 import lithosdex.v2.{LD2Scripts, LD2Settlement}
 import org.bouncycastle.util.encoders.Hex
-import org.ergoplatform.appkit.NetworkType
+import org.ergoplatform.appkit.{Address, NetworkType}
 import org.ergoplatform.sdk.ErgoId
 import work.lithos.mutations.Contract
 
@@ -8,7 +8,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 
 /**
- * Export exact ErgoTrees, template bytes, hashes, sizes and operation pin tables for the
+ * Export exact ErgoTrees, addresses, value bytes, template bytes, hashes, sizes and operation pin tables for the
  * settlement-design LithosDex V2 contract set ([[LD2Scripts]]).
  *
  * Usage:
@@ -31,7 +31,7 @@ object LD2ContractPins {
     val header = Seq(
       "network", "settlement_nft", "scope", "pool_nft", "vault_nft", "provision_token", "token_x", "token_y", "lit_token",
       "contract", "operation", "proposition_hash", "value_hash", "tree_bytes", "value_bytes",
-      "op_pins", "template_hex", "ergo_tree_hex"
+      "op_pins", "template_hex", "ergo_tree_hex", "value_hex", "address"
     )
 
     val rows = Seq(NetworkType.MAINNET, NetworkType.TESTNET).flatMap { network =>
@@ -51,7 +51,9 @@ object LD2ContractPins {
           contract.valueBytes.length.toString,
           pins,
           Hex.toHexString(contract.ergoTree.template),
-          contract.ergoTreeHex
+          contract.ergoTreeHex,
+          Hex.toHexString(contract.valueBytes),
+          Address.fromErgoTree(contract.ergoTree, network).toString
         )
 
       def poolRows(name: String, ops: LD2Scripts.PoolOps): Seq[Seq[String]] = {

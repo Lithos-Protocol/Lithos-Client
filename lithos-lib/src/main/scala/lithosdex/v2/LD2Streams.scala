@@ -38,7 +38,8 @@ object LD2Streams {
 
   /**
    * A stream's terms. Heights are block heights and amounts raw units. `tokenIn` / `tokenOut` use
-   * `None` for ERG. Fees are per chunk, in one of the two tiers an order pays.
+   * `None` for ERG. Fees are per chunk, in one of the two tiers an order pays. A next fill at or past
+   * expiry is valid: a fill late in the last interval leaves a successor that only the expiry refunds.
    */
   final case class Terms(tokenIn: Option[ErgoId],
                          tokenOut: Option[ErgoId],
@@ -57,7 +58,9 @@ object LD2Streams {
     require(maxDropBps >= 0L && maxDropBps <= 10000L, "maxDropBps must be between 0 and 10000")
     require(lithosExecFeeErg >= 0L && lithosExecFeeLit >= 0L, "Execution fees must be nonnegative")
     require(chunksLeft >= 1 && minInterval >= 1, "A stream needs a chunk left and at least one block between fills")
-    require(nextFillHeight >= 0 && expiryHeight > nextFillHeight, "Invalid stream heights")
+    require(nextFillHeight >= 0 && expiryHeight > 0, "Invalid stream heights")
+    // Every fill is before expiry, so its successor's next fill height stays an Int
+    require(expiryHeight.toLong + minInterval <= Int.MaxValue, "A stream's minInterval runs past the largest height")
     require(venues.nonEmpty, "A stream must name at least one venue")
 
     def fields: Array[Long] =
@@ -92,7 +95,7 @@ object LD2Streams {
       }
 
     /** The successor's terms after a fill at `height`. */
-    def next(height: Int): Terms = copy(chunksLeft = chunksLeft - 1, nextFillHeight = height + minInterval)
+    def next(height: Int): Terms = copy(chunksLeft = chunksLeft - 1, nextFillHeight = Math.addExact(height, minInterval))
   }
 
   /**
@@ -178,7 +181,7 @@ object LD2Streams {
    * A limit order's terms. It sells `left` of `tokenIn`, each fill at least `minFill` unless it sells
    * all that is left, and each buying at least `limitOut` per `limitIn` of `tokenOut`. Fees are per
    * fill. Since every fill but the last sells at least `minFill`, `ceil(left / minFill)` fills' fees
-   * cover every fill the order can take.
+   * cover every fill the order can take. As for streams, a next fill at or past expiry is valid.
    */
   final case class LimitTerms(tokenIn: Option[ErgoId],
                               tokenOut: Option[ErgoId],
@@ -199,7 +202,8 @@ object LD2Streams {
     require(maxDropBps >= 0L && maxDropBps <= 10000L, "maxDropBps must be between 0 and 10000")
     require(lithosExecFeeErg >= 0L && lithosExecFeeLit >= 0L, "Execution fees must be nonnegative")
     require(minInterval >= 1, "A limit order needs at least one block between fills")
-    require(nextFillHeight >= 0 && expiryHeight > nextFillHeight, "Invalid limit order heights")
+    require(nextFillHeight >= 0 && expiryHeight > 0, "Invalid limit order heights")
+    require(expiryHeight.toLong + minInterval <= Int.MaxValue, "A limit order's minInterval runs past the largest height")
     require(venues.nonEmpty, "A limit order must name at least one venue")
 
     def fields: Array[Long] =
@@ -232,10 +236,22 @@ object LD2Streams {
     /** Can a fill sell `fill`? At least the minimum fill, or all that is left. */
     def validFill(fill: Long): Boolean = fill > 0L && fill <= left && (fill >= minFill || fill == left)
 
-    /** The least a fill of `fill` buys: `fill x limitOut / limitIn`, rounded up. */
-    def minOutFor(fill: Long): Long = {
-      val num = BigInt(fill) * limitOut
-      ((num + limitIn - 1) / limitIn).toLong
+    /** The least a fill of `fill` buys: `fill x limitOut / limitIn`, rounded up. It can exceed a Long. */
+    def minOutBig(fill: Long): BigInt = (BigInt(fill) * limitOut + limitIn - 1) / limitIn
+
+    /** [[minOutBig]] as a Long. Throws when it is larger than a Long can hold. */
+    def minOutFor(fill: Long): Long = minOutBig(fill).bigInteger.longValueExact()
+
+    /** Can a fill sell `fill`, and can a payout hold its minimum? */
+    def fits(fill: Long): Boolean = validFill(fill) && minOutBig(fill).isValidLong
+
+    /**
+     * The largest fill that [[fits]]: all that is left, or else the most a fill can sell while its
+     * minimum stays a Long. `ceil(f x limitOut / limitIn) <= M` exactly when `f x limitOut <= M x limitIn`.
+     */
+    def largestFittingFill: Option[Long] = {
+      val cap = BigInt(Long.MaxValue) * limitIn / limitOut
+      if (BigInt(left) <= cap) Some(left) else Some(cap.toLong).filter(fits)
     }
 
     /** One fill of `fill` as the order a settlement batch fills. */
@@ -245,7 +261,8 @@ object LD2Streams {
         lithosExecFeeLit = lithosExecFeeLit)
 
     /** The successor's terms after a fill of `fill` at `height`. */
-    def next(fill: Long, height: Int): LimitTerms = copy(left = left - fill, nextFillHeight = height + minInterval)
+    def next(fill: Long, height: Int): LimitTerms =
+      copy(left = left - fill, nextFillHeight = Math.addExact(height, minInterval))
   }
 
   /**
@@ -260,6 +277,7 @@ object LD2Streams {
                               litId: ErgoId,
                               fill: Long) extends LD2Orders.Fill {
     require(limit.validFill(fill), s"A limit fill must sell at least ${limit.minFill} or all ${limit.left} left")
+    require(limit.fits(fill), s"A limit fill of $fill needs a minimum output larger than a Long")
 
     override lazy val terms: LD2Orders.Terms = limit.fillTerms(fill)
 
@@ -384,7 +402,10 @@ object LD2Streams {
       if (outArr.isEmpty) None else Some(new ErgoId(outArr)), origin)
   }
 
-  /** Parse and validate a live limit order box, set to sell all that is left. */
+  /**
+   * Parse and validate a live limit order box, set to sell all that is left, or the most one fill can
+   * sell with a minimum output a Long holds. Fails when no fill's minimum fits: no payout can meet it.
+   */
   def parseLimit(input: InputUTXO, scripts: LD2Scripts.Compiled): Try[LimitOrder] = Try {
     val (recipient, venues, raw, tokenIn, tokenOut, origin) = common(input, scripts)
     require(raw.length == 10, "Invalid V2 limit order terms")
@@ -410,7 +431,9 @@ object LD2Streams {
     require(held.keySet.subsetOf(want.keySet) && want.forall { case (id, n) => held.getOrElse(id, BigInt(0)) >= n },
       "Limit order tokens do not cover what is left and its LIT fees")
     require(input.value >= terms.requiredErg, "Limit order ERG balance does not cover its fills")
-    LimitOrder(input, recipient, input.registers(4), terms, origin, litId, terms.left)
+    val fill = terms.largestFittingFill.getOrElse(
+      throw new IllegalArgumentException("No fill of this limit order has a minimum output a Long can hold"))
+    LimitOrder(input, recipient, input.registers(4), terms, origin, litId, fill)
   }
 
   /** Parse and validate a live `LD2_StreamOrder` input box against `scripts.streamOrder`. */

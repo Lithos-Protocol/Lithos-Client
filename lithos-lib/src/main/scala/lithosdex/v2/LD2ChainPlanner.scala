@@ -187,6 +187,42 @@ object LD2ChainPlanner {
     }
   }
 
+  /** A direct order's fill through the listed V2 venues and `slotZero`, the one output-0 venue it may trade. */
+  final case class DirectAlternative(slotZero: Option[LD2SettlementBuilder.Venue], amountOut: Long,
+                                     legs: Vector[LD2SettlementBuilder.PlannedLeg])
+
+  /**
+   * [[directLegs]] at full size with each output-0 venue on the pair listed alone beside every other venue.
+   * A batch trades at most one such venue, and among those listed the contract admits only the best starting
+   * rate, so a shallow pool with the better start can stand in front of a deeper one that returns more.
+   */
+  def directAlternatives(params: LD2Settlement.Params,
+                         entries: Seq[LD2Settlement.Entry],
+                         liveVenues: Seq[LD2SettlementBuilder.Venue],
+                         tokenIn: Option[ErgoId],
+                         tokenOut: Option[ErgoId],
+                         amountIn: Long): Vector[DirectAlternative] = {
+    if (amountIn <= 0L || tokenIn == tokenOut) return Vector.empty
+    val (px, py) = LD2SettlementBuilder.canonicalPair(tokenIn, tokenOut)
+    val slotZero = liveVenues.filter(v => v.onePerTx && v.entry.onPair(px, py)).toVector
+    slotZero.flatMap { chosen =>
+      val others = slotZero.filterNot(_.idHex == chosen.idHex)
+      directLegs(params, entries.filterNot(e => others.exists(_.entry.sameVenue(e))),
+        liveVenues.filterNot(v => others.exists(_.idHex == v.idHex)), tokenIn, tokenOut, amountIn)
+        .map { case (out, legs) => DirectAlternative(Some(chosen), out, legs) }
+    }
+  }
+
+  /**
+   * The absolute minimum to suggest for an order whose best executable quote is `best`: `best` less
+   * `slippageBps`, rounded down, or the trader's `entered` minimum when that is higher. At least 1.
+   */
+  def suggestedMinOutput(best: Long, slippageBps: Long, entered: Option[Long]): Long = {
+    require(slippageBps >= 0L && slippageBps <= 10000L, "slippageBps must be between 0 and 10000")
+    val fromBest = (BigInt(best) * (10000L - slippageBps) / 10000).toLong
+    math.max(1L, math.max(fromBest, entered.getOrElse(0L)))
+  }
+
   /**
    * Simulate a chained order along `pathAssets` for `amountIn`, including the default producer's
    * low-biased holdback estimate, whole-route settlement (`LD2Settlement.settleRoute`),

@@ -98,6 +98,7 @@ object LD2Custody {
     val (accX, accY, _)                  = pool.hubAccounting
     val (deltaX, deltaY, resizedPoolBox) = adjustFullRangeShares(pool, shares, provDelta = -1L)
     require(shares > 0L && pool.input.tokens.last.amount > 1L, "No provision units are available")
+    require(!roundTrip(pool, shares).zeroReturn, ZeroReturnRefusal)
 
     val poolSpendInput = buildFullRangeAdminInput(pool, successorIdx = 0, subOp = 0, 6 -> 1, 8 -> 2)
     val ownerScript    = Contract.fromAddress(change)
@@ -135,6 +136,7 @@ object LD2Custody {
              newShares: Long,
              change: Address): Plan = {
     require(newShares > 0L && newShares != p.shares, "A resize must change the positive provision size")
+    require(newShares < p.shares || !roundTrip(pool, newShares - p.shares).zeroReturn, ZeroReturnRefusal)
 
     val ids                               = requireFullRangeIds(pool)
     val poolScripts                       = pool.scripts.fullRangePool(ids)
@@ -588,6 +590,93 @@ object LD2Custody {
     (deltaX, deltaY)
   }
 
+  /** A round trip losing this many basis points or more of what a side pays is material, and quotes warn. */
+  final val MaterialLossBps: Long = 10L
+
+  /** Why deposits and resizes refuse a share count that would return nothing of a side it pays. */
+  final val ZeroReturnRefusal: String =
+    "Redeemed at once, these shares would return none of an asset they pay in: add more shares"
+
+  /**
+   * A deposit of `shares` and their redemption at once, at the reserves and supply the deposit leaves, with no
+   * trade or fee between. Deposits round each side up and redemptions round down, so a side whose amount does
+   * not divide exactly gets one raw unit less back than it paid.
+   */
+  final case class RoundTrip(shares: Long, paidX: Long, paidY: Long, returnX: Long, returnY: Long) {
+    def lossX: Long = paidX - returnX
+    def lossY: Long = paidY - returnY
+
+    /** Each side's loss in basis points of what it paid, rounded up; 0 for a side that pays nothing. */
+    def lossBpsX: Long = lossBps(lossX, paidX)
+    def lossBpsY: Long = lossBps(lossY, paidY)
+
+    /** A side that pays something and would get nothing back. */
+    def zeroReturn: Boolean = (paidX > 0L && returnX == 0L) || (paidY > 0L && returnY == 0L)
+
+    def material: Boolean = math.max(lossBpsX, lossBpsY) >= MaterialLossBps
+  }
+
+  /** [[RoundTrip]] for `shares` added to a pool holding `realX` and `realY` with live `supply`. */
+  def roundTrip(realX: Long, realY: Long, supply: Long, shares: Long): RoundTrip = {
+    require(shares > 0L && supply > 0L && realX >= 0L && realY >= 0L, "Invalid deposit round trip")
+    val paidX = proportional(realX, shares, supply)
+    val paidY = proportional(realY, shares, supply)
+    val after = Math.addExact(supply, shares)
+    RoundTrip(shares, paidX, paidY,
+      -proportional(Math.addExact(realX, paidX), -shares, after),
+      -proportional(Math.addExact(realY, paidY), -shares, after))
+  }
+
+  /** [[roundTrip]] on `pool`'s real reserves and live supply. */
+  def roundTrip(pool: LD2Swaps.Pool, shares: Long): RoundTrip = {
+    val (_, _, supply) = pool.hubAccounting
+    roundTrip(pool.reserves.realX, pool.reserves.realY, supply, shares)
+  }
+
+  /**
+   * A share count whose round trip returns something on each paying side and loses under [[MaterialLossBps]],
+   * paying at most `budgetX` and `budgetY` (no cap when absent): the largest exact count up to `shares`, which
+   * loses nothing, or the least count above `shares` that clears the threshold, whichever is closer. `None`
+   * when `shares` already qualifies or neither fits.
+   */
+  def betterDepositShares(realX: Long, realY: Long, supply: Long, shares: Long,
+                          budgetX: Option[Long], budgetY: Option[Long]): Option[Long] = {
+    def acceptable(rt: RoundTrip): Boolean = !rt.zeroReturn && !rt.material
+    def affordable(rt: RoundTrip): Boolean =
+      budgetX.forall(rt.paidX <= _) && budgetY.forall(rt.paidY <= _)
+    if (acceptable(roundTrip(realX, realY, supply, shares))) None
+    else {
+      val sides   = Seq(realX, realY).filter(_ > 0L).map(BigInt(_))
+      val s       = BigInt(supply)
+      val maxAdd  = BigInt(LDHelpers.LOCKED_LP) - s
+      // Every side divides exactly at multiples of this step
+      val step    = sides.map(r => s / s.gcd(r)).foldLeft(BigInt(1))((a, b) => a / a.gcd(b) * b)
+      val below   = Some((BigInt(shares) / step) * step).filter(_ > 0)
+      // One raw unit lost stays under the threshold once a side pays this much
+      val minPaid = (BigInt(10000) + MaterialLossBps - 2) / (MaterialLossBps - 1)
+      val above   = Some(sides.map(r => (minPaid - 1) * s / r + 1).foldLeft(BigInt(shares) + 1)(_ max _))
+      Seq(below, above).flatten.filter(c => c <= maxAdd && c.isValidLong).map(_.toLong)
+        .map(c => roundTrip(realX, realY, supply, c))
+        .filter(rt => acceptable(rt) && affordable(rt))
+        .sortBy(rt => (BigInt(rt.shares) - shares).abs)
+        .headOption.map(_.shares)
+    }
+  }
+
+  private def lossBps(loss: Long, paid: Long): Long =
+    if (paid <= 0L || loss <= 0L) 0L else ((BigInt(loss) * 10000 + paid - 1) / paid).toLong
+
+  /**
+   * `reserve × deltaShares / supply`, rounded up when shares are added and toward zero when they leave, so
+   * deposits never underpay and withdrawals never overpay the other providers.
+   */
+  private def proportional(reserve: Long, deltaShares: Long, supply: Long): Long = {
+    val product = BigInt(reserve) * deltaShares
+    val rounded = (product + (if (product > 0) supply - 1L else 0L)) / supply
+    require(rounded.isValidLong, "Liquidity change is too large")
+    rounded.toLong
+  }
+
   /**
    * Compute proportional full-range reserve changes for `deltaShares` (ceiled on deposits, floored
    * on withdrawals) and return `(deltaX, deltaY, updatedPoolBox)`.
@@ -599,15 +688,8 @@ object LD2Custody {
     val nextSupply            = Math.addExact(currentSupply, deltaShares)
     require(nextSupply >= LDHelpers.MIN_SUPPLY, "Resulting supply is below the full-range minimum")
 
-    def proportionalDelta(reserve: Long): Long = {
-      val product = BigInt(reserve) * deltaShares
-      val rounded = (product + (if (product > 0) currentSupply - 1L else 0L)) / currentSupply
-      require(rounded.isValidLong, "Liquidity change is too large")
-      rounded.toLong
-    }
-
-    val deltaX      = proportionalDelta(pool.reserves.realX)
-    val deltaY      = proportionalDelta(pool.reserves.realY)
+    val deltaX      = proportional(pool.reserves.realX, deltaShares, currentSupply)
+    val deltaY      = proportional(pool.reserves.realY, deltaShares, currentSupply)
     val nextReserves = pool.reserves.copy(
       realX = Math.addExact(pool.reserves.realX, deltaX),
       realY = Math.addExact(pool.reserves.realY, deltaY)

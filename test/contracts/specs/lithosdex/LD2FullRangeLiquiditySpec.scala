@@ -1,11 +1,14 @@
 package contracts.specs.lithosdex
 
-import lithosdex.v2.LD2Scripts
+import lithosdex.LDHelpers
+import lithosdex.v2.{LD2Custody, LD2Scripts, LD2Swaps}
 import lithosdex.v2.LD2Scripts.OpAdmin
 import lithosdex.v2.LD2SwapMath.Reserves
 import org.ergoplatform.appkit._
 import org.scalatest.propspec.AnyPropSpec
 import work.lithos.mutations.{InputUTXO, Token, UTXO}
+
+import scala.collection.JavaConverters._
 
 /** Deposit, flush, claim, redeem, resize and provision renewal on a full-range pool under the shared register layout. */
 class LD2FullRangeLiquiditySpec extends AnyPropSpec with LD2SettlementSpecBase {
@@ -336,6 +339,63 @@ class LD2FullRangeLiquiditySpec extends AnyPropSpec with LD2SettlementSpecBase {
       }
       accepts(lp.key, deposit(terms = false))
       rejectsAtSigning(lp.key, deposit(terms = true))
+    }
+  }
+
+  // ─── deposit round trip ────────────────────────────────────────────────────────────────
+
+  /** An ERG/A pool of 1,000 ERG against `rawY` raw A, at the genesis supply. */
+  private def coarse(ctx: BlockchainContext, rawY: Long): (FullRange, LD2Swaps.Pool) = {
+    val fr = FullRange(Pair(None, tokenA), Reserves(1000L * erg, rawY, 0, 0),
+      supply = LDHelpers.GENESIS_SUPPLY, provisionSupply = LDHelpers.PROV_TOKEN_SUPPLY - 1L)
+    (fr, LD2Swaps.fullRange(inputAt(fr.box(ctx), ctx, 0, "a5" * 32), v2(ctx)).get)
+  }
+
+  /** Deposits `n` shares through `LD2Custody` and redeems them in the next transaction: the plan, the payout, the provision. */
+  private def depositThenRedeem(ctx: BlockchainContext, fr: FullRange, pool: LD2Swaps.Pool,
+                                n: Long): (LD2Custody.Plan, InputUTXO, LD2Custody.Provision) = {
+    val who  = proverWith(ctx, otherSecret)
+    val plan = LD2Custody.deposit(ctx, pool, n, who.getAddress)
+    val fund = inputAt(UTXO(contractOf(who), plan.erg + erg, plan.tokens), ctx, 0, "bb" * 32)
+    val dep  = accepts(who, plan.build(Seq(fund))).getOutputsToSpend.asScala.map(InputUTXO(_)).toVector
+    val prov = LD2Custody.provision(dep(1), scriptsOf(ctx, fr), fr.ids)
+    val redeem = LD2Custody.redeem(ctx, LD2Swaps.fullRange(dep(0), v2(ctx)).get, prov, who.getAddress)
+    val out  = accepts(who, redeem.build(Seq(dep(2), dep.last))).getOutputsToSpend.asScala.map(InputUTXO(_)).toVector
+    (plan, out(1), prov)
+  }
+
+  property("A deposit's round-trip quote is what redeeming it at once pays, one raw unit short on a side that does not divide") {
+    withCtx { ctx =>
+      val (fr, pool) = coarse(ctx, 9999L)
+      // 0.1% of the supply: exactly 1 ERG, and 9.999 A rounded up to 10
+      val rt = LD2Custody.roundTrip(pool, 1000000000L)
+      assert(rt.paidX == erg && rt.returnX == erg && rt.paidY == 10L && rt.returnY == 9L)
+      assert(rt.lossY == 1L && rt.lossBpsY == 1000L && rt.material && !rt.zeroReturn)
+      val (plan, payout, prov) = depositThenRedeem(ctx, fr, pool, 1000000000L)
+      assert(plan.tokens == Seq(Token(tokenA, rt.paidY)))
+      assert(payout.value - prov.box.value == rt.returnX && payout.tokens == Seq(Token(tokenA, rt.returnY)))
+    }
+  }
+
+  property("A deposit that would return none of a side is refused, and the suggested share count within budget returns both") {
+    withCtx { ctx =>
+      val (fr, pool) = coarse(ctx, 999L)
+      val who = proverWith(ctx, otherSecret)
+      // 1 ERG and 0.999 A rounded up to 1, which an immediate redeem floors to 0
+      val rt = LD2Custody.roundTrip(pool, 1000000000L)
+      assert(rt.zeroReturn && rt.paidY == 1L && rt.returnY == 0L)
+      val refused = intercept[IllegalArgumentException](LD2Custody.deposit(ctx, pool, 1000000000L, who.getAddress))
+      assert(refused.getMessage.contains(LD2Custody.ZeroReturnRefusal))
+
+      val supply = pool.hubAccounting._3
+      def better(budgetX: Long) = LD2Custody.betterDepositShares(pool.reserves.realX, pool.reserves.realY, supply,
+        1000000000L, Some(budgetX), None)
+      assert(better(100L * erg).isEmpty, "clearing the threshold costs about 1,112 ERG")
+      val n = better(2000L * erg).get
+      val brt = LD2Custody.roundTrip(pool, n)
+      assert(!brt.zeroReturn && !brt.material && brt.paidX <= 2000L * erg && brt.paidY == 1112L)
+      val (_, payout, prov) = depositThenRedeem(ctx, fr, pool, n)
+      assert(payout.value - prov.box.value == brt.returnX && payout.tokens == Seq(Token(tokenA, brt.returnY)))
     }
   }
 }

@@ -436,6 +436,25 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       run.avoided.get should contain(run.genesis.collateralId)
     }
 
+  it should "leave out limit orders whose minimum outgrows a Long and settle the order beside them, on fresh and cached reads" in
+    withOpeningGap(outsized = true) { run =>
+      Seq("fresh", "cached").foreach { read =>
+        withClue(s"$read read: ") {
+          if (read == "cached") {
+            run.source.forgetPrepared()
+            Await.result(run.source.prepare(run.parent), 10.seconds)
+            run.source.ready(run.parent) shouldBe true
+          }
+          val bundles = run.source.build(run.parent, run.height, run.genesis, Seq.empty, 15.seconds.fromNow,
+            maxTransactions = 8)
+          bundles should have size 1
+          val spent = bundles.head.members.flatMap(_.inputIds)
+          spent should contain(run.orderBox.id.toString)
+          spent should contain noneOf (run.limitBoxes.head.id.toString, run.limitBoxes(1).id.toString)
+        }
+      }
+    }
+
   /** A stake at the floor a stake must keep, which cannot also give up a producer input. */
   private val ArbStakeFloor = transactions.batching.arb.ArbStake.MinStakeNanoErg
 
@@ -449,9 +468,26 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
                                   producerBox: InputUTXO, orderBox: InputUTXO, hubBox: InputUTXO, clBox: InputUTXO,
                                   stakes: Seq[InputUTXO],
                                   selections: java.util.concurrent.atomic.AtomicInteger,
-                                  avoided: java.util.concurrent.atomic.AtomicReference[Set[String]])
+                                  avoided: java.util.concurrent.atomic.AtomicReference[Set[String]],
+                                  limitBoxes: Seq[InputUTXO])
 
-  private def withOpeningGap(stakeValues: Seq[Long] = Seq.empty)(check: GapRun => Unit): Unit = {
+  /**
+   * Two confirmed limit orders selling LIT at Long.MaxValue nanoERG per raw unit. The first's full
+   * minimum, 2 x Long.MaxValue, is larger than a Long, but a one-unit fill's is not. No fill of the
+   * second fits: every fill but the whole sells at least 5 units, at Long.MaxValue / 2 each.
+   */
+  private def outsizedLimits(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, tokenY: ErgoId,
+                             venue: ErgoId): Seq[InputUTXO] = {
+    val owner = lender(ctx)
+    val params = LD2Settlement.Params()
+    def limit(left: Long, limitIn: Long, minFill: Long, tag: String) =
+      inputAt(LD2Streams.fundLimit(scripts, contractOf(owner), owner.getAddress.getSigmaBoolean,
+        LD2Streams.LimitTerms(Some(tokenY), None, left, Long.MaxValue, limitIn, minFill, 1000L,
+          params.minLithosFeeErg, 0L, 0, 1, ctx.getHeight + 50, Vector(venue))), ctx, 0, tag * 32)
+    Seq(limit(2L, 1L, 1L, "c1"), limit(10L, 2L, 5L, "c2"))
+  }
+
+  private def withOpeningGap(stakeValues: Seq[Long] = Seq.empty, outsized: Boolean = false)(check: GapRun => Unit): Unit = {
     val (node, api, producer) = FakeNodeContext()
     when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
@@ -581,10 +617,14 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         inputAt(UTXO(stakeContract, value), ctx, i, "b7" * 32)
       }
 
+      val limits = if (outsized) outsizedLimits(ctx, scripts, tokenY, hubIds.poolNft) else Seq.empty
+      when(api.unspentBoxesByErgoTree(scripts.streamOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(limits.map(toIndexed)))
+
       val source = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(source.prepare(parent), 10.seconds)
       check(GapRun(source, parent, height, genesis, producer, producerBox, orderBox, hubBox, clBox, stakes,
-        selections, avoided))
+        selections, avoided, limits))
     }
   }
 

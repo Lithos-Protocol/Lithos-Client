@@ -168,6 +168,20 @@ class LD2LimitOrderSpec extends AnyPropSpec with LD2SettlementSpecBase {
     }
   }
 
+  property("A limit fill in its last interval leaves a successor only the expiry refunds") {
+    withCtx { ctx =>
+      val b = block(ctx, ctx.getHeight + 1)
+      val state = initialState(b.ctx, b.height, Vector(hubVenue(b.ctx, 1000L * erg, 2000L * erg)))
+      // One block between fills and expiring next block: the successor's next fill is its expiry
+      val t = terms(b.height, 100L * erg, 190L * erg, 100L * erg, 10L * erg).copy(expiryHeight = b.height + 1)
+      val sized = LD2SettlementBuilder.sizeLimitFill(state, ergLitPair, Seq.empty, limitAt(b.ctx, b.trader, t)).get
+      assert(!sized.lastFill)
+      val signed = accepts(b.producer, b.build(state, Seq(sized)).tx)
+      val next = LD2Streams.parseLimit(allOutputs(signed).find(_.contract == v2(ctx).streamOrder).get, v2(ctx)).get
+      assert(next.limit.nextFillHeight == b.height + 1 && !next.fillableAt(b.height + 1))
+    }
+  }
+
   property("Sizing skips an order resting away from the price and never leaves less than the minimum fill") {
     withCtx { ctx =>
       val b = block(ctx, ctx.getHeight + 1)
@@ -183,6 +197,31 @@ class LD2LimitOrderSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val sized = LD2SettlementBuilder.sizeLimitFill(state, ergLitPair, Seq.empty, wider).get
       assert(sized.fill >= 10L * erg && sized.fill < 13L * erg && 30L * erg - sized.fill >= 10L * erg)
       accepts(b.producer, b.build(state, Seq(sized)).tx)
+    }
+  }
+
+  property("A fill whose minimum outgrows a Long is never sized: a smaller fill under the limit signs beside another order") {
+    withCtx { ctx =>
+      val b = block(ctx, ctx.getHeight + 1)
+      // 9e6 raw LIT per nanoERG at the hub
+      val state = initialState(b.ctx, b.height, Vector(hubVenue(b.ctx, 1000L * erg, 9000000000000000000L)))
+      // 3,000 ERG at 4.5e6 raw LIT per nanoERG wants 1.35e19 raw LIT: no Long holds that minimum
+      val t = terms(b.height, 3000L * erg, 4500000000000000L, erg, 10L * erg)
+      assert(!t.fits(t.left))
+      val cap = t.largestFittingFill.get
+      assert(cap < t.left && t.fits(cap) && !t.fits(cap + 1L), s"cap $cap")
+      val order = limitAt(b.ctx, b.trader, t)
+      assert(order.fill == cap)
+      // Its own fill pays at the batch's rate after the large one, so it takes any drop
+      val other = limitAt(b.ctx, b.trader,
+        terms(b.height, 20L * erg, 1L, 100L * erg, 20L * erg).copy(maxDropBps = 10000L), tag = "c8")
+      val sized = LD2SettlementBuilder.sizeLimitFill(state, ergLitPair, Seq(other), order).get
+      // The hub meets the limit up to about 1,000 ERG, well under the fill that fits
+      assert(sized.fill > 900L * erg && sized.fill < 1000L * erg && !sized.lastFill, s"fill ${sized.fill}")
+      val signed = accepts(b.producer, b.build(state, Seq(other, sized)).tx)
+      val payout = allOutputs(signed).filter(o => o.contract == contractOf(b.trader) && o.tokens.exists(_.id == litId))
+        .map(_.tokens.head.amount)
+      assert(payout.exists(_ >= sized.limit.minOutFor(sized.fill)) && payout.size == 2)
     }
   }
 

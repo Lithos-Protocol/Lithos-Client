@@ -599,9 +599,9 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
   private val streamOrigin: Array[Byte] = Array.fill[Byte](32)(0x5c)
 
   /** A stream selling 5 ERG chunks for LIT through the hub, `left` chunks left, two blocks apart. */
-  private def streamTerms(b: Block, left: Int, nextFill: Int, fee: Long): LD2Streams.Terms =
+  private def streamTerms(b: Block, left: Int, nextFill: Int, fee: Long, expiry: Int = -1): LD2Streams.Terms =
     LD2Streams.Terms(None, Some(litId), 5L * erg, 1L, 1000L, fee, 0L, left, if (nextFill >= 0) nextFill else b.height, 2,
-      b.height + 100, Vector(poolNft))
+      if (expiry >= 0) expiry else b.height + 100, Vector(poolNft))
 
   /** A stream box at input `index`: fresh, or a continuation carrying its origin in R9. */
   private def streamInput(b: Block, terms: LD2Streams.Terms, index: Int, continued: Boolean): InputUTXO = {
@@ -623,12 +623,12 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
    */
   private def streamBatch(b: Block, left: Int = 3, continued: Boolean = false, nextFill: Int = -1, payShort: Long = 0L,
                           carryTweak: UTXO => UTXO = identity, merged: Boolean = false, fee: Long = feeErg,
-                          payoutErg: Long = LD2Streams.PayoutBoxErg): UnsignedTransaction = {
+                          payoutErg: Long = LD2Streams.PayoutBoxErg, expiry: Int = -1): UnsignedTransaction = {
     val ctx = b.ctx
     val pool = hub
     val hubIn = poolInput(ctx, pool.box(ctx), v2(ctx).fullRange, OpSettle, 1, 1)
     val entry = hubEntry(hubIn, pool)
-    val streamIn = streamInput(b, streamTerms(b, left, nextFill, fee), 2, continued)
+    val streamIn = streamInput(b, streamTerms(b, left, nextFill, fee, expiry), 2, continued)
     val stream = LD2Streams.parse(streamIn, v2(ctx)).get
     val seller = ergLitOrder(b, 6L * erg, sellsErg = false, 1000L, 3)
 
@@ -691,6 +691,18 @@ class LD2SettlementLogicSpec extends AnyPropSpec with LD2SettlementSpecBase {
       rejectsAtSigning(b.producer, streamBatch(b, payShort = 1L))
       rejectsAtSigning(b.producer, streamBatch(b, fee = feeErg - 1L))
       rejectsAtSigning(b.producer, streamBatch(b, payoutErg = LD2Streams.PayoutBoxErg - 1L))
+    }
+  }
+
+  property("A stream chunk fills in its last interval and leaves a successor only the expiry refunds") {
+    withCtx { ctx =>
+      val b = Block(ctx)
+      // Two blocks apart and expiring next block, so the successor's next fill falls after expiry
+      accepts(b.producer, streamBatch(b, expiry = b.height + 1))
+      val stream = LD2Streams.parse(streamInput(b, streamTerms(b, 3, -1, feeErg, b.height + 1), 2, continued = false), v2(ctx)).get
+      val successor = LD2Streams.parse(inputAt(stream.carryOutputs(b.height).head, ctx, 2, "8d" + "0" * 62), v2(ctx)).get
+      assert(successor.stream.nextFillHeight == b.height + 2 && successor.stream.chunksLeft == 2)
+      assert(!successor.fillableAt(b.height + 1) && !successor.fillableAt(b.height + 2))
     }
   }
 

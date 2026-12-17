@@ -70,8 +70,9 @@ object CandidateConfig {
         CandidateSourceConfig.Default.copy(enabled = true, maxTxs = 8, maxCost = 2000000L),
       // The slots include placement ancestors and executions.
       CandidateSourceConfig.ErgoDex -> CandidateSourceConfig.Default.copy(maxTxs = 40),
-      // On by default: LithosDex is the protocol's own DEX. Slots include placements and the flush.
-      CandidateSourceConfig.LithosDex -> CandidateSourceConfig.Default.copy(enabled = true, maxTxs = 40),
+      // On by default: V1 LithosDex is the protocol's own DEX. Slots include placements and the flush.
+      CandidateSourceConfig.LithosDex -> CandidateSourceConfig.Default.copy(enabled = true, maxTxs = 20,
+        maxBytes = 131072L, maxCost = 500000L),
       // On by default: fee-free flush of the V2 hub's pending fees in spare block space.
       // Does nothing without a V2 hub deployment.
       CandidateSourceConfig.LithosDexV2Flush -> CandidateSourceConfig(enabled = true, maxTxs = 1,

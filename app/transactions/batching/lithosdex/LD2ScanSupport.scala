@@ -317,10 +317,18 @@ private[transactions] object LD2ScanSupport {
       }
     }
 
+    // A box whose parse throws is passed over on its own; the scan and the rest of preparation go on.
+    def verdict(box: NodeBox): ParseVerdict[A] = Try(parse(box)) match {
+      case Success(v) => v
+      case Failure(ex) =>
+        logger.info(s"V2 $kind box ${box.boxId} passed over: ${ex.getMessage}")
+        Rejected(cacheHit = false)
+    }
+
     def ingest(items: Seq[IndexedBox]): Unit = items.foreach { indexed =>
       if (seenIds.add(indexed.boxId)) {
         boxesScanned += 1
-        parse(indexed.box) match {
+        verdict(indexed.box) match {
           case Accepted(v, hit) =>
             found += v
             kept += 1

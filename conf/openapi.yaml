@@ -3837,6 +3837,14 @@ paths:
             tier pays, `venues`, and `legs`, each with `poolId`, `kind`, `shareBps`, raw amounts and
             fee bps. Also `avgLithosWaitBlocks`, `recommendedFallbackBlocks` as in `/dex/v2/status`,
             and `recommendedPublicFallbackHeight`, the execution height plus that delay.
+
+
+            A protected quote also lists `alternatives`: the full-size quote with each output-0 venue
+            on the pair listed alone, since a batch trades at most one and the contract admits only the
+            best starting rate among those listed. `bestExecutableOut` is the best of these and the
+            quote, and `suggestedMinOutput` is that less `slippageBps` (default 50), or the body's own
+            `minOutput` when higher. `warnings` say when the listed venues fill under that minimum and
+            that a public fallback is held to `minOutput` only.
           content:
             application/json:
               schema:
@@ -3949,6 +3957,17 @@ paths:
         and the provision hold, unflushed and unclaimed fees and the rent buffer included, and needs
         no current fee checkpoint. The amounts are then the pool's whole X and Y, the accrued fields
         what the vault holds, and `payoutNanoErg` all the ERG the payout takes.
+
+
+        A deposit, or a resize that adds shares, also reports `roundTrip`: what each side pays in
+        for the added shares and what redeeming them at once would return, with no trade or fee
+        between. Deposits round each side up and redemptions round down, so a side whose amount does
+        not divide exactly returns one raw unit less (`lossX`, `lossY`, and `lossBpsX`, `lossBpsY`
+        in basis points of what it pays). `zeroReturn` is true when a side would return nothing:
+        the client refuses such a deposit or resize. `material` is true at `materialLossBps` or
+        more, and a warning says so. `suggestedShares` is a share count that loses less, paying at
+        most `budgetX` and `budgetY` when given, with its own `suggestedRoundTrip`. For a resize
+        it is the provision's new total, like `shares`.
       operationId: quoteLD2HubOperation
       tags:
         - lithosdex
@@ -3969,9 +3988,15 @@ paths:
                 poolId: { type: string }
                 shares: { type: string }
                 provisionBoxId: { type: string }
+                budgetX:
+                  type: string
+                  description: Most raw X a suggested share count may pay in. No cap when absent.
+                budgetY:
+                  type: string
+                  description: Most raw Y a suggested share count may pay in. No cap when absent.
       responses:
         '200':
-          description: The pool, shares, amounts, accrued fees and warnings.
+          description: The pool, shares, amounts, accrued fees, warnings and, adding shares, their round trip.
           content:
             application/json:
               schema:
@@ -4001,6 +4026,10 @@ paths:
 
         A redeem reports `closesPool`. When it is true the provision was the pool's last: the pool
         and its vault are deleted and `payoutBoxId` holds everything they and the provision held.
+
+
+        A deposit or a growing resize is refused with 422 when redeeming the added shares at once
+        would return nothing of a side they pay in, checked against the pool as it is when signing.
       operationId: executeLD2HubOperation
       security:
         - ApiKeyAuth: []
@@ -4045,6 +4074,14 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '404':
           description: An unknown operation, or no such pool or provision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: >-
+            Redeeming the added shares at once would return nothing of a side they pay in, or the
+            wallet cannot pay.
           content:
             application/json:
               schema:
@@ -15009,6 +15046,12 @@ components:
         poolId:
           type: string
           description: One venue, instead of `venues`.
+        slippageBps:
+          type: integer
+          format: int64
+          description: >
+            Quote check only: tolerance below the best executable quote that `suggestedMinOutput`
+            allows, in basis points, 0 to 10000. Default 50.
     LD2OrderPlacementResult:
       description: Result of placing a V2 order
       type: object
