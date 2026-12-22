@@ -481,15 +481,22 @@ class LD2Execution @Inject()(node: NodeContext,
       val cancelProp = wallet.contract.sigmaBoolean.getOrElse(
         throw LithosBadRequest("Wallet contract cannot sign stream cancellation"))
       val streamBox = LD2Streams.fund(scripts, wallet.contract, cancelProp, terms)
-      // One chunk at today's reserves; later chunks see the pools after arbitrage has moved them back.
-      val chunkQuote = singletonOpt.flatMap(s =>
-        directQuote(live, s, tokenInOpt, tokenOutOpt, chunkIn, requested))
+      val totalIn = Math.multiplyExact(chunkIn, chunks.toLong)
+      def quoteOf(amount: Long): Option[DirectQuote] = singletonOpt.flatMap(s =>
+        directQuote(live, s, tokenInOpt, tokenOutOpt, amount, requested))
+      // Every chunk only gets today's price if the pools refill in between. Selling it all at once counts the
+      // stream's own price impact: about what it buys if nobody else trades.
+      val chunkQuote = quoteOf(chunkIn)
+      val refilledOut = chunkQuote.map(q => BigInt(q.amountOut) * chunks)
+      val atOnceOut = for (most <- refilledOut; q <- if (chunks == 1) chunkQuote else quoteOf(totalIn))
+        yield most.min(BigInt(q.amountOut))
       val quoteJson = chunkQuote.fold(Json.obj(
-        "estimatedChunkOut" -> JsNull, "estimatedTotalOut" -> JsNull, "priceImpactBps" -> JsNull,
-        "effectiveFeeBps" -> JsNull, "legs" -> Json.arr())) { q =>
+        "estimatedChunkOut" -> JsNull, "estimatedTotalOut" -> JsNull, "estimatedOutAtOnce" -> JsNull,
+        "priceImpactBps" -> JsNull, "effectiveFeeBps" -> JsNull, "legs" -> Json.arr())) { q =>
         Json.obj(
           "estimatedChunkOut" -> q.amountOut.toString,
-          "estimatedTotalOut" -> (BigInt(q.amountOut) * chunks).toString,
+          "estimatedTotalOut" -> refilledOut.map(_.toString),
+          "estimatedOutAtOnce" -> atOnceOut.map(_.toString),
           "priceImpactBps"    -> q.priceImpactBps,
           "effectiveFeeBps"   -> q.effectiveFeeBps,
           "legs"              -> legsJson(q.legs, chunkIn))
@@ -499,7 +506,7 @@ class LD2Execution @Inject()(node: NodeContext,
         "chunks"           -> chunks,
         "chunkIn"          -> chunkIn.toString,
         "chunkMinOut"      -> chunkMinOut.toString,
-        "amountIn"         -> Math.multiplyExact(chunkIn, chunks.toLong).toString,
+        "amountIn"         -> totalIn.toString,
         "minInterval"      -> interval,
         "startHeight"      -> startHeight,
         "expiryHeight"     -> expiryHeight,
@@ -516,9 +523,9 @@ class LD2Execution @Inject()(node: NodeContext,
         val result = reserveSignAndBroadcast(plan, "place-stream", Vector("streamBoxId")) ++ summary
         journalPlacement(result, "streamBoxId", boxId => LD2OrderJournal.Entry(
           rootId = boxId, kind = "stream", mode = "protected", tokenIn = formatAsset(tokenInOpt),
-          tokenOut = formatAsset(tokenOutOpt), amountIn = Math.multiplyExact(chunkIn, chunks.toLong),
+          tokenOut = formatAsset(tokenOutOpt), amountIn = totalIn,
           minOutput = Math.multiplyExact(chunkMinOut, chunks.toLong),
-          expectedOut = chunkQuote.fold(0L)(q => Try(Math.multiplyExact(q.amountOut, chunks.toLong)).getOrElse(0L)),
+          expectedOut = atOnceOut.orElse(refilledOut).filter(_.isValidLong).fold(0L)(_.toLong),
           placementTxId = (result \ "txId").as[String], placedHeight = ctx.getHeight, expiryHeight = expiryHeight,
           fallbackHeight = 0, feeTier = if (paysLit) "lit" else "erg", lithosExecFeeErg = lithosExecFeeErg,
           lithosExecFeeLit = lithosExecFeeLit, publicExecFeeErg = 0L, venues = venues.map(_.toString),

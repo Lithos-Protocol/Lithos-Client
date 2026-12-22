@@ -28,7 +28,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatestplus.mockito.MockitoSugar
 import play.api.Configuration
-import play.api.libs.json.Json
+import play.api.libs.json.{JsNull, Json}
 import sigma.Colls
 import sigmafi.zc.{ZcContracts, ZcKind, ZcMarket}
 import sigmausd.SigmaUsdContracts
@@ -1108,6 +1108,39 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       (exec.status() \ "litTierQuoteLit").as[String] shouldBe fee.toString
       val stream = exec.placeStream(req ++ Json.obj("chunks" -> 2, "amountIn" -> (20L * erg).toString), send = false)
       (stream \ "estimatedChunkOut").as[String] shouldBe expected.toString
+      (stream \ "estimatedTotalOut").as[String] shouldBe (2L * expected).toString
+      // At once, the stream pays for its own price impact
+      val atOnce = (exec.checkOrder(req ++ Json.obj("amountIn" -> (20L * erg).toString)) \ "amountOut").as[String]
+      (stream \ "estimatedOutAtOnce").as[String] shouldBe atOnce
+      atOnce.toLong should be < 2L * expected
+      val single = exec.placeStream(req ++ Json.obj("chunks" -> 1), send = false)
+      (single \ "estimatedOutAtOnce").as[String] shouldBe expected.toString
+
+      // 24 chunks taken one after another from pools nobody refills come to what selling at once quotes
+      val chunk  = 20L * erg
+      val walked = (1 to 24).foldLeft((venues: Vector[LD2SettlementBuilder.Venue], 0L)) { case ((now, sum), _) =>
+        val (out, legs) = LD2ChainPlanner.directLegs(state.singleton.params, now.map(_.entry), now, None, Some(lit), chunk).get
+        (now.map(v => legs.find(_.venue.idHex == v.idHex).filter(_.amountIn > 0L)
+          .fold(v)(l => v.afterSwap(l.amountIn, sellsX = true).get)), sum + out)
+      }._2
+      val long = exec.placeStream(req ++ Json.obj("chunks" -> 24, "amountIn" -> (24L * chunk).toString), send = false)
+      val longAtOnce = (long \ "estimatedOutAtOnce").as[String].toLong
+      longAtOnce shouldBe walked +- walked / 200L
+      longAtOnce should be < (long \ "estimatedTotalOut").as[String].toLong * 99L / 100L
+
+      // Chunks of a few raw units each round down, so the stream never quotes more at once than chunk by chunk
+      val dust = exec.placeStream(req ++ Json.obj("tokenIn" -> lit.toString, "tokenOut" -> "ERG", "chunks" -> 24,
+        "amountIn" -> (24L * 35L).toString, "minOutput" -> (24L * Parameters.MinFee).toString), send = false)
+      (dust \ "estimatedOutAtOnce").as[String] shouldBe (dust \ "estimatedTotalOut").as[String]
+
+      // A position that can fill each chunk but not the whole amount leaves the figure out
+      val most = venues.last.maxInput(sellsX = true)
+      when(index.v2Hub(any[BlockchainContext], any[LD2Scripts.Compiled], any[LD2Scripts.FullRangeIds])).thenReturn(Success(None))
+      val tooLong = exec.placeStream(req ++ Json.obj("chunks" -> 4, "amountIn" -> (2L * most).toString,
+        "venues" -> Vector(id.toString)), send = false)
+      (tooLong \ "estimatedChunkOut").as[String].toLong should be > 0L
+      (tooLong \ "estimatedOutAtOnce").toOption shouldBe Some(JsNull)
+      when(index.v2Hub(any[BlockchainContext], any[LD2Scripts.Compiled], any[LD2Scripts.FullRangeIds])).thenReturn(Success(Some(hub)))
       (exec.placeLimit(req, send = false) \ "estimatedOut").as[String] shouldBe expected.toString
       val pair = LD2SettlementBuilder.canonicalPair(None, Some(lit))
       val hubOut = hub.quote(10L * erg, xIn = true, settle = true).get.amountOut

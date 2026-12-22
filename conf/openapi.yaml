@@ -15205,7 +15205,16 @@ components:
         estimatedTotalOut:
           type: string
           nullable: true
-          description: "`estimatedChunkOut × chunks`."
+          description: >
+            `estimatedChunkOut × chunks`: what the stream buys if the pools return to today's price
+            between chunks.
+        estimatedOutAtOnce:
+          type: string
+          nullable: true
+          description: >
+            Raw output of selling the whole `amountIn` at once at today's reserves, at most
+            `estimatedTotalOut`. It counts the stream's own price impact, so it is close to what the
+            stream buys if nobody else trades the pair. Null when the pools cannot take it all at once.
         priceImpactBps:
           type: integer
           nullable: true
