@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Lithos Protocol | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/intro"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Lithos Protocol | Lithos Client"><meta data-rh="true" name="description" content="What Lithos is, how a Lithos payout works, and where to start."><meta data-rh="true" property="og:description" content="What Lithos is, how a Lithos payout works, and where to start."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/intro"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/intro" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/intro" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.87e4b8ee.css">
-<script src="/assets/js/runtime~main.b76713ac.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.fe2b8668.js" defer="defer"></script>
 <script src="/assets/js/main.c6b85690.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -48,7 +48,7 @@ against a NISP that does not hold up. A disproved NISP is removed and earns noth
 <li><strong>The box pays out.</strong> Every surviving miner receives <code>total reward × your score ÷ total score</code>, in
 both ERG and LIT.</li>
 </ol>
-<p><img decoding="async" loading="lazy" alt="The four stages of a Lithos rollup: a collateral box is spent, then Holding collects NISPs for 360 blocks, then Evaluation accepts fraud proofs for 360 blocks, then Payout pays each miner by score." src="/assets/images/rollup-phases-2a4a754db3c20df0ac8a4461e9da4a18.png" width="1520" height="392" class="img_ev3q"></p>
+<p><img decoding="async" loading="lazy" alt="The four stages of a Lithos rollup: a collateral box is spent, then Holding collects NISPs for 360 blocks, then Evaluation accepts fraud proofs for 360 blocks, then Payout pays each miner by score." src="/assets/assets/images/rollup-phases-2a4a754db3c20df0ac8a4461e9da4a18.png" width="1520" height="392" class="img_ev3q"></p>
 <p><em>Every Lithos block starts one rollup, and every rollup ends in a payout.</em></p>
 <p>Each phase is 360 blocks, about 12 hours on mainnet at Ergo&#x27;s 2-minute block time.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="what-you-get-paid">What you get paid<a href="#what-you-get-paid" class="hash-link" aria-label="Direct link to What you get paid" title="Direct link to What you get paid">​</a></h2>
@@ -67,7 +67,7 @@ value you commit to on-chain in advance, and it is the single number that decide
 The following is a real genesis transaction, recorded on testnet before launch. Mainnet genesis
 transactions have the same seven outputs, though the LIT amounts depend on the emission schedule at
 the time. The collateral box goes in, and seven outputs come out:</p>
-<p><img decoding="async" loading="lazy" alt="The genesis transaction from testnet block 505,123. One collateral box holding 2.91515 ERG and 1,710 LIT is spent into seven outputs: the holding box that pays the miners takes 2.9109 ERG and 480 LIT, three founder boxes take 0.001 ERG each with 100, 25 and 15 LIT, the lender&amp;#39;s permit return takes 0.001 ERG and 1,070 LIT, the finder takes 0.0001 ERG and 20 LIT, and the proof-of-spend box takes 0.00015 ERG and the collateral token. Of the 1,710 LIT, 640 is newly emitted and 1,070 is the returning permit." src="/assets/images/genesis-outputs-5e0d1149d22b5c79ec27dcc6b4c5b6fd.png" width="1520" height="972" class="img_ev3q"></p>
+<p><img decoding="async" loading="lazy" alt="The genesis transaction from testnet block 505,123. One collateral box holding 2.91515 ERG and 1,710 LIT is spent into seven outputs: the holding box that pays the miners takes 2.9109 ERG and 480 LIT, three founder boxes take 0.001 ERG each with 100, 25 and 15 LIT, the lender&amp;#39;s permit return takes 0.001 ERG and 1,070 LIT, the finder takes 0.0001 ERG and 20 LIT, and the proof-of-spend box takes 0.00015 ERG and the collateral token. Of the 1,710 LIT, 640 is newly emitted and 1,070 is the returning permit." src="/assets/assets/images/genesis-outputs-5e0d1149d22b5c79ec27dcc6b4c5b6fd.png" width="1520" height="972" class="img_ev3q"></p>
 <p><em>Almost all of the collateral box reaches the miners, and the transaction balances to zero.</em></p>
 <p>Three things to read out of it:</p>
 <ul>
