@@ -93,6 +93,10 @@ object LD2Swaps {
       case None       => throw new IllegalArgumentException("Position is not a full-range pool")
     }
 
+    /** This pool at other reserves, to plan on. Its box and pending fees stay as they are, so it cannot be spent. */
+    def holding(next: LD2SwapMath.Reserves): Pool =
+      new Pool(input, tokenX, tokenY, next, policy, balances, scripts, fullRange, parseNext)
+
     /** Read `box` as a later state of this same pool or position. */
     def follow(box: InputUTXO): Try[Pool] = parseNext(box)
 

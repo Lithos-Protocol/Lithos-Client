@@ -174,6 +174,12 @@ object LD2SettlementBuilder {
      */
     def previewSwap(amountIn: Long, sellsX: Boolean): Option[(Long, Long, Long)]
 
+    /**
+     * This venue holding what [[previewSwap]] leaves it, to plan a later trade on. `input` stays the box from
+     * before the swap, so the result cannot be spent.
+     */
+    def afterSwap(amountIn: Long, sellsX: Boolean): Option[Venue]
+
     /** What anyone gets for `amountIn` from this venue alone, outside a settlement. */
     def publicQuote(amountIn: Long, sellsX: Boolean): Option[Long] = previewSwap(amountIn, sellsX).map(_._1)
   }
@@ -203,6 +209,13 @@ object LD2SettlementBuilder {
       }
     }
 
+    override def afterSwap(amountIn: Long, sellsX: Boolean): Option[Venue] =
+      previewSwap(amountIn, sellsX).flatMap { case (_, nx, ny) =>
+        pool.quote(amountIn, sellsX != flipped, settle = true).map { q =>
+          V2Venue(pool.holding(q.reserves), entry.copy(curX = nx, curY = ny))
+        }
+      }
+
     /** A V2 pool charges its public fee outside a settlement. */
     override def publicQuote(amountIn: Long, sellsX: Boolean): Option[Long] =
       if (amountIn <= 0L) None else pool.quote(amountIn, sellsX != flipped, settle = false).map(_.amountOut)
@@ -230,6 +243,11 @@ object LD2SettlementBuilder {
       else Try(pool.simSwap(amountIn, ergIn = sellsX)).toOption
         .filter(q => q.amountOut > 0L && q.amountOut < (if (sellsX) pool.reservesY else pool.reservesX))
         .map { q => val next = pool.afterSwap(q); (q.amountOut, next.reservesX, next.reservesY) }
+
+    override def afterSwap(amountIn: Long, sellsX: Boolean): Option[Venue] =
+      previewSwap(amountIn, sellsX).map { case (_, nx, ny) =>
+        copy(pool = pool.afterSwap(pool.simSwap(amountIn, ergIn = sellsX)), entry = entry.copy(curX = nx, curY = ny))
+      }
 
     /** The hub's input as a batch spends it: the V1 pool script reads its op, swap (0), from CTX(0). */
     def spent: InputUTXO = input.withCtxVar(0.toByte, ErgoValue.of(0.toByte))
@@ -314,6 +332,11 @@ object LD2SettlementBuilder {
       else if (sellsX) Some((out, nextIn.toLong, nextOut.toLong))
       else Some((out, nextOut.toLong, nextIn.toLong))
     }
+
+    override def afterSwap(amountIn: Long, sellsX: Boolean): Option[Venue] =
+      previewSwap(amountIn, sellsX).map { case (_, nx, ny) =>
+        copy(realA = if (flipped) ny else nx, realB = if (flipped) nx else ny, entry = entry.copy(curX = nx, curY = ny))
+      }
 
     /** Build the ErgoDEX successor box for an exact-input swap of `amountIn` in canonical direction `sellsX`. */
     def swapSuccessor(amountIn: Long, sellsX: Boolean): Try[(UTXO, Long)] = Try {
@@ -838,7 +861,7 @@ object LD2SettlementBuilder {
    *
    * Each venue's post-swap spot rate `afterSpot(v, dx)` is monotone non-increasing in `dx` up to
    * its real-output edge `maxInput`. Outer binary search over a normalized target rate `t / 2^60`
-   * finds the equilibrium frontier in O(K * log(amount) * 60) BigInt ops.
+   * finds the equilibrium frontier. Each step searches only between the shares its neighbours gave.
    */
   private def waterFill(candidates: Vector[Venue],
                         amount: Long,
@@ -866,46 +889,75 @@ object LD2SettlementBuilder {
     def rateGeq(spot: (BigInt, BigInt), t: BigInt): Boolean =
       spot._1 * hiDen * scaleT >= hiNum * t * spot._2
 
-    // Largest dx in [0, cap] whose post-swap spot rate stays >= (hiNum * t) / (hiDen * scaleT).
-    def shareAt(idx: Int, t: BigInt): Long = {
-      val v   = candidates(idx)
-      val cap = caps(idx)
-      if (cap <= 0L) 0L
-      else if (t <= 0) cap
-      else if (!rateGeq(afterSpot(v, 0L), t)) 0L
-      else if (rateGeq(afterSpot(v, cap), t)) cap
+    def ratio(spot: (BigInt, BigInt)): Double = spot._1.toDouble / spot._2.toDouble
+
+    // Input-side reserve of each venue, virtual offset included.
+    val reservesIn = candidates.map { v =>
+      if (sellsX) v.entry.curX.toDouble + v.entry.virtualX.toDouble else v.entry.curY.toDouble + v.entry.virtualY.toDouble
+    }
+
+    // Largest dx in [least, most] whose post-swap spot rate stays >= (hiNum * t) / (hiDen * scaleT), where
+    // `least` and `most` are the venue's shares at a higher and a lower target. The input-side reserve grows
+    // in line with 1 / sqrt(rate), so a guess from that, corrected once, starts the search beside its answer.
+    def shareAt(idx: Int, t: BigInt, least: Long, most: Long): Long = {
+      val v = candidates(idx)
+      if (least >= most) most
+      else if (t <= 0) most
+      else if (least == 0L && !rateGeq(afterSpot(v, 0L), t)) 0L
+      else if (rateGeq(afterSpot(v, most), t)) most
       else {
-        var lo = 0L
-        var hi = cap
-        while (lo < hi) {
-          val mid = lo + (hi - lo + 1L) / 2L
-          if (rateGeq(afterSpot(v, mid), t)) lo = mid else hi = mid - 1L
+        // The rate holds at `lo` and has fallen below the target at `hi`.
+        var lo = least
+        var hi = most
+        val target = ratio(hiNum -> hiDen) * (t.toDouble / scaleT.toDouble)
+        def towards(from: Long): Long = {
+          val grown = (reservesIn(idx) + from) * math.sqrt(ratio(afterSpot(v, from)) / target) - reservesIn(idx)
+          math.max(lo + 1L, math.min(hi - 1L, grown.toLong))
+        }
+        if (hi - lo > 16L) {
+          var probe = towards(towards(lo))
+          var step  = 1L
+          var open  = true
+          while (open && hi - lo > 1L) {
+            val holds = rateGeq(afterSpot(v, probe), t)
+            if (holds) lo = probe else hi = probe
+            val next = if (holds) lo + step else hi - step
+            open = next > lo && next < hi
+            probe = next
+            step *= 8L
+          }
+        }
+        while (hi - lo > 1L) {
+          val mid = lo + (hi - lo) / 2L
+          if (rateGeq(afterSpot(v, mid), t)) lo = mid else hi = mid
         }
         lo
       }
     }
 
-    def sharesAt(t: BigInt): Vector[Long] = candidates.indices.map(shareAt(_, t)).toVector
+    def sharesAt(t: BigInt, least: Vector[Long], most: Vector[Long]): Vector[Long] =
+      candidates.indices.map(i => shareAt(i, t, least(i), most(i))).toVector
 
-    // Find the smallest t in [0, scaleT] such that sum(sharesAt(t)) <= amount.
+    // Find the smallest t in [0, scaleT] such that sum(sharesAt(t)) <= amount. `least` holds the shares at
+    // hiT and `most` those one step below loT, or the caps at 0.
     var loT = BigInt(0)
     var hiT = scaleT
+    var most  = caps
+    var least = sharesAt(scaleT, caps.map(_ => 0L), caps)
     while (loT < hiT) {
-      val midT = (loT + hiT) >> 1
-      val sum  = sharesAt(midT).map(BigInt(_)).sum
-      if (sum <= BigInt(amount)) hiT = midT else loT = midT + 1
+      val midT   = (loT + hiT) >> 1
+      val shares = sharesAt(midT, least, most)
+      if (shares.map(BigInt(_)).sum <= BigInt(amount)) { hiT = midT; least = shares }
+      else { loT = midT + 1; most = shares }
     }
 
-    val baseShares = sharesAt(loT)
-    val baseSum    = baseShares.map(BigInt(_)).sum
+    val baseSum    = least.map(BigInt(_)).sum
     var rem        = (BigInt(amount) - baseSum).toLong
 
     // Distribute any discrete frontier gap proportionally to the jump across [loT, loT - 1].
-    val adjusted = baseShares.toArray
+    val adjusted = least.toArray
     if (rem > 0L) {
-      val nextT     = (loT - 1).max(BigInt(0))
-      val nextShares = sharesAt(nextT)
-      val deltas    = candidates.indices.map(i => math.max(0L, math.min(caps(i), nextShares(i)) - adjusted(i)))
+      val deltas    = candidates.indices.map(i => math.max(0L, math.min(caps(i), most(i)) - adjusted(i)))
       val deltaSum  = deltas.map(BigInt(_)).sum
       if (deltaSum > 0) {
         for (i <- candidates.indices) {
@@ -979,9 +1031,25 @@ object LD2SettlementBuilder {
   }
 
   /**
+   * The most an arb sells into `v`: four times the input reserve it trades on, virtual offset included,
+   * and never past the amount that empties its output side.
+   */
+  private def arbCap(v: Venue, sellsX: Boolean): Long = {
+    val reserve = if (sellsX) BigInt(v.entry.curX) + v.entry.virtualX else BigInt(v.entry.curY) + v.entry.virtualY
+    (reserve * 4).max(BigInt(1)).min(BigInt(v.maxInput(sellsX))).toLong
+  }
+
+  /** Two arb legs, the canonical X they leave over, and whether they end inside the two venues' band. */
+  private final case class TwoLegArb(surplusX: Long, legs: Vector[PlannedLeg], closed: Boolean)
+
+  /**
    * The profitable two-venue arbitrages on one pair: two live venues outside their combined fee
    * band ([[LD2Settlement.bandAbove]]), not both one-per-transaction, each plan yielding positive
    * canonical X surplus and satisfying `noGap` against `onPair`.
+   *
+   * Each takes the smallest input with the most surplus. Outputs are whole units, so surplus is flat
+   * over a stretch of inputs and that one can end a rounding hair outside the band. The plan is then
+   * the smallest larger input that ends inside it.
    */
   private def planTwoVenueArbitrage(params: LD2Settlement.Params,
                                     onPair: Seq[LD2Settlement.Entry],
@@ -995,16 +1063,24 @@ object LD2SettlementBuilder {
 
     candidates.flatMap { case (highYPerX, lowYPerX) =>
       // Selling X into highYPerX buys cheap Y; selling that Y into lowYPerX recovers more X.
-      val maxX = math.min(highYPerX.maxInput(sellsX = true), highYPerX.entry.curX * 4L)
-      if (maxX <= 1L) None
+      val maxX = arbCap(highYPerX, sellsX = true)
+      val maxY = lowYPerX.maxInput(sellsX = false)
+      if (maxX <= 1L || maxY <= 0L) None
       else {
-        def eval(dx: Long): Option[(Long, Long, Long)] =
+        // Y past what empties lowYPerX of X is left over, for the rollup.
+        def arbAt(dx: Long): Option[TwoLegArb] =
           for {
-            (outY, _, _) <- highYPerX.previewSwap(dx, sellsX = true)
-            if outY > 0L && outY <= lowYPerX.maxInput(sellsX = false)
-            (outX, _, _) <- lowYPerX.previewSwap(outY, sellsX = false)
-            if outX > dx
-          } yield (outX - dx, outY, outX)
+            (outY, highX, highY) <- highYPerX.previewSwap(dx, sellsX = true)
+            if outY > 0L
+            soldY = math.min(outY, maxY)
+            (outX, lowX, lowY) <- lowYPerX.previewSwap(soldY, sellsX = false)
+          } yield TwoLegArb(
+            surplusX = outX - dx,
+            legs = Vector(PlannedLeg(highYPerX, sellsX = true, dx, outY), PlannedLeg(lowYPerX, sellsX = false, soldY, outX)),
+            closed = highY <= 0L || lowX <= 0L || !LD2Settlement.bandAbove(
+              highYPerX.entry.copy(curX = highX, curY = highY), lowYPerX.entry.copy(curX = lowX, curY = lowY))
+          )
+        def takes(arb: TwoLegArb): Boolean = arb.surplusX >= minSurplusX && noGap(params, onPair, arb.legs)
 
         // Ternary search on the unimodal surplus curve, then local refinement.
         var lo = 1L
@@ -1012,21 +1088,28 @@ object LD2SettlementBuilder {
         while (hi - lo > 64L) {
           val m1 = lo + (hi - lo) / 3L
           val m2 = hi - (hi - lo) / 3L
-          val s1 = eval(m1).fold(-1L)(_._1)
-          val s2 = eval(m2).fold(-1L)(_._1)
+          val s1 = arbAt(m1).fold(Long.MinValue)(_.surplusX)
+          val s2 = arbAt(m2).fold(Long.MinValue)(_.surplusX)
           if (s1 < s2) lo = m1 else hi = m2
         }
-        val best = (lo to hi).flatMap(dx => eval(dx).map(r => (dx, r._1, r._2, r._3)))
-          .sortBy { case (dx, surplus, _, _) => (-surplus, dx) }
+        val best = (lo to hi).flatMap(dx => arbAt(dx).map(dx -> _))
+          .sortBy { case (dx, arb) => (-arb.surplusX, dx) }
           .headOption
 
-        best.filter(_._2 >= minSurplusX).flatMap { case (dx, surplus, outY, outX) =>
-          val legs = Vector(
-            PlannedLeg(highYPerX, sellsX = true, dx, outY),
-            PlannedLeg(lowYPerX, sellsX = false, outY, outX)
-          )
-          if (noGap(params, onPair, legs)) Some((surplus, legs)) else None
-        }
+        best.filter(_._2.surplusX >= minSurplusX).flatMap { case (dx, arb) =>
+          if (takes(arb)) Some(arb)
+          else if (arb.closed || dx >= maxX) None
+          else {
+            // Prices only converge as the input grows, so the band closes once.
+            var open   = dx
+            var closed = maxX
+            while (closed - open > 1L) {
+              val mid = open + (closed - open) / 2L
+              if (arbAt(mid).forall(_.closed)) closed = mid else open = mid
+            }
+            arbAt(closed).filter(takes)
+          }
+        }.map(arb => (arb.surplusX, arb.legs))
       }
     }
   }
@@ -1060,7 +1143,7 @@ object LD2SettlementBuilder {
     def buyYAt(v: Venue, targetP: Double): (Long, Long) = {
       if (sellXRate(v.entry, v.entry.curX, v.entry.curY) <= targetP) (0L, 0L)
       else {
-        val cap = math.min(v.maxInput(sellsX = true), math.max(1L, v.entry.curX.min(Long.MaxValue / 4L) * 4L))
+        val cap = arbCap(v, sellsX = true)
         var lo = 0L
         var hi = cap
         while (lo < hi) {
@@ -1081,7 +1164,7 @@ object LD2SettlementBuilder {
     def sellYAt(v: Venue, targetP: Double): (Long, Long) = {
       if (buyXPrice(v.entry, v.entry.curX, v.entry.curY) >= targetP) (0L, 0L)
       else {
-        val cap = math.min(v.maxInput(sellsX = false), math.max(1L, v.entry.curY.min(Long.MaxValue / 4L) * 4L))
+        val cap = arbCap(v, sellsX = false)
         var lo = 0L
         var hi = cap
         while (lo < hi) {
@@ -1120,7 +1203,7 @@ object LD2SettlementBuilder {
       val sellCandidates = poolSet.filterNot(v => buyIds(v.idHex))
       var sellLegs = sellCandidates.flatMap { v =>
         val (dy, outX) = sellYAt(v, eqP)
-        val cap = math.min(v.maxInput(sellsX = false), math.max(1L, v.entry.curY.min(Long.MaxValue / 4L) * 4L))
+        val cap = arbCap(v, sellsX = false)
         if (dy > 0L && outX > 0L) Some((v, dy, outX, cap)) else None
       }.toVector
 

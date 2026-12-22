@@ -1820,7 +1820,7 @@ class LD2ChainSpec extends AnyPropSpec with LD2SettlementSpecBase {
       val deepOnly = initialState(bctx, height, Vector(deep))
       val live     = both.venuesById.values.toSeq
 
-      val alternatives = LD2ChainPlanner.directAlternatives(params, both.entries, live, None, Some(tokenA), amountIn)
+      val alternatives = LD2ChainPlanner.directAlternatives(params, live, None, Some(tokenA), amountIn)
       assert(alternatives.map(a => a.slotZero.get.idHex -> a.amountOut).toMap ==
         Map(shallow.idHex -> 104842263395L, deep.idHex -> 197431606879L))
       assert(LD2ChainPlanner.directLegs(params, both.entries, live, None, Some(tokenA), amountIn).map(_._1).contains(104842263395L))

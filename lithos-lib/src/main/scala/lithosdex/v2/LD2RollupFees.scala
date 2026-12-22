@@ -65,8 +65,8 @@ object LD2RollupFees {
       .withCtxVar(4.toByte, ErgoValue.of(configDataIdx))
 
   /**
-   * Candidate-only Op 1 (`Merge`): consolidate ERG-only fee boxes into a single fee box successor
-   * with zero miner fee. `LD2_RollupFeeBox` requires every input to be a fee box and one output.
+   * Candidate-only Op 1 (`Merge`): consolidate one or more ERG-only fee boxes into a single fee box
+   * successor with zero miner fee. `LD2_RollupFeeBox` requires every input to be a fee box and one output.
    */
   def merge(ctx: BlockchainContext,
             fees: Vector[InputUTXO],
@@ -74,7 +74,7 @@ object LD2RollupFees {
             config: InputUTXO,
             holding: InputUTXO,
             change: Address): UnsignedTransaction = {
-    require(fees.size >= 2, "Merging rollup fee boxes requires at least two fee inputs")
+    require(fees.nonEmpty, "Merging rollup fee boxes requires a fee input")
     val guard = fees.head.contract
     require(fees.forall(box => box.contract == guard && box.tokens.isEmpty),
       "Fee inputs must share one guard and hold no token")

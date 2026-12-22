@@ -39,7 +39,7 @@ import transactions.batching.arb._
 import transactions.batching.ergodex.MachinaOrder
 import transactions.batching.sigmafi.zc._
 import transactions.candidate.BlockTxMessages._
-import transactions.candidate.{CandidateBudget, CandidateBundle, CapitalOrigin}
+import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital, CandidateTopUp, CapitalOrigin}
 import transactions.engine.execution.LD2Execution
 import transactions.engine.wallet.EngineWalletMessages._
 import work.lithos.mutations.{Contract, InputUTXO, Mutator, Token, TxBuilder, UTXO}
@@ -850,6 +850,34 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
 
   // ── 2. In-candidate & mempool fee auction buyers ──────────────────────────────────────────────
 
+  "LD2FeeCollection.buildMerge" should "carry a lone confirmed fee box into the block's Holding" in {
+    val (node, api, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("77" * 32)))
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val protocol = ProtocolContracts(ctx)
+      val (emitted, public, split) = emissionAt(0, litSupply)
+      val collateral = inputAt(collateralUTXO(ctx, lender(ctx), lit = emitted + LFSMHelpers.PERMIT_FLOOR, pub = public,
+        founderSplit = split, rollupHash = protocol.holding.hashedPropBytes, contract = protocol.collateral), ctx, 0)
+      val genesis = new CandidateTxBuilder(producer, api, CandidateConfig.Default).buildGenesis(ctx, collateral, height)
+      val cfgIn = configInput(ctx, configBox(ctx, enforcerScript(ctx), protocol.holding.hashedPropBytes))
+      def merged(fees: Vector[InputUTXO]) = LD2FeeCollection.buildMerge(ctx, producer, genesis, cfgIn, scripts.rollupFeeBox,
+        fees, Seq.empty, CandidateBudget(262144L, 2000000L), 10.seconds.fromNow)
+
+      val lone = inputAt(LD2RollupFees.output(scripts.rollupFeeBox, 7543804L), ctx, 0, "d9" * 32)
+      val bundle = merged(Vector(lone)).get
+      bundle.members.map(_.kind) shouldBe Vector(LD2FeeCollection.Kind)
+      bundle.members.head.inputIds shouldBe Set(lone.id.toString)
+      bundle.capital.map(_.box.value) shouldBe Vector(lone.value)
+
+      val capital = CandidateCapital(height, bundle.capital.toVector)
+      val topUp = CandidateTopUp.build(ctx, producer, genesis, capital, height).get
+      topUp.inputIds should contain(bundle.capital.head.box.id.toString)
+
+      merged(Vector.empty) shouldBe None
+    }
+  }
+
   "LD2FeeCollection.buildAuctionResales" should "buy and resell sub-batch fee auctions through a V1 ERG pool with zero wallet capital" in {
     val (node, api, producer) = FakeNodeContext(numAddresses = 1)
     val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("77" * 32)))
@@ -1100,6 +1128,34 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
         Seq(funding), producer.p2pk, height, preHeader = Some(next.preHeader)).get
       rerouted.plan.traderRouted shouldBe BigInt(hubOut)
       producer.sign(rerouted.tx).getSignedInputs.asScala.map(_.getId.toString) should contain (hub.input.id.toString)
+
+      // A CL position out of the hub's band: the quote is what the order gets once the block's arb has run.
+      val farBox = UTXO(scripts.cl.guard, 500L * erg + rent, Seq(Token(id, 2L), Token(lit, 8971683322224L)),
+        Seq(longs(9500L, 9970L, 15L, LDHelpers.MIN_RENT, 0L),
+          ErgoValue.pairOf(ErgoValue.of(BigInt(20257080739768L).bigInteger), ErgoValue.of(BigInt(338528262996821L).bigInteger)),
+          longs(0L, 0L, rent), byteColls(Seq(Array.emptyByteArray, lit.getBytes))))
+      val far = LD2Swaps.position(inputAt(farBox, ctx, 0, "a7" * 32), scripts, id).get
+      when(index.v2Positions(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Vector(far) -> false))
+      val farVenues = Vector(hub, far).map(LD2SettlementBuilder.V2Venue(_))
+      val (farGuard, opening, farChild) = makeGuardAndState(ctx, scripts, producer, farVenues, height, "a8")
+      val arb = LD2SettlementBuilder.planArbitrage(opening.singleton.params, farVenues.map(_.entry), farVenues).get
+      val arbFunding = inputAt(UTXO(producer.contract, 5L * erg), farChild.context, 0, "a9" * 32)
+      val arbBatch = LD2SettlementBuilder.buildBatch(farChild.context, scripts, opening, farGuard, pair, Seq.empty,
+        Seq(arbFunding), producer.p2pk, height, explicitLegs = Some(arb), preHeader = Some(farChild.preHeader)).get
+      val afterArb = opening.advance(producer.sign(arbBatch.tx), scripts, arbBatch.updatedEntries, arbBatch.directionsAfter).get
+      for ((amount, tag) <- Seq((10L * erg, "b1"), (1700L * erg, "b2"))) withClue(s"selling $amount raw LIT: ") {
+        val sell   = Json.obj("tokenIn" -> lit.toString, "tokenOut" -> "ERG", "amountIn" -> amount.toString)
+        val quoted = (exec.checkOrder(sell) \ "amountOut").as[String].toLong
+        (exec.placeStream(sell ++ Json.obj("chunks" -> 1, "minOutput" -> Parameters.MinFee.toString), send = false) \
+          "estimatedChunkOut").as[String].toLong shouldBe quoted
+        (exec.placeChain(sell ++ Json.obj("minOutput" -> "1"), send = false) \ "direct" \ "expectedOut").as[String].toLong shouldBe quoted
+        val sellOrder = customerOrder(farChild.context, scripts, lender(ctx), Some(lit), None, amount, height, references, tag)
+        val filled = LD2SettlementBuilder.buildBatch(farChild.context, scripts, afterArb, farGuard, pair, Seq(sellOrder),
+          Seq(funding), producer.p2pk, height, preHeader = Some(farChild.preHeader)).get
+        producer.sign(filled.tx)
+        // The arb's LP rebate compounds into the pools, which the quote leaves out
+        filled.plan.traderRouted.toLong shouldBe quoted +- math.max(2L, quoted / 100000L)
+      }
     }
   }
 

@@ -115,8 +115,9 @@ private[transactions] object LD2FeeCollection {
     }, reads, recoverable = true, rawFilter = b => b.assets.size == 1 && b.additionalRegisters.ordered.nonEmpty)
 
   /**
-   * Merge two or more unspent confirmed ERG-only fee boxes into one ERG-only successor so
-   * `CandidateTopUp` sweeps them in a single slot. Newly issued ERG-only fee boxes from this
+   * Merge the unspent confirmed ERG-only fee boxes into one ERG-only successor so `CandidateTopUp`
+   * sweeps them in a single slot. It spends only boxes this candidate made, so a lone confirmed box
+   * goes through a merge of its own. Newly issued ERG-only fee boxes from this
    * block's settlement batches already flow directly into `CandidateTopUp` via `CapitalOrigin`.
    */
   def buildMerge(parent: BlockchainContext,
@@ -131,7 +132,7 @@ private[transactions] object LD2FeeCollection {
     val members = basis.flatMap(_.members)
     val spent   = members.iterator.flatMap(_.inputIds).toSet + genesis.collateralId
     val native  = confirmedFees.filter(box => box.tokens.isEmpty && !spent(box.id.toString)).take(MaxInputs)
-    if (native.size < 2 || !deadline.hasTimeLeft()) None
+    if (native.isEmpty || !deadline.hasTimeLeft()) None
     else for {
       beacon  <- genesis.beaconOutput
       holding <- genesis.holdingOutput

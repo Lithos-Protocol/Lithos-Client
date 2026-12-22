@@ -306,7 +306,7 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
         tierValueOut = params.minLithosFeeErg).get
       reverse.mode shouldBe "split"
       val margin = reverse.totalExpectedOut - reverse.chainOnlyOut - params.minLithosFeeErg
-      margin shouldBe 40714L
+      margin shouldBe 40714L +- 5L
       def priced(placement: Long) = LD2ChainPlanner.planWithFees(params, entries, venues, Some(tokenA), None,
         17L * erg, 1L, true, None, None, Some(LD2ChainPlanner.RouteFees(params.minLithosFeeErg, placement, 1))).get
       priced(margin - 1L).mode shouldBe "split"

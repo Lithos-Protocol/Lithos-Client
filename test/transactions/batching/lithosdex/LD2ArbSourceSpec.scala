@@ -373,6 +373,33 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       members(1).inputIds should contain allOf (run.hubBox.id.toString, run.clBox.id.toString)
     }
 
+  it should "leave out an LD2_BuyLit box the candidate made without passing it over in later builds" in {
+    var signs = false
+    withOpeningGap(secondPair = true, refuseBuyLits = () => !signs) { run =>
+      // Each mempool revision builds anew, from the same boxes
+      def members(revision: Long): Seq[CandidateTx] = {
+        val mempool = CompleteMempool.Snapshot(run.parent, Set.empty, Set.empty, System.nanoTime())
+        run.source.build(run.parent, run.height, run.genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = 8,
+          observation = Some(CompleteMempool.Observation(revision, Some(mempool), None))).flatMap(_.members)
+      }
+      def spendsBuyLit(txs: Seq[CandidateTx]): Boolean = {
+        val made = txs.flatMap(tx => NodeCodecs.transaction(new JsonParser().parse(tx.json).getAsJsonObject).outputs)
+          .filter(_.ergoTree == run.buyLitHex).map(_.boxId).toSet
+        made should not be empty
+        txs.exists(_.inputIds.exists(made))
+      }
+
+      // [init, token batch, LIT batch]: the token batch makes the box, and the LIT batch runs without it.
+      val without = members(1L)
+      without should have size 3
+      without.last.inputIds should contain(run.orderBox.id.toString)
+      spendsBuyLit(without) shouldBe false
+
+      signs = true
+      spendsBuyLit(members(2L)) shouldBe true
+    }
+  }
+
   it should "split the producer input off the arb stake, folding in a top-up, and ask the wallet for nothing" in
     withOpeningGap(stakeValues = Seq(10L * Parameters.OneErg, 2L * Parameters.OneErg)) { run =>
       val Seq(stake, topUp) = run.stakes
@@ -469,7 +496,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
                                   stakes: Seq[InputUTXO],
                                   selections: java.util.concurrent.atomic.AtomicInteger,
                                   avoided: java.util.concurrent.atomic.AtomicReference[Set[String]],
-                                  limitBoxes: Seq[InputUTXO])
+                                  limitBoxes: Seq[InputUTXO], buyLitHex: String)
 
   /**
    * Two confirmed limit orders selling LIT at Long.MaxValue nanoERG per raw unit. The first's full
@@ -487,7 +514,10 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     Seq(limit(2L, 1L, 1L, "c1"), limit(10L, 2L, 5L, "c2"))
   }
 
-  private def withOpeningGap(stakeValues: Seq[Long] = Seq.empty, outsized: Boolean = false)(check: GapRun => Unit): Unit = {
+  // With `secondPair`, no gap, and an ERG/token pool with an order on it. The wallet refuses to sign a transaction that
+  // spends an LD2_BuyLit box while `refuseBuyLits` holds.
+  private def withOpeningGap(stakeValues: Seq[Long] = Seq.empty, outsized: Boolean = false, secondPair: Boolean = false,
+                             refuseBuyLits: () => Boolean = () => false)(check: GapRun => Unit): Unit = {
     val (node, api, producer) = FakeNodeContext()
     when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
@@ -508,21 +538,26 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     val zero = ErgoValue.of(java.math.BigInteger.ZERO)
     val clId = ErgoId.create("52" * 32)
     val mintTxId = "5a" * 32
+    val token2 = ErgoId.create("d7" * 32)
+    val pool2Ids = LD2Scripts.FullRangeIds(ErgoId.create("47" * 32), ErgoId.create("48" * 32),
+      ErgoId.create("49" * 32), None, token2)
 
     // The hub prices LIT at 2 per ERG and the CL position at 2.375, far outside the band.
-    val (hubBox, clBox, clOwnerBox, clReqBox, singBox, emBox, cfgBox, orderBox, producerBox, tree) =
+    val (hubBox, clBox, clOwnerBox, clReqBox, singBox, emBox, cfgBox, orderBox, producerBox, tree, pool2Box, order2Box) =
       node.getClient.execute { ctx =>
         val protocol = ProtocolContracts(ctx)
         val lenderKey = lender(ctx)
-        val hubUtxo = UTXO(scripts.fullRange.guard, 500L * erg + rent,
-          Seq(Token(hubIds.poolNft, 1L), Token(tokenY, 1000L * erg), Token(hubIds.provisionToken, 100L)),
+        def rangeUtxo(ids: LD2Scripts.FullRangeIds) = UTXO(scripts.fullRange.guard, 500L * erg + rent,
+          Seq(Token(ids.poolNft, 1L), Token(ids.tokenY, 1000L * erg), Token(ids.provisionToken, 100L)),
           Seq(longs(LD2Genesis.DefaultFullRangePolicy: _*), ErgoValue.pairOf(zero, zero), longs(0L, 0L, rent),
-            byteColls(Seq(Array.emptyByteArray, tokenY.getBytes, hubIds.vaultNft.getBytes,
-              hubIds.provisionToken.getBytes, hubScripts.provisionGuard.hashedPropBytes)),
+            byteColls(Seq(Array.emptyByteArray, ids.tokenY.getBytes, ids.vaultNft.getBytes,
+              ids.provisionToken.getBytes, scripts.fullRangePool(ids).provisionGuard.hashedPropBytes)),
             ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY)))
+        val hubUtxo = rangeUtxo(hubIds)
         val clUtxo = UTXO(scripts.cl.guard, 80L * erg + rent, Seq(Token(clId, 2L), Token(tokenY, 160L * erg)),
           Seq(longs(9925L, 9970L, 10L, LDHelpers.MIN_RENT, 5000L),
-            ErgoValue.pairOf(ErgoValue.of(BigInt(240L * erg).bigInteger), ErgoValue.of(BigInt(600L * erg).bigInteger)),
+            ErgoValue.pairOf(ErgoValue.of(BigInt(240L * erg).bigInteger),
+              ErgoValue.of(BigInt((if (secondPair) 480L else 600L) * erg).bigInteger)),
             longs(0L, 0L, rent), byteColls(Seq(Array.emptyByteArray, tokenY.getBytes))))
         val clOwner = LDGenesisBuilder.nftBox(producer.contract, clId, "CL", "Spec position")
         val hubIn = inputAt(hubUtxo, ctx, 1, "b1" * 32)
@@ -544,8 +579,12 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
           LD2Orders.Terms(None, Some(tokenY), 10L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, ctx.getHeight + 50,
             Vector(hubIds.poolNft, clId))), ctx, 5, "b4" * 32)
         val prodIn = inputAt(UTXO(producer.contract, 8L * erg), ctx, 6, "b5" * 32)
-        val t = treeWith(Seq(hubIn, clIn).map(in => in.id.getBytes -> in.bytes))
-        (hubIn, clIn, clOwnerIn, clReq, singIn, emIn, cfgIn, ordBox, prodIn, t)
+        val pool2In = inputAt(rangeUtxo(pool2Ids), ctx, 1, "b8" * 32)
+        val ord2Box = inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
+          LD2Orders.Terms(None, Some(token2), 10L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, ctx.getHeight + 50,
+            Vector(pool2Ids.poolNft))), ctx, 5, "b9" * 32)
+        val t = treeWith((Seq(hubIn, clIn) ++ Seq(pool2In).filter(_ => secondPair)).map(in => in.id.getBytes -> in.bytes))
+        (hubIn, clIn, clOwnerIn, clReq, singIn, emIn, cfgIn, ordBox, prodIn, t, pool2In, ord2Box)
       }
 
     val digest = tree.digest
@@ -554,7 +593,16 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
     when(rootedNode.candidateTracker).thenReturn(None)
     when(rootedNode.getClient).thenReturn(rootedClient)
     when(rootedNode.getNodeApi).thenReturn(api)
-    when(rootedNode.getNodeWallet).thenReturn(producer)
+    val wallet = org.mockito.Mockito.spy(producer)
+    org.mockito.Mockito.doAnswer(new org.mockito.stubbing.Answer[SignedTransaction] {
+      override def answer(call: org.mockito.invocation.InvocationOnMock): SignedTransaction = {
+        val tx = call.getArgument[UnsignedTransaction](0)
+        if (refuseBuyLits() && tx.getInputs.asScala.exists(InputUTXO(_).contract.ergoTreeHex == scripts.buyLit.ergoTreeHex))
+          throw new IllegalStateException("no batch may spend this LD2_BuyLit box")
+        call.callRealMethod().asInstanceOf[SignedTransaction]
+      }
+    }).when(wallet).sign(org.mockito.ArgumentMatchers.any[UnsignedTransaction])
+    when(rootedNode.getNodeWallet).thenReturn(wallet)
     when(rootedNode.getNetwork).thenReturn(network)
 
     rootedClient.execute { ctx =>
@@ -578,20 +626,31 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       stubConfirmedSingleton(scripts.protocol.configNft, cfgBox)
       stubConfirmedSingleton(hubIds.poolNft, hubBox)
       stubConfirmedSingleton(hubIds.vaultNft, vaultIn)
+      stubConfirmedSingleton(pool2Ids.vaultNft, inputAt(UTXO(scripts.fullRangePool(pool2Ids).vault, LDHelpers.VAULT_MIN,
+        Seq(Token(pool2Ids.vaultNft, 1L)), Seq(zero, zero)), ctx, 0, "ba" * 32))
+      // The pool's creation request at stage 0, spent in a confirmed transaction
+      val request2 = toIndexed(inputAt(UTXO(scripts.fullRangeCreate, erg, Seq.empty, Seq(ErgoValue.of(0), ErgoValue.of(0),
+        ErgoValue.of(0), longs(0L))), ctx, 0, "bb" * 32))
+      when(api.indexedBoxById(pool2Ids.poolNft.toString)).thenReturn(Success(Some(request2.copy(
+        box = request2.box.copy(boxId = pool2Ids.poolNft.toString), spentTransactionId = Some("bc" * 32)))))
+      when(api.indexedTransactionById("bc" * 32)).thenReturn(Success(Some(
+        IndexedTransaction("bc" * 32, Seq.empty, Seq.empty, Seq.empty, 1, 100, "ff" * 32, 0L, 0, 0L, 100))))
+      val pools  = Vector(hubBox) ++ Vector(pool2Box).filter(_ => secondPair)
+      val orders = Vector(orderBox) ++ Vector(order2Box).filter(_ => secondPair)
       when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(clBox))))
-      // The full-range scan finds only the configured hub, which keeps its own path.
+      // The full-range scan also finds the configured hub, which keeps its own path.
       when(api.unspentBoxesByErgoTree(scripts.fullRange.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
-        MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(hubBox))))
+        MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(pools.map(toIndexed)))
       when(api.indexedBoxById(clId.toString)).thenReturn(Success(Some(clReqBox)))
       when(api.indexedTransactionById(mintTxId)).thenReturn(Success(Some(mintTx)))
       when(api.unspentBoxesByErgoTree(scripts.order.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
-        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(orderBox))))
+        SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(orders.map(toIndexed)))
       Seq(SortDirection.Asc, SortDirection.Desc).foreach { direction =>
         when(api.unspentBoxesByErgoTree(scripts.rollupFeeBox.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), direction,
           MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq.empty))
       }
-      val orderedVenues = Vector(hubBox, clBox).sortBy(_.tokens.head.id.toString)
+      val orderedVenues = (pools :+ clBox).sortBy(_.tokens.head.id.toString)
       val proofBytes = tree.lookUp(orderedVenues.map(_.id.getBytes): _*).proof.ergoValue.getValue.asInstanceOf[sigma.Coll[Byte]].toArray
       when(api.boxesBinaryProof(orderedVenues.map(_.id.toString)))
         .thenReturn(Success(Some(BoxesBinaryProof(Seq.empty, Hex.toHexString(proofBytes), Hex.toHexString(digest)))))
@@ -624,7 +683,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       val source = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(source.prepare(parent), 10.seconds)
       check(GapRun(source, parent, height, genesis, producer, producerBox, orderBox, hubBox, clBox, stakes,
-        selections, avoided, limits))
+        selections, avoided, limits, scripts.buyLit.ergoTreeHex))
     }
   }
 

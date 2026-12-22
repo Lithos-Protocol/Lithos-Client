@@ -377,6 +377,27 @@ class LD2SettlementBuilderSpec extends AnyPropSpec with LD2SettlementSpecBase {
         explicitLegs = Some(multiLegs), preHeader = Some(child.preHeader)
       ).get
       accepts(producer, multiBatch.tx)
+
+      // 6. A CL position whose range ends inside its gap to the hub is emptied of ERG.
+      val lastErg  = erg + 13L
+      val endingCl = Position(ErgLit, Reserves(lastErg, 900L * erg, BigInt(1000L * erg), BigInt(1043L * erg)), id = clId2)
+      val vEnding  = LD2SettlementBuilder.V2Venue(LD2Swaps.position(inputAt(endingCl.box(ctx), ctx, 10, "bb" * 32), scripts, clId2).get)
+      assert(LD2Settlement.bandAbove(vHub.entry, vEnding.entry))
+      val endVenues  = Vector(vHub, vEnding).sortBy(_.idHex)
+      val endEntries = endVenues.map(_.entry)
+      val endLegs    = LD2SettlementBuilder.planArbitrage(LD2Settlement.Params(), endEntries, endVenues).get
+      assert(vEnding.previewSwap(endLegs.find(_.venue.idHex == vEnding.idHex).get.amountIn, sellsX = false).get._2 == 0L)
+      val endSingBox = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(venueTypes(ctx)),
+        bytes(scripts.settlementOpHashes),
+        ErgoValue.pairOf(ErgoValue.of(height), bytes(LD2Settlement.stateHash(endEntries))),
+        bytes(Array.fill[Byte](32)(0)))), ctx, 0, "bc" * 32)
+      val endBatch = LD2SettlementBuilder.buildBatch(ctx, scripts,
+        LD2SettlementBuilder.ChainState(LD2SettlementBuilder.Singleton.parse(endSingBox, scripts).get, endEntries,
+          endVenues.map(v => v.idHex -> v).toMap, Vector.empty),
+        guard, pairLit, Seq.empty, Seq(prodIn), producer.getAddress, height,
+        explicitLegs = Some(endLegs), preHeader = Some(child.preHeader)).get
+      accepts(producer, endBatch.tx)
     }
   }
 

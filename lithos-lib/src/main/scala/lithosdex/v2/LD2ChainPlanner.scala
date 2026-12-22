@@ -19,8 +19,10 @@ object LD2ChainPlanner {
   private final val MaxCandidatePaths: Int   = 64
   private final val MaxSplitPaths: Int       = 4
   private final val MinSplitLegBps: Long     = 100L // at least 1% of amountIn on each leg of a split
-  // Ternary steps the direct/chain split may take: enough to narrow any Long range to 5 points.
-  private final val MaxSplitSteps: Int       = 110
+  // The direct/chain split is placed to 1 part in this many of the trade. Output is flat around the best
+  // split, so what a finer search adds is this fraction squared.
+  private final val SplitPrecision: Long     = 10000L
+  private final val GoldenRatio: Double      = (math.sqrt(5.0) - 1.0) / 2.0
   private final val FullRoutedWeight: Long   = 100000000L
   private final val FallbackPoolId: Array[Byte] = Array.fill[Byte](32)(0)
 
@@ -190,17 +192,33 @@ object LD2ChainPlanner {
     }
   }
 
+  /**
+   * `listed` as a block's orders find it. Before it fills the orders waiting on a pair, a settlement runs the arb
+   * the pair can take, so an order on an out-of-band pair fills at the prices that arb leaves.
+   */
+  def afterOpeningArbs(params: LD2Settlement.Params,
+                       listed: Vector[LD2SettlementBuilder.Venue]): Vector[LD2SettlementBuilder.Venue] = {
+    val moved = listed.groupBy(v => (v.entry.tokenX.toVector, v.entry.tokenY.toVector)).values.flatMap { onPair =>
+      val entries = onPair.map(_.entry)
+      val outOfBand = entries.exists(a => entries.exists(b => LD2Settlement.bandAbove(a, b)))
+      if (!outOfBand) Vector.empty
+      else LD2SettlementBuilder.planArbitrage(params, entries, onPair).getOrElse(Vector.empty)
+        .flatMap(leg => leg.venue.afterSwap(leg.amountIn, leg.sellsX))
+    }.map(v => v.idHex -> v).toMap
+    listed.map(v => moved.getOrElse(v.idHex, v))
+  }
+
   /** A direct order's fill through the listed V2 venues and `slotZero`, the one output-0 venue it may trade. */
   final case class DirectAlternative(slotZero: Option[LD2SettlementBuilder.Venue], amountOut: Long,
                                      legs: Vector[LD2SettlementBuilder.PlannedLeg])
 
   /**
-   * [[directLegs]] at full size with each output-0 venue on the pair listed alone beside every other venue.
+   * [[directLegs]] at full size with each output-0 venue on the pair listed alone beside every other venue, after
+   * the arb that list opens with.
    * A batch trades at most one such venue, and among those listed the contract admits only the best starting
    * rate, so a shallow pool with the better start can stand in front of a deeper one that returns more.
    */
   def directAlternatives(params: LD2Settlement.Params,
-                         entries: Seq[LD2Settlement.Entry],
                          liveVenues: Seq[LD2SettlementBuilder.Venue],
                          tokenIn: Option[ErgoId],
                          tokenOut: Option[ErgoId],
@@ -209,9 +227,9 @@ object LD2ChainPlanner {
     val (px, py) = LD2SettlementBuilder.canonicalPair(tokenIn, tokenOut)
     val slotZero = liveVenues.filter(v => v.onePerTx && v.entry.onPair(px, py)).toVector
     slotZero.flatMap { chosen =>
-      val others = slotZero.filterNot(_.idHex == chosen.idHex)
-      directLegs(params, entries.filterNot(e => others.exists(_.entry.sameVenue(e))),
-        liveVenues.filterNot(v => others.exists(_.idHex == v.idHex)), tokenIn, tokenOut, amountIn)
+      val others = slotZero.filterNot(_.idHex == chosen.idHex).map(_.idHex)
+      val listed = afterOpeningArbs(params, liveVenues.filter(v => v.entry.onPair(px, py) && !others.contains(v.idHex)).toVector)
+      directLegs(params, listed.map(_.entry), listed, tokenIn, tokenOut, amountIn)
         .map { case (out, legs) => DirectAlternative(Some(chosen), out, legs) }
     }
   }
@@ -548,21 +566,33 @@ object LD2ChainPlanner {
               chain     <- quoteChain(params, entries, liveVenues, path, amountIn - d, minOut = 1L)
               if dOut > 0L && chain.expectedFinalNet > 0L
             } yield Split(d, dOut, dOut + chain.expectedFinalNet, 1L + chain.feeTiers, path)
-          def totalAt(d: Long): Long = evalSplit(d).fold(0L)(_.total)
+          def total(split: Option[Split]): Long = split.fold(0L)(_.total)
 
+          // Golden-section search: each step keeps one of its two probes and quotes one more.
           var lo = minLeg
           var hi = maxDirect
-          var steps = 0
-          while (hi - lo > 4L && steps < MaxSplitSteps) {
-            val third = (hi - lo) / 3L
-            val m1 = lo + third
-            val m2 = hi - third
-            if (totalAt(m1) < totalAt(m2)) lo = m1 + 1L else hi = m2
-            steps += 1
+          def inner(span: Long): Long = (span * GoldenRatio).toLong
+          val width = math.max(8L, amountIn / SplitPrecision)
+          var probed = Vector.empty[Option[Split]]
+          if (hi - lo > width) {
+            var d1 = hi - inner(hi - lo)
+            var d2 = lo + inner(hi - lo)
+            var s1 = evalSplit(d1)
+            var s2 = evalSplit(d2)
+            while (hi - lo > width) {
+              if (total(s1) < total(s2)) {
+                lo = d1; d1 = d2; s1 = s2
+                d2 = lo + inner(hi - lo); s2 = evalSplit(d2)
+              } else {
+                hi = d2; d2 = d1; s2 = s1
+                d1 = hi - inner(hi - lo); s1 = evalSplit(d1)
+              }
+            }
+            probed = Vector(s1, s2)
           }
-          val candidatesD = ((lo to math.min(hi, lo + 4L)).toVector :+ maxDirect).distinct
+          val ends = if (hi - lo <= 8L) (lo to hi).toVector else Vector(lo, hi)
           // Paths can owe different numbers of tiers, so splits are compared by what the trader keeps.
-          candidatesD.flatMap(evalSplit(_)).foreach { split =>
+          (probed ++ (ends :+ maxDirect).distinct.map(evalSplit)).flatten.foreach { split =>
             if (bestSplit.forall(_.netOut < split.netOut)) bestSplit = Some(split)
           }
         }

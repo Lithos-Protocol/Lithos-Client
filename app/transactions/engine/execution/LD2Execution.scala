@@ -738,10 +738,11 @@ class LD2Execution @Inject()(node: NodeContext,
       // Keep the execution-only quote's per-tier rounding for existing consumers.
       val tierValueOut = fees.fold(0L)(_.costOut(1L, 0).min(BigInt(Long.MaxValue / 8)).toLong)
 
+      val opened = LD2ChainPlanner.afterOpeningArbs(params, liveVenues)
       val splitPlan = LD2ChainPlanner.planWithFees(
         params = params,
-        entries = entries,
-        liveVenues = liveVenues,
+        entries = opened.map(_.entry),
+        liveVenues = opened,
         tokenIn = tokenInOpt,
         tokenOut = tokenOutOpt,
         amountIn = amountIn,
@@ -1690,12 +1691,14 @@ class LD2Execution @Inject()(node: NodeContext,
                           amountIn: Long,
                           namedVenues: Option[Vector[ErgoId]]): Option[DirectQuote] = {
     val params     = singleton.params
-    val entries    = liveVenues.map(_.entry)
+    val (px, py)   = LD2SettlementBuilder.canonicalPair(tokenIn, tokenOut)
+    val opened     = LD2ChainPlanner.afterOpeningArbs(params, liveVenues.filter(_.entry.onPair(px, py)))
+    val entries    = opened.map(_.entry)
     val named      = namedVenues.orElse(stableReferences(liveVenues, tokenIn, tokenOut))
     // Only an explicit selection restricts the preview. Every listed rival still binds best execution.
-    val allowed    = namedVenues.fold(liveVenues) { ids =>
+    val allowed    = namedVenues.fold(opened) { ids =>
       val selected = ids.map(_.toString).toSet
-      liveVenues.filter(v => selected(v.idHex))
+      opened.filter(v => selected(v.idHex))
     }
     LD2ChainPlanner.directLegs(params, entries, allowed, tokenIn, tokenOut, amountIn).map { case (owed, legs) =>
       val traded  = legs.filter(_.amountIn > 0L)
@@ -1795,7 +1798,7 @@ class LD2Execution @Inject()(node: NodeContext,
         .getOrElse(throw LithosUnprocessable("No listed venue on this pair can fill the order"))
       // Each output-0 venue on the pair quoted alone at full size: the listed set admits only the best start
       val entries      = live.map(_.entry)
-      val alternatives = LD2ChainPlanner.directAlternatives(singleton.params, entries, live, tokenInOpt, tokenOutOpt, amountIn)
+      val alternatives = LD2ChainPlanner.directAlternatives(singleton.params, live, tokenInOpt, tokenOutOpt, amountIn)
       val bestAlt      = alternatives.filter(_.amountOut > quote.amountOut).sortBy(a => (-a.amountOut, a.slotZero.map(_.idHex)))
         .headOption
       val bestOut      = bestAlt.fold(quote.amountOut)(_.amountOut)

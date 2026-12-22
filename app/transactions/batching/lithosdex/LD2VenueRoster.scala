@@ -13,6 +13,9 @@ import scala.util.Try
  */
 object LD2VenueRoster {
 
+  private val logger  = LoggerFactory.getLogger("LD2VenueRoster")
+  private val dropped = new LogOnce(256)
+
   /** Venues in a block's list. Each needs its box in the initialization's parent-UTXO proof. */
   final val MaxVenues = 32
   /** CL positions listed on one pair. */
@@ -116,10 +119,20 @@ object LD2VenueRoster {
     }
     venues.filter { venue =>
       deepestByPair.get(LD2ArbSource.pairKey(venue.pair)).forall { deepest =>
-        !venue.isV2 || !venue.entry.inRange || venue.idHex == deepest.idHex ||
-        (!LD2Settlement.bandAbove(venue.entry, deepest.entry) && !LD2Settlement.bandAbove(deepest.entry, venue.entry)) ||
-        LD2SettlementBuilder.planArbitrage(params, Seq(deepest.entry, venue.entry), Seq(deepest, venue), minSurplusX = 1L).nonEmpty
+        val listed = !venue.isV2 || !venue.entry.inRange || venue.idHex == deepest.idHex ||
+          (!LD2Settlement.bandAbove(venue.entry, deepest.entry) && !LD2Settlement.bandAbove(deepest.entry, venue.entry)) ||
+          LD2SettlementBuilder.planArbitrage(params, Seq(deepest.entry, venue.entry), Seq(deepest, venue), minSurplusX = 1L).nonEmpty
+        if (!listed) dropped(venue.idHex, (venue.entry.curX, venue.entry.curY)) {
+          val gapBps = (midpoint(venue.entry) / midpoint(deepest.entry) - 1.0) * 10000.0
+          logger.info(f"V2 venue ${venue.idHex} is not listed on pair ${LD2ArbSource.pairKey(venue.pair)}: its price is " +
+            f"$gapBps%+.2f bps from the deepest venue ${deepest.idHex}, past their fees, and no arb closes that")
+        }
+        listed
       }
     }
   }
+
+  /** Raw Y per raw X, virtual offsets included. */
+  private def midpoint(e: LD2Settlement.Entry): Double =
+    (e.curY.toDouble + e.virtualY.toDouble) / (e.curX.toDouble + e.virtualX.toDouble)
 }

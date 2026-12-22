@@ -102,6 +102,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   // Surplus and LD2_BuyLit boxes no batch could settle on their own, by box ID, with when. Each is
   // passed over for RefusedTtlMs, so a box anyone made to fail cannot hold back the boxes behind it.
   private val refusedBoxes = new AtomicReference(Map.empty[String, Long])
+  private val leftOut = new LogOnce(1024)
 
   /** Telemetry snapshot from the most recent completed preparation. */
   def lastPreparationMetrics: Option[LD2ScanSupport.PreparationMetrics] = latestMetrics
@@ -769,6 +770,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                          change: Seq[InputUTXO],
                                          budget: CandidateBudget)
 
+        // Why each order last failed in a batch of its own, by box ID
+        val refusals = scala.collection.mutable.HashMap.empty[String, String]
+        def noteRefusal(orders: Vector[LD2Orders.Fill], why: String): Unit =
+          if (orders.size == 1) refusals.put(orders.head.input.id.toString, why)
+        def openingReserves(pair: (Array[Byte], Array[Byte])): Vector[(Long, Long)] =
+          initState.entriesOnPair(pair._1, pair._2).map(e => (e.curX, e.curY)).toVector
+
         // finished: the run's batches up to the last one that left no chain between hops.
         // strandedRoots: the chain boxes this block took from the mempool or the UTXO set whose
         // chain it moved past a hop but did not finish.
@@ -909,9 +917,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val hasPending = waitingOn(key).nonEmpty || chainLaterPairKeys(key)
             worthyArb(chainState, pair, pendingOrders = hasPending).filter(_ => roomForBatch).foreach { legs =>
               val surps = actionableSurpluses()
+              var why   = ""
               tryBuildPairBatch(child, chainState, guardData, pair, Vector.empty, runFunding, wallet.p2pk, height,
-                explicitArb = Some(legs), requiredDirection = None, surpluses = surps)
-                .foreach { case (built, _, _) => commit(built, Vector.empty, Vector.empty, key) }
+                explicitArb = Some(legs), requiredDirection = None, surpluses = surps, onFailure = (_, reason) => why = reason) match {
+                case Some((built, _, _)) => commit(built, Vector.empty, Vector.empty, key)
+                case None =>
+                  leftOut(s"arb $key", openingReserves(pair))(logger.info(s"V2 arb on pair $key left out at height $height: $why"))
+              }
             }
           }
 
@@ -923,7 +935,10 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val (limits, rest) = fills.partition(_.isInstanceOf[LD2Streams.LimitOrder])
             limits.collect { case l: LD2Streams.LimitOrder => l }.foldLeft(rest) { (acc, l) =>
               if (!until.hasTimeLeft()) acc
-              else LD2SettlementBuilder.sizeLimitFill(chainState, pair, acc, l, buyLitX).fold(acc)(acc :+ _)
+              else LD2SettlementBuilder.sizeLimitFill(chainState, pair, acc, l, buyLitX).map(acc :+ _).getOrElse {
+                refusals.put(l.input.id.toString, "its limit is not met even at its least fill")
+                acc
+              }
             }
           }
 
@@ -975,24 +990,35 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                         wallet.p2pk, height, explicitArb = None, requiredDirection = reqDir,
                         buyLits = offered, external = Some(ext), surpluses = surps, dropOrders = false))
                         .orElse(tryBuildPairBatch(child, chainState, guardData, pair, pairOrders, runFunding, wallet.p2pk,
-                          height, explicitArb = None, requiredDirection = reqDir, buyLits = offered, surpluses = surps))
+                          height, explicitArb = None, requiredDirection = reqDir, buyLits = offered, surpluses = surps,
+                          onFailure = noteRefusal))
                     val firstTry = buildWith(buyLits)
                     // A batch that could not take the offered LD2_BuyLit boxes ran without them. Each
                     // producer's group is then tried alone: a group no batch can settle is passed over,
                     // so the boxes behind it are offered from now on, and the batch is built again with
                     // the groups that settle. Not while the pair is locked to a residual in LIT, which
-                    // refuses every group alike.
+                    // refuses every group alike. A box this candidate made fails on the pair's state, not
+                    // its own, so it is left out of this batch and not passed over.
                     val lockedToY = chainState.directions.exists(_.sameElements(pair._1 ++ pair._2 :+ LD2Settlement.DirY))
                     val builtOpt =
                       if (buyLits.isEmpty || firstTry.exists(_._3.nonEmpty) || lockedToY) firstTry
                       else {
                         val tried = LD2BuyLits.groups(buyLits).iterator.takeWhile(_ => until.hasTimeLeft()).map { producerGroup =>
-                          producerGroup -> tryBuildPairBatch(child, chainState, guardData, pair, Vector.empty, runFunding,
-                            wallet.p2pk, height, explicitArb = None, requiredDirection = None, buyLits = producerGroup).isDefined
+                          var why = ""
+                          val settles = tryBuildPairBatch(child, chainState, guardData, pair, Vector.empty, runFunding,
+                            wallet.p2pk, height, explicitArb = None, requiredDirection = None, buyLits = producerGroup,
+                            onFailure = (_, reason) => why = reason).isDefined
+                          (producerGroup, settles, why)
                         }.toVector
-                        val refusedGroups = tried.collect { case (g, false) => g }
-                        refuse("LD2_BuyLit box", refusedGroups.flatten.map(_.input.id.toString))
-                        val settling = tried.collect { case (g, true) => g }.flatten
+                        val refusedGroups = tried.collect { case (g, false, why) => g.map(b => b.input.id.toString -> why) }
+                        val madeHere = madeBuyLits.map(_.input.id.toString).toSet
+                        val (waiting, refused) = refusedGroups.flatten.partition { case (id, _) => madeHere(id) }
+                        refuse("LD2_BuyLit box", refused)
+                        waiting.headOption.foreach { case (_, why) =>
+                          leftOut(s"LD2_BuyLit $key", openingReserves(pair))(logger.info(
+                            s"${waiting.size} V2 LD2_BuyLit box(es) made for height $height wait for a later block: $why"))
+                        }
+                        val settling = tried.collect { case (g, true, _) => g }.flatten
                         if (refusedGroups.isEmpty || settling.isEmpty) firstTry
                         else buildWith(settling).filter(_._3.nonEmpty).map { rebuilt => buyLits = settling; rebuilt }
                           .orElse(firstTry)
@@ -1120,17 +1146,19 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             if (remainingSurpluses.nonEmpty) {
               val releasePair = distinctPairs.find(pairKey(_) == ergLitKey).getOrElse(distinctPairs.head)
               val key = pairKey(releasePair)
-              def release(surps: Vector[LD2Chains.Surplus]): Option[LD2SettlementBuilder.BuiltBatch] =
+              def release(surps: Vector[LD2Chains.Surplus]): Either[String, LD2SettlementBuilder.BuiltBatch] = {
+                var why = ""
                 tryBuildPairBatch(child, chainState, guardData, releasePair, Vector.empty, runFunding,
                   wallet.p2pk, height, explicitArb = None, requiredDirection = None, surpluses = surps,
-                  trySurplusesAlone = false).map(_._1)
+                  trySurplusesAlone = false, onFailure = (_, reason) => why = reason).map(_._1).toRight(why)
+              }
               release(remainingSurpluses) match {
-                case Some(built) => commit(built, Vector.empty, Vector.empty, key)
-                case None =>
+                case Right(built) => commit(built, Vector.empty, Vector.empty, key)
+                case Left(_) =>
                   val alone = remainingSurpluses.iterator.takeWhile(_ => until.hasTimeLeft())
                     .map(s => s -> release(Vector(s))).toVector
-                  refuse("chain surplus box", alone.collect { case (s, None) => s.input.id.toString })
-                  alone.collectFirst { case (_, Some(built)) => built }.foreach { built =>
+                  refuse("chain surplus box", alone.collect { case (s, Left(why)) => s.input.id.toString -> why })
+                  alone.collectFirst { case (_, Right(built)) => built }.foreach { built =>
                     if (roomForBatch) commit(built, Vector.empty, Vector.empty, key)
                   }
               }
@@ -1163,12 +1191,25 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 
         // Running out of time ends the work, it does not undo it: batches signed in time are offered.
         def unfilledBy(work: FinishedBatches): Int = allOrders.count(o => !work.claims(o.order.input.id.toString))
+        def logLeftOut(filled: String => Boolean): Unit = {
+          val unfilled = allOrders.map(_.order).filterNot(order => filled(order.input.id.toString))
+          unfilled.take(MaxLeftOutLines).foreach { order =>
+            val id = order.input.id.toString
+            leftOut(s"order $id", openingReserves(order.canonicalPair))(logger.info(
+              s"V2 order $id left out at height $height: " +
+                refusals.getOrElse(id, "not tried alone; the block's room, time or direction went to other orders")))
+          }
+          if (unfilled.size > MaxLeftOutLines) leftOut("more orders", height)(logger.info(
+            s"${unfilled.size - MaxLeftOutLines} more V2 order(s) left out at height $height"))
+        }
         if (finished.isEmpty) {
           latestBuildDroppedEligible = allOrders.size
+          logLeftOut(_ => false)
           None
         } else {
           val best = finished.minBy(work => (unfilledBy(work), -work.accepted.size))
           latestBuildDroppedEligible = unfilledBy(best)
+          logLeftOut(best.claims)
           if (!until.hasTimeLeft())
             logger.info(s"V2 settlement chain at height $height ran out of time with ${best.accepted.size} " +
               s"transaction(s) finished and $latestBuildDroppedEligible order(s) left")
@@ -1200,6 +1241,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
    * With `requiredDirection`, a batch is kept only if it routes no residual or routes one in that
    * direction (true for a residual in X): a retry that drops orders may not lock the pair the
    * other way and strand the block's second batch. Without `dropOrders`, no order is dropped.
+   * `onFailure` hears of every attempt that failed: the orders it held, and why.
    */
   private def tryBuildPairBatch(child: LD2CandidateContext.Child,
                                 chainState: LD2SettlementBuilder.ChainState,
@@ -1216,11 +1258,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                                 surpluses: Vector[LD2Chains.Surplus] = Vector.empty,
                                 deliverPoolIds: Option[Set[String]] = None,
                                 trySurplusesAlone: Boolean = true,
-                                dropOrders: Boolean = true)
+                                dropOrders: Boolean = true,
+                                onFailure: (Vector[LD2Orders.Fill], String) => Unit = (_, _) => ())
   : Option[(LD2SettlementBuilder.BuiltBatch, Vector[LD2Orders.Fill], Vector[LD2BuyLits.BuyLitBox])] = {
     def attemptRaw(currentOrders: Vector[LD2Orders.Fill],
                    currentBuyLits: Vector[LD2BuyLits.BuyLitBox],
-                   currentSurpluses: Vector[LD2Chains.Surplus]): Option[LD2SettlementBuilder.BuiltBatch] =
+                   currentSurpluses: Vector[LD2Chains.Surplus]): Option[LD2SettlementBuilder.BuiltBatch] = {
+      def failed(why: String): Option[LD2SettlementBuilder.BuiltBatch] = { onFailure(currentOrders, why); None }
       LD2SettlementBuilder.buildBatch(
         ctx = child.context,
         scripts = scripts,
@@ -1238,9 +1282,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         external = external,
         surpluses = currentSurpluses,
         deliverPoolIds = deliverPoolIds
-      ).toOption
-        .filter(built => requiredDirection.forall(dir => !built.plan.routed || built.plan.sellsX == dir))
-        .filter(signs(child, _))
+      ) match {
+        case Failure(ex) => failed(ex.getMessage)
+        case Success(built) if requiredDirection.exists(dir => built.plan.routed && built.plan.sellsX != dir) =>
+          failed("it would route against the block's direction")
+        case Success(built) => if (signs(child, built)) Some(built) else failed("refused at signing")
+      }
+    }
 
     // Try with actionable surplus boxes first; drop them on failure so they never block another batch.
     def attempt(currentOrders: Vector[LD2Orders.Fill],
@@ -1279,12 +1327,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private def isRefused(id: String): Boolean =
     refusedBoxes.get.get(id).exists(at => System.currentTimeMillis() - at < RefusedTtlMs)
 
-  /** Pass over `ids` for [[RefusedTtlMs]], keeping at most [[MaxRefused]] of the newest refusals. */
-  private def refuse(kind: String, ids: Seq[String]): Unit = if (ids.nonEmpty) {
+  /** Pass over the boxes in `refused`, each with why, for [[RefusedTtlMs]], keeping at most [[MaxRefused]] of the newest. */
+  private def refuse(kind: String, refused: Seq[(String, String)]): Unit = if (refused.nonEmpty) {
     val now  = System.currentTimeMillis()
-    val live = (refusedBoxes.get ++ ids.map(_ -> now)).filter { case (_, at) => now - at < RefusedTtlMs }
+    val live = (refusedBoxes.get ++ refused.map(_._1 -> now)).filter { case (_, at) => now - at < RefusedTtlMs }
     refusedBoxes.set(if (live.size <= MaxRefused) live else live.toVector.sortBy(-_._2).take(MaxRefused).toMap)
-    logger.warn(s"V2 $kind ${ids.mkString(", ")} refused on its own; passed over for ${RefusedTtlMs / 60000L} minutes")
+    logger.warn(s"V2 $kind ${refused.map { case (id, why) => s"$id ($why)" }.mkString(", ")} refused on its own; " +
+      s"passed over for ${RefusedTtlMs / 60000L} minutes")
   }
 
   /**
@@ -1791,6 +1840,8 @@ object LD2ArbSource {
       box.value >= Math.multiplyExact(bytes.toLong, utils.BoxMinimum.perByte(ctx))
   }
   private val MaxOrdersPerBatch   = 12
+  // Left-out orders one build names in the log, each once per reserve state; the rest are counted.
+  private val MaxLeftOutLines     = 50
   private[lithosdex] val MaxFinishingChainsPerBatch = 4
   private val MaxSurplusesPerBatch = 4
   // The least time the wallet has to hold a finished chain's funding, which may end at the build's deadline.
