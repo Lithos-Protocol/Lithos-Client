@@ -22,7 +22,7 @@ import transactions.batching.tracking.{PoolDeployment, PoolTracker}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital, CapitalEntry, CapitalOrigin}
 import transactions.engine.wallet.EngineFunding
-import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
+import work.lithos.mutations.{Contract, InputUTXO, MainnetEip27Constants, Token, TxBuilder, UTXO}
 
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.collection.JavaConverters._
@@ -96,7 +96,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   private var cachedBundle: Option[(String, String, Option[Long], Option[String], CandidateBundle)] = None
   // The last reason the arb stake could not fund the producer, so a lasting one is logged once.
   @volatile private var lastSplitRefusal: String = ""
-  private var heldFunding: Option[(String, String, Seq[InputUTXO])] = None
+  // The wallet box held for a parent and genesis, so a later build of the same block spends it again.
+  private var heldFunding: Option[(String, String, InputUTXO)] = None
   // The last batch attempt that signed, kept so committing it does not sign it again.
   private var lastSigned: Option[(UnsignedTransaction, SignedTransaction)] = None
   // Surplus and LD2_BuyLit boxes no batch could settle on their own, by box ID, with when. Each is
@@ -676,29 +677,38 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       // One ERG-only producer input authorizes every settlement transaction and funds dust across the chain.
       val reserveValue = Math.addExact(batchCap.toLong * ProducerReservePerBatch * Parameters.MinFee, 2L * UTXO.MIN_CHANGE)
       def claimed(id: String): Boolean = spentInputIds(id) || mempoolSpent(id)
-      def canSpend(in: InputUTXO): Boolean = !claimed(in.id.toString) && in.tokens.isEmpty
+      // What a wallet box must hold to fund the chain: a box with tokens also makes the change box that keeps them.
+      def fundsChain(in: InputUTXO): Boolean =
+        in.value >= (if (in.tokens.isEmpty) reserveValue else Math.addExact(reserveValue, UTXO.MIN_CHANGE))
 
       // The arb stake funds it when it can. Only this miner's own blocks spend the stake, so no wallet
       // selection, mempool spend or other candidate source can take the input out from under the chain.
-      val split = stake.filter(_ => maxTransactions >= 3).flatMap(s => stakeSplit(child, s, reserveValue, producer, claimed))
-      // Otherwise one confirmed wallet box, never one the basis or the mempool already spends.
-      val held = if (split.isDefined) None else heldFunding.collect {
-        case (p, gId, boxes) if p == snapshot.parentHeaderId && gId == genesis.txId &&
-          boxes.forall(canSpend) && boxes.map(_.value).sum >= reserveValue => boxes
+      val fromStake = stake.filter(_ => maxTransactions >= 3).flatMap(s => stakeSplit(child, s, reserveValue, producer, claimed))
+      // Otherwise one confirmed wallet box, never one the basis or the mempool already spends. The wallet offers
+      // the smallest box without tokens that covers it, and one with tokens only when no other does.
+      val held = if (fromStake.isDefined) None else heldFunding.collect {
+        case (p, gId, box) if p == snapshot.parentHeaderId && gId == genesis.txId &&
+          !claimed(box.id.toString) && fundsChain(box) => box
       }
       val allocation =
-        if (split.isDefined || held.isDefined) None
+        if (fromStake.isDefined || held.isDefined) None
         else Some(EngineFunding(walletRef, math.max(1L, until.timeLeft.toMillis).milliseconds, ec)
-          .reserveCoveringConfirmed(reserveValue, Some(producer.ergoTreeHex), avoidIds = mempoolSpent ++ spentInputIds))
+          .reserveCoveringConfirmed(reserveValue, Some(producer.ergoTreeHex), avoidIds = mempoolSpent ++ spentInputIds,
+            avoidTokens = Set(MainnetEip27Constants.TokenId)))
 
       try {
-        val producerInputs = split.fold(held.getOrElse(allocation.get.inputs))(s => Seq(s.producerInput))
-        if (split.isEmpty) producerInputs.find(!canSpend(_)).foreach { in =>
-          val id = in.id.toString
-          val by = if (spentInputIds(id)) "another candidate transaction" else if (mempoolSpent(id)) "the mempool"
-            else "its tokens"
+        val walletBox = held.orElse(allocation.map(_.inputs.head))
+        walletBox.map(_.id.toString).filter(claimed).foreach { id =>
+          val by = if (spentInputIds(id)) "another candidate transaction" else "the mempool"
           throw new IllegalStateException(s"The wallet's producer input $id is unusable: $by")
         }
+        // No settlement may spend a box with tokens at the producer's key, so its ERG is split off first.
+        val split = fromStake.orElse(walletBox.filter(_.tokens.nonEmpty).map { box =>
+          require(maxTransactions >= 3,
+            s"the wallet's producer input ${box.id} holds tokens, and the block has no room to split them off")
+          walletSplit(child, box, reserveValue, producer)
+        })
+        val producerInputs = split.fold(walletBox.toSeq)(s => Seq(s.producerInput))
 
         var remainingBudget = activeBudget
         var accepted        = Vector.empty[CandidateTx]
@@ -1215,13 +1225,13 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               s"transaction(s) finished and $latestBuildDroppedEligible order(s) left")
           allocation.foreach { alloc =>
             alloc.holdForCandidate(until.timeLeft max FundingHoldTimeout)
-            heldFunding = Some((snapshot.parentHeaderId, genesis.txId, producerInputs))
+            heldFunding = walletBox.map(box => (snapshot.parentHeaderId, genesis.txId, box))
           }
           val interactions =
             best.accepted.filter(_.kind == CandidateTx.MempoolAncestor).map(tx => ChainFromMempool(tx.id)) ++
             best.packageParents.toVector.sorted.map(ChainFromPackage)
           // The stake funded the chain, so what its last batch hands back returns to the arb address
-          val sweep = split.flatMap(s => stakeSweep(child, best.change, s.stakeContract, producer))
+          val sweep = split.flatMap(_.stakeContract).flatMap(stakeSweep(child, best.change, _, producer))
             .filter(tx => best.accepted.size < maxTransactions &&
               tx.sizeBytes <= best.budget.maxBytes && tx.cost <= best.budget.maxCost)
           Some(CandidateBundle(best.accepted ++ sweep, interactions,
@@ -1364,7 +1374,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                          stake: StakeFunding,
                          value: Long,
                          producer: Contract,
-                         claimed: String => Boolean): Option[StakeSplit] =
+                         claimed: String => Boolean): Option[ProducerSplit] =
     Try {
       val ctx  = child.context
       val tree = stake.box.ergoTree
@@ -1378,25 +1388,15 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       val inputs = boxes.map(_.toInputUTXO(ctx))
       require(inputs.map(_.id.toString) == boxes.map(_.boxId), "a box does not read back as itself")
       val total = inputs.foldLeft(0L)((sum, in) => Math.addExact(sum, in.value))
-      val rest  = Math.subtractExact(total, value)
-      require(rest >= transactions.batching.arb.ArbStake.MinStakeNanoErg,
+      require(Math.subtractExact(total, value) >= transactions.batching.arb.ArbStake.MinStakeNanoErg,
         s"it holds $total nanoERG, and $value for the producer would leave it under a stake's minimum")
-
-      val builder  = TxBuilder(ctx).setInputs(inputs: _*)
-        .setOutputs(UTXO(producer, value), UTXO(inputs.head.contract, rest))
-        .setPreHeader(child.preHeader)
-      val signed   = Batcher.withNodeMinimums(ctx, node.getNodeWallet.sign(builder.buildTx(0L, node.getNodeWallet.p2pk)))
-      val outs     = signed.getOutputsToSpend
-      require(outs.size == 2, "the split made change")
-      val producerInput = InputUTXO(outs.get(0))
-      val successor     = InputUTXO(outs.get(1))
-      require(producerInput.contract == producer && successor.value == rest, "the split's outputs moved")
+      val (member, producerInput, successor) = splitOff(child, inputs, value, producer)
       require(stake.handOn(successor.id.toString), "its successor could not be noted")
       if (lastSplitRefusal.nonEmpty) {
         lastSplitRefusal = ""
         logger.info(s"V2 settlement producer input is split off the arb stake again from ${stake.box.boxId}")
       }
-      StakeSplit(CandidateTx.signed(signed, SettlementKind), producerInput, inputs.head.contract)
+      ProducerSplit(member, producerInput, Some(inputs.head.contract))
     } match {
       case Success(split) => Some(split)
       case Failure(ex) =>
@@ -1408,6 +1408,36 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         }
         None
     }
+
+  /**
+   * The chain's first transaction when the wallet funds it with a box that holds tokens: `value` to `producer`,
+   * and the rest of the ERG with every token back to the wallet in one box, with no fee. The initialization and
+   * each batch then spend ERG alone, and the tokens leave the wallet's key in no transaction.
+   */
+  private def walletSplit(child: LD2CandidateContext.Child, box: InputUTXO, value: Long,
+                          producer: Contract): ProducerSplit = {
+    val (member, producerInput, _) = splitOff(child, Seq(box), value, producer)
+    ProducerSplit(member, producerInput, None)
+  }
+
+  /**
+   * A signed spend of `inputs` with exactly two outputs and no fee: `value` at `producer`, and what is left,
+   * tokens included, back at the first input's script. Returns the transaction and both outputs.
+   */
+  private def splitOff(child: LD2CandidateContext.Child, inputs: Seq[InputUTXO], value: Long,
+                       producer: Contract): (CandidateTx, InputUTXO, InputUTXO) = {
+    val ctx     = child.context
+    val total   = inputs.foldLeft(0L)((sum, in) => Math.addExact(sum, in.value))
+    val rest    = UTXO(inputs.head.contract, Math.subtractExact(total, value), inputs.flatMap(_.tokens))
+    val builder = TxBuilder(ctx).setInputs(inputs: _*).setOutputs(UTXO(producer, value), rest).setPreHeader(child.preHeader)
+    val signed  = Batcher.withNodeMinimums(ctx, node.getNodeWallet.sign(builder.buildTx(0L, node.getNodeWallet.p2pk)))
+    val outs    = signed.getOutputsToSpend
+    require(outs.size == 2, "the split made change")
+    val (producerInput, kept) = (InputUTXO(outs.get(0)), InputUTXO(outs.get(1)))
+    require(producerInput.contract == producer && kept.contract == rest.contract && kept.value == rest.value &&
+      kept.tokens == rest.tokens, "the split's outputs moved")
+    (CandidateTx.signed(signed, SettlementKind), producerInput, kept)
+  }
 
   /**
    * The chain's last transaction when the stake funded it: the last batch's producer change, its ERG back to
@@ -1810,8 +1840,11 @@ object LD2ArbSource {
    */
   final case class StakeFunding(box: NodeBox, extras: Vector[NodeBox], handOn: String => Boolean)
 
-  /** A signed split: `member` spends the stake into `producerInput` and the stake's successor at `stakeContract`. */
-  private final case class StakeSplit(member: CandidateTx, producerInput: InputUTXO, stakeContract: Contract)
+  /**
+   * A signed split the chain starts with: `member` makes `producerInput`. `stakeContract` is the arb stake's
+   * script when the stake was split, and None when a wallet box was.
+   */
+  private final case class ProducerSplit(member: CandidateTx, producerInput: InputUTXO, stakeContract: Option[Contract])
 
   /** Settlement batches per block when the config does not say: a pair takes at most three. */
   final val DefaultMaxBatchesPerBlock = 16

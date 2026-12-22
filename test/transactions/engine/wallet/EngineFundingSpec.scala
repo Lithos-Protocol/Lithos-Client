@@ -74,6 +74,18 @@ class EngineFundingSpec extends TestKit(ActorSystem("wallet-selector-spec"))
     intercept[NotEnoughInputsException](Await.result(result, 2.seconds))
   }
 
+  it should "never take one confirmed box that holds an excluded token" in {
+    val manager = TestProbe()
+    val selector = EngineFunding(manager.ref, 2.seconds, ec)
+    val asset = ErgoId.create("bd" * 32)
+    val result = Future(selector.reserveCoveringConfirmed(1000L, avoidTokens = Set(asset.toString)))
+    val request = manager.expectMsgType[SelectInputs]
+    (request.single, request.confirmedOnly, request.avoidTokens) shouldBe ((true, true, Set(asset.toString)))
+    manager.reply(WalletInputs(Seq(input(2000L, Some(Token(asset, 1L)))), request.reservationId))
+    manager.expectMsg(ReleaseInputs(request.reservationId))
+    intercept[NotEnoughInputsException](Await.result(result, 2.seconds))
+  }
+
   it should "retain candidate ownership when its acknowledgement is lost" in {
     val manager = TestProbe()
     val funding = EngineFunding(manager.ref, 200.millis, ec)

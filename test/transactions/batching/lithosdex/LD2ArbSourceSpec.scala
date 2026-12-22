@@ -30,7 +30,7 @@ import transactions.ProtocolContracts
 import transactions.candidate.BlockTxMessages.CandidateTx
 import transactions.candidate.{CandidateBudget, CandidateCapital, CandidateTopUp}
 import transactions.engine.wallet.EngineWalletMessages._
-import work.lithos.mutations.{Contract, InputUTXO, TxBuilder, Token, UTXO}
+import work.lithos.mutations.{Contract, InputUTXO, MainnetEip27Constants, TxBuilder, Token, UTXO}
 
 import scala.collection.JavaConverters._
 import scala.concurrent.Await
@@ -463,6 +463,49 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       run.avoided.get should contain(run.genesis.collateralId)
     }
 
+  it should "split the producer input off a wallet box that holds tokens, and give every token back" in {
+    val held = Seq(Token(ErgoId.create("e1" * 32), 7L), Token(ErgoId.create("e2" * 32), 1L))
+    withOpeningGap(walletTokens = held) { run =>
+      def build(revision: Long, slots: Int = 8): Seq[CandidateTx] = {
+        val mempool = CompleteMempool.Snapshot(run.parent, Set.empty, Set.empty, System.nanoTime())
+        run.source.build(run.parent, run.height, run.genesis, Seq.empty, 15.seconds.fromNow, maxTransactions = slots,
+          observation = Some(CompleteMempool.Observation(revision, Some(mempool), None))).flatMap(_.members)
+      }
+      def decoded(tx: CandidateTx) = NodeCodecs.transaction(new JsonParser().parse(tx.json).getAsJsonObject)
+
+      // [split, init, arb, order batch]
+      val members = build(1L)
+      members.map(_.kind) shouldBe Vector.fill(4)(LD2ArbSource.SettlementKind)
+      members.head.inputIds shouldBe Set(run.producerBox.id.toString)
+      val split = decoded(members.head)
+      split.outputs should have size 2
+      val Seq(producerOut, kept) = split.outputs
+      split.outputs.map(_.ergoTree).distinct shouldBe Seq(run.producer.contract.ergoTreeHex)
+      producerOut.assets shouldBe empty
+      kept.assets.map(a => a.tokenId -> a.amount) shouldBe held.map(t => t.id.toString -> t.amount)
+      producerOut.value + kept.value shouldBe run.producerBox.value
+
+      // The initialization spends the split's ERG, and nothing in the block spends the box the tokens are in
+      members(1).inputIds should contain(producerOut.boxId)
+      members.last.inputIds should contain(run.orderBox.id.toString)
+      members.flatMap(_.inputIds) should not contain kept.boxId
+
+      // A later build of the same block splits the box it already holds, without asking the wallet again
+      val again = build(2L)
+      again.head.inputIds shouldBe Set(run.producerBox.id.toString)
+      again should have size 4
+      run.selections.get shouldBe 1
+
+      // With no room for the split beside the initialization and a batch, the chain is left out
+      build(3L, slots = 2) shouldBe empty
+    }
+  }
+
+  it should "never fund a chain from a box that holds re-emission tokens" in withOpeningGap() { run =>
+    run.source.build(run.parent, run.height, run.genesis, Seq.empty, 15.seconds.fromNow) should have size 1
+    run.avoidedTokens.get shouldBe Set(MainnetEip27Constants.TokenId)
+  }
+
   it should "leave out limit orders whose minimum outgrows a Long and settle the order beside them, on fresh and cached reads" in
     withOpeningGap(outsized = true) { run =>
       Seq("fresh", "cached").foreach { read =>
@@ -496,6 +539,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
                                   stakes: Seq[InputUTXO],
                                   selections: java.util.concurrent.atomic.AtomicInteger,
                                   avoided: java.util.concurrent.atomic.AtomicReference[Set[String]],
+                                  avoidedTokens: java.util.concurrent.atomic.AtomicReference[Set[String]],
                                   limitBoxes: Seq[InputUTXO], buyLitHex: String)
 
   /**
@@ -515,9 +559,10 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
   }
 
   // With `secondPair`, no gap, and an ERG/token pool with an order on it. The wallet refuses to sign a transaction that
-  // spends an LD2_BuyLit box while `refuseBuyLits` holds.
+  // spends an LD2_BuyLit box while `refuseBuyLits` holds. Its producer box holds `walletTokens`.
   private def withOpeningGap(stakeValues: Seq[Long] = Seq.empty, outsized: Boolean = false, secondPair: Boolean = false,
-                             refuseBuyLits: () => Boolean = () => false)(check: GapRun => Unit): Unit = {
+                             refuseBuyLits: () => Boolean = () => false,
+                             walletTokens: Seq[Token] = Seq.empty)(check: GapRun => Unit): Unit = {
     val (node, api, producer) = FakeNodeContext()
     when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
@@ -578,7 +623,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         val ordBox = inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
           LD2Orders.Terms(None, Some(tokenY), 10L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, ctx.getHeight + 50,
             Vector(hubIds.poolNft, clId))), ctx, 5, "b4" * 32)
-        val prodIn = inputAt(UTXO(producer.contract, 8L * erg), ctx, 6, "b5" * 32)
+        val prodIn = inputAt(UTXO(producer.contract, 8L * erg, walletTokens), ctx, 6, "b5" * 32)
         val pool2In = inputAt(rangeUtxo(pool2Ids), ctx, 1, "b8" * 32)
         val ord2Box = inputAt(LD2Orders.fund(scripts, contractOf(lenderKey), lenderKey.getAddress.getSigmaBoolean,
           LD2Orders.Terms(None, Some(token2), 10L * erg, 1L, 1000L, LD2Settlement.Params().minLithosFeeErg, 0L, 0, ctx.getHeight + 50,
@@ -660,11 +705,13 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
 
       val selections = new java.util.concurrent.atomic.AtomicInteger(0)
       val avoided = new java.util.concurrent.atomic.AtomicReference(Set.empty[String])
+      val avoidedTokens = new java.util.concurrent.atomic.AtomicReference(Set.empty[String])
       val walletActor = system.actorOf(Props(new Actor {
         override def receive: Receive = {
           case s: SelectInputs =>
             selections.incrementAndGet()
             avoided.set(s.avoidIds)
+            avoidedTokens.set(s.avoidTokens)
             sender() ! WalletInputs(Seq(producerBox), s.reservationId)
           case h: HoldReservationForCandidate => sender() ! ReservationHeldForCandidate(h.reservationId, accepted = true)
           case _: ReleaseInputs => ()
@@ -683,7 +730,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       val source = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(source.prepare(parent), 10.seconds)
       check(GapRun(source, parent, height, genesis, producer, producerBox, orderBox, hubBox, clBox, stakes,
-        selections, avoided, limits, scripts.buyLit.ergoTreeHex))
+        selections, avoided, avoidedTokens, limits, scripts.buyLit.ergoTreeHex))
     }
   }
 

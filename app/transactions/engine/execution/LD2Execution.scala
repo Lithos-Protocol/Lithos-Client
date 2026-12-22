@@ -8,7 +8,7 @@ import lithosdex.v2._
 import lithosdex.{LDGenesisBuilder, LDHelpers}
 import node.MutationConversions._
 import node.NodeError
-import node.model.{IndexedBox, MempoolOptions, NodeBox, Paging, SortDirection}
+import node.model.{IndexedBox, IndexedTransaction, MempoolOptions, NodeBox, Paging, SortDirection}
 import org.ergoplatform.appkit.{BlockchainContext, ErgoValue, Parameters}
 import org.ergoplatform.sdk.ErgoId
 import org.slf4j.LoggerFactory
@@ -1945,10 +1945,11 @@ class LD2Execution @Inject()(node: NodeContext,
       found.result()
     }
 
+    // Followed before the boxes are read, so a part-filled order's output covers the fills its box shows.
+    followJournal(ctx, scripts)
     val live = Vector(scripts.order, scripts.streamOrder, scripts.chainOrder).flatMap(c => owned(c.ergoTreeHex))
       .flatMap(indexed => Try(liveOrderJson(ctx, scripts, indexed, height)).toOption)
     val liveRoots = live.map(_._1).toSet
-    followJournal(ctx, scripts, liveRoots)
     val ended = if (statusFilter == "open") Vector.empty else
       journal.all.filter(e => LD2OrderJournal.finished(e.status) && !liveRoots(e.rootId)).map(journalJson)
     Json.obj(
@@ -1980,7 +1981,10 @@ class LD2Execution @Inject()(node: NodeContext,
         feeTier = if (terms.lithosExecFeeLit > 0L) "lit" else "erg", lithosExecFeeErg = terms.lithosExecFeeErg,
         lithosExecFeeLit = terms.lithosExecFeeLit, publicExecFeeErg = terms.publicExecFeeErg,
         venues = terms.venues.map(_.toString), currentBoxId = boxId))
-      (entry, journalJson(entry) ++ Json.obj("orderId" -> boxId, "creationHeight" -> indexed.box.creationHeight))
+      // Output is known only for a journaled order, and only once the journal has reached this box
+      val journaled = if (known.exists(_.currentBoxId == boxId)) journalJson(entry)
+        else journalJson(entry) - "filledAmountOut"
+      (entry, journaled ++ Json.obj("orderId" -> boxId, "creationHeight" -> indexed.box.creationHeight))
     }
     if (input.contract == scripts.order) {
       val order = LD2Orders.parse(input, scripts).get
@@ -2071,7 +2075,7 @@ class LD2Execution @Inject()(node: NodeContext,
    * that leaves a successor under the same script moves it on; one that leaves none ends it, as the
    * mode byte it was spent with says. Reads stop at the per-listing budget; the rest wait.
    */
-  private def followJournal(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, liveRoots: Set[String]): Unit = {
+  private def followJournal(ctx: BlockchainContext, scripts: LD2Scripts.Compiled): Unit = {
     var budget = MaxFollowsPerList
     journal.all.filterNot(e => LD2OrderJournal.finished(e.status)).foreach { start =>
       var entry = start
@@ -2109,7 +2113,8 @@ class LD2Execution @Inject()(node: NodeContext,
                       status = if (settled) LD2OrderJournal.Filled
                         else if (mode.contains(LD2Orders.ModeExpire)) LD2OrderJournal.Expired
                         else LD2OrderJournal.Cancelled,
-                      filledAmountOut = entry.filledAmountOut + (if (settled) paid else 0L),
+                      filledAmountOut = entry.filledAmountOut +
+                        (if (settled) math.max(0L, paid - ownFundsPaidBack(ctx, scripts, entry, box, tx, mode)) else 0L),
                       stepsDone = entry.stepsDone + (if (settled) 1 else 0),
                       fillTxId = Some(txId))
                 }
@@ -2119,6 +2124,27 @@ class LD2Execution @Inject()(node: NodeContext,
       if (entry != start) journal.update(entry)
     }
   }
+
+  /**
+   * How much of a finishing order or chain's payout in `tokenOut` was already its own: box ERG and
+   * unused fees come back in the same box as what it bought. A stream or limit fill pays only output.
+   */
+  private def ownFundsPaidBack(ctx: BlockchainContext, scripts: LD2Scripts.Compiled, entry: LD2OrderJournal.Entry,
+                               box: IndexedBox, tx: IndexedTransaction, mode: Option[Byte]): Long = Try {
+    entry.kind match {
+      case "order" =>
+        LD2Orders.parse(box.box.toInputUTXO(ctx), scripts).get.ownFundsInPayout(mode.contains(LD2Orders.ModeFallback))
+      case "chain" =>
+        // An ErgoDEX pool or V1 hub leg takes input 0, ahead of the singleton.
+        val legacyLeg = box.spendingProof.flatMap(_.extension.get("1")).exists(hex =>
+          ErgoValue.fromHex(hex).getValue.asInstanceOf[Int] > 0)
+        val surplusMade = tx.outputs.exists(o => o.ergoTree.equalsIgnoreCase(scripts.chainSurplus.ergoTreeHex) &&
+          LD2Chains.parseSurplus(o.box.toInputUTXO(ctx), scripts).toOption
+            .exists(s => new ErgoId(s.origin).toString == entry.rootId))
+        LD2Chains.parse(box.box.toInputUTXO(ctx), scripts).get.ownFundsInPayout(legacyLeg, surplusMade)
+      case _ => 0L
+    }
+  }.getOrElse(0L)
 
   /** R4 of a payout box: the 32-byte ID of the box it pays out. */
   private def tagOf(box: NodeBox): Option[String] =

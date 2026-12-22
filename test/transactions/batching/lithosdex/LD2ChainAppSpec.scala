@@ -1319,6 +1319,174 @@ class LD2ChainAppSpec extends TestKit(ActorSystem("LD2ChainAppSpec"))
     sentTxs should have size 1
   }
 
+  /** A route settled at `net` with `tiers` fee tiers charged, and nothing held back. */
+  private def settledAt(net: Long, tiers: Long): LD2Settlement.RouteSettlement = {
+    val z = BigInt(0)
+    LD2Settlement.RouteSettlement(rates = Vector.empty, vHeld = z, vRollAdv = z, vLpAdv = z, totalWeight = z, routedSum = z,
+      grossFinal = z, v2ShareBps = z, routingFee = z, lpShareAll = z, rollShare = z, rollTop = z, heldSplits = Vector.empty,
+      earlierDues = Vector.empty, finalDues = Vector.empty, heldGaps = z, rollOwed = z, finalNet = BigInt(net),
+      legacyHops = 0L, tiers = tiers)
+  }
+
+  "A finishing payout" should "count what an order or chain bought, not its own ERG and LIT coming back" in {
+    val (node, _, wallet) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("a6" * 32)))
+    val lit     = scripts.protocol.litId
+    val tokenA  = ErgoId.create("57" * 32)
+    val venue   = ErgoId.create("64" * 32)
+    val cancel  = wallet.contract.sigmaBoolean.get
+    val net     = 7L * erg
+    def held(box: UTXO, asset: Option[ErgoId]): Long =
+      asset.fold(box.value)(id => box.tokens.filter(_.id == id).map(_.amount).sum)
+
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      for {
+        sold       <- Seq(None, Some(lit), Some(tokenA))
+        bought     <- Seq(None, Some(lit), Some(tokenA)) if bought != sold
+        litFee     <- Seq(0L, 5L * erg)
+        publicFill <- Seq(false, true)
+      } {
+        val terms = LD2Orders.Terms(sold, bought, 2L * erg, 1L, 500L, 12000000L, 3000000L, height, height + 50, Vector(venue), litFee)
+        val order = LD2Orders.parse(inputAt(LD2Orders.fund(scripts, wallet.contract, cancel, terms), ctx, 0, "d1" * 32), scripts).get
+        withClue(s"$sold -> $bought, LIT fee $litFee, public $publicFill: ") {
+          held(order.payoutBox(net, publicFill), bought) - order.ownFundsInPayout(publicFill) shouldBe net
+        }
+      }
+
+      for {
+        path         <- Seq(Vector(Some(tokenA), Some(lit), None), Vector(Some(tokenA), None, Some(lit)), Vector(None, Some(lit), Some(tokenA)))
+        litFee       <- Seq(0L, 5L * erg)
+        firstLegacy  <- Seq(false, true)
+        lastLegacy   <- Seq(false, true)
+        surplusMade  <- Seq(false, true)
+      } {
+        val terms = LD2Chains.Terms(path.zipWithIndex.map { case (a, i) => LD2Chains.Step(a, if (i == 0) 20L * erg else 1L) },
+          500L, 22000000L, litFee, height + 50, Vector(venue))
+        val start = LD2Chains.parse(inputAt(LD2Chains.fund(scripts, wallet.contract, cancel, terms), ctx, 0, "d2" * 32), scripts).get
+        val record = LD2Settlement.HopRecord(10000L, firstLegacy, 20L * erg, 10L * erg, 0L, 0L, Vector.empty)
+        val chain = LD2Chains.parse(inputAt(start.continuation(10L * erg, 0L, record, height), ctx, 0, "d3" * 32), scripts).get
+        val tiers = if (firstLegacy && lastLegacy) 2L else 1L
+        withClue(s"$path, LIT fee $litFee, legacy $firstLegacy $lastLegacy, surplus $surplusMade: ") {
+          held(chain.finalPayout(settledAt(net, tiers), surplusMade), path.last) -
+            chain.ownFundsInPayout(lastLegacy, surplusMade) shouldBe net
+        }
+      }
+    }
+  }
+
+  "The order listing" should "report an order's output alone, and a stream's output for exactly the chunks its box shows filled" in {
+    val (node, api, wallet) = FakeNodeContext(numAddresses = 1)
+    val network       = node.getNetwork
+    val settlementNft = ErgoId.create("7a" * 32)
+    val litId         = LFSMHelpers.getLitId(network)
+    val hubIds        = LD2Scripts.FullRangeIds(ErgoId.create("64" * 32), ErgoId.create("65" * 32), ErgoId.create("66" * 32), None, litId)
+    val config = Configuration.from(Map(
+      "lithosdex-v2.client.enabled" -> true,
+      "lithosdex-v2.settlement.listV1Hub" -> false,
+      "batching.arb.lithosdexV2.settlementNft" -> settlementNft.toString,
+      "batching.arb.lithosdexV2.poolNft" -> hubIds.poolNft.toString,
+      "batching.arb.lithosdexV2.vaultNft" -> hubIds.vaultNft.toString,
+      "batching.arb.lithosdexV2.provisionToken" -> hubIds.provisionToken.toString
+    ))
+    val scripts = LD2ArbSource.configuredScripts(config, network).get
+    val (hub, singleton, fundBox) = node.getClient.execute { ctx =>
+      val s = inputAt(UTXO(scripts.settlement, erg, Seq(Token(settlementNft, 1L)), Seq(
+        longs(LD2Settlement.Params().toSeq: _*), byteColls(Seq.empty), byteColls(scripts.poolTypes),
+        bytes(scripts.settlementOpHashes),
+        ErgoValue.pairOf(ErgoValue.of(ctx.getHeight), bytes(LD2Settlement.stateHash(Seq.empty))),
+        bytes(Array.fill[Byte](32)(0))
+      )), ctx, 0, "f4" * 32)
+      (makeFullRange(ctx, scripts, hubIds, 2000L * erg, 4000L * erg, "f1"), LD2SettlementBuilder.Singleton.parse(s, scripts).get,
+        inputAt(UTXO(wallet.contract, 200L * erg, Seq(Token(litId, 500L * erg))), ctx, 0, "f5" * 32))
+    }
+    val index = mock[LDPoolIndex]
+    when(index.v2Singleton(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Some(singleton)))
+    when(index.v2Hub(any[BlockchainContext], any[LD2Scripts.Compiled], any[LD2Scripts.FullRangeIds])).thenReturn(Success(Some(hub)))
+    when(index.v2FullRanges(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Vector.empty[LD2Swaps.Pool] -> false))
+    when(index.v2Positions(any[BlockchainContext], any[LD2Scripts.Compiled])).thenReturn(Success(Vector.empty[LD2Swaps.Pool] -> false))
+    var sent = Option.empty[NodeTransaction]
+    when(api.info()).thenReturn(Success(support.ChainFixtures.infoAt(123413).copy(bestFullHeaderId = Some("00" * 32))))
+    when(api.sendTransaction(any[String])).thenAnswer { inv =>
+      sent = Some(NodeCodecs.transaction(new JsonParser().parse(inv.getArgument[String](0)).getAsJsonObject))
+      Success(sent.get.id)
+    }
+    val engine = system.actorOf(Props(new Actor {
+      override def receive: Receive = {
+        case s: SelectInputs => sender() ! WalletInputs(Seq(fundBox), s.reservationId)
+        case _: PinEngineInputs => sender() ! true
+        case CompleteMempool.Refresh | CompleteMempool.Latest => sender() ! CompleteMempool.Observation(1L,
+          Some(CompleteMempool.Snapshot("00" * 32, Set.empty, Set.empty, System.nanoTime())), None)
+        case _ => ()
+      }
+    }))
+    val exec = new LD2Execution(node, index, config, system, engine)
+    val live = scala.collection.mutable.HashMap.empty[String, Seq[IndexedBox]].withDefaultValue(Seq.empty)
+    when(api.unspentBoxesByErgoTree(any[String], any[Paging], any[SortDirection], any[MempoolOptions]))
+      .thenAnswer(inv => Success(live(inv.getArgument[String](0))))
+    when(api.indexedBoxById(any[String])).thenReturn(Success(None))
+
+    /** Has transaction `txId` spend `box` as the settlement's fill into `outputs`. */
+    def fill(box: NodeBox, txId: String, outputs: Seq[NodeBox]): Unit = {
+      val vars = Map("0" -> ErgoValue.of(LD2Orders.ModeSettle).toHex, "1" -> ErgoValue.of(0).toHex)
+      when(api.indexedBoxById(box.boxId)).thenReturn(Success(Some(IndexedBox(box, "", 100, 0L, Some(txId), Some(101),
+        Some(NodeSpendingProof("", vars))))))
+      when(api.indexedTransactionById(txId)).thenReturn(Success(Some(IndexedTransaction(txId, Seq.empty, Seq.empty,
+        outputs.map(IndexedBox(_, "", 101, 0L)), 101, 1, "", 0L, 0, 0L, 0))))
+    }
+    def listed(kind: String): JsObject =
+      (exec.listOrders("all", 10) \ "orders").as[Vector[JsObject]].find(o => (o \ "orderKind").as[String] == kind).get
+    def raw(json: JsObject, field: String): Long = (json \ field).as[String].toLong
+
+    // Selling LIT for ERG, the payout box holds the output and the 0.001 ERG the order was funded with.
+    val expiry = node.getClient.execute(_.getHeight) + 200
+    (exec.placeOrder(Json.obj("tokenIn" -> litId.toString, "tokenOut" -> "ERG", "amountIn" -> (4L * erg).toString,
+      "minOutput" -> erg.toString, "protected" -> true, "expiryHeight" -> expiry)) \ "outcome").as[String] shouldBe "accepted"
+    val orderBox = sent.get.outputs.head
+    val payout = node.getClient.execute { ctx =>
+      toIndexed(inputAt(LD2Orders.parse(orderBox.toInputUTXO(ctx), scripts).get.payoutBox(2L * erg), ctx, 0, "e1" * 32)).box
+    }
+    payout.value shouldBe 2L * erg + Parameters.MinFee
+    fill(orderBox, "e1" * 32, Seq(payout))
+    val order = listed("order")
+    (order \ "status").as[String] shouldBe "filled"
+    raw(order, "filledAmountOut") shouldBe 2L * erg
+
+    (exec.placeStream(Json.obj("tokenIn" -> litId.toString, "tokenOut" -> "ERG", "amountIn" -> (24L * erg).toString,
+      "minOutput" -> (12L * erg).toString, "chunks" -> 12), send = true) \ "outcome").as[String] shouldBe "accepted"
+    var streamBox = sent.get.outputs.head
+    def fillChunks(from: Int, count: Int): Unit = (from until from + count).foreach { i =>
+      val txId = f"$i%02d" * 32
+      val (paid, successor) = node.getClient.execute { ctx =>
+        val stream = LD2Streams.parse(streamBox.toInputUTXO(ctx), scripts).get
+        (toIndexed(inputAt(stream.settledPayout(erg + 5L), ctx, 0, txId)).box,
+          toIndexed(inputAt(stream.carryOutputs(ctx.getHeight).head, ctx, 1, txId)))
+      }
+      fill(streamBox, txId, Seq(paid, successor.box))
+      live(scripts.streamOrder.ergoTreeHex) = Seq(successor)
+      streamBox = successor.box
+    }
+
+    // One listing reads both the filled chunk's output and the box that shows the chunk gone.
+    fillChunks(from = 1, count = 1)
+    val stream = listed("stream")
+    (stream \ "chunksLeft").as[Int] shouldBe 11
+    raw(stream, "filledAmountOut") shouldBe erg + 5L
+
+    // Nine more fills are one past what a listing follows: the output is left out until the next one catches up.
+    fillChunks(from = 2, count = 9)
+    val behind = listed("stream")
+    (behind \ "chunksLeft").as[Int] shouldBe 2
+    (behind \ "filledAmountOut").toOption shouldBe None
+    raw(listed("stream"), "filledAmountOut") shouldBe 10L * (erg + 5L)
+
+    // A restarted client has no record of the placement, so it gives no output rather than zero.
+    val restarted = new LD2Execution(node, index, config, system, engine)
+    val unknown   = (restarted.listOrders("all", 10) \ "orders").as[Vector[JsObject]].head
+    (unknown \ "chunksLeft").as[Int] shouldBe 2
+    (unknown \ "filledAmountOut").toOption shouldBe None
+  }
+
   private def clientWithRoot(digest: Array[Byte]): ErgoClient = {
     def read(name: String): String = {
       val s = Source.fromResource("mockwebserver/node_responses/" + name)

@@ -297,6 +297,21 @@ object LD2Chains {
     }
 
     /**
+     * Raw `tokenOut` in [[finalPayout]]'s box beyond the output bought: buying ERG, the reserve left
+     * after the charged tiers and any surplus box; buying LIT, the unused LIT fees. `lastLegacy`
+     * says whether the last hop routed through an ErgoDEX pool or V1 hub.
+     */
+    def ownFundsInPayout(lastLegacy: Boolean, surplusMade: Boolean): Long = {
+      val tiers = math.max(1L, records.count(_.legacy) + (if (lastLegacy) 1L else 0L))
+      chain.tokenOut match {
+        case None => Math.subtractExact(Math.subtractExact(reserveErg, Math.multiplyExact(tiers, chain.lithosExecFeeErg)),
+          if (surplusMade) SurplusBoxErg else 0L)
+        case Some(id) if id == litId => Math.multiplyExact(chain.hops - tiers, chain.lithosExecFeeLit)
+        case _ => 0L
+      }
+    }
+
+    /**
      * True when the chain names no venue on the direct pair while at least one venue is listed on
      * it. Such a chain has no direct-pair `maxDropBps` limit and is skipped by the default producer.
      */

@@ -135,6 +135,16 @@ object LD2Orders {
       Math.subtractExact(Math.subtractExact(input.value, terms.principalErg),
         if (publicFill) terms.publicExecFeeErg else terms.lithosExecFeeErg)
 
+    /**
+     * Raw `tokenOut` in the payout box that this order held before it filled: buying ERG, the refund;
+     * buying LIT, the LIT fee a public fill returns.
+     */
+    def ownFundsInPayout(publicFill: Boolean): Long = terms.tokenOut match {
+      case None                                  => refundErgFor(publicFill)
+      case Some(id) if id == litId && publicFill => terms.lithosExecFeeLit
+      case _                                     => 0L
+    }
+
     /** Bind this order as a settlement fill (mode 0) beside singleton input `singletonIdx`. */
     def settleInput(singletonIdx: Int, payoutOutIdx: Int): InputUTXO =
       input

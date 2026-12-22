@@ -55,16 +55,20 @@ case class EngineFunding(walletRef: ActorRef,
    * One box already in a block, for a transaction offered to this miner's own candidate. The
    * candidate carries no parent for a wallet input, and the node skips a spend of a box it lacks.
    * `avoidIds` are boxes the caller knows are taken, such as those its candidate or the mempool
-   * spends, which the node's wallet view can still list as unspent.
+   * spends, which the node's wallet view can still list as unspent. No box holding one of
+   * `avoidTokens` is taken.
    */
   def reserveCoveringConfirmed(value: Long, requiredTree: Option[String] = None,
-                               avoidIds: Set[String] = Set.empty): FundingAllocation =
-    reserveOneBox(value, "one confirmed input", confirmedOnly = true, requiredTree = requiredTree, avoidIds = avoidIds)
+                               avoidIds: Set[String] = Set.empty,
+                               avoidTokens: Set[String] = Set.empty): FundingAllocation =
+    reserveOneBox(value, "one confirmed input", confirmedOnly = true, requiredTree = requiredTree, avoidIds = avoidIds,
+      avoidTokens = avoidTokens)
 
   /** The single-box requests differ only in which set the wallet draws from. */
   private def reserveOneBox(value: Long, description: String,
                             confirmedOnly: Boolean = false, requiredTree: Option[String] = None,
-                            avoidIds: Set[String] = Set.empty): FundingAllocation = {
+                            avoidIds: Set[String] = Set.empty,
+                            avoidTokens: Set[String] = Set.empty): FundingAllocation = {
     if (value < 0)
       throw new IllegalArgumentException("Wallet requirements cannot be negative")
     val reservationId = UUID.randomUUID().toString
@@ -73,10 +77,11 @@ case class EngineFunding(walletRef: ActorRef,
       reservationId,
       (walletRef ? fundingRequest(SelectInputs(value, reservationId = reservationId,
         deadlineMillis = deadline, single = true,
-        confirmedOnly = confirmedOnly, requiredTree = requiredTree, avoidIds = avoidIds))).mapTo[WalletInputs])
+        confirmedOnly = confirmedOnly, avoidTokens = avoidTokens, requiredTree = requiredTree,
+        avoidIds = avoidIds))).mapTo[WalletInputs])
     val reservation = new FundingAllocation(reservationId, selected, this)
     if (selected.isEmpty || requiredTree.exists(tree => selected.exists(_.contract.ergoTreeHex != tree)) ||
-      selected.exists(in => avoidIds.contains(in.id.toString))) {
+      selected.exists(in => avoidIds.contains(in.id.toString) || in.tokens.exists(t => avoidTokens(t.id.toString)))) {
       reservation.release()
       throw new NotEnoughInputsException(
         s"EngineWalletState could not reserve $description covering $value nanoERG")

@@ -3083,7 +3083,10 @@ paths:
             filling, filled, cancelled, expired), its assets, raw amounts and fees, `placementTxId`,
             `fillTxId` and `filledAmountOut` once known; a stream its chunk fields, a limit order
             `amountLeft`, `minFill`, `minInterval` and `nextFillHeight`, a chain its `path`,
-            `currentHop`, `totalHops`, `exitFeeErg` and `companionOrderId`.
+            `currentHop`, `totalHops`, `exitFeeErg` and `companionOrderId`. `filledAmountOut` is the
+            raw `tokenOut` the fills bought so far, on the same basis as `expectedOut`. It leaves out
+            the order's own ERG and unused fees, which return in the same payout box. It is absent
+            on a live order whose earlier fills the client has not read, such as after a restart.
           content:
             application/json:
               schema:
