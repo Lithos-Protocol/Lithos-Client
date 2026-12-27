@@ -18,7 +18,7 @@ import scala.util.Try
 
 /** The rate book's filters, as `asks`, `offers`, `curves` and `orderbook` take them. */
 final case class ZcFilters(coverage: Long = 15000L, kind: String = "all", matchable: Boolean = true, grid: Boolean = false) {
-  require(Set("all", "new", "resale", "shares").contains(kind), s"kind must be all, new, resale or shares, not $kind")
+  require(Set("all", "new", "resale", "shares", "units").contains(kind), s"kind must be all, new, resale, shares or units, not $kind")
   require(coverage >= 0L, "coverage cannot be negative")
 }
 
@@ -131,15 +131,18 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
 
   /**
    * What a call across markets leaves out unless it is asked for every market: the boxes of the markets no oracle
-   * prices, counted by market, so a reader that knows only ERG and SigUSD never takes one for the other.
+   * prices, counted by market, so a reader that knows only ERG and SigUSD never takes one for the other, and the series.
    */
   private final class Hidden(all: Boolean) {
     private val counts = mutable.LinkedHashMap.empty[String, Int]
     /** Whether something of market `m` belongs in the answer, counting it when it does not. */
     def shows(m: Option[ZcMarket]): Boolean = m.filterNot(x => all || x.hasOracle) match {
       case None => true
-      case Some(x) => counts(x.name) = counts.getOrElse(x.name, 0) + 1; false
+      case Some(x) => note(x.name); false
     }
+    /** Whether a series pool, or an ask of its units, belongs in the answer, counting it as `series` when it does not. */
+    def showsSeries(): Boolean = all || { note("series"); false }
+    private def note(name: String): Unit = counts(name) = counts.getOrElse(name, 0) + 1
     def json: JsObject = if (all) Json.obj() else Json.obj("hiddenMarkets" -> JsObject(counts.toSeq.map { case (m, n) => m -> JsNumber(n) }))
   }
 
@@ -158,6 +161,18 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     case v: ZcShareVault => vaultMarket(s, l, v)
     case q: ZcShareRequest => q.dutch.orElse(bondMarket(s, l, q.bondAsset))
     case other => other.script.market
+  }
+
+  /** Whether `r` is an ask selling units of a proven series pool. */
+  private def sellsUnits(l: Lookups, r: ZcRecord): Boolean = r match {
+    case a: ZcAsk => l.matcher.unitPool(a.token.tokenId).isDefined
+    case _ => false
+  }
+
+  /** Whether `r` is a box of a series pool itself. */
+  private def ofSeries(r: ZcRecord): Boolean = r match {
+    case _: ZcSeriesRequest | _: ZcSeriesPool | _: ZcSeriesSlot => true
+    case _ => false
   }
 
   private def withAt(s: Snap, body: JsObject): JsObject = ZcJson.at(s.book) ++ body
@@ -206,7 +221,13 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         .getOrElse(BigInt(0)), j.defaultProspect(o.record).flatMap(j.coverBps), "new", j.standing(o.record),
         (o.record.mode == 0L && o.record.terms(3) % Grid == 0L) || window, l.known.mine(o.record.borrowerHash))
     }
-    val asks = s.book.asks.filter(a => listedIn(s, l, a.record) == m).map { a =>
+    val (units, claims) = s.book.asks.filter(a => listedIn(s, l, a.record) == m).partition(a => sellsUnits(l, a.record))
+    val pooled = units.map { a =>
+      val q = j.unitQuote(a.record)
+      AskRow(a, q.flatMap(_._2), q.map(_._3), q.flatMap(x => (x._1 \ "cost").asOpt[String]).map(BigInt(_)).getOrElse(BigInt(0)),
+        None, "units", j.standing(a.record), l.matcher.unitPool(a.record.token.tokenId).exists(_.terms.maturity % Grid == 0L), false)
+    }
+    val asks = claims.map { a =>
       val claim = l.matcher.claimOf(a.record.token.tokenId).toOption
       val bond = claim.flatMap(c => s.book.bonds.get(c._1)).map(_.record)
       val q = j.askQuote(a.record, bond, claim.map(_._2).getOrElse(1L))
@@ -215,7 +236,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         if (claim.exists(_._2 > 1L)) "shares" else "resale", j.standing(a.record), bond.exists(_.maturity % Grid == 0L),
         bond.exists(b => l.known.mine(b.borrowerHash)))
     }
-    orders ++ asks
+    orders ++ asks ++ pooled
   }
 
   /**
@@ -250,19 +271,22 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         case "all" => true
         case "new" => r.kind == "new"
         case "resale" => r.kind == "resale" || r.kind == "shares"
-        case _ => r.kind == "shares"
+        case kind => r.kind == kind
       }) && from.forall(x => r.blocksLeft.exists(_ >= x)) && to.forall(x => r.blocksLeft.exists(_ <= x))
 
   private def ownHashes(includeOwn: Boolean): Set[String] =
     if (includeOwn) Try(walletHashes()).getOrElse(Set.empty) else Set.empty
 
+  /** Asks of pooled units are listed with `all` alone; without it the answer counts them as `hiddenUnits`. */
   def asks(marketName: String, f: ZcFilters, from: Option[Long], to: Option[Long], sort: Option[String],
-           cursor: Option[String], limit: Option[Int], includeOwn: Boolean = true): JsObject = {
+           cursor: Option[String], limit: Option[Int], includeOwn: Boolean = true, all: Boolean = false): JsObject = {
+    if (f.kind == "units" && !all) throw LithosBadRequest("kind units needs markets=all")
     val s = snap()
     val m = market(marketName)
     val hashes = ownHashes(includeOwn)
     val budget = new ZcBudget(readsPerRequest)
-    val rows = cachedAskRows(s, m, hashes, budget).filter(keep(_, f, from, to))
+    val (units, others) = cachedAskRows(s, m, hashes, budget).filter(keep(_, f, from, to)).partition(_.kind == "units")
+    val rows = if (all) others ++ units else others
     val sorted = sort.getOrElse("apr") match {
       case "apr" => rows.sortBy(r => (-r.yieldBps.getOrElse(Long.MinValue + 1), r.open.boxId))
       case "maturity" => rows.sortBy(r => (r.blocksLeft.getOrElse(Long.MaxValue), r.open.boxId))
@@ -270,8 +294,13 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       case other => throw LithosBadRequest(s"sort must be apr, maturity or size, not $other")
     }
     val renderLookups = new Lookups(s, Some(hashes), budget)
-    withAt(s, paged(sorted, cursor, limit, (r: AskRow) => r.open.pending)(renderAsk(renderLookups)))
+    withAt(s, paged(sorted, cursor, limit, (r: AskRow) => r.open.pending)(renderAsk(renderLookups)) ++
+      (if (all) Json.obj() else Json.obj("hiddenUnits" -> units.size)))
   }
+
+  /** The ask rows a curve or an order book reads: those on one loan, never pooled units. */
+  private def loanAskRows(s: Snap, m: ZcMarket, hashes: Set[String], budget: ZcBudget): Vector[AskRow] =
+    cachedAskRows(s, m, hashes, budget).filter(_.kind != "units")
 
   def offers(marketName: String, f: ZcFilters, from: Option[Long], to: Option[Long], sort: Option[String],
              cursor: Option[String], limit: Option[Int], includeOwn: Boolean = true): JsObject = {
@@ -282,6 +311,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val rows = cachedOfferRows(s, m, budget).filter { case (o, st) =>
       val r = o.record
       (!f.matchable || st.ok) && floorBps(r) <= f.coverage && (f.kind != "shares" || buysShares(r)) &&
+        (f.kind != "units" || pooledUnits(r).contains(true)) &&
         from.forall(x => maxBlocks(r) >= x) && to.forall(x => minBlocks(r) <= x)
     }.map(_._1)
     val sorted = sort.getOrElse("apr") match {
@@ -333,7 +363,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
             if (b.forall(y => x._2 < y._2)) Some(x) else b }
         Json.obj("blocks" -> d, "bps" -> best.map(_._2), "offerId" -> best.map(_._1.boxId))
       }
-      val rows = cachedAskRows(s, m, hashes, budget)
+      val rows = loanAskRows(s, m, hashes, budget)
       val shown = rows.filter(keep(_, f, None, None)).filter(_.yieldBps.isDefined).sortBy(r => (-r.yieldBps.get, r.open.boxId))
       val dots = shown.take(MaxDots)
       val askLine = dots.groupBy(r => r.blocksLeft.getOrElse(0L) / Grid).toVector.sortBy(_._1).map { case (_, rs) =>
@@ -405,7 +435,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       }.filter(d => d >= lo && d <= hi).toVector.distinct.sorted.take(MaxSamples)
       bidBlocks.foreach(bidAt)
 
-      val rows = cachedAskRows(s, m, hashes, budget).filter(keep(_, f, None, None))
+      val rows = loanAskRows(s, m, hashes, budget).filter(keep(_, f, None, None))
       val (windowRows, plainRows) = rows.partition(r => r.open.record match {
         case o: ZcOrder => window(o)
         case _ => false
@@ -515,7 +545,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
             "avgYieldBps" -> weightedYield(taken), "rounds" -> run.rounds),
           "searched" -> searchedJson(run.searched, sources.size)))
       case o: ZcOrder => askMatches(s, l, id, o.market, Right(ZcOrderSource(ZcOpen(o, rec._2))))
-      case a: ZcAsk => askMatches(s, l, id, a.market, l.matcher.askSource(ZcOpen(a, rec._2)))
+      case a: ZcAsk => askMatches(s, l, id, a.market, l.matcher.source(ZcOpen(a, rec._2)))
       case _ => throw LithosNotFound(s"$id is not an open offer, order or ask")
     }
   }
@@ -556,7 +586,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     }
     Json.obj(sourceKey -> mt.sourceId, "units" -> mt.units.toString, "cost" -> mt.cost.toString, "face" -> mt.face.toString,
       "yieldBps" -> mt.yieldBps, "requiredBps" -> mt.requiredBps, "maturity" -> mt.maturity, "coverBps" -> coverNow,
-      "borrowedByMe" -> borrowed)
+      "borrowedByMe" -> borrowed) ++ (if (rec.exists(sellsUnits(l, _))) Json.obj("kind" -> "units") else Json.obj())
   }
 
   private def weightedYield(ms: Seq[ZcMatch]): Option[Long] = {
@@ -649,6 +679,10 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val id = hexId(id0)
     val s = snap()
     val l = new Lookups(s, Some(ownHashes(includeOwn)))
+    val held = s.view.record(id).map(_._1).orElse(s.view.book.entry(id).map(_.record))
+    if (held.exists(ofSeries) || s.book.pools.contains(id)) throw LithosNotFound(s"$id is part of a series pool, which lookups do not cover")
+    if (!all && held.exists(sellsUnits(l, _)))
+      throw LithosNotFound(s"$id sells units of a series pool: ask with markets=all")
     if (!all) s.view.record(id).map(_._1).orElse(s.view.book.entry(id).map(_.record))
       .fold(if (s.book.shareVaults.contains(id)) vaultMarket(s, l, s.book.shareVaults(id).record) else bondMarket(s, l, id))(marketOf(s, l, _))
       .filterNot(_.hasOracle)
@@ -666,6 +700,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       case r: ZcWrapRequest => "wrapRequest" -> Json.obj("boxId" -> r.boxId, "token" -> r.wrapped.tokenId,
         "amount" -> r.wrapped.amount.toString, "mintFeeNanoErg" -> r.mintFee.toString, "mine" -> l.known.mine(r.ownerHash))
       case v: ZcWrapVault => "wrap" -> wrapJson(v)
+      case r => throw LithosNotFound(s"${r.boxId} is part of a series pool, which lookups do not cover")
     }
     def answer(kind: String, record: JsObject, current: Option[String], spentBy: Option[String],
                successor: Option[String], note: Option[String] = None): JsObject =
@@ -709,6 +744,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       else Try(node().indexedBoxById(id).get).getOrElse(throw LithosUnavailable("the node's index could not be read"))
     val found = first.getOrElse(throw LithosNotFound(s"$id is not a ZC box, bond asset, share or receipt"))
     val record = ZcBoxes.read(found.box).getOrElse(throw LithosNotFound(s"$id is not a ZC box"))
+    if (ofSeries(record)) throw LithosNotFound(s"$id is part of a series pool, which lookups do not cover")
     val kind = record match {
       case _: ZcOrder => "order"; case _: ZcAsk => "ask"; case _: ZcOffer => "offer"; case _: ZcBond => "bond"
       case _: ZcLot => "lot"; case _: ZcShareRequest => "mintRequest"; case _: ZcWrapRequest => "wrapRequest"; case _ => "vault"
@@ -767,8 +803,9 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val hits = mutable.LinkedHashMap.empty[String, JsObject]
     val hidden = new Hidden(all)
     def hit(id: String, kind: String, mk: Option[ZcMarket], title: String, status: => Option[String], y: => Option[Long],
-            borrowed: => Boolean = false, of: => Option[ZcMarket] = None): Unit =
-      if (hits.size < MaxSearchHits && id.startsWith(q) && !hits.contains(id) && hidden.shows(mk.orElse(of)))
+            borrowed: => Boolean = false, of: => Option[ZcMarket] = None, units: => Boolean = false): Unit =
+      if (hits.size < MaxSearchHits && id.startsWith(q) && !hits.contains(id) &&
+        (if (units) hidden.showsSeries() else hidden.shows(mk.orElse(of))))
         hits(id) = Json.obj("id" -> id, "type" -> kind, "market" -> mk.map(_.name), "title" -> title, "status" -> status,
           "yieldBps" -> y, "borrowedByMe" -> borrowed)
     s.book.bonds.foreach { case (asset, b) => hit(asset, "bond", Some(b.record.market), "Bond", Some("live"), None,
@@ -781,7 +818,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     s.book.orders.foreach(o => hit(o.boxId, "order", Some(o.record.market), "Borrow order",
       Some(l.json.standing(o.record).status), l.json.orderQuote(o.record).map(_._2), l.known.mine(o.record.borrowerHash)))
     s.book.asks.filter(_.boxId.startsWith(q)).foreach(a => hit(a.boxId, "ask", Some(listedIn(s, l, a.record)), "Ask", Some(l.json.standing(a.record).status), None,
-      borrowedAsset(s, l, a.record.token.tokenId).isDefined))
+      borrowedAsset(s, l, a.record.token.tokenId).isDefined, units = sellsUnits(l, a.record)))
     s.book.offers.foreach(o => hit(o.boxId, "offer", Some(o.record.market), "Lend offer",
       Some(l.json.standing(o.record).status), Some(o.record.terms(0))))
     s.book.lots.foreach(o => hit(o.boxId, "lot", Some(o.record.market), "Lot auction", None, None,
@@ -873,7 +910,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
             action("buyCollateral", onSale(s, r), Some("the collateral is not for sale"))))
       }
     val named = s.book.view.open.filter { case (r, _) => r.namedHash.exists(hashes.contains) }
-      .filter { case (r, _) => !listsOpen(r) || hidden.shows(marketOf(s, l, r)) }.toVector
+      .filter { case (r, _) => !listsOpen(r) || (if (sellsUnits(l, r)) hidden.showsSeries() else hidden.shows(marketOf(s, l, r))) }.toVector
     def openOf[A](pick: PartialFunction[(ZcRecord, Boolean), JsObject]): Seq[JsObject] = named.collect(pick)
     val open = Json.obj(
       "orders" -> openOf { case (o: ZcOrder, p) => l.json.orderJson(ZcOpen(o, p)) },
@@ -926,14 +963,15 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val offset = cursor.map(c => Try(c.toInt).toOption.filter(_ >= 0)
       .getOrElse(throw LithosBadRequest("cursor must be the next value of an earlier page"))).getOrElse(0)
     val hidden = new Hidden(all)
+    def shows(r: ZcRecord): Boolean = if (ofSeries(r)) hidden.showsSeries() else hidden.shows(r.script.market)
     def pendingJson(txId: String, kind: String, r: ZcRecord): JsObject = Json.obj("id" -> s"$txId:${r.boxId}",
       "height" -> JsNull, "txId" -> txId, "type" -> kind, "status" -> "pending",
       "refs" -> Json.obj("boxId" -> r.boxId, "contract" -> r.script.kind.name), "amounts" -> Json.obj())
     val pending = if (offset > 0) Seq.empty else s.view.mempool.toSeq.flatMap { mp =>
-      mp.pending.values.toSeq.filter(p => p.record.namedHash.exists(hashes) && hidden.shows(p.record.script.market))
+      mp.pending.values.toSeq.filter(p => p.record.namedHash.exists(hashes) && shows(p.record))
         .sortBy(_.record.boxId).map(p => pendingJson(p.txId, "posted", p.record)) ++
         hashes.toSeq.flatMap(s.view.book.namedBy).sortBy(_.boxId)
-          .flatMap(e => mp.spentBy.get(e.boxId).filter(_ => hidden.shows(e.record.script.market))
+          .flatMap(e => mp.spentBy.get(e.boxId).filter(_ => shows(e.record))
             .map(tx => pendingJson(tx, "spending", e.record)))
     }
     val confirmed = hs.all().filter(e => hidden.shows(e.market))
@@ -945,6 +983,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   private def kindName(k: ZcKind): String = k match {
     case ZcKind.Order | ZcKind.PricedOrder => "bondUnit"
     case ZcKind.WrapMint => "wrapReceipt"
+    case ZcKind.SeriesMint => "token"
     case _ => "shares"
   }
 

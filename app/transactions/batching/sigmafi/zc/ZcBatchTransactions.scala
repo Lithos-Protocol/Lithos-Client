@@ -288,7 +288,7 @@ object ZcBatchTransactions {
   }
 
   /**
-   * Offer continuation box after paying `price` and `ergOut`, naming `offer.boxId` as predecessor in R6's suffix.
+   * Offer continuation box after paying `price` and `ergOut`: R6 keeps both rule hashes and names `offer.boxId` after them.
    * Refused when what is left is under the box's own size minimum: the offer's ERG is all it has.
    */
   private def offerContinuation(ctx: BlockchainContext, offer: ZcOffer, offerInput: InputUTXO, price: Long,
@@ -300,7 +300,7 @@ object ZcBatchTransactions {
     }
     val value = offer.box.value - ergOut
     val rest = UTXO(offer.script.contract, MinBox, tokens, offerInput.registers)
-      .withRegNum(6, raw(Hex.decode(offer.policyHash) ++ Hex.decode(offer.boxId)))
+      .withRegNum(6, bytes(ZcBoxes.offerRules(offer.policyHash, offer.unitRule) + offer.boxId))
     val least = ZcSizing.least(ctx, rest)
     require(value >= least, s"offer ${offer.boxId} leaves $value nanoERG after $ergOut, under its box minimum $least")
     ZcSizing.sized(ctx, rest, value)
@@ -407,11 +407,14 @@ object ZcBatchTransactions {
     }
   }
 
-  /** Signs a two-input offer match (`INPUTS(0)` = source, `INPUTS(1)` = offer), attributing failures to the culpable side. */
+  /**
+   * Signs a two-input offer match (`INPUTS(0)` = source, `INPUTS(1)` = offer), attributing failures to the culpable side.
+   * With `judgesSource` the offer's script also proves what the source sells, so its refusal counts against the source.
+   */
   private def signMatch(ctx: BlockchainContext, wallet: NodeWallet, inputs: Seq[InputUTXO], outputs: Seq[UTXO],
                         outputBlame: Int => (Boolean, Boolean), feeTo: Contract, reward: Long, minerFee: Long,
                         height: Int, kind: String, spentIds: Set[String], dataInputs: Seq[InputUTXO],
-                        named: Seq[Contract]): ZcBatchTx = {
+                        named: Seq[Contract], judgesSource: Boolean = false): ZcBatchTx = {
     require(minerFee >= 0L, "miner fee cannot be negative")
     val net = reward - minerFee
     require(net >= MinBox, s"reward $reward does not cover miner fee $minerFee and a minimum output")
@@ -425,7 +428,10 @@ object ZcBatchTransactions {
       .setPreHeader(ctx.createPreHeader().height(height).build())
       .buildTx(minerFee, wallet.p2pk, Seq.empty)
     val signed = try wallet.sign(unsigned) catch {
-      case NonFatal(ex) => throw diagnoseMatchSignFailure(ctx, unsigned, ex)
+      case NonFatal(ex) => throw (diagnoseMatchSignFailure(ctx, unsigned, ex) match {
+        case f: MatchFault if judgesSource => new MatchFault(blameOffer = false, blameSource = true, f.getMessage, f)
+        case other => other
+      })
     }
     checkMatchNodeMinimums(ctx, signed, outputBlame)
     val expectedOutputs = allOutputs.size + (if (minerFee > 0L) 1 else 0)
@@ -523,10 +529,43 @@ object ZcBatchTransactions {
                askInput: InputUTXO, seller: Contract, owner: Contract, units: Long, price: Long,
                bondInput: InputUTXO, oracle: InputUTXO, originBytes: Array[Byte], requestBytes: Option[Array[Byte]],
                feeTo: Contract, minerFee: Long, height: Int): ZcAskMatchBuilt = {
+    val straight = straightDelivery(owner, ask.token.tokenId, units, offer)
+    val vars = Seq(1 -> raw(ZcContracts.expression(ZcExpression.CollateralPolicy, Some(offer.market)).bytes),
+      4 -> raw(originBytes)) ++ requestBytes.map(6 -> raw(_))
+    matchClaim(ctx, wallet, offer, offerInput, ask, askInput, seller, owner, units, price,
+      if (requestBytes.isDefined) straight else unitDelivery(offer, owner, ask.token.tokenId, Seq.empty),
+      vars, Seq(bondInput, oracle), feeTo, minerFee, height, judgesSource = false)
+  }
+
+  /**
+   * Matches `offer` against `ask` for units of the series pool behind `claim`. The offer runs its unit rule in place of its
+   * policy, and reads the serialized request that minted the units (`requestBytes`), the claim and `dataInputs`: the pool,
+   * the oracle, the counted slots, their bonds, then every other slot. Outputs are those of [[matchAsk]].
+   */
+  def matchUnits(ctx: BlockchainContext, wallet: NodeWallet, offer: ZcOffer, offerInput: InputUTXO, ask: ZcAsk,
+                 askInput: InputUTXO, seller: Contract, owner: Contract, units: Long, price: Long, claim: ZcUnitClaim,
+                 dataInputs: Seq[InputUTXO], requestBytes: Array[Byte], feeTo: Contract, minerFee: Long,
+                 height: Int): ZcAskMatchBuilt =
+    matchClaim(ctx, wallet, offer, offerInput, ask, askInput, seller, owner, units, price,
+      straightDelivery(owner, ask.token.tokenId, units, offer),
+      Seq(1 -> raw(ZcRules.unitRule(offer.market).bytes), 4 -> raw(requestBytes), 8 -> longs(claim.longs),
+        9 -> int(claim.counted.size)), dataInputs, feeTo, minerFee, height, judgesSource = true)
+
+  /** Shares or units of a series, sent to the owner as they are, and the nanoERG that takes. */
+  private def straightDelivery(owner: Contract, tokenId: String, units: Long, offer: ZcOffer): (UTXO, Long) =
+    (UTXO(owner, MinBox, Seq(token(tokenId, units)), Seq.fill(3)(raw(Array.emptyByteArray)) :+ bytes(offer.boxId)), MinBox)
+
+  /**
+   * An offer's purchase of `units` from `ask`. `vars` are the offer's variables that prove the claim, beside the indexes
+   * every purchase names; its proof's data inputs start at 0.
+   */
+  private def matchClaim(ctx: BlockchainContext, wallet: NodeWallet, offer: ZcOffer, offerInput: InputUTXO, ask: ZcAsk,
+                         askInput: InputUTXO, seller: Contract, owner: Contract, units: Long, price: Long,
+                         delivered: => (UTXO, Long), vars: Seq[(Int, ErgoValue[_])], dataInputs: Seq[InputUTXO],
+                         feeTo: Contract, minerFee: Long, height: Int, judgesSource: Boolean): ZcAskMatchBuilt = {
     require(offerInput.id.toString == offer.boxId && askInput.id.toString == ask.boxId,
       "matchAsk inputs do not match their records")
     val m = offer.market
-    val shares = requestBytes.isDefined
     val paidErg = if (m.tokenId.isEmpty) math.max(price, MinBox) else MinBox
     val tag = Seq(bytes(ask.boxId), long(units))
     val payout = m.tokenId match {
@@ -534,11 +573,7 @@ object ZcBatchTransactions {
       case Some(id) => UTXO(seller, MinBox, Seq(token(id, price)), tag)
     }
     checkedSizing(ctx, payout, blameOffer = false, blameSource = true, s"ask ${ask.boxId} payout box")
-    val (delivery, deliveryFunding) = try {
-      if (shares) (UTXO(owner, MinBox, Seq(token(ask.token.tokenId, units)),
-        Seq.fill(3)(raw(Array.emptyByteArray)) :+ bytes(offer.boxId)), MinBox)
-      else unitDelivery(offer, owner, ask.token.tokenId, Seq.empty)
-    } catch {
+    val (delivery, deliveryFunding) = try delivered catch {
       case ex: IllegalArgumentException =>
         throw new MatchFault(blameOffer = true, blameSource = false, ex.getMessage, ex)
     }
@@ -567,16 +602,8 @@ object ZcBatchTransactions {
           s"ask ${ask.boxId} names an unknown pricing expression")))
     val askIn = askPricing.fold(askBase)(e =>
       askBase.withCtxVar(2.toByte, raw(e.bytes)).withCtxVar(3.toByte, int(0)))
-    val policy = ZcContracts.expression(ZcExpression.CollateralPolicy, Some(m)).bytes
-    val offerBase = offerInput
-      .withCtxVar(0.toByte, int(2))
-      .withCtxVar(1.toByte, raw(policy))
-      .withCtxVar(2.toByte, int(0))
-      .withCtxVar(3.toByte, int(0))
-      .withCtxVar(4.toByte, raw(originBytes))
-      .withCtxVar(5.toByte, int(1))
-      .withCtxVar(7.toByte, int(0))
-    val offerIn = requestBytes.fold(offerBase)(bs => offerBase.withCtxVar(6.toByte, raw(bs)))
+    val offerIn = (Seq(0 -> int(2), 2 -> int(0), 3 -> int(0), 5 -> int(1), 7 -> int(0)) ++ vars)
+      .foldLeft(offerInput) { case (in, (id, v)) => in.withCtxVar(id.toByte, v) }
 
     val outputs = Seq(payout, delivery, offerRest) ++ askRest.toSeq
     val hasAskRest = askRest.isDefined
@@ -587,7 +614,8 @@ object ZcBatchTransactions {
       case _ => (false, false)
     }
     val built = signMatch(ctx, wallet, Seq(askIn, offerIn), outputs, blameOutput, feeTo, totalReward, minerFee, height,
-      KindMatchAsk, Set(ask.boxId, offer.boxId), dataInputs = Seq(bondInput, oracle), named = Seq(owner, seller))
+      KindMatchAsk, Set(ask.boxId, offer.boxId), dataInputs = dataInputs, named = Seq(owner, seller),
+      judgesSource = judgesSource)
     val nextOfferBox = built.signed.getOutputsToSpend.get(2)
     val nextOffer = ZcBoxes.read(nodeBoxOf(nextOfferBox, built.txId, 2), offer.script).collect { case o: ZcOffer => o }
       .getOrElse(throw new IllegalStateException("offer continuation did not read back as a ZcOffer"))

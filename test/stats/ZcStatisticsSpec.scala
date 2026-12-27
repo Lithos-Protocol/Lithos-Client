@@ -90,7 +90,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
   private def ergOffer(ctx: BlockchainContext, h: Int, capital: Long = 10 * Erg): (ZcOffer, InputUTXO) = {
     val terms = Seq(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L)
     val in = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract, capital, Seq.empty,
-      Seq(bytes(lenderHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
+      Seq(bytes(lenderHash), longs(terms: _*), bytes(offerRules(ZcMarket.Erg)),
         longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10)))
     read[ZcOffer](nodeOf(in)) -> in
   }
@@ -99,6 +99,22 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
     ArbPoolEntry(ErgoDexArbPool(ErgoDexPool.parse(box).get), box)
 
   // ─── ZC batching attribution ("sigmafi") ───────────────────────────────────
+
+  "A purchase of pooled units" should "earn its offer's fee, as any other offer match" in {
+    client.execute { ctx =>
+      val w = new ZcSeriesWorld(ctx, wallet, ZcMarket.Erg, 1900000)
+      val loan = w.loan("81" * 32)
+      val (pool, oracle, ask, offer) = (w.pool(Seq(loan)), w.oracle(w.h - 3), w.ask(20 * Erg), w.offer(100 * Erg))
+      def in(b: NodeBox) = transactions.batching.sigmafi.SigmaFiBoxes.input(b, ctx).get
+      val claim = ZcSeries.claim(ZcSeriesState(read[ZcSeriesPool](pool), Vector(ZcSeriesLoan(read[ZcSeriesSlot](loan.slot),
+        Some(read[ZcBond](loan.bond)), ""))), ZcLoanBounds.None, ZcBoxes.oracle(oracle), w.h.toLong).toOption.get
+      val built = ZcBatchTransactions.matchUnits(ctx, wallet, read[ZcOffer](offer), in(offer), read[ZcAsk](ask), in(ask), w.seller,
+        w.lender, w.supply, 20 * Erg, claim, claim.dataInputs(oracle).map(in), in(w.minting).bytes, wallet.contract, 0L, w.h)
+      val tx = decoded(built.tx.signed)
+      BatchingStatistics.read(blockOf(w.h, Seq(tx), Seq(ask, offer)), tx, NetworkType.MAINNET, mine)
+        .map(f => (f.protocol, f.orderId, f.grossNanoErg, f.local)) shouldBe Vector(("sigmafi", ask.boxId, (Fee + ask.value).toString, true))
+    }
+  }
 
   "ZC batching statistics" should "attribute fee-less local packs and split miner fees on broadcast packs" in {
     client.execute { ctx =>
@@ -118,7 +134,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val (expOrder, expOrderIn) = ergOrder(ctx, h, expiryOffset = -5L)
       val expOfferIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract, Erg, Seq.empty,
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong - 5, 1L, 30L, 0L, 0L),
-          bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)), longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")),
+          bytes(offerRules(ZcMarket.Erg)), longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")),
         Some(h - 50)))
       val expAskIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.SaleOrder, Some(ZcMarket.Erg)).contract, MinBox + Fee,
         Seq(tok("33" * 32, 10L)), Seq(bytes(sellerHash), longs(Erg, 10L, 1L, h.toLong - 5)), Some(h - 50)))

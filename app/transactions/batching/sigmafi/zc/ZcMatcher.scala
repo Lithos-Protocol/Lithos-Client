@@ -8,16 +8,18 @@ final case class ZcOpen[A <: ZcRecord](record: A, pending: Boolean) {
 }
 
 /**
- * One tracker snapshot sorted for the market reads: every open box by kind, the state box of each bond asset, share
- * and receipt, and the oracle. `currentOracle` is the box a trade reads: the one pending refresh's successor
- * (`oraclePending`), else the confirmed box. `oracle` is the same, but None while competing refreshes spend the
+ * One tracker snapshot sorted for the market reads: every open box by kind, the state box of each bond asset, share,
+ * receipt and series unit, each series' slots by its slot token, and the oracle. `currentOracle` is the box a trade
+ * reads: the one pending refresh's successor (`oraclePending`), else the confirmed box. `oracle` is the same, but None while competing refreshes spend the
  * confirmed box (`refreshPending`), since nothing can tell which of them will confirm.
  */
 final case class ZcMarketBook(view: ZcView, orders: Vector[ZcOpen[ZcOrder]], asks: Vector[ZcOpen[ZcAsk]],
                               offers: Vector[ZcOpen[ZcOffer]], lots: Vector[ZcOpen[ZcLot]],
                               shareRequests: Vector[ZcOpen[ZcShareRequest]], wrapRequests: Vector[ZcOpen[ZcWrapRequest]],
                               bonds: Map[String, ZcOpen[ZcBond]], settlements: Map[String, ZcOpen[ZcSettlement]],
-                              shareVaults: Map[String, ZcOpen[ZcShareVault]], wrapVaults: Map[String, ZcOpen[ZcWrapVault]]) {
+                              shareVaults: Map[String, ZcOpen[ZcShareVault]], wrapVaults: Map[String, ZcOpen[ZcWrapVault]],
+                              pools: Map[String, ZcOpen[ZcSeriesPool]],
+                              slots: Map[String, Vector[ZcOpen[ZcSeriesSlot]]]) {
   def height: Int = view.book.height
   def revision: Long = view.revision
   def currentOracle: Option[ZcOracle] = view.oracle
@@ -36,6 +38,7 @@ object ZcMarketBook {
     val lots = Vector.newBuilder[ZcOpen[ZcLot]]
     val shareRequests = Vector.newBuilder[ZcOpen[ZcShareRequest]]
     val wrapRequests = Vector.newBuilder[ZcOpen[ZcWrapRequest]]
+    val slots = Vector.newBuilder[ZcOpen[ZcSeriesSlot]]
     val states = Vector.newBuilder[(String, ZcOpen[ZcRecord])]
     view.open.foreach { case (record, pending) =>
       record match {
@@ -45,6 +48,7 @@ object ZcMarketBook {
         case r: ZcLot => lots += ZcOpen(r, pending)
         case r: ZcShareRequest => shareRequests += ZcOpen(r, pending)
         case r: ZcWrapRequest => wrapRequests += ZcOpen(r, pending)
+        case r: ZcSeriesSlot => slots += ZcOpen(r, pending)
         case r if ZcBook.StateKinds.contains(r.script.kind) =>
           r.box.assets.headOption.foreach(t => states += t.tokenId -> ZcOpen(r, pending))
         case _ =>
@@ -57,7 +61,7 @@ object ZcMarketBook {
       b.result().sortBy(_.boxId)
     ZcMarketBook(view, byId(orders), byId(asks), byId(offers), byId(lots), byId(shareRequests), byId(wrapRequests),
       only { case b: ZcBond => b }, only { case s: ZcSettlement => s }, only { case v: ZcShareVault => v },
-      only { case v: ZcWrapVault => v })
+      only { case v: ZcWrapVault => v }, only { case p: ZcSeriesPool => p }, slots.result().groupBy(_.record.marker.tokenId))
   }
 }
 
@@ -87,6 +91,15 @@ final case class ZcAskSource(open: ZcOpen[ZcAsk], asset: String, whole: Long, bo
   def units: Long = if (shares) ask.token.amount else 1L
 }
 
+/**
+ * An ask selling units of a series pool its mint proves, at a fixed price. What the units repay depends on the offer,
+ * which decides the loans it counts.
+ */
+final case class ZcUnitSource(open: ZcOpen[ZcAsk], series: ZcSeriesState, minted: Option[Int]) extends ZcSource {
+  def ask: ZcAsk = open.record
+  def market: ZcMarket = ask.market
+}
+
 /** One purchase: what an offer pays for a source, and the yields that rank and bound it. `maturity` is the bond's. */
 final case class ZcMatch(offerId: String, sourceId: String, units: Long, price: Long, cost: BigInt, face: BigInt,
                          maturity: Long, blocksLeft: Long, yieldBps: Long, requiredBps: Long, rank: BigInt, fee: Long,
@@ -106,15 +119,21 @@ final case class ZcSearched(offers: Int, offersSearched: Int, sources: Int, sour
  * window orders at zcs1's maturity rule. Nothing reads the node: `origin` answers from the tracker and the API's cache,
  * and a token it cannot prove is no source.
  *
+ * Units of a series pool are a source like the others, ranked by what the offer's unit rule proves they repay. A pool and
+ * its slots are read once for all offers, and each slot belongs to one pool, so the loans read are bounded by the book.
+ *
  * Only a market with an oracle has lend offers, so the others are never matched.
  *
  * Work is bounded: per market, at most `maxOffers` offers and `maxSources` sources are searched, each list taken in its
  * own priority order after the checks that need no offer, so a box failing those costs nothing past its own check.
- * `lateBlocks` is how many blocks after the next a fill may land and still be checked: 0 for this miner's own block.
+ * `lateBlocks` is how many blocks after the next a fill may land and still be checked: 0 for this miner's own block, whose
+ * scripts also run at the next height, where a broadcast's first run at this one, to be signed. `spent` names boxes
+ * another transaction already takes, which a purchase of pooled units may not read.
  */
 final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin],
                       maxOffers: Int = ZcMatcher.MaxOffers, maxSources: Int = ZcMatcher.MaxSources,
-                      excluded: ZcRecord => Boolean = _ => false, lateBlocks: Long = 0L) {
+                      excluded: ZcRecord => Boolean = _ => false, lateBlocks: Long = 0L,
+                      spent: String => Boolean = _ => false) {
 
   import ZcRules._
 
@@ -138,6 +157,7 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
           case (None, _) => Left("no share vault holds this token's reserve")
           case _ => Left("the shares' vault does not match their mint request")
         }
+      case Some(o) if o.kind == ZcKind.SeriesMint => Left("the token is a unit of a series pool, a claim on no one bond")
       case Some(_) => Left("the token was not minted as a bond unit or shares")
       case None => Left("the token's origin is unverified")
     }
@@ -166,6 +186,69 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
       }
     }
 
+  // ─── units of series pools ─────────────────────────────────────────────────
+
+  private val series = scala.collection.concurrent.TrieMap.empty[String, Either[String, (ZcSeriesState, Option[Int])]]
+  private val claims = scala.collection.concurrent.TrieMap.empty[(String, ZcLoanBounds), Either[String, ZcUnitClaim]]
+
+  /**
+   * The proven pool whose units `token` is, with all its loans, and the height its mint request was made at, or why there
+   * is none. Nothing is planned on a pool or a slot being spent; a bond being spent leaves its loan uncounted.
+   */
+  def seriesOf(token: String): Either[String, (ZcSeriesState, Option[Int])] = series.getOrElseUpdate(token,
+    book.pools.get(token).map(_.record).toRight("no series pool holds this token's reserve").flatMap { pool =>
+      val from = origin(token)
+      lazy val slots = book.slots.getOrElse(pool.slotToken, Vector.empty).map(_.record)
+        .filter(s => s.unitId == token && s.marker.amount == 1L)
+      ZcSeries.originRefusal(pool, from)
+        .orElse(if (spent(pool.boxId) || slots.exists(s => spent(s.boxId))) Some("the pool is being spent") else None)
+        .orElse(ZcSeries.slotsRefusal(pool, slots))
+        .toLeft(ZcSeriesState(pool, slots.map(loanOf)) -> from.flatMap(_.created))
+    })
+
+  /** The pool whose units `token` is, once its mint is proven, whatever its loans or its time. */
+  def unitPool(token: String): Option[ZcSeriesPool] = book.pools.get(token).map(_.record).filter(unprovenUnits(_).isEmpty)
+
+  /** Why the units of `pool` prove nothing, or None. */
+  def unprovenUnits(pool: ZcSeriesPool): Option[String] = ZcSeries.originRefusal(pool, origin(pool.unitId))
+
+  private def loanOf(slot: ZcSeriesSlot): ZcSeriesLoan = slot.asset match {
+    case None => ZcSeriesLoan(slot, None, "it was liquidated and is not swept yet")
+    case Some(asset) => (book.bonds.get(asset).map(_.record), book.settlements.get(asset).map(_.record)) match {
+      case (Some(b), _) if spent(b.boxId) => ZcSeriesLoan(slot, None, "its bond is being spent")
+      case (Some(b), _) => ZcSeriesLoan(slot, Some(b), "")
+      case (_, Some(v)) => ZcSeriesLoan(slot, None, if (v.liquidated) "it was liquidated and is not swept yet" else "it was repaid and is not swept yet")
+      case _ => ZcSeriesLoan(slot, None, "its bond cannot be read")
+    }
+  }
+
+  /** What the units of `state` repay for an offer asking `bounds` of each loan. */
+  def unitClaim(state: ZcSeriesState, bounds: ZcLoanBounds): Either[String, ZcUnitClaim] =
+    claims.getOrElseUpdate((state.pool.boxId, bounds), ZcSeries.claim(state, bounds, oracle, height))
+
+  /** Why no offer can buy units of `u`'s series now, whatever its terms, or None: its time, its age or its rules. */
+  def unitTimeRefusal(u: ZcUnitSource): Option[String] =
+    if (u.series.pool.rules != ZcSeries.standardRules(u.market)) Some("the series does not run on the standard rules")
+    else ZcSeries.timeRefusal(u.series.pool, u.minted, if (lateBlocks > 0L) height else height + 1L, height + 1L + lateBlocks)
+
+  /** The ask as a source of units of a proven series, or why it is not one. */
+  def unitSource(a: ZcOpen[ZcAsk]): Either[String, ZcUnitSource] = seriesOf(a.record.token.tokenId).flatMap { case (state, minted) =>
+    if (a.record.priced) Left("units of a series sell at a fixed price only")
+    else if (a.record.market != state.pool.market) Left("the ask is paid in another market than its series")
+    else Right(ZcUnitSource(a, state, minted))
+  }
+
+  /** The ask as a source: units of a series, or a claim on one bond. */
+  def source(a: ZcOpen[ZcAsk]): Either[String, ZcSource] =
+    if (book.pools.contains(a.record.token.tokenId)) unitSource(a) else askSource(a)
+
+  /** The boxes a purchase of `source` reads or spends beside the ask, the offer and the oracle. */
+  def reads(source: ZcSource): Set[String] = source match {
+    case a: ZcAskSource => Set(a.bond.boxId)
+    case u: ZcUnitSource => u.series.reads
+    case _: ZcOrderSource => Set.empty
+  }
+
   // ─── what an offer pays for a source ───────────────────────────────────────
 
   /**
@@ -177,6 +260,7 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
     else source match {
       case o: ZcOrderSource => evaluateOrder(s, o.order, ignoreYield)
       case a: ZcAskSource => evaluateAsk(s, a, ignoreYield)
+      case u: ZcUnitSource => evaluateUnits(s, u, ignoreYield)
     }
 
   /**
@@ -231,9 +315,32 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
   /** The whole ask, or for shares an offer cannot pay for whole, the most units of it the offer can. */
   private def evaluateAsk(s: ZcOfferState, a: ZcAskSource, ignoreYield: Boolean): Either[String, ZcMatch] = {
     val whole = evaluateAskUnits(s, a, a.units, ignoreYield)
-    if (whole.isRight || !a.shares || affordable(s, a, a.units)) whole
-    else mostAffordable(s, a).fold(whole)(units => evaluateAskUnits(s, a, units, ignoreYield))
+    val bond = Some(ZcBondTerms.of(a.bond.record))
+    if (whole.isRight || !a.shares || affordable(s, a.ask, bond, a.units)) whole
+    else mostAffordable(s, a.ask, bond).fold(whole)(units => evaluateAskUnits(s, a, units, ignoreYield))
   }
+
+  /** The whole ask, or the most units of it the offer can pay for. */
+  private def evaluateUnits(s: ZcOfferState, u: ZcUnitSource, ignoreYield: Boolean): Either[String, ZcMatch] = for {
+    _ <- unitRuleRefusal(s.offer).orElse(unitTimeRefusal(u)).toLeft(())
+    claim <- unitClaim(u.series, ZcLoanBounds.of(s.offer))
+    all = u.ask.token.amount
+    whole = evaluateUnitCount(s, u, claim, all, ignoreYield)
+    matched <- if (whole.isRight || affordable(s, u.ask, None, all)) whole
+      else mostAffordable(s, u.ask, None).fold(whole)(evaluateUnitCount(s, u, claim, _, ignoreYield))
+  } yield matched
+
+  private def evaluateUnitCount(s: ZcOfferState, u: ZcUnitSource, claim: ZcUnitClaim, units: Long,
+                                ignoreYield: Boolean): Either[String, ZcMatch] = for {
+    _ <- fillRefusal(u.ask, units, height).toLeft(())
+    quoted <- askPrice(u.ask, units, None, height)
+    price = if (!token(s.offer)) math.max(quoted, ZcBoxes.MinBox) else quoted
+    _ <- unitRefusal(s, claim, price, units, oracle, height, ignoreYield, lateBlocks).toLeft(())
+    fee = fillFee(s, price)
+    ergOut = BigInt(fee) + ZcBoxes.MinBox + (if (token(s.offer)) ZcBoxes.MinBox else price)
+    matched <- if (!ergOut.isValidLong) Left("the fill's ERG requirement overflows")
+      else purchase(s, u.boxId, units, claim.pool.supply, price, claim.repayment, claim.maturity, fee, ergOut.toLong)
+  } yield matched
 
   private def evaluateAskUnits(s: ZcOfferState, a: ZcAskSource, units: Long,
                                ignoreYield: Boolean): Either[String, ZcMatch] = {
@@ -256,11 +363,11 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
   }
 
   /**
-   * Whether `s` can pay for `units` of share ask `a` and keep its box minimum, and a token offer its capital and
-   * refund reserve. The price only rises with the units, so this holds for every count under one it holds for.
+   * Whether `s` can pay for `units` of a share or series unit ask and keep its box minimum, and a token offer its capital
+   * and refund reserve. The price only rises with the units, so this holds for every count under one it holds for.
    */
-  private def affordable(s: ZcOfferState, a: ZcAskSource, units: Long): Boolean =
-    askPrice(a.ask, units, Some(ZcBondTerms.of(a.bond.record)), height).toOption.exists { quoted =>
+  private def affordable(s: ZcOfferState, ask: ZcAsk, bond: Option[ZcBondTerms], units: Long): Boolean =
+    askPrice(ask, units, bond, height).toOption.exists { quoted =>
       val price = if (!token(s.offer)) math.max(quoted, ZcBoxes.MinBox) else quoted
       val ergOut = BigInt(fillFee(s, price)) + deliveryErgBig(s.offer, shares = true) +
         BigInt(if (token(s.offer)) ZcBoxes.MinBox else price)
@@ -270,14 +377,14 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
       else BigInt(s.value) - ergOut >= BigInt(s.offer.restLeast)
     }
 
-  /** The most units of share ask `a` from its least fill that `s` can afford, by bisection; None when not even that. */
-  private def mostAffordable(s: ZcOfferState, a: ZcAskSource): Option[Long] = {
-    var lo = math.max(1L, minFill(a.ask))
-    var hi = a.ask.token.amount - 1L
+  /** The most units of `ask` from its least fill that `s` can afford, by bisection; None when not even that. */
+  private def mostAffordable(s: ZcOfferState, ask: ZcAsk, bond: Option[ZcBondTerms]): Option[Long] = {
+    var lo = math.max(1L, minFill(ask))
+    var hi = ask.token.amount - 1L
     var best = Option.empty[Long]
     while (lo <= hi) {
       val mid = lo + (hi - lo) / 2L
-      if (affordable(s, a, mid)) { best = Some(mid); lo = mid + 1L } else hi = mid - 1L
+      if (affordable(s, ask, bond, mid)) { best = Some(mid); lo = mid + 1L } else hi = mid - 1L
     }
     best
   }
@@ -336,9 +443,13 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
         orderRefusal(o.record, height).isEmpty
     }.map(ZcOrderSource)
     val asks = book.asks.iterator.filter(a => a.record.market == market && height + 1L < a.record.expiry && !excluded(a.record))
-      .flatMap(a => askSource(a).toOption)
-      .filter(a => a.bond.record.market == market && rule(a.bond.record.liqHash) == ZcRule.Oracle &&
-        !oracle.exists(or => belowOwnRatio(ZcBondTerms.of(a.bond.record), or.price)))
+      .flatMap(a => source(a).toOption)
+      .filter {
+        case a: ZcAskSource => a.bond.record.market == market && rule(a.bond.record.liqHash) == ZcRule.Oracle &&
+          !oracle.exists(or => belowOwnRatio(ZcBondTerms.of(a.bond.record), or.price))
+        case u: ZcUnitSource => unitTimeRefusal(u).isEmpty
+        case _ => false
+      }
     (orders ++ asks).map(s => s -> ownYield(s)).toVector.sortBy { case (s, y) => (-y, s.boxId) }.map(_._1)
   }
 
@@ -354,6 +465,12 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
       askPrice(a.ask, a.units, Some(bond), height).toOption
         .map(p => ZcPricing.rankYield(BigInt(bond.repayment) * a.units, BigInt(p) * a.whole, bond.maturity - (height + 1L)))
         .getOrElse(BigInt(Long.MinValue))
+    case u: ZcUnitSource =>
+      (for {
+        claim <- unitClaim(u.series, ZcLoanBounds.None)
+        p <- askPrice(u.ask, u.ask.token.amount, None, height)
+      } yield ZcPricing.rankYield(BigInt(claim.repayment) * u.ask.token.amount, BigInt(p) * claim.pool.supply,
+        claim.maturity - (height + 1L))).getOrElse(BigInt(Long.MinValue))
   }
 
   /** Every purchase `s` would make now from `sources`, best for it first. */

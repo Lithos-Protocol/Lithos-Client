@@ -85,15 +85,15 @@ class ZcApiControllerSpec
 
   "Every other read" should "need no key" in {
     val (c, _) = controller()
-    status(c.asks("ERG", None, None, None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe OK
+    status(c.asks("ERG", None, None, None, None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe OK
     status(c.curves("ERG", None, None, None, None, None).apply(FakeRequest())) shouldBe OK
     status(c.auctions(None, None, None).apply(FakeRequest())) shouldBe OK
   }
 
   "Failures" should "map to 400, 404 and the like" in {
     val (c, _) = controller()
-    status(c.asks("DOGE", None, None, None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe BAD_REQUEST
-    status(c.asks("ERG", None, Some("odd"), None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe BAD_REQUEST
+    status(c.asks("DOGE", None, None, None, None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe BAD_REQUEST
+    status(c.asks("ERG", None, Some("odd"), None, None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe BAD_REQUEST
     status(c.matches(id(77), None).apply(FakeRequest())) shouldBe NOT_FOUND
     status(c.simulate(None).apply(FakeRequest(POST, "/").withJsonBody(Json.obj("draft" -> Json.obj("type" -> "x"))))) shouldBe BAD_REQUEST
   }
@@ -159,18 +159,18 @@ class ZcApiControllerSpec
     val held = (1 to ZcApiController.MaxHeavyReads).map(_ =>
       ctl.orderbook("ERG", None, None, None, None, None, None, None, None).apply(FakeRequest()))
     status(ctl.orderbook("ERG", None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe TOO_MANY_REQUESTS
-    status(ctl.asks("ERG", None, None, None, None, None, None, None, None, Some(1), None).apply(FakeRequest())) shouldBe TOO_MANY_REQUESTS
+    status(ctl.asks("ERG", None, None, None, None, None, None, None, None, Some(1), None, None).apply(FakeRequest())) shouldBe TOO_MANY_REQUESTS
     status(ctl.offers("ERG", None, None, None, None, None, None, None, None, Some(1), None).apply(FakeRequest())) shouldBe TOO_MANY_REQUESTS
     status(ctl.curves("ERG", None, None, None, None, None).apply(FakeRequest())) shouldBe TOO_MANY_REQUESTS
     status(ctl.matches(id(1), None).apply(FakeRequest())) shouldBe TOO_MANY_REQUESTS
     status(ctl.fills("ERG", None, None, None, None, None).apply(FakeRequest())) shouldBe TOO_MANY_REQUESTS
     // 304 revision polls bypass the heavy-read slots
     status(ctl.orderbook("ERG", None, None, None, None, None, None, None, t.view.map(_.revision)).apply(FakeRequest())) shouldBe NOT_MODIFIED
-    status(ctl.asks("ERG", None, None, None, None, None, None, None, None, Some(1), t.view.map(_.revision)).apply(FakeRequest())) shouldBe NOT_MODIFIED
+    status(ctl.asks("ERG", None, None, None, None, None, None, None, None, Some(1), None, t.view.map(_.revision)).apply(FakeRequest())) shouldBe NOT_MODIFIED
     status(ctl.offers("ERG", None, None, None, None, None, None, None, None, Some(1), t.view.map(_.revision)).apply(FakeRequest())) shouldBe NOT_MODIFIED
     latch.countDown()
     held.map(status(_)).toSet shouldBe Set(OK)
-    status(ctl.asks("ERG", None, None, None, None, None, None, None, None, Some(1), None).apply(FakeRequest())) shouldBe OK
+    status(ctl.asks("ERG", None, None, None, None, None, None, None, None, Some(1), None, None).apply(FakeRequest())) shouldBe OK
     status(ctl.offers("ERG", None, None, None, None, None, None, None, None, Some(1), None).apply(FakeRequest())) shouldBe OK
     status(ctl.fills("ERG", None, None, None, None, None).apply(FakeRequest())) shouldBe OK
   }
@@ -211,9 +211,9 @@ class ZcApiControllerSpec
       new api.zc.ZcHistory(() => c.api, () => Set.empty[String], t, 0)) {
       override protected lazy val reads: ZcReads = built
     }
-    val anonAsks = contentAsJson(ctl.asks("ERG", None, None, Some(false), None, None, None, None, None, None, None).apply(FakeRequest()))
+    val anonAsks = contentAsJson(ctl.asks("ERG", None, None, Some(false), None, None, None, None, None, None, None, None).apply(FakeRequest()))
     ((anonAsks \ "items")(0) \ "mine").as[Boolean] shouldBe false
-    val authedAsks = contentAsJson(ctl.asks("ERG", None, None, Some(false), None, None, None, None, None, None, None)
+    val authedAsks = contentAsJson(ctl.asks("ERG", None, None, Some(false), None, None, None, None, None, None, None, None)
       .apply(FakeRequest().withHeaders("api_key" -> apiKey)))
     ((authedAsks \ "items")(0) \ "mine").as[Boolean] shouldBe true
     val anonOffers = contentAsJson(ctl.offers("ERG", None, None, Some(false), None, None, None, None, None, None, None).apply(FakeRequest()))

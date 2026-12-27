@@ -96,7 +96,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
                           fee: Long = Fee): NodeBox = {
     val terms = Seq(500L, 720L, 262800L, fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L)
     nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract, capital, Seq.empty,
-      Seq(bytes(ownerHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
+      Seq(bytes(ownerHash), longs(terms: _*), bytes(offerRules(ZcMarket.Erg)),
         longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10))))
   }
 
@@ -732,7 +732,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       val badOffer = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract,
         10 * Erg, Seq.empty,
         Seq(bytes(bloatedHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L),
-          bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)), longs(),
+          bytes(offerRules(ZcMarket.Erg)), longs(),
           ZcUserTransactions.bytesList(Seq.empty), bytes("")),
         Some(h - 10))))
       val honestOrder = ergOrderBox(ctx, h, expiryOffset = 5000L)
@@ -799,7 +799,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       val mintOfferIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract,
         10 * Erg, Seq.empty,
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 8000L, 5000L),
-          bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
+          bytes(offerRules(ZcMarket.Erg)),
           longs(ZcPricing.ShareCount, Fee, Fee, 10000L, 9000L, 720L, 2160L, 100L),
           ZcUserTransactions.bytesList(Seq("ZCS-Bond-Shares", "{}", "6").map(_.getBytes("UTF-8"))),
           bytes(ZcContracts.script(ZcKind.DutchAuctionMint, Some(ZcMarket.Erg)).treeHash)),
@@ -828,7 +828,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       val offer = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract,
         3 * Erg, Seq.empty,
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 8000L, 5000L),
-          bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)), longs(),
+          bytes(offerRules(ZcMarket.Erg)), longs(),
           ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10))))
       val poisonedOrder = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.Order, Some(ZcMarket.Erg)).contract,
         Fee + MinBox, Seq(tok(SigUsd, 4000L)),
@@ -873,7 +873,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       val goodOfferIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract,
         10 * Erg, Seq.empty,
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L),
-          bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)), longs(),
+          bytes(offerRules(ZcMarket.Erg)), longs(),
           ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10)))
       val goodOffer = ZcBoxes.read(nodeOf(goodOfferIn)).get.asInstanceOf[ZcOffer]
 
@@ -881,7 +881,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       val expiredOfferIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract,
         10 * Erg, Seq.empty,
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong - 1L, 1L, 30L, 0L, 0L),
-          bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)), longs(),
+          bytes(offerRules(ZcMarket.Erg)), longs(),
           ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10)))
       val expiredOffer = ZcBoxes.read(nodeOf(expiredOfferIn)).get.asInstanceOf[ZcOffer]
 

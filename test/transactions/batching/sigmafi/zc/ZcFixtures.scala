@@ -32,6 +32,10 @@ object ZcFixtures {
   def expr(e: ZcExpression, market: ZcMarket = ZcMarket.Erg): String =
     ZcContracts.expression(e, if (e.perMarket) Some(market) else None).hash
 
+  /** The first 64 bytes of an offer's R6: its market's policy, and the unit rule unless it buys no pooled units. */
+  def offerRules(market: ZcMarket = ZcMarket.Erg, pooled: Boolean = true): String = ZcBoxes.offerRules(
+    expr(ZcExpression.CollateralPolicy, market), if (pooled) Some(expr(ZcExpression.SeriesUnitClaim, market)) else None)
+
   // ─── register values ─────────────────────────────────────────────────────
 
   def longs(xs: Long*): ErgoValue[_] = ErgoValue.of(Colls.fromArray(xs.toArray), scalaLongType)
@@ -89,7 +93,7 @@ object ZcFixtures {
     box(boxId, tree(ZcKind.LendOffer), value, Seq.empty,
       regs(bytes(hashOf(party(owner))),
         longs(700L, 720L, 262800L, 5000000L, 50000000L, 15000L, 1760000L, 1L, 30L, 0L, 0L, 820L, 21600L, 940L, 131400L),
-        bytes(expr(ZcExpression.CollateralPolicy) + predecessor.getOrElse("")), longs(), bytesList(), bytes("")))
+        bytes(offerRules() + predecessor.getOrElse("")), longs(), bytesList(), bytes("")))
 
   /** A `SaleOrder` selling `units` of `token`, continued from `predecessor` when given. */
   def saleOrder(boxId: String, token: String, units: Long, value: Long = 3000000L, seller: Int = 3,

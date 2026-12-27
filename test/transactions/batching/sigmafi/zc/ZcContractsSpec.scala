@@ -22,7 +22,7 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcKind.WrapMint, None, "1868c26dbca23d19f11cabe09da497a45fd08ed101bfe755bf81c996256edd2e", "c5a6e924c3b24d5eae793d3502afd948391d683a0f70c0d7691dc2d6654b0d89"),
     (ZcKind.Bond, Some(Erg), "5659b009fe5082d30fb6c61d51a0082e1245d57b01a3d5b6f4e78e3c243d460c", "0347d43ddafff00a28118cf9e140643bc7bf7bee52e0c27cc10ecaf755491035"),
     (ZcKind.Order, Some(Erg), "9111191db602785cd428c6e68c549ac4f6a10ea9240a909fb9882e030aeb93b0", "3372705fee341ad11e4c477dd00493a9dd2cc4b2d474b274bfa3ce118be06591"),
-    (ZcKind.LendOffer, Some(Erg), "91bc2d2d688d951461814ea9df32de0bb5d62920b3aba30df768c2dc0153386c", "a97c39335402bde6fc8a2c89a90b900512e716401f1bde233178185eab3e5e34"),
+    (ZcKind.LendOffer, Some(Erg), "b589dadc0424b4d33a19f99e30b93002cec5145428327957ac992f43c2e827d4", "173fdd0dee20f99bfe3c051fc78e8d89b0660f532ef725b828852d00b3239816"),
     (ZcKind.SaleOrder, Some(Erg), "43d3686540b9b035cdbe69ebda5801f3bd901dd9dd610bfd34cd2d82971afd3c", "effd19de7015961d57a7b1f8a092eec0e2a95172fccdd7a3296869d8296f1e40"),
     (ZcKind.PricedAsk, Some(Erg), "69d6e862ab5da0e9c4a8cea43d9b1a51c9c155ee6232d275f930c14a5a83afa9", "de5e21da449bdae1bb7877f60e5bf5bc97688be582e7b257c9b17c6a760d8c09"),
     (ZcKind.DutchAuctionMint, Some(Erg), "fd109b6787b17118220377b6e000aa4528167f605ce074ee16689c6a3ada96ae", "9083cf7e060eb59f4c8ff56fdf1e291239cb14f9d1b15e98cd6514457e89276e"),
@@ -30,7 +30,7 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcKind.LotAuction, Some(Erg), "56d17471c582e0beefb2f09ebd9131f01106ada81635677712229a7566be5760", "867a9b8bb696a7d6e3ac28c66c3f0bac1fed14a9cacdd7319d024a59c3b81818"),
     (ZcKind.Bond, Some(SigUsd), "82db4c4516695c03f083205ec1cf2f3983a60f8176ad60c7122227217856068a", "0347d43ddafff00a28118cf9e140643bc7bf7bee52e0c27cc10ecaf755491035"),
     (ZcKind.Order, Some(SigUsd), "18a8521efbfeba9a254a2513e09ac355e55c057b0f64767cf1846fceb39020d2", "3372705fee341ad11e4c477dd00493a9dd2cc4b2d474b274bfa3ce118be06591"),
-    (ZcKind.LendOffer, Some(SigUsd), "c0c9d0c41274bd1f82a4d6577fa4dd142b75c51248422df1a784a643edd65d8d", "a97c39335402bde6fc8a2c89a90b900512e716401f1bde233178185eab3e5e34"),
+    (ZcKind.LendOffer, Some(SigUsd), "c189c95b482f561ccc141887bef33e18c0c21d010efe258c820e908b8dea94b1", "173fdd0dee20f99bfe3c051fc78e8d89b0660f532ef725b828852d00b3239816"),
     (ZcKind.SaleOrder, Some(SigUsd), "693a0ff4b7ba0b667583cd92fe889717d9063297ff74b3d7621c3e051fe03bb7", "effd19de7015961d57a7b1f8a092eec0e2a95172fccdd7a3296869d8296f1e40"),
     (ZcKind.PricedAsk, Some(SigUsd), "bc9041047432184f30d9b633b22eb922c17a912ce7329d896d17937ca191af7d", "de5e21da449bdae1bb7877f60e5bf5bc97688be582e7b257c9b17c6a760d8c09"),
     (ZcKind.DutchAuctionMint, Some(SigUsd), "9c3e76428a6ede0769afe7aa5bcebbef8ea71bd422e0ea624cc3c7597920c658", "9083cf7e060eb59f4c8ff56fdf1e291239cb14f9d1b15e98cd6514457e89276e"),
@@ -80,12 +80,12 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcKind.SeriesPool, Some(Erg), "ca1314ae470098fcbc39a949e6c2f1f4f43e42c1325e1af451938ca6531d71c6", "6041e7c35ca03d67c0ebc5badd40b1997eebcd8e2635699141e96e0c5087d7fa"),
     (ZcKind.SeriesSlot, Some(Erg), "85d4b2a5c3dbb46ffaf3d27cfff58b4f4d4d9bd8814ae579e5426977fda18d4a", "1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a"),
     (ZcKind.SeriesIntent, Some(Erg), "39a0f9abaf3055a3b40d01da135767f50ab6a329bbac7be6ca60a0c7e0244ca6", "34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94"),
-    (ZcKind.SeriesProtected, Some(Erg), "5164f68880176cc38431031134b5b50b47a44c03972a83871ba5da606549ca18", "b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9"),
+    (ZcKind.SeriesProtected, Some(Erg), "087b38c03f9bdec431d8cf8268f6274ab6237f035aebd10ac6018db4f8fcbf36", "e23b591d462ad3e6d8320c2d494df66ce34f2b8632c37b89b4129e0a5b05d4a5"),
     (ZcKind.SeriesMint, Some(SigUsd), "d1d124bf0f2111d8225ad445e821b21e9efa61f9cad7dc576ff5eab7fcdd5394", "322277299d54700bfc2e663e7e61c3f0a687d397ab8ed30ef796fe5195ed2fc3"),
     (ZcKind.SeriesPool, Some(SigUsd), "4ca87a7188e17b850cdb69bc9843cfc466734d0de80e191567fb3dd0a2ee423d", "6041e7c35ca03d67c0ebc5badd40b1997eebcd8e2635699141e96e0c5087d7fa"),
     (ZcKind.SeriesSlot, Some(SigUsd), "84aa5603f323bb5ee865cc6fb95eb3af5b578ae73f6276c63a6e2b6c693d9a1c", "1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a"),
     (ZcKind.SeriesIntent, Some(SigUsd), "ddd9fa541469eeca631d77f2042439d784a8d4de68651140ed86df3ae2a199a9", "34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94"),
-    (ZcKind.SeriesProtected, Some(SigUsd), "0342dd7abcce22dd68e692781d718e1f1e8f0bd6d5ab78a90b6aef12d8ece03f", "b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9"))
+    (ZcKind.SeriesProtected, Some(SigUsd), "635d2d4df27aef4499062a5cebc24b7f861b46bff2b7ae68d54ee2e127c4ea90", "e23b591d462ad3e6d8320c2d494df66ce34f2b8632c37b89b4129e0a5b05d4a5"))
 
   private val expressions: Seq[(ZcExpression, Option[ZcMarket], String)] = Seq(
     (ZcExpression.AuctionLiquidation, None, "91ccbd529a64ca916cd83f846bd9064616213bccf676281be7c50d33a03bef51"),
@@ -111,6 +111,7 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcExpression.SeriesRenew, Some(Erg), "b8f5c5042b2f83ccef1a17ef08cf7ce6721f383076bee13302bc764866cadbce"),
     (ZcExpression.SeriesCurvePricing, Some(Erg), "fdf14cf82600f03f94d56cc7b9984d0b470b7cf1c4ad3d7718ac7aedb2d4dc3e"),
     (ZcExpression.SeriesAuctionSettlement, Some(Erg), "faa39df8457249174792c5cb06b62ecbe0a4103b40cd2cc87c3b1f8e4a73eea1"),
+    (ZcExpression.SeriesUnitClaim, Some(Erg), "9d75e300ae4f8122a2bf03085112816f32943c62d781d15cf3a7b9f317254424"),
     (ZcExpression.SeriesFillPrimary, Some(SigUsd), "377fee619cfbf631b43168069b69090339440abfea77344eeaa5646ed45c8bee"),
     (ZcExpression.SeriesBuySecondary, Some(SigUsd), "9e0ecbbf0c4a3869a3c81077774b3275009f37a7bfc6b2b076e319b0d6a3e394"),
     (ZcExpression.SeriesDepositRedeem, Some(SigUsd), "0ae074cc2ae725762ea92b3c8748c5589cd68a2d9a108a5cb4c2b16d1253168d"),
@@ -119,13 +120,14 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcExpression.SeriesRefillErg, Some(SigUsd), "92bb0344b620c881c1fe2d2b9453b322f556867b2c38c6a65d301d6c43673dfd"),
     (ZcExpression.SeriesRenew, Some(SigUsd), "2064c28c1afbc180cd7762ae9fa184f050033e05845e268a8cd93f1c3fb0f561"),
     (ZcExpression.SeriesCurvePricing, Some(SigUsd), "31466cb7076eb6213133074fc52d40ad4bb4b5eb340752d3c78f8896848caf7e"),
-    (ZcExpression.SeriesAuctionSettlement, Some(SigUsd), "ec81b29c0672b5b5d0b744187662481b86ba635007dd3f82c06115a0525885dd"))
+    (ZcExpression.SeriesAuctionSettlement, Some(SigUsd), "ec81b29c0672b5b5d0b744187662481b86ba635007dd3f82c06115a0525885dd"),
+    (ZcExpression.SeriesUnitClaim, Some(SigUsd), "445da3d2fe966e019868bdd0884b1e3fd8fea001fad6af177b1cb9b03a391c2b"))
 
-  "The pinned ZC set" should "hold exactly the reference's 72 box contracts and 32 expressions" in {
+  "The pinned ZC set" should "hold exactly the reference's 72 box contracts and 34 expressions" in {
     ZcContracts.scripts.map(s => (s.kind, s.market)) should contain theSameElementsAs trees.map(t => (t._1, t._2))
     ZcContracts.scripts should have size 72
     ZcContracts.expressions.map(e => (e.expression, e.market)) should contain theSameElementsAs expressions.map(e => (e._1, e._2))
-    ZcContracts.expressions should have size 32
+    ZcContracts.expressions should have size 34
   }
 
   it should "find every box contract with one scan per template" in {
@@ -169,6 +171,13 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "give each market its own unit rule, which a check that markets share a template must leave out" in {
+    val Seq(erg, sigUsd) = ZcMarket.withOracle.map(m => ZcContracts.expression(ZcExpression.SeriesUnitClaim, Some(m)))
+    erg.hash should not be sigUsd.hash
+    erg.bytes.length should not be sigUsd.bytes.length
+    ZcContracts.templates.map(_._1.name) should not contain ZcExpression.SeriesUnitClaim.name
+  }
+
   "classify" should "name each box contract by its exact tree, in either case" in {
     ZcContracts.scripts.foreach { s =>
       ZcContracts.classify(s.ergoTreeHex) shouldBe Some(s)
@@ -179,6 +188,8 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
   it should "not take a box of the contracts pinned before for one of these" in {
     // Lend offer and bond trees of Sigma-Finance-V2 4790a7d, by their first bytes: other contracts, other lengths
     ZcContracts.scripts.map(_.ergoTreeHex.take(16)) should contain noneOf ("1bfe1183010e000e", "1bf60b390e00040e", "1bed1182010e000e")
+    // The lend offers of dae921a, whose R6 is 32 bytes shorter
+    ZcContracts.scripts.map(_.ergoTreeHex.take(16)) should contain noneOf ("1bf0128a010e000e", "1b90138a010e2003")
   }
 
   it should "refuse a P2PK tree and a tree one byte off a contract" in {

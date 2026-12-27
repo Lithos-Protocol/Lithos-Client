@@ -108,6 +108,8 @@ object ZcDrafts {
         askPrice(a.ask, a.ask.token.amount, Some(bond), h).toOption
           .filter(_ => saleGuardRefusal(a.ask, bond, oracle, h).isEmpty && !oracle.exists(or => belowOwnRatio(bond, or.price)))
           .map(p => (a.boxId, a.ask.token.amount, a.whole, BigInt(p), BigInt(bond.repayment), bond.maturity, bond))
+      // Pooled units have no cover of their own to hold to `coverage`
+      case _: ZcUnitSource => None
     }.filter { case (_, _, _, _, _, mat, bond) =>
       mat - (h + 1L) <= to && json.coverBps(bond).forall(_ >= coverage)
     }.map { case (id, units, whole, cost, repayment, mat, _) =>
@@ -129,7 +131,7 @@ object ZcDrafts {
 
   // ─── offer ─────────────────────────────────────────────────────────────────
 
-  /** The offer box a create-offer body posts, as the matcher reads one. */
+  /** The offer box a create-offer body posts, as the matcher reads one. It buys pooled units unless `pooledUnits` is false. */
   def offerOf(d: JsObject, h: Long): ZcOffer = {
     val m = oracleMarketOf(d, "lend offers")
     val capital = need(d, "capital")
@@ -178,10 +180,13 @@ object ZcDrafts {
     check(fee >= MinBatchingFee, "the batcher fee must be at least 0.002 ERG")
     check(m.tokenId.isDefined || fee < capital - ZcBoxes.MinBox,
       "an ERG offer's batcher fee must leave more than 0.001 ERG of its capital, or no fill could pay it")
+    val pooled = (d \ "pooledUnits").toOption.filterNot(_ == JsNull).fold(true)(_.asOpt[Boolean]
+      .getOrElse(throw LithosBadRequest("pooledUnits must be true or false")))
     val terms = IndexedSeq(minYield, minB, maxB, fee, reserve, floor, expiry, minPrice, age, aFloor, aExpiry) ++ budget ++
       curve.flatMap { case (y, b) => Seq(y, b) }
     ZcOffer(box(ZcKind.LendOffer, m, value, assets, h), ZcContracts.script(ZcKind.LendOffer, Some(m)), m, "",
-      terms, exprHash(ZcExpression.CollateralPolicy, m), None, fractional, Seq.empty, mintHash)
+      terms, exprHash(ZcExpression.CollateralPolicy, m), Some(unitRule(m).hash).filter(_ => pooled), None, fractional,
+      Seq.empty, mintHash)
   }
 
   private def offer(d: JsObject, matcher: ZcMatcher): JsObject = {
@@ -344,14 +349,20 @@ object ZcDrafts {
 
   /**
    * The ask box a create-ask body posts. A fixed price with a sale guard is a guarded yield ask at 10^15 bps. `paidIn`
-   * names the currency it sells for: the loan's own, or for a loan no oracle prices also ERG or SigUSD.
+   * names the currency it sells for: the loan's own, or for a loan no oracle prices also ERG or SigUSD. Units of a series
+   * sell for its own currency, at a fixed price.
    */
   def askOf(d: JsObject, matcher: ZcMatcher): ZcAsk = {
-    val h = matcher.height
     val token = (d \ "tokenId").asOpt[String].map(_.toLowerCase).filter(_.length == 64)
       .getOrElse(throw LithosBadRequest("tokenId must be a 64-character id"))
     val units = need(d, "units")
     check(units >= 1L, "units must be at least 1")
+    matcher.book.pools.get(token).fold(claimAskOf(d, matcher, token, units))(p => unitAskOf(d, matcher, p.record, units))
+  }
+
+  /** An ask of a claim on one bond: its unit, or shares of it. */
+  private def claimAskOf(d: JsObject, matcher: ZcMatcher, token: String, units: Long): ZcAsk = {
+    val h = matcher.height
     val (asset, whole, _) = matcher.claimOf(token).fold(why => throw LithosBadRequest(s"the token is no claim on a ZC bond: $why"), identity)
     val loan = matcher.book.bonds.get(asset).map(_.record.market).getOrElse(throw LithosBadRequest("the bond is not live"))
     val m = (d \ "paidIn").asOpt[String].fold(loan)(name =>
@@ -386,6 +397,23 @@ object ZcDrafts {
     }
     ZcAsk(box(kind, m, ZcBoxes.MinBox + 2000000L, Seq(NodeAsset(token, units)), h), ZcContracts.script(kind, Some(m)), m,
       "", terms, pricing, if (kind == ZcKind.PricedAsk) Some(asset) else None, None)
+  }
+
+  /** A fixed ask of a series' units, filled by default at least one raw unit of its currency at a time. */
+  private def unitAskOf(d: JsObject, matcher: ZcMatcher, pool: ZcSeriesPool, units: Long): ZcAsk = {
+    val m = pool.market
+    val h = matcher.height
+    matcher.unprovenUnits(pool).foreach(why => throw LithosBadRequest(s"the token claims nothing: $why"))
+    check((d \ "paidIn").asOpt[String].forall(ZcMarket.named(_).contains(m)), s"units of a $m series sell for $m")
+    val p = obj(d, "pricing").getOrElse(throw LithosBadRequest("pricing is required"))
+    check((p \ "kind").asOpt[String].contains("fixed") && obj(d, "saleGuard").isEmpty,
+      "units of a series sell at a fixed price only: a yield or a sale guard reads one bond")
+    val expiry = long(d, "expiry").getOrElse(h + 5040L)
+    check(expiry > h + 1L, "the expiry must be above the current height")
+    val minFill = long(d, "minFill").getOrElse(math.min(units, ZcSeries.lot(pool)))
+    check(minFill >= 1L && minFill <= units, "minFill must be 1 to the units listed")
+    ZcAsk(box(ZcKind.SaleOrder, m, ZcBoxes.MinBox + 2000000L, Seq(NodeAsset(pool.unitId, units)), h),
+      ZcContracts.script(ZcKind.SaleOrder, Some(m)), m, "", IndexedSeq(fixedPriceOf(p), units, minFill, expiry), None, None, None)
   }
 
   // ─── lots, shares, wraps ───────────────────────────────────────────────────
@@ -473,7 +501,7 @@ object ZcDrafts {
 
   private def ask(d: JsObject, matcher: ZcMatcher): JsObject = {
     val a = askOf(d, matcher)
-    val source = matcher.askSource(ZcOpen(a, pending = true)).fold(why => throw LithosBadRequest(why), identity)
+    val source = matcher.source(ZcOpen(a, pending = true)).fold(why => throw LithosBadRequest(why), identity)
     val run = matcher.batch(a.market, extraSources = Seq(source))
     val taker = run.takenBy.get(DraftId)
     val takers = matcher.offerStates(a.market).take(ZcMatcher.MaxOffers).flatMap(s => matcher.evaluate(s, source).toOption)

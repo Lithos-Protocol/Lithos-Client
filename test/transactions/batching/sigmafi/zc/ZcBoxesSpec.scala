@@ -39,8 +39,8 @@ class ZcBoxesSpec extends AnyFlatSpec with Matchers {
     val s = ZcBoxes.read(settlement(id(4), asset, id(3), liquidated = true)).collect { case s: ZcSettlement => s }.get
     (s.asset, s.bondBoxId, s.liquidated) shouldBe ((asset, id(3), true))
     val f = ZcBoxes.read(offer(id(5), predecessor = Some(id(50)))).collect { case f: ZcOffer => f }.get
-    (f.policyHash, f.predecessor, f.curve, f.capital) shouldBe
-      ((expr(ZcExpression.CollateralPolicy), Some(id(50)), Seq(820L -> 21600L, 940L -> 131400L), 10 * Erg))
+    (f.policyHash, f.unitRule, f.predecessor, f.curve, f.capital) shouldBe ((expr(ZcExpression.CollateralPolicy),
+      Some(expr(ZcExpression.SeriesUnitClaim)), Some(id(50)), Seq(820L -> 21600L, 940L -> 131400L), 10 * Erg))
     val a = ZcBoxes.read(saleOrder(id(6), asset, 1L, predecessor = Some(id(60)))).collect { case a: ZcAsk => a }.get
     (a.token.tokenId, a.priced, a.predecessor, a.sellerHash) shouldBe ((asset, false, Some(id(60)), hashOf(party(3))))
     ZcBoxes.read(lot(id(7), Seq(token -> 9L))).collect { case l: ZcLot => l.expiry } shouldBe Some(1702880L)
@@ -50,6 +50,17 @@ class ZcBoxesSpec extends AnyFlatSpec with Matchers {
     (v.shareId, v.bondAsset, v.shares, v.holding, v.state) shouldBe ((share, asset, 100000000L, true, Some(0.toByte)))
     ZcBoxes.read(wrapRequest(id(10), token)).collect { case w: ZcWrapRequest => w.receiptId } shouldBe Some(id(10))
     ZcBoxes.read(wrapVault(id(11), id(10), token)).collect { case w: ZcWrapVault => w.wrapped.tokenId } shouldBe Some(token)
+  }
+
+  it should "read an offer's R6 at 64 bytes, or 96 in a continuation, and no other size" in {
+    def read(r6: String) = ZcBoxes.read(ZcMarketFixtures.ergOffer(id(5), rules = r6)).collect { case f: ZcOffer => (f.unitRule, f.predecessor) }
+    val policy = expr(ZcExpression.CollateralPolicy)
+    val rule = expr(ZcExpression.SeriesUnitClaim)
+    read(policy + rule) shouldBe Some((Some(rule), None))
+    read(policy + "00" * 32) shouldBe Some((None, None))
+    read(policy + "00" * 32 + id(50)) shouldBe Some((None, Some(id(50))))
+    // The size the lend offer before this one wrote, whose fills this contract refuses
+    Seq(policy, policy + rule.dropRight(2), policy + rule + id(50) + "00", "").foreach(read(_) shouldBe None)
   }
 
   it should "read the oracle pool box, and nothing from a box without its NFT" in {

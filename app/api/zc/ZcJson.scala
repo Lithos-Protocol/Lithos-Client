@@ -133,7 +133,36 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
     p <- resolvePrincipal(o, height, m)
   } yield ZcBondTerms.prospect(o, height, m, p)).toOption
 
-  def standing(a: ZcAsk): ZcStanding = {
+  /**
+   * An ask of units: flagged when nothing here can say what they claim, paused while no offer can buy them. A person may
+   * buy a paused one.
+   */
+  private def unitStanding(a: ZcAsk, pool: ZcSeriesPool): ZcStanding = {
+    val source = matcher.unitSource(ZcOpen(a, pending = false))
+    val expr = a.priced || pool.rules != ZcSeries.standardRules(pool.market)
+    val disc = disclosure(a)
+    val time = source.toOption.flatMap(matcher.unitTimeRefusal)
+    val checks = Seq(
+      ZcCheck("origin", Some(true), "units of a standard series mint"),
+      ZcCheck("state", Some(source.isRight && time.isEmpty), source.left.toOption.orElse(time).getOrElse("offers can buy them now")),
+      ZcCheck("expression", Some(!expr), if (a.priced) "units of a series sell at a fixed price only"
+        else if (expr) "the series runs rules outside the pinned set" else "the series' standard rules"),
+      disc)
+    if (height + 1L >= a.expiry) ZcStanding("expired", Seq.empty, checks)
+    else if (expr || disc.ok.contains(false)) ZcStanding("flagged",
+      (if (expr) Seq("expression") else Seq.empty) ++ (if (disc.ok.contains(false)) Seq("disclosure") else Seq.empty), checks)
+    else {
+      val pauses = (if (height + 1L < pool.terms.cutoff) Seq("beforeCutoff") else Seq.empty) ++
+        (if (height + 1L >= pool.terms.maturity) Seq("matured") else Seq.empty) ++
+        (if (book.refreshPending) Seq("oracleRefreshPending") else if (currentOracle.isEmpty) Seq("oracleStale") else Seq.empty)
+      val why = if (pauses.isEmpty && (source.isLeft || time.isDefined)) Seq("seriesState") else pauses
+      ZcStanding(if (why.isEmpty) "ok" else "paused", why, checks)
+    }
+  }
+
+  def standing(a: ZcAsk): ZcStanding = matcher.unitPool(a.token.tokenId).fold(claimStanding(a))(unitStanding(a, _))
+
+  private def claimStanding(a: ZcAsk): ZcStanding = {
     val claim = matcher.claimOf(a.token.tokenId)
     val source = matcher.askSource(ZcOpen(a, pending = false))
     val guardBad = guardedAsk(a) && !saleGuard(a).exists { case (minBps, age) => minBps > 0L && age >= 1L && age <= MaxOracleAge }
@@ -258,7 +287,51 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
     }
   }
 
-  def askJson(open: ZcOpen[ZcAsk]): JsObject = {
+  /**
+   * A series' units, for someone buying or selling `units` of them: the pool, what every unit and these repay at maturity,
+   * and the loans behind that. A loan counts here when it is live and covered at its own ratio; an offer may ask for more.
+   */
+  def seriesJson(pool: ZcSeriesPool, units: Long): JsObject = {
+    val state = matcher.seriesOf(pool.unitId).map(_._1)
+    val claim = state.flatMap(matcher.unitClaim(_, ZcLoanBounds.None))
+    Json.obj("seriesId" -> pool.unitId, "poolBoxId" -> pool.boxId, "market" -> pool.market.name,
+      "cutoff" -> pool.terms.cutoff, "maturity" -> pool.terms.maturity, "renews" -> pool.terms.renews,
+      "circulating" -> str(pool.supply), "cash" -> str(pool.cash),
+      "repays" -> claim.toOption.map(c => Json.obj("all" -> str(c.repayment),
+        "units" -> str(BigInt(c.repayment) * units / pool.supply))),
+      "loans" -> Json.obj("count" -> pool.loans, "counted" -> claim.toOption.map(_.counted.size),
+        "left" -> claim.toOption.toSeq.flatMap(_.left).map { case (slot, why) => Json.obj("slotBoxId" -> slot, "reason" -> why) }),
+      "reason" -> claim.left.toOption)
+  }
+
+  /** An ask of units' quote for all it holds, against what [[seriesJson]] says they repay. */
+  def unitQuote(a: ZcAsk): Option[(JsObject, Option[Long], Long)] = (for {
+    series <- matcher.seriesOf(a.token.tokenId)
+    claim <- matcher.unitClaim(series._1, ZcLoanBounds.None)
+    price <- askPrice(a, a.token.amount, None, height)
+  } yield {
+    val left = claim.maturity - (height + 1L)
+    val face = BigInt(claim.repayment) * a.token.amount
+    val y = if (left <= 0L || a.market != claim.pool.market) None else ZcPricing.yieldBps(face, BigInt(price) * claim.pool.supply, left)
+    (Json.obj("height" -> height, "maturity" -> claim.maturity, "blocksLeft" -> left, "cost" -> str(price),
+      "face" -> str(face / claim.pool.supply), "yieldBps" -> y, "quotedYieldBps" -> y, "validFrom" -> height,
+      "validThrough" -> (a.expiry - 2L)), y, left)
+  }).toOption
+
+  def askJson(open: ZcOpen[ZcAsk]): JsObject =
+    matcher.unitPool(open.record.token.tokenId).fold(claimAskJson(open))(unitAskJson(open, _))
+
+  private def unitAskJson(open: ZcOpen[ZcAsk], pool: ZcSeriesPool): JsObject = {
+    val a = open.record
+    base(a, open.pending, chain = true) ++ Json.obj(
+      "market" -> a.market.name, "paidIn" -> a.market.name, "kind" -> "units", "sellerHash" -> a.sellerHash,
+      "borrowedByMe" -> false, "pricing" -> "fixed", "tokenId" -> a.token.tokenId, "units" -> str(a.token.amount),
+      "minFill" -> str(minFill(a)), "saleGuard" -> JsNull, "expiry" -> a.expiry, "bondId" -> JsNull, "bond" -> JsNull,
+      "shares" -> JsNull, "series" -> seriesJson(pool, a.token.amount), "quote" -> unitQuote(a).map(_._1), "coverBps" -> JsNull,
+      "price" -> Json.obj("num" -> str(a.terms(0)), "den" -> str(a.terms(1)))) ++ standingJson(standing(a))
+  }
+
+  private def claimAskJson(open: ZcOpen[ZcAsk]): JsObject = {
     val a = open.record
     val s = standing(a)
     val claim = matcher.claimOf(a.token.tokenId).toOption
@@ -298,6 +371,7 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       "capital" -> str(o.capital), "boxNanoErg" -> str(o.box.value),
       "minYieldBps" -> o.terms(0), "minBlocks" -> minBlocks(o), "maxBlocks" -> maxBlocks(o), "curve" -> points(o.curve),
       "policy" -> Json.obj("hash" -> o.policyHash, "floorBps" -> floorBps(o), "oracleAge" -> maxAge(o)),
+      "pooledUnits" -> ZcJson.pooledUnits(o),
       "batcherFeeNanoErg" -> str(batcherFee(o)), "reserveNanoErg" -> str(feeReserve(o)), "minPrice" -> str(minPrice(o)),
       "expiry" -> o.expiry,
       "shareBounds" -> (if (buysShares(o)) Some(Json.obj("floorBps" -> o.terms(9), "maxExpiry" -> o.terms(10))) else None),
@@ -386,6 +460,9 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
 }
 
 object ZcJson {
+  /** Whether an offer buys units of series pools: true, false, or `"unknown"` when it names a unit rule this client does not know. */
+  def pooledUnits(o: ZcOffer): JsValue = ZcRules.pooledUnits(o).fold[JsValue](JsString("unknown"))(JsBoolean(_))
+
   def at(book: ZcMarketBook): JsObject = Json.obj("at" -> Json.obj("height" -> book.height,
     "blockId" -> book.view.book.headerId, "indexedHeight" -> book.height, "revision" -> book.revision,
     "cut" -> book.view.book.cut, "mempool" -> book.view.mempool.isDefined))

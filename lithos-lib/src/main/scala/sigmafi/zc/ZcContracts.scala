@@ -125,11 +125,13 @@ object ZcExpression {
   case object SeriesRenew extends ZcExpression("Renew", true)
   case object SeriesCurvePricing extends ZcExpression("CurvePricing", true)
   case object SeriesAuctionSettlement extends ZcExpression("AuctionSettlement", true)
+  /** The unit rule a lend offer names to buy units of a series on those defaults, run in place of its collateral policy. */
+  case object SeriesUnitClaim extends ZcExpression("UnitClaim", true)
 
   val standard: Seq[ZcExpression] = Seq(AuctionLiquidation, OracleLiquidation, CollateralPolicy, FillGuard,
     YieldOrderPricing, YieldAskPricing, GuardedYieldPricing, CurveOrderPricing)
   val series: Seq[ZcExpression] = Seq(SeriesFillPrimary, SeriesBuySecondary, SeriesDepositRedeem, SeriesSweepSlots,
-    SeriesRefresh, SeriesRefillErg, SeriesRenew, SeriesCurvePricing, SeriesAuctionSettlement)
+    SeriesRefresh, SeriesRefillErg, SeriesRenew, SeriesCurvePricing, SeriesAuctionSettlement, SeriesUnitClaim)
   val all: Seq[ZcExpression] = standard ++ series
 
   def named(name: String): Option[ZcExpression] = all.find(_.name == name)
@@ -164,7 +166,7 @@ object ZcContracts {
   final val Resource = "sigmafi/zc/contracts.tsv"
   /** Copy of `src/main/resources/zc-series/contracts.tsv`. */
   final val SeriesResource = "sigmafi/zc/series-contracts.tsv"
-  final val PinnedCommit = "dae921a"
+  final val PinnedCommit = "5fc6466"
 
   /** The SigUSD token: the SigUSD market's repayment asset. */
   final val SigUsdId = "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04"

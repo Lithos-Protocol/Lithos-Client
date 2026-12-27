@@ -146,7 +146,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val draft = ZcDrafts.offerOf(body, h.toLong)
     val box = ZcUserTransactions.offerBox(draft, ownHash)
     ZcSizing.refusal(ctx, box).foreach(r => throw LithosBadRequest(s"the offer box would be $r"))
-    ZcSizing.refusal(ctx, ZcUserTransactions.offerAfterFirstFill(box, draft.policyHash))
+    ZcSizing.refusal(ctx, ZcUserTransactions.offerAfterFirstFill(box, draft))
       .foreach(r => throw LithosBadRequest(s"after its first fill the offer box would be $r"))
     val warnings = (if (ZcRules.token(draft) && ZcRules.minFillBps(draft) > 100L)
       Seq("the least fill refuses small new loans") else Seq.empty) ++
@@ -154,23 +154,43 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
         Seq("the batcher fee is at least a fifth of the capital, and an expiry refund pays it too") else Seq.empty) ++
       (if (draft.terms(10) > 0L && draft.terms(9) == 0L)
         Seq("a 0 bps least auction floor takes shares whose auction opens at 0 bps, which never auction") else Seq.empty)
-    val terms = Json.obj("contract" -> "LendOffer", "policyHash" -> draft.policyHash, "terms" -> draft.terms.map(_.toString),
+    val terms = Json.obj("contract" -> "LendOffer", "policyHash" -> draft.policyHash, "unitRuleHash" -> draft.unitRule,
+      "pooledUnits" -> ZcJson.pooledUnits(draft), "terms" -> draft.terms.map(_.toString),
       "funding" -> draft.box.value.toString)
     post(ctx, "createOffer", "offer", box, terms, warnings, body ++ Json.obj("type" -> "offer"), matcher(view), send)
   })
 
-  /** POST /sigmafi/zc/asks[/check]: a `SaleOrder` or a `PricedAsk` selling a proven bond unit or shares. */
+  /** What selling or buying `units` of `pool` needs to be told. */
+  private def unitNotes(m: ZcMatcher, pool: ZcSeriesPool, units: Long, selling: Boolean): Seq[String] = {
+    val (h, t) = (m.height, pool.terms)
+    val lost = m.seriesOf(pool.unitId).flatMap(s => m.unitClaim(s._1, ZcLoanBounds.None)).fold(
+      why => Seq(s"what the units repay cannot be worked out now: $why"),
+      c => if (c.left.isEmpty) Seq.empty else Seq(s"${c.left.size} of the series' ${pool.loans} loans count as nothing here: " +
+        c.left.map(_._2).distinct.mkString("; ")))
+    lost ++ (if (h + 1L >= t.maturity) Seq("the series has matured: its units are redeemed from the pool")
+      else if (selling && h + 1L < t.cutoff) Seq(s"lend offers buy units only from the deposit cutoff, height ${t.cutoff}; until then a person can")
+      else if (!selling) Seq(s"units are redeemed from the pool from height ${t.maturity}, once its loans are settled; a default can delay that by up to five days") ++
+        (if (t.renews) Seq("the series renews: units not redeemed in its withdrawal window stay in for another cycle") else Seq.empty)
+      else Seq.empty) ++
+      (if (selling && units < ZcSeries.lot(pool)) Seq("these units claim less than one raw unit of the currency, which rounds to nothing") else Seq.empty)
+  }
+
+  /** POST /sigmafi/zc/asks[/check]: a `SaleOrder` or a `PricedAsk` selling a proven bond unit, shares, or units of a series. */
   def createAsk(body: JsObject, send: Boolean): JsObject = checked("createAsk", send)(withCtx { ctx =>
     val v = view
     val m = matcher(v)
+    // A pool the tracker did not see minted is proven by one read, which `m` then knows
+    (body \ "tokenId").asOpt[String].map(_.toLowerCase).filter(m.book.pools.contains).foreach(resolver.origin(_, newBudget()))
     val draft = ZcDrafts.askOf(body, m)
     val claim = m.claimOf(draft.token.tokenId).toOption
     val bond = claim.flatMap(c => m.book.bonds.get(c._1)).map(b => ZcBondTerms.of(b.record))
     if (bond.exists(b => v.oracle.exists(o => ZcRules.belowOwnRatio(b, o.price))))
       refuse("the bond is under its own ratio: liquidate it, which pays its holder the repayment and 5%, rather than sell it")
     val box = ZcUserTransactions.askBox(draft, ownHash)
+    val pool = m.unitPool(draft.token.tokenId)
     val terms = Json.obj("contract" -> draft.script.kind.name, "tokenId" -> draft.token.tokenId,
-      "units" -> draft.token.amount.toString, "bondId" -> claim.map(_._1), "unitsPerBond" -> claim.map(_._2.toString),
+      "units" -> draft.token.amount.toString, "bondId" -> claim.map(_._1), "unitsPerBond" -> claim.map(_._2.toString)) ++
+      seriesOf(m, pool, draft.token.amount) ++ Json.obj(
       "pricingHash" -> draft.pricingHash, "terms" -> draft.terms.map(_.toString),
       "closingFeeNanoErg" -> draft.box.value.toString)
     // A full fill hands the box's own nanoERG to whoever fills it, so a fixed ERG ask at or under it sells for nothing net.
@@ -179,8 +199,12 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       ZcRules.fixedPrice(draft, draft.token.amount) <= draft.box.value)
       Seq(s"the whole ask is priced at or under the ${draft.box.value} nanoERG its own box holds, which goes to whoever " +
         "fills it: a buyer would pay nothing net") else Seq.empty
-    post(ctx, "createAsk", "ask", box, terms, warnings, body ++ Json.obj("type" -> "ask"), m, send)
+    post(ctx, "createAsk", "ask", box, terms, warnings ++ pool.toSeq.flatMap(unitNotes(m, _, draft.token.amount, selling = true)),
+      body ++ Json.obj("type" -> "ask"), m, send)
   })
+
+  private def seriesOf(m: ZcMatcher, pool: Option[ZcSeriesPool], units: Long): JsObject = pool.fold(Json.obj())(p =>
+    Json.obj("series" -> new ZcJson(m, ZcKnown(resolver.knownOrigin, resolver.knownDisclosed, _ => false, _ => None)).seriesJson(p, units)))
 
   /**
    * POST /sigmafi/zc/lots[/check]: a lot auction selling a basket for the market's asset, falling from `opening` at
@@ -354,6 +378,10 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     if (claim.isLeft && m.book.shareVaults.contains(token))
       refuse(s"$token sits in a share vault naming a bond, but no standard share mint minted it: anyone can make such " +
         "a vault, so it claims nothing")
+    val named = m.book.pools.get(token).map(_.record)
+    named.flatMap(m.unprovenUnits).foreach(r => refuse(r))
+    named.filter(p => p.rules != ZcSeries.standardRules(p.market)).foreach(_ => refuse("the series runs rules this client does " +
+      "not know, so it cannot say what its units claim"))
     val liveBond = claim.toOption.flatMap(c => m.book.bonds.get(c._1)).map(_.record)
     liveBond.flatMap(b => ZcRules.claimRefusal(ZcBondTerms.of(b))).foreach(r => refuse(r))
     if (m.book.shareVaults.get(token).exists(_.record.dutch))
@@ -374,12 +402,13 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val seller = scriptOf(ask, pending(v, id), "seller", ownAware)
     val spend = ZcUserTransactions.buyAsk(ask, protocolInput(ctx, box), seller, units, price,
       pricedBond.map(b => dataInput(ctx, b.boxId)), oracle.map(o => dataInput(ctx, o.box.boxId)))
-    val warnings = claim.swap.toOption.map(r => s"the token is not a proven bond unit or shares ($r): it claims nothing").toSeq
+    val warnings = named.fold(claim.swap.toOption.map(r => s"the token is not a proven bond unit or shares ($r): it claims nothing").toSeq)(
+      unitNotes(m, _, units, selling = false))
     val terms = Json.obj("tokenId" -> token, "units" -> units.toString, "price" -> price.toString, "market" -> ask.market.name,
       "bondId" -> claim.toOption.map(_._1), "unitsPerBond" -> claim.toOption.map(_._2.toString),
       "yieldBps" -> liveBond.filter(_.market == ask.market).flatMap(b => claim.toOption.flatMap(c => yieldBps(BigInt(b.repayment) * units / c._2,
-        BigInt(price), b.maturity - (h + 1L)))))
-    val competing = claim.toOption.flatMap(_ => m.askSource(ZcOpen(ask, false)).toOption).toSeq.flatMap(src =>
+        BigInt(price), b.maturity - (h + 1L))))) ++ seriesOf(m, named, units)
+    val competing = m.source(ZcOpen(ask, false)).toOption.toSeq.flatMap(src =>
       m.offerStates(ask.market).filter(s => m.evaluate(s, src).isRight).take(ZcMatcher.MaxOffers).map(_.boxId))
     execute(ctx, "buyAsk", Some(ask.market), spend, Seq("payout", "continuation"), terms, Seq.empty, warnings, competing,
       if (ask.priced) h + QuoteBlocks else ask.expiry - 2L, body, send, snapshot, Seq.empty, None, includeOwn = ownAware)

@@ -64,11 +64,12 @@ final case class ZcSettlement(box: NodeBox, script: ZcScript, bondBoxId: String,
  * A `LendOffer`. `terms` is R5: 0 least yield, 1 and 2 least and most blocks to maturity, 3 batcher fee, 4 new-bond
  * fee reserve, 5 collateral floor, 6 expiry, 7 least price, 8 oracle age, 9 least auction floor, 10 most auction
  * expiry; a token offer adds 11 original capital, 12 ERG budget, 13 least fill, 14 reward budget; then the curve.
- * `predecessor` is the offer box a fill continued this one from, the suffix of R6.
+ * R6 is `policyHash`, the hash of the unit rule by which the offer buys units of series pools (`unitRule`, None when it
+ * buys none), and in a continuation the offer box a fill continued this one from (`predecessor`).
  */
 final case class ZcOffer(box: NodeBox, script: ZcScript, market: ZcMarket, ownerHash: String, terms: IndexedSeq[Long],
-                         policyHash: String, predecessor: Option[String], fractional: IndexedSeq[Long],
-                         metadata: Seq[Array[Byte]], mintHash: Array[Byte]) extends ZcRecord {
+                         policyHash: String, unitRule: Option[String], predecessor: Option[String],
+                         fractional: IndexedSeq[Long], metadata: Seq[Array[Byte]], mintHash: Array[Byte]) extends ZcRecord {
   def namedHash: Option[String] = Some(ownerHash)
   def expiry: Long = terms(6)
   /** The least nanoERG the offer's continuation may hold after a fill. */
@@ -145,6 +146,74 @@ final case class ZcWrapVault(box: NodeBox, script: ZcScript) extends ZcRecord {
   def wrapped: NodeAsset = box.assets(1)
 }
 
+/** The hashes of the three expressions a series chooses at its mint. */
+final case class ZcSeriesRules(policy: String, pricing: String, settlement: String)
+
+/**
+ * A series' terms, R5 of its pool: 1 the shortest loan and 2 the maturity, 6 the deposit cutoff, 25 the ERG a SigUSD
+ * pool keeps and 26 the premium it pays for more, 27 the blocks of a cycle (0 for a series that closes).
+ */
+final case class ZcSeriesTerms(values: IndexedSeq[Long]) {
+  def minBlocks: Long = values(1)
+  def maturity: Long = values(2)
+  def cutoff: Long = values(6)
+  def ergTarget: Long = values(25)
+  def refillPremiumBps: Long = values(26)
+  def renews: Boolean = values(27) > 0L
+  /** The terms without the dates a renewal moves, which a renewed pool no longer shares with its mint request. */
+  def undated: IndexedSeq[Long] = ZcSeriesTerms.Dates.foldLeft(values)((v, i) => v.updated(i, 0L))
+}
+
+object ZcSeriesTerms {
+  final val Count = 30
+  /** With the most parameters a series' own rules may add. */
+  final val Most = 38
+  private val Dates = Seq(2, 6, 22, 29)
+}
+
+/** A series waiting to be minted, whose own id becomes its units'. Holds the series' slot tokens first. */
+final case class ZcSeriesRequest(box: NodeBox, script: ZcScript, market: ZcMarket, creatorHash: String,
+                                 terms: ZcSeriesTerms, rules: ZcSeriesRules) extends ZcRecord {
+  def namedHash: Option[String] = Some(creatorHash)
+  def slotToken: NodeAsset = box.assets.head
+}
+
+/**
+ * A series pool: the units not in circulation, the slot tokens, then its currency. `state` is R4: the count of its open
+ * loans, then their repayments, prices, slopes and reserves in all. Anyone can make a box under the pool script, so it
+ * proves nothing until [[ZcSeries.originRefusal]] finds the mint of its units.
+ */
+final case class ZcSeriesPool(box: NodeBox, script: ZcScript, market: ZcMarket, state: IndexedSeq[Long],
+                              terms: ZcSeriesTerms, rules: ZcSeriesRules) extends ZcRecord {
+  def namedHash: Option[String] = None
+  def unitId: String = box.assets.head.tokenId
+  def slotToken: String = box.assets(1).tokenId
+  /** Units in circulation. */
+  def supply: Long = ZcSeries.Issued - box.assets.head.amount
+  def loans: Long = state(0)
+  private def erg: Boolean = market.tokenId.isEmpty
+  /** What it holds of its currency now. */
+  def cash: Long = if (erg) box.value - ZcBoxes.MinBox else box.assets.lift(2).fold(0L)(_.amount)
+  /** A SigUSD pool's own ERG, which pays for its loans' boxes, reserves and fees. */
+  def ergHeld: Long = if (erg) 0L else box.value - ZcBoxes.MinBox
+}
+
+/**
+ * One loan in a series' custody. While `holding`, it has the bond unit first and the slot token after it; once pulled,
+ * the slot token first. `terms` is R8: 0 the repayment, 1 the price paid, 10 the slope, 11 the reserve counted.
+ */
+final case class ZcSeriesSlot(box: NodeBox, script: ZcScript, market: ZcMarket, unitId: String, terms: IndexedSeq[Long],
+                              holding: Boolean) extends ZcRecord {
+  def namedHash: Option[String] = None
+  /** The bond it holds a unit of, before its pull. */
+  def asset: Option[String] = if (holding) box.assets.headOption.map(_.tokenId) else None
+  def marker: NodeAsset = box.assets(if (holding) 1 else 0)
+  def face: Long = terms(0)
+  def price: Long = terms(1)
+  def slope: Long = terms(10)
+  def reserve: Long = terms(11)
+}
+
 /** The USD oracle pool box: R4 the price in nanoERG per USD, R5 its epoch. */
 final case class ZcOracle(box: NodeBox, price: Long, epoch: Int)
 
@@ -188,6 +257,11 @@ object ZcBoxes {
       case ZcKind.FractionalVault | ZcKind.DutchAuctionVault => shareVault(box, script)
       case ZcKind.WrapMint => wrapRequest(box, script)
       case ZcKind.WrapVault => wrapVault(box, script)
+      case ZcKind.SeriesMint => seriesRequest(box, script)
+      case ZcKind.SeriesPool => seriesPool(box, script)
+      case ZcKind.SeriesSlot => seriesSlot(box, script)
+      // Resting series orders are not read
+      case ZcKind.SeriesIntent | ZcKind.SeriesProtected => None
     }
   }.toOption.flatten
 
@@ -252,12 +326,18 @@ object ZcBoxes {
     if offerAssetsValid(box, m)
     owner <- bytes(box, 4) if owner.length == 32
     terms <- longs(box, 5) if offerTermsShape(m, terms.length)
-    policyRecord <- bytes(box, 6) if policyRecord.length == 32 || policyRecord.length == 64
+    rules <- bytes(box, 6).map(hex) if rules.length == 128 || rules.length == 192
     fractional <- longs(box, 7)
     metadata <- bytesList(box, 8)
     mint <- bytes(box, 9)
-  } yield ZcOffer(box, script, m, hex(owner), terms, hex(policyRecord.take(32)),
-    Some(policyRecord.drop(32)).filter(_.length == 32).map(hex), fractional, metadata, mint)
+  } yield ZcOffer(box, script, m, hex(owner), terms, rules.take(64), Some(rules.slice(64, 128)).filter(_ != NoUnits),
+    Some(rules.drop(128)).filter(_.nonEmpty), fractional, metadata, mint)
+
+  /** What stands for a unit rule in the R6 of an offer that buys no units. */
+  private final val NoUnits = "00" * 32
+
+  /** The 64 bytes, in hex, every R6 of an offer starts with: its policy's hash, then its unit rule's or zeros. */
+  def offerRules(policyHash: String, unitRule: Option[String]): String = policyHash + unitRule.getOrElse(NoUnits)
 
   private def offerTermsShape(m: ZcMarket, size: Int): Boolean = {
     val base = offerBase(m)
@@ -318,6 +398,45 @@ object ZcBoxes {
   private def wrapVault(box: NodeBox, script: ZcScript): Option[ZcWrapVault] =
     if (box.assets.size != 2 || box.assets.head.amount != 2L || box.additionalRegisters.values.nonEmpty) None
     else Some(ZcWrapVault(box, script))
+
+  /** R7 names the creator, then the three rules; R8 is the mint fee and the pool's own ERG, then the terms. */
+  private def seriesRequest(box: NodeBox, script: ZcScript): Option[ZcSeriesRequest] = for {
+    m <- market(script)
+    hashes <- bytes(box, 7).map(hex) if hashes.length == 256
+    config <- longs(box, 8) if seriesTermsShape(config.length - 2)
+    if box.assets.size == (if (m.tokenId.isEmpty) 1 else 2) && box.assets.head.amount == Long.MaxValue
+    if m.tokenId.forall(_ == box.assets(1).tokenId)
+  } yield ZcSeriesRequest(box, script, m, hashes.take(64), ZcSeriesTerms(config.drop(2)),
+    ZcSeriesRules(hashes.slice(64, 128), hashes.slice(128, 192), hashes.drop(192)))
+
+  /**
+   * R6 is what the pool trusts: its policy, slot script, intent script, pricing and settlement. One that names another
+   * slot or intent script than the pins is not read. Its units always keep the majority, which no other box can hold.
+   */
+  private def seriesPool(box: NodeBox, script: ZcScript): Option[ZcSeriesPool] = for {
+    m <- market(script)
+    if box.assets.size == 2 || (box.assets.size == 3 && m.tokenId.contains(box.assets(2).tokenId))
+    if box.assets.head.amount > ZcSeries.MaxUnits && box.assets.head.amount < ZcSeries.Issued
+    state <- longs(box, 4) if state.length == 5
+    terms <- longs(box, 5) if seriesTermsShape(terms.length)
+    pins <- bytes(box, 6).map(hex) if pins.length == 320
+    if pins.slice(64, 128) == ZcContracts.script(ZcKind.SeriesSlot, Some(m)).treeHash &&
+      pins.slice(128, 192) == ZcContracts.script(ZcKind.SeriesIntent, Some(m)).treeHash
+  } yield ZcSeriesPool(box, script, m, state, ZcSeriesTerms(terms),
+    ZcSeriesRules(pins.take(64), pins.slice(192, 256), pins.drop(256)))
+
+  private def seriesTermsShape(size: Int): Boolean = size >= ZcSeriesTerms.Count && size <= ZcSeriesTerms.Most
+
+  /** R7 names the series, the borrower and the settlement rule; R9 is 0 while the slot holds its bond unit. */
+  private def seriesSlot(box: NodeBox, script: ZcScript): Option[ZcSeriesSlot] = for {
+    m <- market(script)
+    ids <- bytes(box, 7).map(hex) if ids.length == 192
+    terms <- longs(box, 8) if terms.length >= SlotTerms && terms.length <= SlotTerms + ZcSeriesTerms.Most - ZcSeriesTerms.Count
+    state <- byte(box, 9) if state >= 0 && state <= 2
+    if box.assets.size >= (if (state == 0) 2 else 1)
+  } yield ZcSeriesSlot(box, script, m, ids.take(64), terms, state == 0)
+
+  private final val SlotTerms = 14
 
   // ─── registers ───────────────────────────────────────────────────────────
 

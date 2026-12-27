@@ -84,7 +84,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
     }
     val offerScript = ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg))
     val in = seeded(ctx, UTXO(offerScript.contract, capital, Seq.empty,
-      Seq(bytes(lenderHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
+      Seq(bytes(lenderHash), longs(terms: _*), bytes(offerRules(ZcMarket.Erg)),
         longs(frac: _*), ZcUserTransactions.bytesList(meta), ErgoValue.of(sigma.Colls.fromArray(mint),
           org.ergoplatform.appkit.scalaapi.scalaByteType)), Some(h - 10)))
     read[ZcOffer](nodeOf(in)) -> in
@@ -99,7 +99,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       capital, spendBudget, 100L, rewardBudget)
     val in = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.SigUsd)).contract, ergFees,
       Seq(tok(SigUsd, capital)),
-      Seq(bytes(lenderHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.SigUsd)),
+      Seq(bytes(lenderHash), longs(terms: _*), bytes(offerRules(ZcMarket.SigUsd)),
         longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10)))
     read[ZcOffer](nodeOf(in)) -> in
   }
@@ -253,7 +253,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val (expOrder, expOrderIn) = ergOrder(ctx, h, expiryOffset = -5L)
       val expOfferIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract, Erg, Seq.empty,
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong - 5, 1L, 30L, 0L, 0L),
-          bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)), longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")),
+          bytes(offerRules(ZcMarket.Erg)), longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")),
         Some(h - 50)))
       val expOffer = read[ZcOffer](nodeOf(expOfferIn))
       val expAskIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.SaleOrder, Some(ZcMarket.Erg)).contract, MinBox + Fee,

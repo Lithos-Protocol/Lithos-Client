@@ -99,10 +99,14 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
       val raw = ZcUserTransactions.offerBox(draft, ownHash)
       val minBefore = ZcSizing.bytes(ctx, raw).toLong * 360L
       val box = raw.setValue(minBefore + 1000L)
-      val after = ZcUserTransactions.offerAfterFirstFill(box, draft.policyHash)
+      val after = ZcUserTransactions.offerAfterFirstFill(box, draft)
       ZcSizing.bytes(ctx, after) shouldBe ZcSizing.bytes(ctx, box) + 32
       ZcSizing.refusal(ctx, box) shouldBe None
       ZcSizing.refusal(ctx, after).get should include("under the")
+      // What the matcher keeps for a continuation covers the box a fill leaves
+      val node = ZcBatchTransactions.nodeBoxOf(box.toInput(ctx, org.ergoplatform.sdk.ErgoId.create("f0" * 32), 0).input, "f0" * 32, 0)
+      ZcSizing.offerRestLeast(node) should be >= ZcSizing.bytes(ctx, after).toLong * 360L
+      ZcSizing.offerRestLeast(node) should be <= (ZcSizing.bytes(ctx, after).toLong + 8L) * 360L
     }
   }
 

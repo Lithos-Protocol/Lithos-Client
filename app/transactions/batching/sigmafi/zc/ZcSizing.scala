@@ -24,8 +24,8 @@ object ZcSizing {
    */
   final val MaxCollateralTokens = 30
 
-  /** An offer continuation's R6: a 32-byte policy hash and the 32-byte predecessor id, with its type and length. */
-  private final val OfferRestR6Bytes = 66
+  /** An offer continuation's R6: its policy hash, unit rule hash and predecessor id, 32 bytes each, with type and length. */
+  private final val OfferRestR6Bytes = 98
 
   def perByte(ctx: BlockchainContext): Long = BoxMinimum.perByte(ctx)
 

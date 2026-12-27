@@ -102,8 +102,9 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
   /** GET /sigmafi/zc/markets/:market/asks */
   def asks(market: String, coverage: Option[Long], kind: Option[String], matchable: Option[Boolean], grid: Option[Boolean],
            from: Option[Long], to: Option[Long], sort: Option[String], cursor: Option[String], limit: Option[Int],
-           ifRevision: Option[Long]): Action[AnyContent] =
-    heavyRead(ifRevision)(authed => reads.asks(market, filters(coverage, kind, matchable, grid), from, to, sort, cursor, limit, includeOwn = authed))
+           markets: Option[String], ifRevision: Option[Long]): Action[AnyContent] =
+    heavyRead(ifRevision)(authed => reads.asks(market, filters(coverage, kind, matchable, grid), from, to, sort, cursor, limit,
+      includeOwn = authed, all = everyMarket(markets)))
 
   /** GET /sigmafi/zc/markets/:market/offers */
   def offers(market: String, coverage: Option[Long], kind: Option[String], matchable: Option[Boolean], grid: Option[Boolean],

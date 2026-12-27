@@ -73,11 +73,13 @@ final case class ZcEntry(record: ZcRecord, height: Int) {
  * The box whose id is `token` was spent as INPUTS(0) of `txId` under a minting contract and the token exists:
  * zcs1's origin proof for a bond asset (`Order`, `PricedOrder`), shares (a share mint request) or a receipt
  * (`WrapMint`). For shares `terms` is the request's R8 (N, fees, auction) and `held` the bond unit it held; for a
- * receipt `held` is the wrapped token. `height` is None while the transaction is in the mempool. `created` is the
+ * receipt `held` is the wrapped token. For a series' units `terms` are the series' terms, `held` its slot token and
+ * `rules` the ones it chose. `height` is None while the transaction is in the mempool. `created` is the
  * spent box's own creation height, which decides how long offers and series take the token as proven.
  */
 final case class ZcOrigin(token: String, kind: ZcKind, market: Option[ZcMarket], txId: String, height: Option[Int],
-                          terms: IndexedSeq[Long], held: Option[NodeAsset], created: Option[Int] = None)
+                          terms: IndexedSeq[Long], held: Option[NodeAsset], created: Option[Int] = None,
+                          rules: Option[ZcSeriesRules] = None)
 
 object ZcOrigin {
   def of(minter: ZcRecord, txId: String, height: Option[Int]): ZcOrigin = minter match {
@@ -85,6 +87,8 @@ object ZcOrigin {
       r.box.assets.headOption, Some(r.box.creationHeight))
     case r: ZcWrapRequest => ZcOrigin(r.boxId, r.script.kind, None, txId, height, IndexedSeq.empty, Some(r.wrapped),
       Some(r.box.creationHeight))
+    case r: ZcSeriesRequest => ZcOrigin(r.boxId, r.script.kind, Some(r.market), txId, height, r.terms.values,
+      Some(r.slotToken), Some(r.box.creationHeight), Some(r.rules))
     case r => ZcOrigin(r.boxId, r.script.kind, r.script.market, txId, height, IndexedSeq.empty, None,
       Some(r.box.creationHeight))
   }
@@ -132,8 +136,9 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
   def namedBy(partyHash: String): Seq[ZcEntry] = byParty.getOrElse(partyHash, Set.empty).toSeq.flatMap(boxes.get)
 
   /**
-   * The state box of a bond asset, share or receipt: the one live bond or settlement holding two units, the
-   * share vault holding N+1 shares, or the wrap vault holding two receipts. None when no box or several do.
+   * The state box of a bond asset, share, receipt or series unit: the one live bond or settlement holding two units,
+   * the share vault holding N+1 shares, the wrap vault holding two receipts, or the pool holding the units not in
+   * circulation. None when no box or several do.
    */
   def stateOf(token: String): Option[ZcEntry] = holding(token).filter(isState) match {
     case Seq(one) => Some(one)
@@ -168,7 +173,7 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
       val minter = tx.inputs.headOption.flatMap(b.boxes.get).map(_.record).filter(isMinter).orElse(tx.resolvedFirstMinter)
       val allowUnseenMinter = b.minterCut && !tx.hasResolvedFirstInput
       // The tokens whose state box this transaction spends: the only way two units or N+1 shares can move
-      val moved = tx.inputs.flatMap(b.boxes.get).filter(isState).flatMap(firstToken).toSet
+      val moved = tx.inputs.flatMap(b.boxes.get).flatMap(e => movable(e.record)).toSet
       tx.inputs.foreach { in =>
         b.boxes.get(in).foreach { gone =>
           b.remove(gone)
@@ -240,10 +245,10 @@ object ZcBook {
 
   /** The kinds whose box is a token's state box. */
   val StateKinds: Set[ZcKind] = Set(ZcKind.Bond, ZcKind.BondVault, ZcKind.FractionalVault, ZcKind.DutchAuctionVault,
-    ZcKind.WrapVault)
+    ZcKind.WrapVault, ZcKind.SeriesPool)
 
   val MinterKinds: Set[ZcKind] = Set(ZcKind.Order, ZcKind.PricedOrder, ZcKind.FractionalMint, ZcKind.DutchAuctionMint,
-    ZcKind.WrapMint)
+    ZcKind.WrapMint, ZcKind.SeriesMint)
 
   def isState(e: ZcEntry): Boolean = StateKinds.contains(e.record.script.kind)
 
@@ -251,8 +256,19 @@ object ZcBook {
 
   /** The kinds whose spending as INPUTS(0) mints a token named after the spent box. */
   def isMinter(r: ZcRecord): Boolean = r match {
-    case _: ZcOrder | _: ZcShareRequest | _: ZcWrapRequest => true
+    case _: ZcOrder | _: ZcShareRequest | _: ZcWrapRequest | _: ZcSeriesRequest => true
     case _ => false
+  }
+
+  /**
+   * The tokens spending `r` lets a new box hold as proof: a state box's own, and the slot token, which only a series' pool
+   * and its genuine slots ever hold.
+   */
+  private[zc] def movable(r: ZcRecord): Seq[String] = r match {
+    case p: ZcSeriesPool => Seq(p.unitId, p.slotToken)
+    case s: ZcSeriesSlot => Seq(s.marker.tokenId)
+    case _ if StateKinds.contains(r.script.kind) => r.box.assets.headOption.map(_.tokenId).toSeq
+    case _ => Seq.empty
   }
 
   /**
@@ -260,14 +276,17 @@ object ZcBook {
    * or its mint, so one made any other way is hand-made and proves nothing. Once a state box was cut (`stateCut`)
    * any state box joins on value alone; if only minters were cut (`minterCut`), a fresh EIP-4 mint naming `INPUTS(0)`
    * is still admitted while forged copies of unrelated existing tokens stay rejected. Downstream consumers
-   * (`ZcMatcher`, `ZcReads`, `ZcCollateralArb`) still verify `resolver.origin` before trusting any state box.
+   * (`ZcMatcher`, `ZcReads`, `ZcCollateralArb`) still verify `resolver.origin` before trusting any state box. A series
+   * slot joins only when its slot token comes from the pool or another slot.
    */
   private[zc] def admissible(r: ZcRecord, moved: Set[String], minter: Option[ZcRecord], firstInput: Option[String],
-                             stateCut: Boolean, minterCut: Boolean): Boolean =
-    !StateKinds.contains(r.script.kind) || stateCut || r.box.assets.headOption.exists { t =>
+                             stateCut: Boolean, minterCut: Boolean): Boolean = r match {
+    case s: ZcSeriesSlot => stateCut || moved.contains(s.marker.tokenId)
+    case _ => !StateKinds.contains(r.script.kind) || stateCut || r.box.assets.headOption.exists { t =>
       moved.contains(t.tokenId) || minter.exists(_.boxId == t.tokenId) ||
         (minterCut && firstInput.contains(t.tokenId))
     }
+  }
 
   /**
    * `history` with its oldest blocks dropped while the boxes it holds for undoing exceed `cap`, keeping the newest
@@ -534,8 +553,7 @@ object ZcMempool {
             .flatMap(in => book.boxes.get(in.boxId).map(_.record).orElse(read.get(in.boxId).map(_.record)))
             .filter(ZcBook.isMinter)
           val moved = tx.inputs.flatMap(in => book.boxes.get(in.boxId).map(_.record).orElse(read.get(in.boxId).map(_.record)))
-            .filter(r => ZcBook.StateKinds.contains(r.script.kind))
-            .flatMap(_.box.assets.headOption.map(_.tokenId)).toSet
+            .flatMap(ZcBook.movable).toSet
           zcOuts.foreach { p =>
             if (!read.contains(p.record.boxId) &&
               ZcBook.admissible(p.record, moved, minter, tx.inputs.headOption.map(_.boxId), book.stateCut, book.minterCut)) {

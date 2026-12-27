@@ -54,13 +54,13 @@ object ZcMarketFixtures {
   def ergOffer(boxId: String, value: Long = 10 * Erg, fee: Long = 5000000L, minYield: Long = 700L,
                curve: Seq[(Long, Long)] = Seq(820L -> 21600L, 940L -> 131400L), floor: Long = 15000L,
                min: Long = 720L, max: Long = 262800L, shareBounds: Option[(Long, Long)] = None, owner: Int = 2,
-               metadata: Seq[String] = Seq.empty): NodeBox = {
+               metadata: Seq[String] = Seq.empty, rules: String = offerRules()): NodeBox = {
     val (aFloor, aExpiry) = shareBounds.getOrElse((0L, 0L))
     box(boxId, tree(ZcKind.LendOffer), value, Seq.empty,
       regs(bytes(hashOf(party(owner))),
         longs(Seq(minYield, min, max, fee, 50000000L, floor, H + 5000L, 1L, 30L, aFloor, aExpiry) ++
           curve.flatMap { case (y, d) => Seq(y, d) }: _*),
-        bytes(expr(ZcExpression.CollateralPolicy)), longs(), bytesList(metadata: _*), bytes("")))
+        bytes(rules), longs(), bytesList(metadata: _*), bytes("")))
   }
 
   /** A live ERG bond for `asset` under the oracle rule, started at `start`. */

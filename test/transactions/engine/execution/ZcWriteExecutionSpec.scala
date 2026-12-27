@@ -3,12 +3,12 @@ package transactions.engine.execution
 import api.LithosApiErrors.{LithosStateChanged, LithosUnprocessable}
 import api.zc.ZcDrafts
 import configs.ZcConfig
-import node.model.{NodeAsset, NodeBox, NodeRegisters, WalletBalances}
+import node.model.{IndexedBox, IndexedTransaction, NodeAsset, NodeBox, NodeRegisters, WalletBalances}
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit.{BlockchainContext, SignedTransaction}
 import org.ergoplatform.sdk.ErgoId
-import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.when
+import org.mockito.ArgumentMatchers.{any, anyString}
+import org.mockito.Mockito.{doAnswer, when}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -34,7 +34,7 @@ import scala.util.Success
  * comes back as a quote listing it and as 422 on a send, and a send refuses a box a fresh mempool shows spent, or a
  * quote that moved past the body's limits, before anything is reserved or signed.
  */
-class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually {
+class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually with org.scalatest.LoneElement {
 
   import transactions.batching.sigmafi.zc.ZcFixtures.{Erg => _, _}
 
@@ -55,7 +55,8 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually {
   private def world(orderSpentInMempool: Boolean = false, bondSpentInMempool: Boolean = false,
                     walletHoldsUnit: Boolean = false, bondMatured: Boolean = false,
                     bondOwnedByMe: Boolean = true,
-                    capability: Seq[String] => Set[String] = _ => Set.empty): World = {
+                    capability: Seq[String] => Set[String] = _ => Set.empty,
+                    more: Seq[NodeBox] = Seq.empty, minted: Map[String, IndexedBox] = Map.empty): World = {
     val c = new ScriptedChain
     val (ctx0, _, wallet) = FakeNodeContext(c.api)
     val ownHash = Hex.toHexString(wallet.contract.hashedPropBytes)
@@ -88,8 +89,13 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually {
     val h = ctx0.getClient.execute(_.getHeight)
     c.extend(h - 40, h)
     c.indexed = h
-    c.scans(Seq(order, bond, authBox).map(b => LDNodeFixtures.indexed(b, h - 10)): _*)
-    val boxes = Seq(order, bond, authBox).map(b => b.boxId -> b).toMap
+    c.scans((Seq(order, bond, authBox) ++ more).map(b => LDNodeFixtures.indexed(b, h - 10)): _*)
+    doAnswer(inv => Success(minted.get(inv.getArgument[String](0)))).when(c.api).indexedBoxById(anyString())
+    val trees = more.map(b => b.transactionId -> b).toMap
+    doAnswer(inv => Success(trees.get(inv.getArgument[String](0)).map(b => IndexedTransaction(b.transactionId, Seq.empty, Seq.empty,
+      wallet.signableTrees.toSeq.map(t => IndexedBox(b.copy(ergoTree = t), "", h - 10, 1L)), h - 10, 1, "", 0L, 0, 0L, 100))))
+      .when(c.api).indexedTransactionById(anyString())
+    val boxes = (Seq(order, bond, authBox) ++ more).map(b => b.boxId -> b).toMap
     when(c.api.boxesWithPoolByIds(any[Seq[String]])).thenAnswer(inv =>
       Success(inv.getArgument[Seq[String]](0).flatMap(boxes.get)))
     when(c.api.walletBalancesWithUnconfirmed()).thenReturn(Success(WalletBalances(h, 5 * Erg,
@@ -130,6 +136,57 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually {
 
     val failingCap = world(capability = _ => throw api.LithosApiErrors.LithosUnavailable("pool index incomplete"))
     an[api.LithosApiErrors.LithosUnavailable] should be thrownBy failingCap.exec.createOrder(orderBody(rawLpNft), send = true)
+  }
+
+  /** An ERG series past its cutoff holding one good loan and one liquidated, an ask of its units, and the write layer over them. */
+  private def pooled(proven: Boolean = true)(f: (ZcWriteExecution, ZcSeriesWorld, NodeBox) => Unit): Unit = {
+    val client = FakeNodeContext.offlineClient()
+    client.execute { ctx: BlockchainContext =>
+      val w = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight - 20)
+      val Seq(good, lost) = Seq("81", "11").map(b => w.loan(b * 32))
+      val ask = w.ask(20 * Erg)
+      val boxes = Seq(w.pool(Seq(good, lost)), ask, good.slot, good.bond, w.pulled(lost), w.oracle(ctx.getHeight - 3))
+      f(world(more = boxes, minted = if (proven) Map(w.units -> w.spent(w.minting)) else Map.empty).exec, w, ask)
+    }
+  }
+  private def notes(j: JsObject, field: String): Seq[String] = (j \ field).as[Seq[String]]
+
+  "An offer check" should "name the unit rule it posts, by default and unless told not to" in {
+    val exec = world().exec
+    val body = Json.obj("market" -> "ERG", "capital" -> "10000000000", "minYieldBps" -> 500, "floorBps" -> 13000)
+    val terms = (exec.createOffer(body, send = false) \ "terms").as[JsObject]
+    ((terms \ "pooledUnits").as[Boolean], (terms \ "unitRuleHash").as[String]) shouldBe ((true, expr(ZcExpression.SeriesUnitClaim)))
+    val none = (exec.createOffer(body ++ Json.obj("pooledUnits" -> false), send = false) \ "terms").as[JsObject]
+    ((none \ "pooledUnits").as[Boolean], (none \ "unitRuleHash").asOpt[String]) shouldBe ((false, None))
+  }
+
+  "An ask of pooled units" should "be posted with what they claim, and refused when no series mint made their pool" in {
+    def body(w: ZcSeriesWorld) = Json.obj("tokenId" -> w.units, "units" -> "1000000000", "pricing" -> Json.obj("kind" -> "fixed", "price" -> "900000000"))
+    pooled() { (exec, w, _) =>
+      val quote = exec.createAsk(body(w), send = false)
+      notes(quote, "refusals") shouldBe empty
+      (quote \ "terms" \ "contract").as[String] shouldBe "SaleOrder"
+      (quote \ "terms" \ "series" \ "loans" \ "counted").as[Int] shouldBe 1
+      notes(quote, "warnings").loneElement should include("1 of the series' 2 loans count as nothing here: it was liquidated")
+    }
+    pooled(proven = false) { (exec, w, _) =>
+      (the[api.LithosApiErrors.LithosBadRequest] thrownBy exec.createAsk(body(w), send = false)).reason should include("claims nothing")
+    }
+  }
+
+  it should "be bought with what they repay and when, and refused when unproven" in {
+    pooled() { (exec, w, ask) =>
+      val quote = exec.buyAsk(ask.boxId, Json.obj("units" -> (w.supply / 2).toString), send = false)
+      notes(quote, "refusals") shouldBe empty
+      (quote \ "terms" \ "price").as[String] shouldBe (10 * Erg).toString
+      val half = w.repays(Seq(w.loan("81" * 32))) / 2
+      (quote \ "terms" \ "series" \ "repays" \ "units").as[String] shouldBe half.toString
+      notes(quote, "warnings").mkString should (include(s"redeemed from the pool from height ${w.maturity}") and not include "claims nothing")
+      (quote \ "receivesTokens").as[Seq[JsObject]].map(t => (t \ "tokenId").as[String]) should contain(w.units)
+    }
+    pooled(proven = false) { (exec, _, ask) =>
+      notes(exec.buyAsk(ask.boxId, Json.obj(), send = false), "refusals").loneElement should include("origin is unverified")
+    }
   }
 
   "A fill check" should "quote the bond it creates and the unit this wallet receives, signing nothing" in {

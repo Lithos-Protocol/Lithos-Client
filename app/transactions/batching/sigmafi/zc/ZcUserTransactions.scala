@@ -146,9 +146,9 @@ object ZcUserTransactions {
     UTXO(contract(o), o.box.value, tokens(o), core ++ extra, if (o.priced) Some(height) else None)
   }
 
-  /** `offer` as its first fill leaves it: R6 grows from the policy hash to the policy hash and a 32-byte box id. */
-  def offerAfterFirstFill(offer: UTXO, policyHash: String): UTXO =
-    offer.withRegNum(6, raw(Hex.decode(policyHash) ++ new Array[Byte](32)))
+  /** `box`, the box of draft offer `o`, as its first fill leaves it: R6 grows by a 32-byte box id. */
+  def offerAfterFirstFill(box: UTXO, o: ZcOffer): UTXO =
+    box.withRegNum(6, bytes(ZcBoxes.offerRules(o.policyHash, o.unitRule) + "00" * 32))
 
   /**
    * The offer box a draft offer describes, naming `owner` by hash. One that delivers shares carries their zcs1
@@ -158,7 +158,8 @@ object ZcUserTransactions {
     val metadata = if (o.fractional.size < 8) Seq.empty[Array[Byte]]
       else ZcMetadata.shares(o.market, Some(ZcMetadata.Auction(o.fractional(3), o.fractional(4), o.fractional(5),
         o.fractional(6), o.fractional(7))), None).map(_.getBytes(UTF_8))
-    UTXO(contract(o), o.box.value, tokens(o), Seq(bytes(ownerHash), longs(o.terms), bytes(o.policyHash),
+    UTXO(contract(o), o.box.value, tokens(o), Seq(bytes(ownerHash), longs(o.terms),
+      bytes(ZcBoxes.offerRules(o.policyHash, o.unitRule)),
       longs(o.fractional), bytesList(metadata), raw(o.mintHash)))
   }
 

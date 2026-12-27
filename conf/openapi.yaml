@@ -6451,6 +6451,14 @@ paths:
         marking listings owned by or whose underlying live bond belongs to this wallet as borrower. Unconfirmed
         boxes are included and boxes a pending transaction spends are not. `from` and `to` keep rows with that
         many blocks to maturity.
+
+
+        With `markets=all`, asks selling units of series pools are listed too, as kind `units`. Each has `series`: the
+        pool (`seriesId`, `poolBoxId`, `cutoff`, `maturity`, `renews`, `circulating`, `cash`), what all units and these
+        `repays` at maturity, and its `loans`: the `count`, how many are `counted`, and for each one `left` out the reason.
+        A loan counts while it is live and covered at its own ratio; a lend offer may ask for more. `reason` says why
+        `repays` is null. An ask of units is `paused` before its series' deposit cutoff, when offers do not buy it yet,
+        and once the series has matured. Without `markets=all` they are left out and counted in `hiddenUnits`.
       operationId: listZcAsks
       tags:
         - sigmafi-zc
@@ -6465,6 +6473,7 @@ paths:
         - $ref: '#/components/parameters/ZcSort'
         - $ref: '#/components/parameters/ZcCursor'
         - $ref: '#/components/parameters/ZcLimit'
+        - $ref: '#/components/parameters/ZcMarkets'
         - $ref: '#/components/parameters/ZcIfRevision'
       responses:
         '200':
@@ -6483,10 +6492,10 @@ paths:
     get:
       summary: List lend offers
       description: >
-        Lend offers in one market with their curves, budgets, current batcher reward and status. Pre-upgrade
-        live `LendOffer` boxes remain tracked, viewable, matchable, and cancellable and carry `legacy: true`
-        (new offers created via `POST /sigmafi/zc/offers` always use the upgraded contract). Pass the `api_key`
-        header to populate `mine`. `from` and `to` keep offers whose maturity window reaches that many blocks.
+        Lend offers in one market with their curves, budgets, current batcher reward and status. `pooledUnits` says
+        whether an offer also buys units of series pools: `true`, `false`, or `"unknown"` when it names a unit rule this
+        client does not know, whose units it then never matches. Pass the `api_key` header to populate `mine`. `from` and
+        `to` keep offers whose maturity window reaches that many blocks.
       operationId: listZcOffers
       tags:
         - sigmafi-zc
@@ -6620,7 +6629,8 @@ paths:
     get:
       summary: What a box would match
       description: >
-        For an offer, what it would buy now in the zcs1 matching order. For an order or ask, the offers that
+        For an offer, what it would buy now in the zcs1 matching order; a row for units of a series pool has `kind`
+        `units` and no cover. For an order or ask, the offers that
         would take it. Any box id in an offer's or ask's chain resolves to its current box. Pass the `api_key`
         header to populate `borrowedByMe`.
       operationId: getZcMatches
@@ -6988,9 +6998,10 @@ paths:
     post:
       summary: Create an ask
       description: >
-        Sell bond units or shares
+        Sell bond units, shares or units of a series pool
         this wallet holds: a `SaleOrder` at a fixed price, or a `PricedAsk` at a yield or behind a sale guard. A bond
-        under its own ratio is refused.
+        under its own ratio is refused. Units of a series sell at a fixed price only, in the series' own currency, and
+        are refused when no series mint made the pool holding their reserve.
       operationId: createZcAsk
       security:
         - ApiKeyAuth: []
@@ -7171,8 +7182,9 @@ paths:
     post:
       summary: Buy from an ask
       description: >
-        Buy `units` (default all) of an ask; the units arrive in this wallet. Shares whose mint is not proven are
-        refused; a token that is not a proven bond unit or shares is bought with a warning.
+        Buy `units` (default all) of an ask; the units arrive in this wallet. Shares and units of a series whose mint is
+        not proven are refused; any other token that is not a proven bond unit or shares is bought with a warning. Units of
+        a series are redeemed from its pool from maturity on, and the quote's `terms.series` says what they repay.
       operationId: buyZcAsk
       security:
         - ApiKeyAuth: []
@@ -8855,10 +8867,20 @@ components:
       name: kind
       required: false
       description: >
-        `all`, `new` (borrow orders), `resale` (bond units and shares) or `shares`. Default `all`.
+        `all`, `new` (borrow orders), `resale` (bond units and shares), `shares`, or `units` (units of series pools).
+        Default `all`. On asks, `units` needs `markets=all`. On offers, `shares` and `units` keep those that buy them.
       schema:
         type: string
-        enum: [all, new, resale, shares]
+        enum: [all, new, resale, shares, units]
+    ZcMarkets:
+      in: query
+      name: markets
+      required: false
+      description: >
+        `all` lists asks of units of series pools too.
+      schema:
+        type: string
+        enum: [all]
     ZcMatchable:
       in: query
       name: matchable
@@ -9477,8 +9499,15 @@ components:
             maxExpiry: {type: integer, format: int64}
         delivery:
           type: object
-          description: "`{ kind: unit }`, or `{ kind: selective or dutch, openingBps, floorBps, length, expiry, mintFeeNanoErg, pullFeeNanoErg, shareCount }`, checked and defaulted as a fractionalize body is."
+          description: "How bond units arrive: `{ kind: unit }`, or `{ kind: selective or dutch, openingBps, floorBps, length, expiry, mintFeeNanoErg, pullFeeNanoErg, shareCount }`, checked and defaulted as a fractionalize body is."
           additionalProperties: true
+        pooledUnits:
+          type: boolean
+          default: true
+          description: >
+            Also buy units of series pools, from a pool's deposit cutoff to its maturity, by the offer's own yield, term
+            and cover terms. They arrive in this wallet, which redeems them from the pool from maturity on. A series that
+            renews keeps the units of a holder who does nothing. false buys none.
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcAskRequest:
       type: object
@@ -9501,7 +9530,7 @@ components:
           properties:
             ratioBps: {type: integer, format: int64}
             oracleAge: {type: integer, format: int64}
-        minFill: {type: string, description: "1 to `units`. Default 1."}
+        minFill: {type: string, description: "1 to `units`. Default 1, and for units of a series those that claim one raw unit of its currency."}
         expiry: {type: integer, format: int64}
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcLotRequest:

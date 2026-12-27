@@ -80,7 +80,7 @@ class ZcLargeBookBenchmarkSpec extends AnyFlatSpec with Matchers {
 
       val liqOracle = bytes(expr(ZcExpression.OracleLiquidation, ZcMarket.Erg))
       val liqMat = bytes(expr(ZcExpression.AuctionLiquidation))
-      val policyBytes = bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg))
+      val policyBytes = bytes(offerRules())
       val emptyToks = tokens()
       val emptyLongs = longs()
       val emptyMeta = ZcUserTransactions.bytesList(Seq.empty)

@@ -1,7 +1,7 @@
 package transactions.batching.sigmafi.zc
 
 import node.model.NodeAsset
-import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket}
+import sigmafi.zc.{ZcContracts, ZcExpr, ZcExpression, ZcKind, ZcMarket}
 
 import scala.util.Try
 
@@ -562,6 +562,16 @@ object ZcRules {
   /** Whether `o`'s collateral policy commitment equals its market's pinned `CollateralPolicy` expression hash. */
   def policyValid(o: ZcOffer): Boolean = o.policyHash == hashOf(ZcExpression.CollateralPolicy, o.market)
 
+  /** The unit rule of market `m`, by which an offer buys units of series pools on the standard rules. */
+  def unitRule(m: ZcMarket): ZcExpr = ZcContracts.expression(ZcExpression.SeriesUnitClaim, Some(m))
+
+  /** Whether `o` buys units of series pools: None when it names a unit rule this client does not know. */
+  def pooledUnits(o: ZcOffer): Option[Boolean] = o.unitRule match {
+    case None => Some(false)
+    case Some(hash) if hash == unitRule(o.market).hash => Some(true)
+    case _ => None
+  }
+
   /** The batcher's reward for a fill at `price`: an ERG offer's fee, or a token offer's share of its reward budget. */
   def fillFee(s: ZcOfferState, price: Long): Long =
     if (!token(s.offer)) batcherFee(s.offer)
@@ -608,28 +618,77 @@ object ZcRules {
                    height: Long, primary: Boolean = false, shares: Boolean = false,
                    ignoreYield: Boolean = false, late: Long = 0L): Option[String] = {
     val o = s.offer
-    val at = height + 1L
-    val last = lastLanding(o, height, late)
-    val remaining = bond.maturity - at
-    val fee = fillFee(s, price)
-    val c = cost(s, price)
-    val delivery = deliveryErgBig(o, shares)
-    // nanoERG leaving the offer: the fee, the delivery, a new bond's reserve, and the price on an ERG offer or a token
-    // offer's payout box
-    val ergOut = BigInt(fee) + delivery + (if (primary) BigInt(feeReserve(o)) else BigInt(0)) +
-      (if (!token(o)) BigInt(price) else if (primary) BigInt(bond.principalErg) else BigInt(ZcBoxes.MinBox))
     lazy val coverNow = oracle.flatMap(p => cover(bond, p.price))
-    if (at >= o.expiry) Some(s"the offer expired at ${o.expiry}")
+    if (height + 1L >= o.expiry) Some(s"the offer expired at ${o.expiry}")
     else if (!policyValid(o)) Some("the offer names an unknown collateral policy")
     else if (feeReserve(o) < 0L || !deliveryValid(o)) Some("the offer's reserve or delivery terms are invalid")
+    else termsRefusal(s, "bond", bond.market, bond.repayment, bond.maturity, price, units, whole,
+      deliveryErgBig(o, shares) + (if (primary) BigInt(feeReserve(o)) else BigInt(0)) +
+        (if (!token(o)) BigInt(0) else if (primary) BigInt(bond.principalErg) else BigInt(ZcBoxes.MinBox)),
+      height, ignoreYield, late).orElse {
+      if (bond.collateral.size > ZcSizing.MaxCollateralTokens)
+        Some(s"the bond holds ${bond.collateral.size} collateral tokens, over the ${ZcSizing.MaxCollateralTokens} the offer's policy takes")
+      else if (repeatsToken(bond.collateral)) Some("the bond's collateral lists a token twice, which the offer's policy refuses")
+      else if (!primary && bond.feeReserve < feeReserve(o))
+        Some(s"the bond's fee reserve ${bond.feeReserve} is under the ${feeReserve(o)} the offer names")
+      else if (rule(bond.liqHash) != ZcRule.Oracle) Some("the bond's rule is not the oracle rule")
+      else if (bond.payload.size < 2 || bond.payload(0) < floorBps(o) || bond.payload(1) < maxAge(o) ||
+        bond.payload(1) > MaxOracleAge) Some("the bond's ratio or oracle age is under the offer's")
+      else if (oracle.isEmpty) Some("no usable oracle")
+      else if (!fresh(oracle.get, maxAge(o), height)) Some(s"the oracle is older than the offer's ${maxAge(o)} blocks")
+      else if (!coverNow.exists(atLeast(_, floorBps(o)))) Some("the collateral is under the offer's floor")
+      else if (belowOwnRatio(bond, oracle.get.price)) Some("the bond is under its own ratio: liquidate it instead")
+      else if (reserveOverCharge(bond.market, if (primary) feeReserve(o) else bond.feeReserve, bond.repayment, oracle.get.price))
+        Some("the bond's fee reserve is worth more than the 5% charge on its repayment")
+      else None
+    }
+  }
+
+  /**
+   * Why the offer would refuse paying `price` for `units` of the series behind `claim`, or None. The claim was proven at
+   * this offer's own bounds, so what is left is the offer's rule, its oracle and its terms. Units go straight to the
+   * owner, whatever the offer does with a bond unit.
+   */
+  def unitRefusal(s: ZcOfferState, claim: ZcUnitClaim, price: Long, units: Long, oracle: Option[ZcOracle], height: Long,
+                  ignoreYield: Boolean = false, late: Long = 0L): Option[String] = {
+    val o = s.offer
+    unitRuleRefusal(o)
+      .orElse(if (oracle.exists(fresh(_, maxAge(o), height))) None else Some(s"no oracle under the offer's ${maxAge(o)} blocks"))
+      .orElse(termsRefusal(s, "series", claim.pool.market, claim.repayment, claim.maturity, price, units, claim.pool.supply,
+        BigInt(ZcBoxes.MinBox) + (if (token(o)) ZcBoxes.MinBox else 0L), height, ignoreYield, late))
+  }
+
+  /** Why `o` buys no units of any series, or None when it names the unit rule this client knows. */
+  def unitRuleRefusal(o: ZcOffer): Option[String] = pooledUnits(o) match {
+    case Some(true) => None
+    case Some(false) => Some("the offer buys no units of series pools")
+    case None => Some("the offer names an unknown unit rule")
+  }
+
+  /**
+   * Why the offer's own terms would refuse paying `price` for `units` of `whole` units of a claim, `what`, on `repayment`
+   * at `maturity`. `beside` is the nanoERG a fill takes out beside the batcher fee and an ERG price: the delivery, and a
+   * new bond's reserve or a token payment's box.
+   */
+  private def termsRefusal(s: ZcOfferState, what: String, market: ZcMarket, repayment: Long, maturity: Long, price: Long,
+                           units: Long, whole: Long, beside: BigInt, height: Long, ignoreYield: Boolean,
+                           late: Long): Option[String] = {
+    val o = s.offer
+    val at = height + 1L
+    val last = lastLanding(o, height, late)
+    val remaining = maturity - at
+    val fee = fillFee(s, price)
+    val c = cost(s, price)
+    val ergOut = BigInt(fee) + beside + (if (!token(o)) BigInt(price) else BigInt(0))
+    if (at >= o.expiry) Some(s"the offer expired at ${o.expiry}")
     else if (minBlocks(o) < 1L || maxBlocks(o) < minBlocks(o)) Some("the offer's maturity bounds are invalid")
-    else if (o.market != bond.market) Some(s"the offer lends ${o.market}, the bond repays ${bond.market}")
-    else if (remaining <= 0L || bond.maturity - last < minBlocks(o) || remaining > maxBlocks(o))
+    else if (o.market != market) Some(s"the offer lends ${o.market}, the $what repays $market")
+    else if (remaining <= 0L || maturity - last < minBlocks(o) || remaining > maxBlocks(o))
       Some(s"$remaining blocks to maturity, outside the offer's ${minBlocks(o)} to ${maxBlocks(o)}")
     else if (price <= 0L || price < minPrice(o)) Some("under the offer's least price")
     else if (!offerCurve(o).ordered || o.terms(0) < 0L) Some("the offer's curve is malformed")
     else if (!c.isValidLong || (!ignoreYield &&
-      !(at to last).forall(h => offerCurve(o).accepts(bond.repayment, units, c.toLong, whole, bond.maturity - h))))
+      !(at to last).forall(h => offerCurve(o).accepts(repayment, units, c.toLong, whole, maturity - h))))
       Some(s"under the offer's ${offerCurve(o).bpsAt(remaining)} bps at $remaining blocks")
     else if (s.capital < price) Some("the offer's capital is short")
     else if (!ergOut.isValidLong || ergOut < 0) Some("the fill's ERG requirement overflows")
@@ -644,20 +703,6 @@ object ZcRules {
     else if (token(o) && ergOut * originalCapital(s) > BigInt(spendBudget(o)) * price) Some("over the offer's ERG budget")
     else if (token(o) && BigInt(s.value) - ergOut < BigInt(ZcBoxes.MinBox) + batcherFee(o))
       Some("the fill would spend the offer's refund reserve")
-    else if (bond.collateral.size > ZcSizing.MaxCollateralTokens)
-      Some(s"the bond holds ${bond.collateral.size} collateral tokens, over the ${ZcSizing.MaxCollateralTokens} the offer's policy takes")
-    else if (repeatsToken(bond.collateral)) Some("the bond's collateral lists a token twice, which the offer's policy refuses")
-    else if (!primary && bond.feeReserve < feeReserve(o))
-      Some(s"the bond's fee reserve ${bond.feeReserve} is under the ${feeReserve(o)} the offer names")
-    else if (rule(bond.liqHash) != ZcRule.Oracle) Some("the bond's rule is not the oracle rule")
-    else if (bond.payload.size < 2 || bond.payload(0) < floorBps(o) || bond.payload(1) < maxAge(o) ||
-      bond.payload(1) > MaxOracleAge) Some("the bond's ratio or oracle age is under the offer's")
-    else if (oracle.isEmpty) Some("no usable oracle")
-    else if (!fresh(oracle.get, maxAge(o), height)) Some(s"the oracle is older than the offer's ${maxAge(o)} blocks")
-    else if (!coverNow.exists(atLeast(_, floorBps(o)))) Some("the collateral is under the offer's floor")
-    else if (belowOwnRatio(bond, oracle.get.price)) Some("the bond is under its own ratio: liquidate it instead")
-    else if (reserveOverCharge(bond.market, if (primary) feeReserve(o) else bond.feeReserve, bond.repayment, oracle.get.price))
-      Some("the bond's fee reserve is worth more than the 5% charge on its repayment")
     else None
   }
 
