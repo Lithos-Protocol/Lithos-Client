@@ -135,6 +135,43 @@ class ZcHistorySpec extends AnyFlatSpec with Matchers with Eventually {
     hist.all().map(_.kind) shouldBe Seq("extinguished", "borrowed")
   }
 
+  "A default" should "show its borrower what came back, and its buyer what they paid" in {
+    val vault = tree(sigmafi.zc.ZcKind.BondVault)
+    def bondWith(token: (String, Long)*) = bond(bond1, order1, value = 3 * Erg, borrower = 1, collateral = token)
+    val borrower = Set(hashOf(party(1)))
+    // Split: 2.1 ERG to the lender, the rest and the token to the borrower
+    val split = indexedTx(id(130), Seq(bondWith(id(700) -> 5L)), Seq(
+      box(id(131), vault, 2100000000L, Seq(order1 -> 2L), regs(bytes(bond1), byte(1))),
+      box(id(132), party(1), 850000000L, Seq(id(700) -> 5L), regs(bytes(bond1))), mine(id(133), 50000000L)))
+    val back = ZcHistory.classify(split, borrower).find(_.kind == "liquidated").get
+    back.amount shouldBe BigInt(850000000L)
+    back.refs("sold") shouldBe "false"
+    back.refs("returnedNanoErg") shouldBe "850000000"
+    back.refs("returnedTokens") shouldBe s"${id(700)}:5"
+    ZcHistory.classify(split, wallet).map(e => e.kind -> e.refs("role")) shouldBe Seq("liquidated" -> "runner")
+    // Sold: someone took the token for 4 ERG
+    val sale = indexedTx(id(134), Seq(bondWith(id(700) -> 5L), mine(id(135), 5 * Erg)), Seq(
+      box(id(136), vault, 2100000000L, Seq(order1 -> 2L), regs(bytes(bond1), byte(1))),
+      box(id(137), party(1), 1900000000L, Seq.empty, regs(bytes(bond1))), mine(id(138), 4 * Erg, Seq(id(700) -> 5L))))
+    val bought = ZcHistory.classify(sale, wallet).find(_.kind == "collateralBought").get
+    bought.amount shouldBe BigInt(4 * Erg)
+    bought.refs("assetId") shouldBe order1
+    ZcHistory.classify(sale, borrower).find(_.kind == "liquidated").map(e => e.amount -> e.refs("sold")) shouldBe
+      Some(BigInt(1900000000L) -> "true")
+    // Nobody else's sale is this wallet's business
+    ZcHistory.classify(sale, Set(hashOf(party(8)))) shouldBe empty
+  }
+
+  "A claim" should "take its market from the bond, not from what a default happened to leave" in {
+    val settled = box(id(140), tree(sigmafi.zc.ZcKind.BondVault), Erg, Seq(order1 -> 2L, sigmafi.zc.ZcContracts.SigUsdId -> 30L),
+      regs(bytes(bond1), byte(1)))
+    val claim = indexedTx(id(141), Seq(settled, mine(id(142), Erg, Seq(order1 -> 1L))),
+      Seq(mine(id(143), 2 * Erg, Seq(sigmafi.zc.ZcContracts.SigUsdId -> 30L))))
+    // An ERG bond that defaulted holding SigUSD
+    val e = ZcHistory.classify(claim, wallet, asset => if (asset == order1) Some(ZcMarket.Erg) else None).head
+    (e.kind, e.market, e.amount) shouldBe (("claimed", Some(ZcMarket.Erg), BigInt(Erg)))
+  }
+
   "A posted order" should "be posted, and its cancel returned" in {
     val post = indexedTx(id(104), Seq(mine(id(80), 5 * Erg)), Seq(order(id(81), borrower = Me), mine(id(82), Erg)))
     ZcHistory.classify(post, wallet).map(_.kind) shouldBe Seq("posted")

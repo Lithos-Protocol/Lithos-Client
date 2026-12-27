@@ -53,8 +53,31 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
   def rule(liqHash: String, market: ZcMarket, payload: IndexedSeq[Long]): JsObject = {
     val kind = ZcRules.rule(liqHash)
     Json.obj("kind" -> kind.name, "hash" -> liqHash) ++
-      (if (kind == ZcRule.Oracle && payload.size >= 2) Json.obj("ratioBps" -> payload(0), "oracleAge" -> payload(1))
-       else Json.obj())
+      (if (kind != ZcRule.Oracle) Json.obj()
+       else oracleTerms(market, payload).fold(Json.obj()) { case (ratio, age) => Json.obj("ratioBps" -> ratio, "oracleAge" -> age) }) ++
+      (if (kind == ZcRule.Other) Json.obj()
+       else Json.obj("auctionOpeningBps" -> auctionOpening(ZcBondTerms(market, 1L, 0L, payload, liqHash, 0L, Seq.empty, 0L, 0L))))
+  }
+
+  /**
+   * What the bond's rule allows in a transaction sent now: nothing yet (`notDue`), a buyer (`forSale`, with the price
+   * now), or a settlement anyone may send (`ready`). `debt` is what the lender is owed, `toBorrower` what comes back to
+   * the borrower, and `saleEnds` the last height the collateral can be bought at a price above the debt.
+   */
+  def liquidationJson(b: ZcBondTerms): JsObject = {
+    val h = height
+    val debt = Json.obj("debt" -> str(debtOf(b.repayment)), "from" -> b.maturity, "saleEnds" -> (b.maturity + AuctionBlocks - 1L))
+    liquidationFor(b, h, h + 1L, oracle) match {
+      case Left(why) => Json.obj("state" -> "notDue", "reason" -> why) ++ debt
+      case Right((sale: ZcOnSale, _)) => Json.obj("state" -> "forSale", "market" -> b.market.name, "price" -> str(sale.price),
+        "toBorrower" -> (b.market.tokenId match {
+          case None => collateral(sale.due, Seq.empty)
+          case Some(id) => collateral(0L, Seq(NodeAsset(id, sale.due)).filter(_.amount > 0L))
+        })) ++ debt
+      case Right((s: ZcSettleNow, reads)) => Json.obj("state" -> "ready", "early" -> reads.isDefined, "whole" -> s.whole,
+        "toLender" -> collateral(s.vaultErg, s.proceeds),
+        "toBorrower" -> s.back.fold(collateral(0L, Seq.empty)) { case (erg, ts) => collateral(erg, ts) }) ++ debt
+    }
   }
 
   private def yieldJson(l: YieldLine): JsObject = Json.obj("h0" -> l.start, "y0" -> l.startBps, "h1" -> l.end, "y1" -> l.endBps)
@@ -312,7 +335,7 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
         "timing" -> (b.terms(6) match { case 0L => "fixed"; case 1L => "term"; case _ => "window" }),
         "reserveNanoErg" -> str(b.feeReserve), "collateral" -> collateral(b.collateralErg, b.collateral),
         "rule" -> rule(b.liqHash, b.market, b.terms.drop(7)), "coverBps" -> coverBps(terms),
-        "recollateralizeFrom" -> (b.box.creationHeight + RecollateralizeWait),
+        "liquidation" -> liquidationJson(terms), "recollateralizeFrom" -> (b.box.creationHeight + RecollateralizeWait),
         "refreshFrom" -> (b.box.creationHeight + RefreshAge + 1L),
         "origin" -> originJson, "settlement" -> JsNull, "pending" -> book.bonds(asset).pending,
         "mine" -> known.mine(b.borrowerHash), "borrowedByMe" -> known.mine(b.borrowerHash),

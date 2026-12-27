@@ -82,7 +82,7 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
     } finally running.set(false))(worker)).failed.foreach(_ => running.set(false))
   }
 
-  /** Fills in `market` from `fromHeight`, newest first, paged directly from ordered storage with a scan bound. */
+  /** Fills in `market`, and of its bonds' claims paid in another currency, from `fromHeight`, newest first, paged directly from ordered storage with a scan bound. */
   def fills(market: ZcMarket, fromHeight: Int, kind: Option[String], via: Option[String], cursor: Option[String],
             limit: Int): ZcFillPage = {
     val s = state.get()
@@ -91,7 +91,7 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
       if (!k.startsWith("fill/")) throw new IllegalArgumentException("cursor must be the next value of an earlier page")
     }
     val (page, next) = store.map(_.fillsPage(fromHeight,
-      f => f.market == market.name && kind.forall(_ == f.kind) && via.forall(_ == f.via),
+      f => f.loanMarket.getOrElse(f.market) == market.name && kind.forall(_ == f.kind) && via.forall(_ == f.via),
       afterKey, limit, MaxRowsPerRead)).getOrElse((Vector.empty, None))
     ZcFillPage(s.status, s.observedAt, s.indexedTo, page, next)
   }

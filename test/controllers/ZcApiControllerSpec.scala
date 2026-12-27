@@ -79,15 +79,15 @@ class ZcApiControllerSpec
 
   "The portfolio" should "be 403 without the key" in {
     val (c, _) = controller()
-    status(c.portfolio(None).apply(FakeRequest())) shouldBe FORBIDDEN
-    status(c.portfolio(None).apply(FakeRequest().withHeaders("api_key" -> apiKey))) shouldBe OK
+    status(c.portfolio(None, None).apply(FakeRequest())) shouldBe FORBIDDEN
+    status(c.portfolio(None, None).apply(FakeRequest().withHeaders("api_key" -> apiKey))) shouldBe OK
   }
 
   "Every other read" should "need no key" in {
     val (c, _) = controller()
     status(c.asks("ERG", None, None, None, None, None, None, None, None, None, None).apply(FakeRequest())) shouldBe OK
     status(c.curves("ERG", None, None, None, None, None).apply(FakeRequest())) shouldBe OK
-    status(c.auctions(None, None).apply(FakeRequest())) shouldBe OK
+    status(c.auctions(None, None, None).apply(FakeRequest())) shouldBe OK
   }
 
   "Failures" should "map to 400, 404 and the like" in {
@@ -180,7 +180,7 @@ class ZcApiControllerSpec
     val x = id(1)
     val sends = Seq(c.createLot(), c.buyLot(x), c.fillOrder(x), c.buyAsk(x), c.buyVault(x), c.pull(x), c.fractionalize(x),
       c.repay(x), c.recollateralize(x), c.liquidate(x), c.extinguish(x), c.claim(x), c.createWrap(), c.unwrap(x), c.mint(x),
-      c.activity(None, None))
+      c.activity(None, None, None))
     sends.map(a => status(a.apply(FakeRequest(POST, "/").withJsonBody(play.api.libs.json.Json.obj())))).toSet shouldBe Set(FORBIDDEN)
     // checkExtinguish requires the API key, and once authorized validates the bond asset id before hitting the node
     status(c.checkExtinguish("not-a-hex-id").apply(FakeRequest(POST, "/").withJsonBody(play.api.libs.json.Json.obj()))) shouldBe FORBIDDEN
@@ -238,9 +238,9 @@ class ZcApiControllerSpec
       new api.zc.ZcHistory(() => c.api, () => Set.empty[String], t2, 0)) {
       override protected lazy val reads: ZcReads = built2
     }
-    val anonAssets = contentAsJson(ctl2.assets().apply(FakeRequest(POST, "/").withJsonBody(Json.obj("tokenIds" -> Seq(bondAsset)))))
+    val anonAssets = contentAsJson(ctl2.assets(None).apply(FakeRequest(POST, "/").withJsonBody(Json.obj("tokenIds" -> Seq(bondAsset)))))
     ((anonAssets \ "tokens" \ bondAsset \ "bond" \ "borrowedByMe").asOpt[Boolean]) shouldBe Some(false)
-    val authedAssets = contentAsJson(ctl2.assets().apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey)
+    val authedAssets = contentAsJson(ctl2.assets(None).apply(FakeRequest(POST, "/").withHeaders("api_key" -> apiKey)
       .withJsonBody(Json.obj("tokenIds" -> Seq(bondAsset)))))
     ((authedAssets \ "tokens" \ bondAsset \ "bond" \ "borrowedByMe").asOpt[Boolean]) shouldBe Some(true)
   }

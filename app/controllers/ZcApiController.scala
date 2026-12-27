@@ -131,7 +131,8 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
    */
   def fills(market: String, fromHeight: Option[Int], kind: Option[String], via: Option[String], cursor: Option[String],
             limit: Option[Int]): Action[AnyContent] = heavyRead(None) { _ =>
-    val m = sigmafi.zc.ZcMarket.named(market).getOrElse(throw LithosBadRequest(s"unknown market $market: ERG or SigUSD"))
+    val m = sigmafi.zc.ZcMarket.named(market).getOrElse(throw LithosBadRequest(
+      s"unknown market $market: ${sigmafi.zc.ZcMarket.all.mkString(", ")}"))
     val size = limit.getOrElse(ZcReads.DefaultPage)
     if (size < 1 || size > ZcReads.MaxPage) throw LithosBadRequest(s"limit must be 1 to ${ZcReads.MaxPage}")
     kind.foreach(k => if (!Set("new", "resale", "shares").contains(k)) throw LithosBadRequest("kind must be new, resale or shares"))
@@ -141,25 +142,32 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
       "items" -> page.fills, "next" -> page.next)
   }
 
+  /** `markets=all` on a read across markets: the markets no oracle prices and the series too, which it leaves out otherwise. */
+  private def everyMarket(markets: Option[String]): Boolean = markets.map(_.toLowerCase) match {
+    case None => false
+    case Some("all") => true
+    case Some(other) => throw LithosBadRequest(s"markets must be all, not $other")
+  }
+
   /** GET /sigmafi/zc/auctions */
-  def auctions(market: Option[String], ifRevision: Option[Long]): Action[AnyContent] =
-    read(ifRevision)(authed => reads.auctions(market, includeOwn = authed))
+  def auctions(market: Option[String], markets: Option[String], ifRevision: Option[Long]): Action[AnyContent] =
+    read(ifRevision)(authed => reads.auctions(market, includeOwn = authed, all = everyMarket(markets)))
 
   /** GET /sigmafi/zc/lookup/:id */
-  def lookup(id: String, ifRevision: Option[Long]): Action[AnyContent] =
-    read(ifRevision)(authed => reads.lookup(id, includeOwn = authed))
+  def lookup(id: String, markets: Option[String], ifRevision: Option[Long]): Action[AnyContent] =
+    read(ifRevision)(authed => reads.lookup(id, includeOwn = authed, all = everyMarket(markets)))
 
   /** GET /sigmafi/zc/search */
-  def search(q: String, ifRevision: Option[Long]): Action[AnyContent] =
-    read(ifRevision)(authed => reads.search(q, includeOwn = authed))
+  def search(q: String, markets: Option[String], ifRevision: Option[Long]): Action[AnyContent] =
+    read(ifRevision)(authed => reads.search(q, includeOwn = authed, all = everyMarket(markets)))
 
   /** POST /sigmafi/zc/assets */
-  def assets(): Action[AnyContent] = Action.async { request =>
+  def assets(markets: Option[String]): Action[AnyContent] = Action.async { request =>
     val authed = isAuthenticated(request)
     offPool(respond {
       val ids = request.body.asJson.flatMap(j => (j \ "tokenIds").asOpt[Seq[String]])
         .getOrElse(throw LithosBadRequest("the body needs tokenIds, a list of up to 50 token ids"))
-      reads.assets(ids, includeOwn = authed)
+      reads.assets(ids, includeOwn = authed, all = everyMarket(markets))
     })
   }
 
@@ -231,11 +239,12 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
   def mint(boxId: String): Action[AnyContent] = zc("mint", Some(boxId), send = true)
 
   /** GET /sigmafi/zc/portfolio */
-  def portfolio(ifRevision: Option[Long]): Action[AnyContent] = withApiKey(read(ifRevision)(_ => reads.portfolio()))
+  def portfolio(markets: Option[String], ifRevision: Option[Long]): Action[AnyContent] =
+    withApiKey(read(ifRevision)(_ => reads.portfolio(all = everyMarket(markets))))
 
   /** GET /sigmafi/zc/activity. Not keyed to `ifRevision`: confirmed history moves with the wallet, not the market. */
-  def activity(cursor: Option[String], limit: Option[Int]): Action[AnyContent] =
-    withApiKey(read(None)(_ => reads.activity(cursor, limit)))
+  def activity(cursor: Option[String], limit: Option[Int], markets: Option[String]): Action[AnyContent] =
+    withApiKey(read(None)(_ => reads.activity(cursor, limit, all = everyMarket(markets))))
 
   // ── plumbing ─────────────────────────────────────────────────────────────
 

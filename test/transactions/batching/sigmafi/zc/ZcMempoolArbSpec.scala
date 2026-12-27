@@ -133,6 +133,27 @@ class ZcMempoolArbSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "buy a matured bond's collateral in one transaction, the vault at output 1 and the borrower at output 2" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
+      val asset = "5b" * 32
+      val maturity = h - 1000L
+      val bondIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract, Erg / 2, Seq(tok(asset, 2L), tok(TokenA, 5000L)),
+        Seq(bytes(asset), bytes(sellerHash), longs(2 * Erg, Erg, 2 * Erg, maturity, maturity - 900L, 5000000L, 0L), ZcFixtures.tokens(),
+          bytes(expr(sigmafi.zc.ZcExpression.AuctionLiquidation)), longs(50000000L, maturity - 1000L, maturity)), Some(h - 2000)))
+      val (planned, tx, funding) = signed(ctx, h, pA, bondIn)
+      val sale = planned.plan.target.asInstanceOf[ZcBondTarget].sale
+      val vault = ZcBoxes.read(ZcBatchTransactions.nodeBoxOf(outputs(tx)(1), "00" * 32, 1)).get.asInstanceOf[ZcSettlement]
+      vault.box.value shouldBe sale.debt
+      outputs(tx)(2).getValue shouldBe sale.due
+      tree(outputs(tx)(2)) shouldBe seller.ergoTreeHex
+      outputs(tx)(3).getValue - funding.value shouldBe planned.net
+      // One paid in a token needs two pools, so it stays with the in-block path
+      ZcMempoolArb.fits(planned.plan.copy(acquireSwap = Some(planned.swap))) shouldBe false
+    }
+  }
+
   it should "buy part of a sale order in one transaction, its continuation at output 2" in {
     client.execute { ctx =>
       val h = ctx.getHeight + 1

@@ -110,6 +110,7 @@ object ZcMempoolArb {
         else (zc.withCtxVar(0.toByte, int(1)).withCtxVar(1.toByte, int(2)), Seq(payout,
           UTXO(ask.script.contract, ask.box.value, Seq(token(ask.token.tokenId, left)), zc.registers)
             .withRegNum(6, bytes(ask.boxId))))
+      case t: ZcBondTarget => ZcUserTransactions.collateralPurchase(ctx, t.bond, zc, t.sale, t.borrower, 1)
     }
 
   private def tally(ts: Seq[Token]): Map[String, Long] =

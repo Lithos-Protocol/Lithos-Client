@@ -17,7 +17,7 @@ case class SigmaFiBatchingConfig(batching: BatchingConfig, broadcastAfterBlocks:
                                  collateralArb: ZcCollateralArbConfig = ZcCollateralArbConfig.Default)
 
 /**
- * The `batching.sigmafi.collateralArb` block: buying a ZC lot, Dutch vault auction or sale order and selling its
+ * The `batching.sigmafi.collateralArb` block: buying a ZC lot, Dutch vault auction, sale order or matured bond and selling its
  * collateral through one ERG pool, in one broadcast transaction funded from the node wallet.
  *
  * @param broadcast        whether the background tick sends these at all

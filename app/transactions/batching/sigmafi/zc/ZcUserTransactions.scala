@@ -404,6 +404,13 @@ object ZcUserTransactions {
    */
   def buyCollateral(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, sale: ZcOnSale,
                     borrower: Option[Contract]): ZcSpend = {
+    val (in, outputs) = collateralPurchase(ctx, bond, input, sale, borrower, 0)
+    ZcSpend(Seq(in), outputs)
+  }
+
+  /** `bond` as a purchase at `sale`'s price spends it, and the outputs it requires, the vault at output `at`. */
+  def collateralPurchase(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, sale: ZcOnSale, borrower: Option[Contract],
+                         at: Int): (InputUTXO, Seq[UTXO]) = {
     val hasBack = saleBack(bond.market, sale)
     val outputs = bond.market.tokenId match {
       case None => defaultOutputs(ctx, bond, if (hasBack) sale.debt else sale.price, Seq.empty,
@@ -411,7 +418,7 @@ object ZcUserTransactions {
       case Some(id) => defaultOutputs(ctx, bond, MinBox, Seq(NodeAsset(id, sale.debt)),
         if (hasBack) Some(MinBox -> Seq(NodeAsset(id, sale.due))) else None, borrower)
     }
-    ZcSpend(Seq(defaultInput(bond, input, 0, hasBack)), outputs)
+    (defaultInput(bond, input, at, hasBack), outputs)
   }
 
   // ─── claims ────────────────────────────────────────────────────────────────

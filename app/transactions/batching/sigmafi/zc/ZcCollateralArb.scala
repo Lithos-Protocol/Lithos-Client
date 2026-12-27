@@ -48,6 +48,17 @@ final case class ZcSaleOrderTarget(ask: ZcAsk, seller: Contract, units: Long, pr
 }
 
 /**
+ * A matured bond's collateral, bought whole at `sale`'s price: the lender's vault gets the debt and `borrower` the rest.
+ * The buyer gets the fee reserve too, and any of the loan's currency among the collateral pays part of the price.
+ */
+final case class ZcBondTarget(bond: ZcBond, borrower: Option[Contract], sale: ZcOnSale) extends ZcArbTarget {
+  def boxId: String = bond.boxId
+  def box: NodeBox = bond.box
+  def market: ZcMarket = bond.market
+  def priceInMarket: Long = sale.price
+}
+
+/**
  * A priced, confirmed-profit ZC collateral arbitrage plan:
  * - optional `acquireSwap` (`ERG -> SigUSD`) when the ZC target is paid in SigUSD
  * - the ZC purchase itself (`target`)
@@ -66,6 +77,7 @@ final case class ZcArbPlan(target: ZcArbTarget, acquireSwap: Option[ArbSwap], va
  * - `LotAuction` (`ZcLot`, ERG and SigUSD markets)
  * - `DutchAuctionVault` (`ZcShareVault`, state 1 floor and state 4 excess, ERG and SigUSD markets)
  * - `SaleOrder` (`ZcAsk`, non-priced fixed-price asks selling AMM-priced tokens, ERG and SigUSD markets)
+ * - `Bond` (`ZcBond`, matured collateral for sale, in ERG and any market whose currency a pool sells)
  *
  * Every bundle starts from the `ArbStake` box, returns the exact stake value with zero tokens to `stake.contract`,
  * sweeps any unpriced (0-value) tokens to the miner's wallet (deducting `MinBox` from profit up front), and emits
@@ -278,6 +290,20 @@ object ZcCollateralArb {
               }
             case None => Some(a.box.value.toDouble)
           }
+        case b: ZcBond if h >= b.maturity && h < b.maturity + ZcPricing.AuctionBlocks =>
+          onSale(b, h).flatMap { sale =>
+            val own = b.collateral.filter(t => b.market.tokenId.contains(t.tokenId)).map(t => BigInt(t.amount)).sum
+            spotRates match {
+              case Some((spot, depth, minAcquire)) =>
+                val tokVal = b.collateral.filterNot(t => b.market.tokenId.contains(t.tokenId)).map { t =>
+                  val tid = t.tokenId.toLowerCase
+                  spot.get(tid).fold(0.0)(rate => math.min(t.amount.toDouble * rate, depth.getOrElse(tid, 0.0)))
+                }.sum
+                val est = b.box.value.toDouble + tokVal - costLower(b.market, (BigInt(sale.price) - own).toLong, minAcquire)
+                if (est > 0.0) Some(est) else None
+              case None => Some(b.box.value.toDouble)
+            }
+          }
         case _ => None
       }
 
@@ -310,6 +336,7 @@ object ZcCollateralArb {
           case v: ZcShareVault => evaluateVault(v, pools, h, maxErgIn, legCap, minLegProceeds, pricer, poolIdx)
           case a: ZcAsk => evaluateSaleOrder(a, pools, resolveScript, h, maxErgIn, legCap, minLegProceeds, pricer,
             poolIdx, deadline)
+          case b: ZcBond => evaluateBond(b, pools, resolveScript, h, maxErgIn, legCap, minLegProceeds, pricer, poolIdx)
           case _ => None
         }
         evaluated.foreach(consider(_, parentTx))
@@ -362,6 +389,52 @@ object ZcCollateralArb {
             }
           }
         }
+    }
+  }
+
+  /** `b`'s maturity auction at `height`, when its collateral is for sale. */
+  private def onSale(b: ZcBond, height: Long): Option[ZcOnSale] =
+    ZcRules.liquidationOf(ZcBondTerms.of(b), height, None).toOption.collect { case s: ZcOnSale => s }
+
+  /**
+   * Evaluates buying matured `b`'s collateral at `height`: the price in the loan's currency, less what of it the
+   * collateral holds, against everything else it holds and its fee reserve. Each output takes at least a box minimum.
+   */
+  def evaluateBond(b: ZcBond, pools: Map[String, ArbPool], resolveScript: ZcRecord => Option[Contract], height: Long,
+                   maxErgIn: Long, maxLegs: Int, minLegProceeds: Long, pricer: ZcAssetPricer,
+                   poolIdx: Option[ZcPoolIndex] = None): Option[ZcArbPlan] = onSale(b, height).flatMap { sale =>
+    val back = ZcUserTransactions.saleBack(b.market, sale)
+    val others = b.collateral.filterNot(t => b.market.tokenId.contains(t.tokenId))
+    // nanoERG the vault's and the borrower's outputs take, and the loan's token still to be found
+    val (ergOut, short) = b.market.tokenId match {
+      case None => ((if (back) BigInt(sale.debt).max(ZcBoxes.MinBox) + sale.due else BigInt(sale.price).max(ZcBoxes.MinBox)), BigInt(0))
+      case Some(id) => (BigInt(if (back) 2L * MinBox else MinBox),
+        BigInt(sale.price) - b.collateral.filter(_.tokenId == id).map(t => BigInt(t.amount)).sum)
+    }
+    val acquired: Option[(Option[ArbSwap], Map[String, ArbPool], Option[ZcPoolIndex])] =
+      if (short <= 0) Some((None, pools, poolIdx))
+      else if (!short.isValidLong) None
+      else poolIdx match {
+        case Some(idx) => idx.acquireToken(b.market.tokenId.get, short.toLong).map { case (s, ni) => (Some(s), ni.pools, Some(ni)) }
+        case None => ZcCollateralPricing.acquireToken(b.market.tokenId.get, short.toLong, pools).map { case (s, np) => (Some(s), np, None) }
+      }
+    acquired.flatMap { case (acq, afterAcq, afterIdx) =>
+      val acqCost = acq.fold(0L)(_.amountIn)
+      val legs = 1 + (if (acq.isDefined) 1 else 0)
+      // What the bond's own nanoERG leaves after the outputs, or what the buyer adds to them
+      val left = BigInt(b.box.value) - ergOut
+      if (acqCost > maxErgIn || maxLegs < legs || !left.isValidLong) None
+      else {
+        val (gained, added) = (left.max(0).toLong, (-left).max(0).toLong)
+        val valn = ZcCollateralPricing.evaluateBasket(gained, others, afterAcq, pricer,
+          math.min(ZcCollateralPricing.MaxLiquidationLegs, maxLegs - legs), minLegProceeds, afterIdx)
+        val cost = Try(Math.addExact(acqCost, added)).getOrElse(Long.MaxValue)
+        val peak = math.max(acqCost, Try(Math.addExact(cost, valn.sweepErgCost - gained)).getOrElse(Long.MaxValue))
+        val net = BigInt(valn.totalErgOut) - cost - valn.sweepErgCost
+        if (net <= 0 || peak > maxErgIn) None
+        else (if (back) resolveScript(b).map(Some(_)) else Some(None)).map(borrower =>
+          ZcArbPlan(ZcBondTarget(b, borrower, sale), acq, valn, cost, net.toLong, valn.poolsAfter))
+      }
     }
   }
 
@@ -687,6 +760,8 @@ object ZcCollateralArb {
             .withRegNum(6, bytes(ask.boxId)))
         val in = rest.foldLeft(zcInput.withCtxVar(0.toByte, int(0)))((b, _) => b.withCtxVar(1.toByte, int(1)))
         (in, payout +: rest.toSeq)
+
+      case t: ZcBondTarget => ZcUserTransactions.collateralPurchase(ctx, t.bond, zcInput, t.sale, t.borrower, 0)
     }
 
     val inputs = Seq(spentZc, carry)

@@ -4,16 +4,17 @@ import configs.ZcConfig
 import mutations.NodeWallet
 import node.model.{NodeAsset, NodeBox}
 import org.bouncycastle.util.encoders.Hex
-import org.ergoplatform.appkit.{BlockchainContext, ErgoValue}
+import org.ergoplatform.appkit.{BlockchainContext, ErgoValue, SignedTransaction}
 import org.ergoplatform.sdk.ErgoId
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import sigmafi.zc.{ZcContracts, ZcKind, ZcMarket}
+import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket}
 import support.FakeNodeContext
 import transactions.batching.arb._
 import transactions.batching.ergodex.ErgoDexPool
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.batching.tracking.ScriptedChain
+import scala.collection.JavaConverters._
 import work.lithos.mutations.{Contract, InputUTXO, Token, UTXO}
 
 import scala.concurrent.duration._
@@ -229,6 +230,102 @@ class ZcCollateralArbSpec extends AnyFlatSpec with Matchers {
       profitOut.value shouldBe plan.netProfit
       // Verify ask continuation exists at output 1 of leg 0
       read[ZcAsk](ZcBatchTransactions.nodeBoxOf(legs.head.getOutputsToSpend.get(1), "00" * 32, 1)).predecessor shouldBe Some(ask.boxId)
+    }
+  }
+
+  // ─── matured bonds ─────────────────────────────────────────────────────────
+
+  private val borrower: Contract = seller
+
+  /** A bond of `market` that matured `since` blocks before `h`, on the maturity rule. */
+  private def matured(ctx: BlockchainContext, h: Int, market: ZcMarket, repayment: Long, erg: Long, since: Long,
+                      tokens: Token*): ZcBond = {
+    val asset = f"${seq + 5000}%064x"
+    val maturity = h.toLong - since
+    read[ZcBond](nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(market)).contract, erg + 50000000L,
+      tok(asset, 2L) +: tokens, Seq(bytes(asset), bytes(Hex.toHexString(borrower.hashedPropBytes)),
+        longs(repayment, 0L, repayment, maturity, maturity - 900L, 5000000L, 0L),
+        ZcFixtures.tokens(market.tokenId.map(_ -> 1L).toSeq: _*), bytes(expr(ZcExpression.AuctionLiquidation)),
+        longs(50000000L, maturity - 1000L, maturity)), Some(h - 2000)))))
+  }
+
+  /** The plan for `b` alone at `h`, over `pools`, and its signed legs from a 20 ERG stake. */
+  private def bought(ctx: BlockchainContext, h: Int, b: ZcBond, pools: Seq[ArbPoolEntry], minProfit: Long = MinBox)
+  : Option[(ZcArbPlan, Vector[SignedTransaction])] = {
+    val byNft = pools.map(p => p.nft -> p.pool).toMap
+    ZcCollateralArb.bestPlan(bookOf(h - 1, b.box), Seq.empty, byNft, _ => Some(borrower), h, 15 * Erg, minProfit, 6, 100000L,
+      Set.empty).map { case (plan, _) =>
+      val stake = SigmaFiBoxes.input(arbStakeBox(ctx, wallet, 20 * Erg), ctx).get
+      val (legs, _, carry, profit) = ZcCollateralArb.sign(ctx, wallet, plan,
+        nft => SigmaFiBoxes.input(pools.find(_.nft == nft).get.box, ctx).get, stake, h, profitTo, MinBox).get
+      carry.value shouldBe stake.value
+      carry.tokens shouldBe empty
+      profit.value shouldBe plan.netProfit
+      plan -> legs
+    }
+  }
+  private def out(tx: SignedTransaction, i: Int): NodeBox = ZcBatchTransactions.nodeBoxOf(tx.getOutputsToSpend.get(i), "00" * 32, i)
+
+  "A matured ERG bond" should "be bought once its price falls under its collateral, paying the lender the debt and the borrower the rest" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L)) // 1000 TokenA ~= 1 ERG
+      // Repays 2 ERG, so it sells from 6 ERG down to 2.1, and holds 0.5 ERG and about 4 ERG of TokenA
+      def at(since: Long) = matured(ctx, h, ZcMarket.Erg, 2 * Erg, Erg / 2, since, tok(TokenA, 4100L))
+      Seq(0L, 300L, 500L).foreach(since => bought(ctx, h, at(since), Seq(pA)) shouldBe None)
+      val b = at(1000L)
+      val (plan, legs) = bought(ctx, h, b, Seq(pA)).get
+      val sale = plan.target.asInstanceOf[ZcBondTarget].sale
+      sale.price shouldBe ZcPricing.ceilDiv(BigInt(2 * Erg) * (30000L * 1440L - 19500L * 1000L), BigInt(10000L * 1440L)).toLong
+      legs should have size 2
+      val vault = read[ZcSettlement](out(legs.head, 0))
+      vault.box.value shouldBe 2 * Erg + Erg / 10
+      vault.bondBoxId shouldBe b.boxId
+      vault.proceeds shouldBe empty
+      out(legs.head, 1).ergoTree shouldBe borrower.ergoTreeHex
+      out(legs.head, 1).value shouldBe sale.price - (2 * Erg + Erg / 10)
+      // The buyer has the bond's own ERG and its fee reserve towards the price
+      plan.ergCost shouldBe sale.price - Erg / 2 - 50000000L
+      // After the sale the batcher settles it, and nothing is left to buy
+      bought(ctx, h, at(ZcPricing.AuctionBlocks), Seq(pA)) shouldBe None
+    }
+  }
+
+  it should "pay the lender the whole price when less than 0.001 ERG is due to the borrower" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
+      val b = matured(ctx, h, ZcMarket.Erg, Erg / 2, MinBox, ZcPricing.AuctionBlocks - 1L, tok(TokenA, 4100L))
+      val (plan, legs) = bought(ctx, h, b, Seq(pA)).get
+      val target = plan.target.asInstanceOf[ZcBondTarget]
+      target.sale.due should (be > 0L and be < MinBox)
+      target.borrower shouldBe None
+      out(legs.head, 0).value shouldBe target.sale.price
+      legs.head.getOutputsToSpend.asScala.map(o => InputUTXO(o).contract.ergoTreeHex) should not contain borrower.ergoTreeHex
+    }
+  }
+
+  "A matured bond in a token" should "be bought with that token, what the collateral holds of it paying part of the price" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val lit = ZcMarket.Lit.tokenId.get
+      Seq((ZcMarket.SigUsd, SigUsd, 1000L), (ZcMarket.Lit, lit, 1000L)).foreach { case (m, id, repayment) => withClue(s"$m: ") {
+        val pool = poolEntry(nativePool(ctx, arbId(1), id, 1000 * Erg, 200000L)) // 200 units ~= 1 ERG
+        val pA = poolEntry(nativePool(ctx, arbId(2), TokenA, 1000 * Erg, 1000000L))
+        // Repays 1,000, so it sells for 1,646 after 1,000 blocks, of which it holds 400
+        val b = matured(ctx, h, m, repayment, 9 * Erg, 1000L, tok(TokenA, 3000L), tok(id, 400L))
+        val (plan, legs) = bought(ctx, h, b, Seq(pool, pA)).get
+        val sale = plan.target.asInstanceOf[ZcBondTarget].sale
+        sale.price shouldBe 1646L
+        plan.acquireSwap.get.amountOut shouldBe sale.price - 400L
+        legs should have size 3
+        val vault = read[ZcSettlement](out(legs(1), 0))
+        vault.proceeds shouldBe Seq(NodeAsset(id, 1050L))
+        out(legs(1), 1).assets shouldBe Seq(NodeAsset(id, 596L))
+        out(legs(1), 1).ergoTree shouldBe borrower.ergoTreeHex
+      }}
+      // A token no pool sells cannot be bought with
+      bought(ctx, h, matured(ctx, h, ZcMarket.Lit, 1000L, 9 * Erg, 1000L), Seq.empty) shouldBe None
     }
   }
 

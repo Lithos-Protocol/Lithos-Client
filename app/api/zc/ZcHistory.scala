@@ -13,7 +13,7 @@ import transactions.batching.sigmafi.zc._
 
 import javax.inject.{Inject, Singleton}
 import scala.collection.mutable
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 /**
  * One thing a transaction did for this wallet. `amount` is in `market`'s unit (nanoERG or raw SigUSD): what was paid
@@ -146,13 +146,19 @@ final class ZcHistory(api: () => NodeApi, walletHashes: () => Set[String], track
         if (!marked(t)) Seq.empty
         else api().indexedTransactionById(t.id) match {
           case Success(Some(full)) =>
-            val found = classify(full, hashes).map(e =>
+            val found = classify(full, hashes, marketOfBond).map(e =>
               if (e.height == t.inclusionHeight) e else e.copy(height = t.inclusionHeight))
             remember(t.id, found, full, hashes)
             found
           case _ => Seq.empty
         }
     }
+
+  /** The market of the order that minted `asset`: from the tracker, else one indexed read. */
+  private def marketOfBond(asset: String): Option[ZcMarket] =
+    tracker.view.flatMap(_.origin(asset)).flatMap(_.market).orElse(
+      Try(api().indexedBoxById(asset)).toOption.flatMap(r => Option(r)).flatMap(_.toOption).flatten
+        .flatMap(b => ZcBoxes.read(b.box)).collect { case o: ZcOrder => o.market })
 
   private def marked(t: WalletTransaction): Boolean =
     t.outputs.exists(o => ZcContracts.classify(o.ergoTree).isDefined || tagged(o)) ||
@@ -198,17 +204,23 @@ object ZcHistory {
   private def tag(b: NodeBox): Option[String] = b.additionalRegisters.get(4).filter(h => h.startsWith("0e20") && h.length == 68)
     .map(_.drop(4))
 
+  /** A settlement's market from what it holds, when nothing names its bond: a defaulted one may hold only collateral. */
   private def marketOfTokens(assets: Seq[NodeAsset]): ZcMarket =
-    if (assets.exists(_.tokenId == ZcContracts.SigUsdId)) ZcMarket.SigUsd else ZcMarket.Erg
+    assets.flatMap(a => ZcMarket.of(Some(a.tokenId))).headOption.getOrElse(ZcMarket.Erg)
+
+  private def amounts(ts: Seq[NodeAsset]): Map[String, BigInt] =
+    ts.groupBy(_.tokenId).map { case (id, xs) => id -> xs.map(x => BigInt(x.amount)).sum }
 
   /** What `b` holds of `m`'s asset. */
   private def holds(b: NodeBox, m: ZcMarket): Long = m.tokenId.fold(b.value)(id => b.assets.filter(_.tokenId == id).map(_.amount).sum)
 
   /**
    * What one transaction did for the wallet whose trees hash to `wallet`, from its input and output boxes: fills,
-   * purchases and sales, lots, repayments and liquidations, claims, share and wrap mints, unwraps, posts and returns.
+   * purchases and sales, lots, repayments, liquidations and purchases of defaulted collateral, claims, share and wrap
+   * mints, unwraps, posts and returns. `marketOf` names a bond asset's market, which a settlement does not.
    */
-  def classify(tx: IndexedTransaction, wallet: Set[String]): Seq[ZcEvent] = {
+  def classify(tx: IndexedTransaction, wallet: Set[String],
+               marketOf: String => Option[ZcMarket] = _ => None): Seq[ZcEvent] = {
     val ins = tx.inputs.map(_.box)
     val outs = tx.outputs.map(_.box)
     val zin = ins.map(ZcBoxes.read)
@@ -279,9 +291,20 @@ object ZcHistory {
         consumed += b.boxId
         if (!s.liquidated && wallet(b.borrowerHash))
           ev("repaid", Some(b.market), Some(b.asset), 0L, b.repayment, "assetId" -> b.asset)
-        if (s.liquidated && wallet(b.borrowerHash)) ev("liquidated", Some(b.market), Some(b.asset), 0L, 0, "assetId" -> b.asset,
-          "role" -> "borrower")
-        else if (s.liquidated) ev("liquidated", Some(b.market), Some(b.asset), 0L, net(None), "assetId" -> b.asset, "role" -> "runner")
+        if (s.liquidated) {
+          val back = outs.find(o => o.boxId != s.boxId && tag(o).contains(b.boxId) && treeHash(o) == b.borrowerHash)
+          // The vault and the borrower hold all the collateral, unless someone bought it for the loan's currency
+          val sold = amounts(s.proceeds ++ back.toSeq.flatMap(_.assets)) != amounts(b.collateral)
+          val price = BigInt(holds(s.box, b.market)) + back.fold(0L)(holds(_, b.market))
+          if (wallet(b.borrowerHash))
+            ev("liquidated", Some(b.market), Some(b.asset), 0L, back.fold(BigInt(0))(o => BigInt(holds(o, b.market))),
+              Seq("assetId" -> b.asset, "role" -> "borrower", "sold" -> sold.toString,
+                "returnedNanoErg" -> back.fold(0L)(_.value).toString) ++
+                back.filter(_.assets.nonEmpty).map(o => "returnedTokens" -> o.assets.map(a => s"${a.tokenId}:${a.amount}").mkString(",")): _*)
+          if (sold) { if (ins.exists(mine)) ev("collateralBought", Some(b.market), None, 0L, price, "assetId" -> b.asset, "bondBoxId" -> b.boxId) }
+          else if (!wallet(b.borrowerHash))
+            ev("liquidated", Some(b.market), Some(b.asset), 0L, net(None), "assetId" -> b.asset, "role" -> "runner")
+        }
       }
     }
     // a bond recollateralized or extinguished (not settled into a vault)
@@ -293,7 +316,7 @@ object ZcHistory {
     }
     // claims: a settlement or a share vault spent while this wallet's tokens burn
     zin.flatten.collect { case s: ZcSettlement => s }.foreach { s =>
-      val m = marketOfTokens(s.proceeds)
+      val m = marketOf(s.asset).getOrElse(marketOfTokens(s.proceeds))
       if (!outs.exists(_.assets.exists(_.tokenId == s.asset)) && ins.exists(b => mine(b) && b.assets.exists(_.tokenId == s.asset)))
         ev("claimed", Some(m), Some(s.asset), 1L, net(m.tokenId), "assetId" -> s.asset, "liquidated" -> s.liquidated.toString)
     }

@@ -173,6 +173,40 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "count a default that pays the borrower, and leave a purchase of its collateral to arb" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      def matured(asset: String, erg: Long, since: Long, tokens: Token*): InputUTXO = seeded(ctx, UTXO(
+        ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract, erg + Reserve, tok(asset, 2L) +: tokens,
+        Seq(bytes(asset), bytes(borrowerHash), longs(2 * Erg, Erg, 2 * Erg, h - since, h - 2000L, Fee, 0L), ZcFixtures.tokens(),
+          bytes(expr(ZcExpression.AuctionLiquidation)), longs(Reserve, h - 2000L, h - since)), Some(h - 2000)))
+      val splitIn = matured("21" * 32, 3 * Erg, 10L, tok(TokenA, 7L))
+      val b = read[ZcBond](nodeOf(splitIn))
+      val pack = ZcBatchTransactions.pack(ctx, wallet, Seq(ZcBatchTransactions.liquidationPiece(ctx, b, splitIn, settling(b, h),
+        Some(borrower), None)), wallet.contract, minerFee = Parameters.MinFee, height = h)
+      val tx = decoded(pack.signed)
+      val fees = BatchingStatistics.read(blockOf(h, Seq(tx), Seq(nodeOf(splitIn))), tx, NetworkType.MAINNET, mine)
+      fees.map(f => (f.protocol, f.orderId, f.grossNanoErg, f.transactionFeeNanoErg)) shouldBe
+        Vector(("sigmafi", b.boxId, Reserve.toString, Parameters.MinFee.toString))
+      // One that kept part of the borrower's tokens is no liquidation the contract would take
+      val short = tx.copy(outputs = tx.outputs.updated(1, tx.outputs(1).copy(assets = Seq.empty)))
+      BatchingStatistics.read(blockOf(h, Seq(short), Seq(nodeOf(splitIn))), short, NetworkType.MAINNET, mine) shouldBe empty
+
+      val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
+      val stakeBox = arbStakeBox(ctx, wallet, 10 * Erg)
+      val saleIn = matured("22" * 32, Erg / 2, 1000L, tok(TokenA, 5000L))
+      val plan = ZcCollateralArb.evaluateBond(read[ZcBond](nodeOf(saleIn)), Map(pA.nft -> pA.pool), _ => Some(borrower), h.toLong, 8 * Erg,
+        6, 100000L, ZcAssetPricer.Default).get
+      val (signedLegs, _, _, _) = ZcCollateralArb.sign(ctx, wallet, plan, _ => input(ctx, pA.box), input(ctx, stakeBox), h,
+        wallet.contract, MinBox).get
+      val legs = signedLegs.map(decoded)
+      val block = blockOf(h, legs, Seq(nodeOf(saleIn), pA.box, stakeBox))
+      BatchingStatistics.arbCycles(block, ctx.getNetworkType, mine) shouldBe Vector(BatchingStatistics.ArbCycle(
+        BatchingFee(legs.last.id, nodeOf(saleIn).boxId, "arb", plan.netProfit.toString, "0", local = true), legs.map(_.id)))
+      legs.foreach(leg => BatchingStatistics.read(block, leg, ctx.getNetworkType, mine) shouldBe empty)
+    }
+  }
+
   it should "attribute aged bond refreshes (EIP-39) under sigmafi" in {
     client.execute { ctx =>
       val h = 1900000

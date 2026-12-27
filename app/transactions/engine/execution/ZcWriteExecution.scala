@@ -818,6 +818,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       case ZcLotTarget(lot, _, _) => lot.expiry
       case ZcSaleOrderTarget(ask, _, _, _) => ask.expiry
       case ZcVaultTarget(v, _, _, _) if ZcRules.excessAuction(v) => Math.addExact(v.auction(6), v.auction(3))
+      case t: ZcBondTarget => t.sale.ends
       case _ => Long.MaxValue
     }
     require(planned.height < until, "ZC purchase window closed")

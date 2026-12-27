@@ -540,6 +540,15 @@ private[stats] object BatchingStatistics {
           next.bondAsset == v.bondAsset && next.state.contains(2.toByte) => 1
       }
 
+    // Matured collateral bought: the lender's vault with the debt, then the borrower's part of the price when there is one
+    case b: ZcBond =>
+      tx.outputs.headOption.flatMap(o => ZcBoxes.read(box(o))).collect {
+        case s: ZcSettlement if s.liquidated && s.bondBoxId == b.boxId && s.asset == b.asset &&
+          BigInt(b.market.tokenId.fold(s.box.value)(id => s.proceeds.filter(_.tokenId == id).map(_.amount).sum)) >=
+            ZcPricing.debtOf(b.repayment) =>
+          if (tx.outputs.lift(1).exists(o => r4Id(o).contains(b.boxId) && treeHash(o.ergoTree).contains(b.borrowerHash))) 2 else 1
+      }
+
     case a: ZcAsk if !a.priced =>
       for {
         payout <- tx.outputs.headOption

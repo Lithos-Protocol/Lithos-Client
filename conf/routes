@@ -271,13 +271,13 @@ GET  /sigmafi/zc/markets/:market/fills          controllers.ZcApiController.fill
 GET  /sigmafi/zc/matches/:id                   controllers.ZcApiController.matches(id: String, ifRevision: Option[Long])
 + nocsrf
 POST /sigmafi/zc/simulate                       controllers.ZcApiController.simulate(ifRevision: Option[Long])
-GET  /sigmafi/zc/auctions                       controllers.ZcApiController.auctions(market: Option[String], ifRevision: Option[Long])
-GET  /sigmafi/zc/lookup/:id                     controllers.ZcApiController.lookup(id: String, ifRevision: Option[Long])
-GET  /sigmafi/zc/search                         controllers.ZcApiController.search(q: String, ifRevision: Option[Long])
+GET  /sigmafi/zc/auctions                       controllers.ZcApiController.auctions(market: Option[String], markets: Option[String], ifRevision: Option[Long])
+GET  /sigmafi/zc/lookup/:id                     controllers.ZcApiController.lookup(id: String, markets: Option[String], ifRevision: Option[Long])
+GET  /sigmafi/zc/search                         controllers.ZcApiController.search(q: String, markets: Option[String], ifRevision: Option[Long])
 + nocsrf
-POST /sigmafi/zc/assets                         controllers.ZcApiController.assets()
-GET  /sigmafi/zc/portfolio                      controllers.ZcApiController.portfolio(ifRevision: Option[Long])
-GET  /sigmafi/zc/activity                       controllers.ZcApiController.activity(cursor: Option[String], limit: Option[Int])
+POST /sigmafi/zc/assets                         controllers.ZcApiController.assets(markets: Option[String])
+GET  /sigmafi/zc/portfolio                      controllers.ZcApiController.portfolio(markets: Option[String], ifRevision: Option[Long])
+GET  /sigmafi/zc/activity                       controllers.ZcApiController.activity(cursor: Option[String], limit: Option[Int], markets: Option[String])
 
 # Routes for SigmaFi ZC Standard writes: each /check is open and signs nothing, each send requires api_key
 + nocsrf
