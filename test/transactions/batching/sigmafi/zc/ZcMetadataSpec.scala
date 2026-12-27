@@ -66,7 +66,7 @@ class ZcMetadataSpec extends AnyFlatSpec with Matchers {
     orders.foreach { k => Seq("ZCS-Bond-Unit-a123d4", "ZCS-Bond-Unit-3FA2C1", "ZCS-Bond-Unit", "ZC Bond Shares", "ZC Bond Units", "zc bond unit",
       " ZC Bond Unit", "").foreach(n => withClue(s"'$n': ")(standardName(k, asset, None, n) shouldBe false)) }
     // A share's old name holds its bond's id, not its own
-    mints.foreach { k => Seq("ZCS-Bond-Shares-a123d4", "ZCS-Bond-Shares-", "ZC Bond Unit", "ZC Bond Series", "ZC Bond Share")
+    mints.foreach { k => Seq("ZCS-Bond-Shares-a123d4", "ZCS-Bond-Shares-", "ZC Bond Unit", "ZC Pooled Bond Series", "ZC Bond Share")
       .foreach(n => withClue(s"'$n': ")(standardName(k, other, Some(asset), n) shouldBe false)) }
     Seq("ZCS-Wrap-3fa2c1", "ZCS-Wrap", "ZC Wrap Receipt", "ZC Bond Unit")
       .foreach(n => withClue(s"'$n': ")(standardName(ZcKind.WrapMint, asset, Some(other), n) shouldBe false))
