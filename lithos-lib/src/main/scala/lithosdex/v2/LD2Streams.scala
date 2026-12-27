@@ -301,6 +301,18 @@ object LD2Streams {
       onPair.exists(e => e.quote(BigInt(probe), sellsCanonicalX) * limit.limitIn >= BigInt(probe) * limit.limitOut)
     }
 
+    /**
+     * Whether a fill crossed in full against the other side would meet the limit: `onPair`'s CoW midpoint
+     * less the CoW fees. False with no midpoint, when nothing crosses.
+     */
+    def metAtMidpoint(params: LD2Settlement.Params, onPair: Seq[LD2Settlement.Entry]): Boolean = {
+      val (refY, refX)  = LD2Settlement.midpoint(params, onPair)
+      val (bought, sold) = if (sellsCanonicalX) (refY, refX) else (refX, refY)
+      val feeTenthBps   = params.cowLpTenthBps + params.cowRollupTenthBps
+      refX > 0 && refY > 0 &&
+        bought * limit.limitIn * (100000L - feeTenthBps) >= sold * limit.limitOut * 100000L
+    }
+
     /** Tokens the box keeps after this fill: all it held less what the fill sells and its LIT fee. */
     private def keptTokens: Seq[Token] = {
       val spent = scala.collection.mutable.LinkedHashMap.empty[ErgoId, Long]

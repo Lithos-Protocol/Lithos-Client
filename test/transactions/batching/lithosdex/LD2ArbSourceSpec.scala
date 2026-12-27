@@ -525,6 +525,58 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       }
     }
 
+  // ERG/LIT orders of one block at mainnet's scale: 229.956 LIT per ERG, with 9 decimals on both sides.
+  private sealed trait Waiting { def sellsErg: Boolean; def amount: Long; def minOut: Long }
+  private final case class Swap(sellsErg: Boolean, amount: Long, minOut: Long) extends Waiting
+  private final case class Twap(sellsErg: Boolean, amount: Long, minOut: Long) extends Waiting
+  private final case class Limit(sellsErg: Boolean, amount: Long, minOut: Long, minFill: Long) extends Waiting
+
+  private val LitSwaps = Seq(Swap(sellsErg = false, 3000000000000L, 12888928144L), Swap(sellsErg = false, 3000000000000L, 12889125816L))
+  private val ErgLimits = Seq(Limit(sellsErg = true, 50000000000L, 13000000000000L, 5000000000L),
+    Limit(sellsErg = true, 20000000000L, 5000000000000L, 2000000000L), Limit(sellsErg = true, 10000000000L, 2400000000000L, 1000000000L))
+  private val LitLimits = Seq(Limit(sellsErg = false, 4650000000000L, 22142857143L, 465000000000L),
+    Limit(sellsErg = false, 2350000000000L, 10681818182L, 235000000000L), Limit(sellsErg = false, 11700000000000L, 58500000000L, 2925000000000L))
+  private val AwayTwaps = Seq(Twap(sellsErg = false, 50000000000L, 227270000L), Twap(sellsErg = true, 104166666L, 24999999840L))
+
+  /** Which of `book`'s orders the block settles, in order, and how many settlement transactions it holds. */
+  private def settled(book: Seq[Waiting])(check: (Seq[Boolean], Int) => Unit): Unit =
+    withOpeningGap(book = book) { run =>
+      val members = run.source.build(run.parent, run.height, run.genesis, Seq.empty, 30.seconds.fromNow, maxTransactions = 8)
+        .flatMap(_.members)
+      val spent = members.flatMap(_.inputIds).toSet
+      check(run.bookBoxes.map(b => spent(b.id.toString)), members.size)
+    }
+
+  it should "settle LIT swaps beside larger ERG limits resting away from the price" in
+    // The ten ERG/LIT orders of mainnet height 1,945,156, and the seven the source offered then, where the ERG
+    // limits outweighed the swaps
+    Seq(LitLimits, Seq.empty).foreach { litLimits =>
+      val book = LitSwaps ++ AwayTwaps ++ ErgLimits ++ litLimits
+      settled(book) { (spent, _) => spent shouldBe Seq(true, true) ++ Seq.fill(book.size - 2)(false) }
+    }
+
+  it should "settle ERG swaps beside larger LIT limits resting away from the price" in
+    settled(Seq(Swap(sellsErg = true, 13000000000L, 2960000000000L), Swap(sellsErg = true, 13000000000L, 2960000000000L)) ++ LitLimits) {
+      (spent, _) => spent shouldBe Seq(true, true, false, false, false)
+    }
+
+  it should "cross a limit no venue quotes but the midpoint meets with a swap on the other side" in
+    // 229.15 LIT per ERG: above what a venue gives 5 ERG after its fee, under the midpoint's 229.27 after the CoW fee
+    settled(Seq(LitSwaps.head, Limit(sellsErg = true, 5000000000L, 1145750000000L, 5000000000L))) { (spent, _) =>
+      spent shouldBe Seq(true, true)
+    }
+
+  it should "settle swaps beside a larger swap on the other side whose minimum nothing reaches" in
+    settled(LitSwaps ++ Seq(Swap(sellsErg = true, 50000000000L, 13000000000000L), Swap(sellsErg = true, 1000000000L, 260000000000L))) {
+      (spent, _) => spent shouldBe Seq(true, true, false, false)
+    }
+
+  it should "never reverse a routed batch: orders on the other side wait once one is in the block" in
+    // The 1 ERG swap routes towards ERG, so the LIT swaps stay out though the 50 ERG swap never fills
+    settled(LitSwaps ++ Seq(Swap(sellsErg = true, 50000000000L, 13000000000000L), Swap(sellsErg = true, 1000000000L, 200000000000L))) {
+      (spent, _) => spent shouldBe Seq(false, false, false, true)
+    }
+
   /** A stake at the floor a stake must keep, which cannot also give up a producer input. */
   private val ArbStakeFloor = transactions.batching.arb.ArbStake.MinStakeNanoErg
 
@@ -540,7 +592,7 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
                                   selections: java.util.concurrent.atomic.AtomicInteger,
                                   avoided: java.util.concurrent.atomic.AtomicReference[Set[String]],
                                   avoidedTokens: java.util.concurrent.atomic.AtomicReference[Set[String]],
-                                  limitBoxes: Seq[InputUTXO], buyLitHex: String)
+                                  limitBoxes: Seq[InputUTXO], buyLitHex: String, bookBoxes: Seq[InputUTXO])
 
   /**
    * Two confirmed limit orders selling LIT at Long.MaxValue nanoERG per raw unit. The first's full
@@ -559,10 +611,11 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
   }
 
   // With `secondPair`, no gap, and an ERG/token pool with an order on it. The wallet refuses to sign a transaction that
-  // spends an LD2_BuyLit box while `refuseBuyLits` holds. Its producer box holds `walletTokens`.
+  // spends an LD2_BuyLit box while `refuseBuyLits` holds. Its producer box holds `walletTokens`. With a `book`, the hub has
+  // about 2,020 ERG of depth and the position 4,050, at 229.956 LIT per ERG, and its orders wait instead of the one.
   private def withOpeningGap(stakeValues: Seq[Long] = Seq.empty, outsized: Boolean = false, secondPair: Boolean = false,
                              refuseBuyLits: () => Boolean = () => false,
-                             walletTokens: Seq[Token] = Seq.empty)(check: GapRun => Unit): Unit = {
+                             walletTokens: Seq[Token] = Seq.empty, book: Seq[Waiting] = Seq.empty)(check: GapRun => Unit): Unit = {
     val (node, api, producer) = FakeNodeContext()
     when(api.unconfirmedTransactions(Paging(0, 33))).thenReturn(scala.util.Failure(new RuntimeException("unavailable")))
     val network = node.getNetwork
@@ -592,14 +645,19 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       node.getClient.execute { ctx =>
         val protocol = ProtocolContracts(ctx)
         val lenderKey = lender(ctx)
-        def rangeUtxo(ids: LD2Scripts.FullRangeIds) = UTXO(scripts.fullRange.guard, 500L * erg + rent,
-          Seq(Token(ids.poolNft, 1L), Token(ids.tokenY, 1000L * erg), Token(ids.provisionToken, 100L)),
+        val (hubErg, hubLit) = if (book.nonEmpty) (2022963760532L, 465191722632226L) else (500L * erg, 1000L * erg)
+        def rangeUtxo(ids: LD2Scripts.FullRangeIds) = UTXO(scripts.fullRange.guard, hubErg + rent,
+          Seq(Token(ids.poolNft, 1L), Token(ids.tokenY, hubLit), Token(ids.provisionToken, 100L)),
           Seq(longs(LD2Genesis.DefaultFullRangePolicy: _*), ErgoValue.pairOf(zero, zero), longs(0L, 0L, rent),
             byteColls(Seq(Array.emptyByteArray, ids.tokenY.getBytes, ids.vaultNft.getBytes,
               ids.provisionToken.getBytes, scripts.fullRangePool(ids).provisionGuard.hashedPropBytes)),
             ErgoValue.of(LDHelpers.LOCKED_LP - LDHelpers.GENESIS_SUPPLY)))
         val hubUtxo = rangeUtxo(hubIds)
-        val clUtxo = UTXO(scripts.cl.guard, 80L * erg + rent, Seq(Token(clId, 2L), Token(tokenY, 160L * erg)),
+        val clUtxo = if (book.nonEmpty) UTXO(scripts.cl.guard, hubErg / 2 + rent, Seq(Token(clId, 2L), Token(tokenY, hubLit / 2)),
+          Seq(longs(9925L, 9970L, 10L, LDHelpers.MIN_RENT, 5000L),
+            ErgoValue.pairOf(ErgoValue.of(BigInt(hubErg / 2 * 3).bigInteger), ErgoValue.of(BigInt(hubLit / 2 * 3).bigInteger)),
+            longs(0L, 0L, rent), byteColls(Seq(Array.emptyByteArray, tokenY.getBytes))))
+        else UTXO(scripts.cl.guard, 80L * erg + rent, Seq(Token(clId, 2L), Token(tokenY, 160L * erg)),
           Seq(longs(9925L, 9970L, 10L, LDHelpers.MIN_RENT, 5000L),
             ErgoValue.pairOf(ErgoValue.of(BigInt(240L * erg).bigInteger),
               ErgoValue.of(BigInt((if (secondPair) 480L else 600L) * erg).bigInteger)),
@@ -681,7 +739,22 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
       when(api.indexedTransactionById("bc" * 32)).thenReturn(Success(Some(
         IndexedTransaction("bc" * 32, Seq.empty, Seq.empty, Seq.empty, 1, 100, "ff" * 32, 0L, 0, 0L, 100))))
       val pools  = Vector(hubBox) ++ Vector(pool2Box).filter(_ => secondPair)
-      val orders = Vector(orderBox) ++ Vector(order2Box).filter(_ => secondPair)
+      val bookBoxes = book.zipWithIndex.map { case (o, i) =>
+        val owner = lender(ctx)
+        val (in, out) = if (o.sellsErg) (None, Some(tokenY)) else (Some(tokenY), None)
+        val (fee, venues, expiry) = (LD2Settlement.Params().minLithosFeeErg, Vector(hubIds.poolNft, clId), ctx.getHeight + 500)
+        val (to, cancel) = (contractOf(owner), owner.getAddress.getSigmaBoolean)
+        val box = o match {
+          case s: Swap => LD2Orders.fund(scripts, to, cancel, LD2Orders.Terms(in, out, s.amount, s.minOut, 200L, fee, 0L, 0, expiry, venues))
+          case t: Twap => LD2Streams.fund(scripts, to, cancel,
+            LD2Streams.Terms(in, out, t.amount, t.minOut, 200L, fee, 0L, 48, 0, 5, expiry, venues))
+          case l: Limit => LD2Streams.fundLimit(scripts, to, cancel,
+            LD2Streams.LimitTerms(in, out, l.amount, l.minOut, l.amount, l.minFill, 200L, fee, 0L, 0, 1, expiry, venues))
+        }
+        inputAt(box, ctx, i, "e0" * 32)
+      }
+      val (bookSwaps, bookStreams) = bookBoxes.partition(_.contract == scripts.order)
+      val orders = if (book.nonEmpty) bookSwaps.toVector else Vector(orderBox) ++ Vector(order2Box).filter(_ => secondPair)
       when(api.unspentBoxesByErgoTree(scripts.cl.guard.ergoTreeHex, Paging(0, utils.PagedScan.PageSize), SortDirection.Desc,
         MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(Seq(toIndexed(clBox))))
       // The full-range scan also finds the configured hub, which keeps its own path.
@@ -723,14 +796,14 @@ class LD2ArbSourceSpec extends TestKit(ActorSystem("LD2ArbSourceSpec"))
         inputAt(UTXO(stakeContract, value), ctx, i, "b7" * 32)
       }
 
-      val limits = if (outsized) outsizedLimits(ctx, scripts, tokenY, hubIds.poolNft) else Seq.empty
+      val limits = if (outsized) outsizedLimits(ctx, scripts, tokenY, hubIds.poolNft) else bookStreams
       when(api.unspentBoxesByErgoTree(scripts.streamOrder.ergoTreeHex, Paging(0, utils.PagedScan.PageSize),
         SortDirection.Desc, MempoolOptions(excludeMempoolSpent = true))).thenReturn(Success(limits.map(toIndexed)))
 
       val source = LD2ArbSource.configured(settings, rootedNode, walletActor, budget).get
       Await.result(source.prepare(parent), 10.seconds)
       check(GapRun(source, parent, height, genesis, producer, producerBox, orderBox, hubBox, clBox, stakes,
-        selections, avoided, avoidedTokens, limits, scripts.buyLit.ergoTreeHex))
+        selections, avoided, avoidedTokens, limits, scripts.buyLit.ergoTreeHex, bookBoxes))
     }
   }
 

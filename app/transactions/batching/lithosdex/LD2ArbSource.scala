@@ -618,18 +618,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             })
           }
         }
-      // A limit order resting away from the price is skipped on a quote check alone, unless an order
-      // on the other side of its pair could cross it at the midpoint.
-      val crossSides = gathered.iterator.filterNot(_.order.isInstanceOf[LD2Streams.LimitOrder])
-        .map(p => (pairKey(p.order.canonicalPair), p.order.sellsCanonicalX)).toSet
-      val allOrders = gathered.filter(_.order match {
-        case l: LD2Streams.LimitOrder =>
-          admits(l.input.id.toString) {
-            crossSides((pairKey(l.canonicalPair), !l.sellsCanonicalX)) ||
-              l.quotedAtLimit(initialEntries.filter(_.onPair(l.canonicalPair._1, l.canonicalPair._2)))
-          }
-        case _ => true
-      })
+      val allOrders = withoutRestingLimits(gathered, params, initialEntries,
+        (id, why) => logger.info(s"V2 order $id passed over: $why"))
 
       val ordersByPair = allOrders.groupBy(p => pairKey(p.order.canonicalPair))
       val chainLaterPairKeys = allOrders.iterator.collect { case p if p.order.isInstanceOf[LD2Chains.Chain] =>
@@ -784,8 +774,16 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
 
         // Why each order last failed in a batch of its own, by box ID
         val refusals = scala.collection.mutable.HashMap.empty[String, String]
+        // The orders the current pair's batches refused for a reason other than the direction, by box ID:
+        // those that failed in a batch of their own, and limits not met beside the orders they were sized with.
+        val failedAlone   = scala.collection.mutable.HashSet.empty[String]
+        val unmetLimits   = scala.collection.mutable.HashMap.empty[String, LD2Streams.LimitOrder]
         def noteRefusal(orders: Vector[LD2Orders.Fill], why: String): Unit =
-          if (orders.size == 1) refusals.put(orders.head.input.id.toString, why)
+          if (orders.size == 1) {
+            val id = orders.head.input.id.toString
+            refusals.put(id, why)
+            if (why == AgainstDirection) failedAlone -= id else failedAlone += id
+          }
         def openingReserves(pair: (Array[Byte], Array[Byte])): Vector[(Long, Long)] =
           initState.entriesOnPair(pair._1, pair._2).map(e => (e.curX, e.curY)).toVector
 
@@ -810,6 +808,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
           var activeSurpluses = confirmedSurpluses
           val touchedPairs   = scala.collection.mutable.HashSet.empty[String]
           val handledPairs   = scala.collection.mutable.HashSet.empty[String]
+          val regroupedPairs = scala.collection.mutable.HashSet.empty[String]
           // Continuations made this block, by box ID, to the root box their chain started from, and
           // the roots whose chain has moved past a hop and not yet finished.
           val rootOf         = scala.collection.mutable.HashMap.empty[String, String]
@@ -949,6 +948,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
               if (!until.hasTimeLeft()) acc
               else LD2SettlementBuilder.sizeLimitFill(chainState, pair, acc, l, buyLitX).map(acc :+ _).getOrElse {
                 refusals.put(l.input.id.toString, "its limit is not met even at its least fill")
+                unmetLimits.put(l.input.id.toString, l)
                 acc
               }
             }
@@ -960,14 +960,17 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
             val onPairNow = chainState.entriesOnPair(pair._1, pair._2)
             val grouping  = netDirectionGroups(waitingOn(key), params, onPairNow)
             val priced    = LD2Settlement.litPrice(params, chainState.entries, scripts.protocol.litId.getBytes).isDefined
-            var buyLits   =
+            def offerableBuyLits =
               if (priced) offeredBuyLits.filterNot(b => runClaims(b.input.id.toString) || isRefused(b.input.id.toString))
                 .take(MaxBuyLitsPerBatch)
               else Vector.empty
+            var buyLits   = offerableBuyLits
             var pairHandled = false
             var committedDir: Option[Boolean] = None
             val MaxSeqBatchesPerGroup = 4
-            Seq(grouping.first, grouping.second).foreach { group =>
+            failedAlone.clear()
+            unmetLimits.clear()
+            def fillGroups(grouping: Grouping): Unit = Seq(grouping.first, grouping.second).foreach { group =>
               var seqRounds = 0
               var seqProgress = true
               while (seqProgress && seqRounds < MaxSeqBatchesPerGroup && roomForBatch) {
@@ -1065,6 +1068,25 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
                   val stillUnclaimed = group.count(p => !runClaims(p.order.input.id.toString))
                   seqProgress = committed && stillUnclaimed > 0 && stillUnclaimed < unclaimedGroup.size
                 }
+              }
+            }
+            fillGroups(grouping)
+            // Orders that cannot fill may have set the direction every fillable one was refused for. With no
+            // batch made on the pair and none routed there, group once more without them. The contract keeps
+            // the direction of a routed batch, so after one nothing is regrouped.
+            def routedOnPair = chainState.directions.exists(_.startsWith(pair._1 ++ pair._2))
+            if (grouping.direction.isDefined && !pairHandled && !regroupedPairs(key) && !routedOnPair && roomForBatch) {
+              def unfillable(order: LD2Orders.Fill): Boolean = {
+                val id = order.input.id.toString
+                failedAlone(id) || unmetLimits.get(id).exists(l =>
+                  LD2SettlementBuilder.sizeLimitFill(chainState, pair, Vector.empty, l).isEmpty)
+              }
+              val waiting  = waitingOn(key)
+              val fillable = waiting.filterNot(p => unfillable(p.order))
+              if (fillable.nonEmpty && fillable.size < waiting.size) {
+                regroupedPairs += key
+                buyLits = offerableBuyLits
+                fillGroups(netDirectionGroups(fillable, params, onPairNow))
               }
             }
             // Standalone external order batch when no customer batch ran on this pair.
@@ -1297,7 +1319,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
       ) match {
         case Failure(ex) => failed(ex.getMessage)
         case Success(built) if requiredDirection.exists(dir => built.plan.routed && built.plan.sellsX != dir) =>
-          failed("it would route against the block's direction")
+          failed(AgainstDirection)
         case Success(built) => if (signs(child, built)) Some(built) else failed("refused at signing")
       }
     }
@@ -1908,6 +1930,38 @@ object LD2ArbSource {
   // refusals are remembered, the newest kept.
   private val RefusedTtlMs = 60L * 60L * 1000L
   private val MaxRefused   = 512
+
+  /** Why a batch that would lock the pair the other way is refused. It is not the fault of the orders in it. */
+  private val AgainstDirection = "it would route against the block's direction"
+
+  /**
+   * `gathered` without the resting limit orders nothing can fill at the previous block's prices. A limit
+   * stays when a listed venue quotes its price, or when an order on the other side of its pair could cross
+   * it and the midpoint meets its price. One kept wrongly would count towards the pair's direction. A limit
+   * whose check throws is left out, and `onThrow` hears its box ID and why.
+   */
+  private[lithosdex] def withoutRestingLimits(gathered: Vector[LD2OrderDiscovery.Prepared],
+                                              params: LD2Settlement.Params,
+                                              entries: Seq[LD2Settlement.Entry],
+                                              onThrow: (String, String) => Unit = (_, _) => ())
+  : Vector[LD2OrderDiscovery.Prepared] = {
+    val crossSides = gathered.iterator.filterNot(_.order.isInstanceOf[LD2Streams.LimitOrder])
+      .map(p => (pairKey(p.order.canonicalPair), p.order.sellsCanonicalX)).toSet
+    gathered.filter(_.order match {
+      case l: LD2Streams.LimitOrder =>
+        Try {
+          val onPair = entries.filter(_.onPair(l.canonicalPair._1, l.canonicalPair._2))
+          l.quotedAtLimit(onPair) ||
+            (crossSides((pairKey(l.canonicalPair), !l.sellsCanonicalX)) && l.metAtMidpoint(params, onPair))
+        } match {
+          case Success(kept) => kept
+          case Failure(ex) =>
+            onThrow(l.input.id.toString, String.valueOf(ex.getMessage))
+            false
+        }
+      case _ => true
+    })
+  }
 
   private[lithosdex] def pairKey(pair: (Array[Byte], Array[Byte])): String =
     Hex.toHexString(pair._1) + ":" + Hex.toHexString(pair._2)

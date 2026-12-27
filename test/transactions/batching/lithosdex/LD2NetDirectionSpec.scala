@@ -3,7 +3,7 @@ package transactions.batching.lithosdex
 import contracts.specs.lithosdex.LD2SettlementSpecBase
 import contracts.specs.lithosdex.LD2SettlementSpecBase._
 import lithosdex.v2.LD2Settlement.{Entry, ErgId, Params}
-import lithosdex.v2.{LD2Orders, LD2Settlement}
+import lithosdex.v2.{LD2Orders, LD2Settlement, LD2Streams}
 import org.ergoplatform.appkit.{BlockchainContext, Parameters}
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.propspec.AnyPropSpec
@@ -68,6 +68,43 @@ class LD2NetDirectionSpec extends AnyPropSpec with LD2SettlementSpecBase with Ma
         orders(ctx, (erg, true), (2L * erg, true), (erg, false)), params, Seq(unpriced))
       grouped.direction shouldBe Some(true)
       (grouped.first ++ grouped.second).forall(_.order.sellsCanonicalX) shouldBe true
+    }
+  }
+
+  property("Limits no venue quotes, and no cross at the midpoint could meet, do not set the direction") {
+    withCtx { ctx =>
+      // Mainnet's five ERG/LIT venues at height 1,945,156, and the orders that waited on them
+      def venue(id: Int, kind: Byte, fee: Long, x: Long, y: Long, vx: Long, vy: Long) =
+        Entry(Array.fill[Byte](32)(id.toByte), Array.fill[Byte](32)(0), ErgId, lit, kind, fee, x, y, vx, vy, x, y)
+      val venues = Seq(
+        venue(0x33, LD2Settlement.KindCL, 9900L, 131787820176L, 138391389490456L, 3016086715961L, 584062681081627L),
+        venue(0x41, LD2Settlement.KindCL, 9950L, 194153050511L, 78864245682240L, 848506752984L, 160431765200041L),
+        venue(0xbc, LD2Settlement.KindCL, 9970L, 113755232707L, 56559285054413L, 800000000000L, 153564790355008L),
+        venue(0xf4, LD2Settlement.KindFullRange, 9955L, 577026985340L, 132496478085154L, 0L, 0L),
+        venue(0xc0, LD2Settlement.KindV1Hub, 9970L, 2022963760532L, 465191722632226L, 0L, 0L))
+      val swaps = orders(ctx, (3000L * erg, false), (3000L * erg, false))
+      def limit(sellsErg: Boolean, left: Long, minOut: Long, at: Int, fills: Long = 10L) = {
+        val trader = proverWith(ctx, funderSecret)
+        val terms = LD2Streams.LimitTerms(if (sellsErg) None else Some(litId), if (sellsErg) Some(litId) else None, left, minOut,
+          left, left / fills, 200L, params.minLithosFeeErg, 0L, ctx.getHeight, 1, ctx.getHeight + 500, Vector(poolNft))
+        LD2OrderDiscovery.Prepared(LD2Streams.parseLimit(inputAt(LD2Streams.fundLimit(v2(ctx), contractOf(trader),
+          trader.getAddress.getSigmaBoolean, terms), ctx, at, "8" + at + "0" * 62), v2(ctx)).get)
+      }
+      val away = Vector(limit(sellsErg = true, 50L * erg, 13000L * erg, 0), limit(sellsErg = true, 20L * erg, 5000L * erg, 1),
+        limit(sellsErg = true, 10L * erg, 2400L * erg, 2), limit(sellsErg = false, 4650L * erg, 22142857143L, 3),
+        limit(sellsErg = false, 2350L * erg, 10681818182L, 4), limit(sellsErg = false, 11700L * erg, 58500000000L, 5))
+      LD2ArbSource.netDirectionGroups(swaps ++ away.take(3), params, venues).direction shouldBe Some(true)
+
+      val kept = LD2ArbSource.withoutRestingLimits(swaps ++ away, params, venues)
+      kept shouldBe swaps
+      LD2ArbSource.netDirectionGroups(kept, params, venues).direction shouldBe None
+
+      // 228.9 LIT per ERG is above what any venue gives 10 ERG, and under the midpoint after the CoW fee
+      val atMidpoint = limit(sellsErg = true, 10L * erg, 2289L * erg, 6, fills = 1L)
+      LD2ArbSource.withoutRestingLimits(swaps :+ atMidpoint, params, venues) should contain(atMidpoint)
+      LD2ArbSource.withoutRestingLimits(Vector(atMidpoint), params, venues) shouldBe empty
+      val quoted = limit(sellsErg = true, 10L * erg, 2275L * erg, 7, fills = 1L)
+      LD2ArbSource.withoutRestingLimits(Vector(quoted), params, venues) should contain(quoted)
     }
   }
 
