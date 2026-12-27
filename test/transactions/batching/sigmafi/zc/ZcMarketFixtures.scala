@@ -79,7 +79,8 @@ object ZcMarketFixtures {
       regs(bytes(hashOf(party(seller))), longs(num, den, 1L, H + 5000L)))
 
   /** The origin a bond unit minted by a standard order proves. */
-  def unitOrigin(asset: String): ZcOrigin = ZcOrigin(asset, ZcKind.Order, Some(ZcMarket.Erg), "aa" * 32, Some(H - 1000), IndexedSeq.empty, None)
+  def unitOrigin(asset: String): ZcOrigin = ZcOrigin(asset, ZcKind.Order, Some(ZcMarket.Erg), "aa" * 32, Some(H - 1000), IndexedSeq.empty, None,
+    Some(H - 1100))
 
   /** The origin of Selective shares of `asset`, minted with an auction floor of `floorBps` and an expiry of `expiry`. */
   def shareOrigin(share: String, asset: String, floorBps: Long = 9000L, expiry: Long = 2160L): ZcOrigin =

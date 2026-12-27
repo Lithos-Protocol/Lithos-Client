@@ -25,10 +25,8 @@ object ZcMetadata {
     def selective: Boolean = threshold != Long.MaxValue
   }
 
-  def decimals(m: ZcMarket): Int = if (m.tokenId.isEmpty) 9 else 2
-
   /** A raw amount in the market's unit: no trailing zeros, no trailing point, no separators. */
-  def number(raw: Long, m: ZcMarket): String = plain(BigDecimal(raw) / BigDecimal(10).pow(decimals(m)))
+  def number(raw: Long, m: ZcMarket): String = plain(BigDecimal(raw) / BigDecimal(10).pow(m.decimals))
 
   /** Basis points as a percentage: 9000 is "90", 9050 is "90.5". */
   def percent(bps: Long): String = plain(BigDecimal(bps) / 100)

@@ -5,7 +5,7 @@ import node.NodeApi
 import node.model.NodeAsset
 import org.ergoplatform.appkit.{Address, NetworkType}
 import play.api.libs.json._
-import sigmafi.zc.{ZcContracts, ZcKind, ZcMarket}
+import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket}
 import transactions.batching.sigmafi.zc.ZcPricing._
 import transactions.batching.sigmafi.zc.ZcRules._
 import transactions.batching.sigmafi.zc._
@@ -129,13 +129,14 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   def info(): JsObject = {
     val s = snap()
     val o = s.book.currentOracle
-    val markets = ZcMarket.all.map { m =>
-      val contracts = ZcContracts.scripts.filter(c => c.market.forall(_ == m)).map { c =>
+    def marketJson(m: ZcMarket): JsObject = {
+      val contracts = ZcContracts.scripts.filter(c => ZcKind.standard.contains(c.kind) && c.market.forall(_ == m)).map { c =>
         c.kind.name -> Json.obj("treeHash" -> c.treeHash, "templateHash" -> c.templateHash,
           "address" -> Try(Address.fromErgoTree(c.contract.ergoTree, network).toString).toOption)
       }
-      val exprs = ZcContracts.expressions.filter(e => e.market.forall(_ == m)).map(e => e.expression.name -> JsString(e.hash))
-      Json.obj("market" -> m.name, "tokenId" -> m.tokenId, "decimals" -> (if (m.tokenId.isEmpty) 9 else 2),
+      val exprs = ZcContracts.expressions.filter(e => ZcExpression.standard.contains(e.expression) &&
+        e.market.forall(_ == m) && (m.hasOracle || e.expression != ZcExpression.OracleLiquidation)).map(e => e.expression.name -> JsString(e.hash))
+      Json.obj("market" -> m.name, "tokenId" -> m.tokenId, "decimals" -> m.decimals, "hasOracle" -> m.hasOracle,
         "contracts" -> JsObject(contracts), "expressions" -> JsObject(exprs))
     }
     withAt(s, Json.obj(
@@ -145,10 +146,17 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         "usdPerErg" -> usdPerErg(BigInt(or.price)), "updatedHeight" -> or.box.creationHeight,
         "age" -> (s.book.height - or.box.creationHeight), "pending" -> s.book.oraclePending,
         "refreshPending" -> s.book.refreshPending)),
-      "markets" -> markets, "defaults" -> Defaults))
+      "markets" -> ZcMarket.withOracle.map(marketJson), "tokenMarkets" -> ZcMarket.tokenMarkets.map(marketJson),
+      "defaults" -> Defaults))
   }
 
   // ─── 2, 3. asks and offers ─────────────────────────────────────────────────
+
+  /** The market an ask is listed in: its bond's, when no oracle prices that, whatever currency the ask is paid in. */
+  private def listedIn(s: Snap, l: Lookups, a: ZcAsk): ZcMarket =
+    if (!a.market.hasOracle) a.market
+    else l.matcher.claimOf(a.token.tokenId).toOption.flatMap(c => s.book.bonds.get(c._1)).map(_.record.market)
+      .filterNot(_.hasOracle).getOrElse(a.market)
 
   private def computeAskRows(l: Lookups, s: Snap, m: ZcMarket): Vector[AskRow] = {
     val j = l.json
@@ -160,11 +168,11 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         .getOrElse(BigInt(0)), j.defaultProspect(o.record).flatMap(j.coverBps), "new", j.standing(o.record),
         (o.record.mode == 0L && o.record.terms(3) % Grid == 0L) || window, l.known.mine(o.record.borrowerHash))
     }
-    val asks = s.book.asks.filter(_.record.market == m).map { a =>
+    val asks = s.book.asks.filter(a => listedIn(s, l, a.record) == m).map { a =>
       val claim = l.matcher.claimOf(a.record.token.tokenId).toOption
       val bond = claim.flatMap(c => s.book.bonds.get(c._1)).map(_.record)
       val q = j.askQuote(a.record, bond, claim.map(_._2).getOrElse(1L))
-      AskRow(a, q.map(_._2), q.map(_._3), q.flatMap(x => (x._1 \ "cost").asOpt[String]).map(BigInt(_))
+      AskRow(a, q.flatMap(_._2), q.map(_._3), q.flatMap(x => (x._1 \ "cost").asOpt[String]).map(BigInt(_))
         .getOrElse(BigInt(0)), bond.map(ZcBondTerms.of).flatMap(j.coverBps),
         if (claim.exists(_._2 > 1L)) "shares" else "resale", j.standing(a.record), bond.exists(_.maturity % Grid == 0L),
         bond.exists(b => l.known.mine(b.borrowerHash)))
@@ -394,8 +402,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         val ys = (Seq(a, b) ++ r.curve.map(_._2).filter(d => d >= a && d <= b)).map(c.bpsAt)
         val atY = c.bpsAt(math.min(b, math.max(a, anchor)))
         (atY, Json.obj("boxId" -> o.boxId, "bps" -> atY, "minBps" -> ys.min, "maxBps" -> ys.max,
-          "size" -> r.capital.toString, "range" -> Seq(a, b), "ok" -> st.ok, "reason" -> st.reasons.headOption) ++
-          (if (r.script.legacy) Json.obj("legacy" -> true) else Json.obj()))
+          "size" -> r.capital.toString, "range" -> Seq(a, b), "ok" -> st.ok, "reason" -> st.reasons.headOption))
       }.sortBy { case (y, j) => (y, (j \ "boxId").as[String]) }.take(MaxBookRows).map(_._2)
 
       val anchorBid = bidAt(anchor)
@@ -558,7 +565,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       if (!v.dutch || v.holding || !(v.state.contains(1.toByte) || v.state.contains(4.toByte)) || v.auction.size < 7) None
       else {
         val currency = vaultCurrency(v)
-        val vm = ZcMarket.all.find(_.tokenId == currency)
+        val vm = ZcMarket.of(currency)
         if (m.exists(x => !vm.contains(x))) None else Some((o, currency, vm))
       }
     }.sortBy(_._1.boxId).take(MaxPage).map { case (o, currency, vm) =>

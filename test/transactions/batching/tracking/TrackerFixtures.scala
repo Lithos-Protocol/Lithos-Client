@@ -104,7 +104,7 @@ final class ScriptedChain {
       case (_: PoolDeployment.LithosDexNative, h) => h == shapes.n2tTemplateHash
       case (_: PoolDeployment.LithosDexToken, h) => h == shapes.t2tTemplateHash
       case _ => false
-    })
+    }) || sigmafi.zc.ZcContracts.classify(b.box.ergoTree).exists(_.templateHash == hash)
     page(kind, inv.getArgument[Paging](1))
   }
 }

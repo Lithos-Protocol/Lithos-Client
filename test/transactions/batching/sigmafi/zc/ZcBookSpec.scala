@@ -93,7 +93,7 @@ class ZcBookSpec extends AnyFlatSpec with Matchers {
     poorer.cut shouldBe true
     val richer = applyCapped(full, 2, zcTx("b2" * 32, Seq(id(902)), Seq(order(id(13), value = 3 * Erg))))
     richer.boxes.keySet shouldBe Set(id(11), id(13))
-    richer.byValue.map(_._2) shouldBe Set(id(11), id(13))
+    richer.byValue.values.flatten.map(_._2).toSet shouldBe Set(id(11), id(13))
     val undone = richer.rolledBackTo(full.height).get
     undone.boxes.keySet shouldBe Set(id(10), id(11))
     undone.cut shouldBe false

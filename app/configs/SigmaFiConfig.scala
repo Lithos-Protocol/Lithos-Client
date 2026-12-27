@@ -49,10 +49,11 @@ object SigmaFiBatchingConfig {
   final val Name: String = CandidateSourceConfig.SigmaFi
 
   /**
-   * The shipped liquidation fee floor (0.05 ERG). Anyone can build a bond naming an asset they hold, and its
-   * liquidation pays everything back to them, so a bond paying nothing would be free filler in every Lithos block.
+   * The shipped liquidation fee floor (0.005 ERG), the least a series may set for its loans. Anyone can build a bond
+   * naming an asset they hold, and its liquidation pays everything back to them, so a bond paying nothing would be free
+   * filler in every Lithos block. The highest rewards go first, so cheap bonds never push out better ones.
    */
-  final val ShippedMinBatchingFee: Long = 50000000L
+  final val ShippedMinBatchingFee: Long = 5000000L
 
   /** The shipped floor for non-liquidation ZC actions (0.002 ERG), matching the zcs1 contract floor. */
   final val ShippedMinActionFee: Long = 2000000L
@@ -130,7 +131,7 @@ case class SigmaFiBondsConfig(batchingFeeNanoErg: Long)
 object SigmaFiBondsConfig {
 
   /** Mirrors `sigmafi.bonds` in application.conf; keep the two in step. */
-  val Default: SigmaFiBondsConfig = SigmaFiBondsConfig(SigmaFiBatchingConfig.ShippedMinBatchingFee)
+  val Default: SigmaFiBondsConfig = SigmaFiBondsConfig(batchingFeeNanoErg = 50000000L)
 
   def apply(config: Configuration): SigmaFiBondsConfig =
     SigmaFiBondsConfig(config.getOptional("sigmafi.bonds.batchingFeeNanoErg")(ConfigLoader.longLoader)

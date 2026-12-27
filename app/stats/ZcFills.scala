@@ -23,11 +23,13 @@ import scala.util.Try
 /**
  * One completed ZC exchange: a new bond from an order (`kind` "new"), or an ask purchase of a bond unit ("resale")
  * or of shares ("shares"). Values are at the fill: `cost` paid, `face` the repayment it buys, `blocksLeft` to maturity.
- * `id` is the transaction id and the input index of the order or ask, so it is stable.
+ * `id` is the transaction id and the input index of the order or ask, so it is stable. `loanMarket` names the bond's
+ * market when a claim sold for another currency; `face` is then in the bond's currency, and there is no yield.
  */
 final case class ZcFill(id: String, txId: String, height: Int, timestamp: Long, market: String, kind: String, via: String,
                         offerId: Option[String], sourceId: String, bondId: String, blocksLeft: Long, cost: Long,
-                        face: Long, yieldBps: Option[Long], maturity: Long, coverBps: Option[Long])
+                        face: Long, yieldBps: Option[Long], maturity: Long, coverBps: Option[Long],
+                        loanMarket: Option[String] = None)
 
 object ZcFill {
   implicit val format: OFormat[ZcFill] = Json.format[ZcFill]
@@ -253,7 +255,9 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
                   val left = facts.maturity - h.height
                   fills :+= ZcFill(s"${tx.id}:$index", tx.id, h.height, h.timestamp, a.market.name,
                     if (whole > 1L) "shares" else "resale", if (offerMatch.isDefined) "offer" else "wallet", offerMatch,
-                    askId, asset, left, paid, face, ZcPricing.yieldBps(BigInt(face), BigInt(paid), left), facts.maturity, None)
+                    askId, asset, left, paid, face,
+                    if (facts.market == a.market.name) ZcPricing.yieldBps(BigInt(face), BigInt(paid), left) else None,
+                    facts.maturity, None, Some(facts.market).filter(_ != a.market.name))
                 }
               }
             }
@@ -385,9 +389,11 @@ final class ZcFillStore(database: Option[KeyValueStore], identity: JsObject) {
   /** Inverted-height fill key so newest fills sort first under forward scans on both native and pure-Java LevelDB. */
   private def fillKey(h: Int, id: String) = f"fill/${ZcFillStore.MaxHeightKey - math.max(0, h).toLong}%010d/$id"
 
-  // A history written for another pin or start height describes other fills: it is replaced, never mixed
+  // A history of another schema or start height describes other fills: it is replaced, never mixed. One written under
+  // other pins is kept, since the blocks it read cannot be read again without them, and only its pin is updated.
   get("identity") match {
     case Some(found) if found == identity =>
+    case Some(found: JsObject) if found - "pin" == identity - "pin" => write(Seq(put("identity", identity)))
     case Some(_) =>
       clear()
       write(Seq(put("identity", identity)))

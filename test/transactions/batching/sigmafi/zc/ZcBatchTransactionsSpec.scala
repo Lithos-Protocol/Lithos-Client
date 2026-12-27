@@ -70,9 +70,9 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
     read[ZcOrder](nodeOf(in)) -> in
   }
 
-  /** An ERG lend offer, optionally delivering into a Selective DutchAuctionMint or using the legacy script. */
+  /** An ERG lend offer, optionally delivering into a Selective DutchAuctionMint. */
   private def ergOffer(ctx: BlockchainContext, h: Int, capital: Long = 10 * Erg, delivers: Boolean = false,
-                       buysShares: Boolean = false, legacy: Boolean = false): (ZcOffer, InputUTXO) = {
+                       buysShares: Boolean = false): (ZcOffer, InputUTXO) = {
     val terms = Seq(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L,
       if (buysShares) 8000L else 0L, if (buysShares) 5000L else 0L)
     val (frac, meta, mint) = if (!delivers) (Seq.empty[Long], Seq.empty[Array[Byte]], Array.empty[Byte])
@@ -82,8 +82,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
         ZcMetadata.shares(ZcMarket.Erg, Some(a), None).map(_.getBytes("UTF-8")),
         Hex.decode(ZcContracts.script(ZcKind.DutchAuctionMint, Some(ZcMarket.Erg)).treeHash))
     }
-    val offerScript = if (legacy) ZcContracts.legacyScript(ZcKind.LendOffer, Some(ZcMarket.Erg)).get
-      else ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg))
+    val offerScript = ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg))
     val in = seeded(ctx, UTXO(offerScript.contract, capital, Seq.empty,
       Seq(bytes(lenderHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
         longs(frac: _*), ZcUserTransactions.bytesList(meta), ErgoValue.of(sigma.Colls.fromArray(mint),
@@ -92,10 +91,11 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
   }
 
   /** A SigUSD lend offer with proportional fee budgets. */
-  private def sigUsdOffer(ctx: BlockchainContext, h: Int, capital: Long = 1000L, ergFees: Long = Erg): (ZcOffer, InputUTXO) = {
+  private def sigUsdOffer(ctx: BlockchainContext, h: Int, capital: Long = 1000L, ergFees: Long = Erg,
+                          reserve: Long = Reserve): (ZcOffer, InputUTXO) = {
     val spendBudget = ergFees - MinBox - Fee
     val rewardBudget = 200000000L
-    val terms = Seq(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L,
+    val terms = Seq(500L, 720L, 262800L, Fee, reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L,
       capital, spendBudget, 100L, rewardBudget)
     val in = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.SigUsd)).contract, ergFees,
       Seq(tok(SigUsd, capital)),
@@ -128,27 +128,6 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "match legacy LendOffer boxes and preserve their legacy tree across chained partial fills" in {
-    client.execute { ctx =>
-      val h = ctx.getHeight + 1
-      val oracle = oracleBox(ctx, 500000000L, h - 5)
-      val (offer, offerIn) = ergOffer(ctx, h, capital = 10 * Erg, legacy = true)
-      offer.script.legacy shouldBe true
-      val (order1, order1In) = ergOrder(ctx, h)
-      val (order2, order2In) = ergOrder(ctx, h)
-
-      val first = ZcBatchTransactions.matchOrder(ctx, wallet, offer, offerIn, order1, order1In, borrower, lender,
-        order1.terms(3), order1.principal, oracle, feeTo, minerFee = 0L, height = h)
-      first.nextOffer.script shouldBe offer.script
-      first.nextOffer.script.legacy shouldBe true
-
-      val second = ZcBatchTransactions.matchOrder(ctx, wallet, first.nextOffer, first.nextOfferInput, order2, order2In,
-        borrower, lender, order2.terms(3), order2.principal, oracle, feeTo, minerFee = Parameters.MinFee, height = h)
-      second.nextOffer.script shouldBe offer.script
-      second.nextOffer.script.legacy shouldBe true
-    }
-  }
-
   it should "disclose the owner's script in var 64 when an offer delivers into a share mint request" in {
     client.execute { ctx =>
       val h = ctx.getHeight + 1
@@ -173,7 +152,8 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
     client.execute { ctx =>
       val h = ctx.getHeight + 1
       val oracle = oracleBox(ctx, 500000000L, h - 5) // 1 USD = 0.5 ERG => 10 ERG collateral = $20 vs $1.50 repayment
-      val (offer, offerIn) = sigUsdOffer(ctx, h, capital = 1000L, ergFees = Erg)
+      val (offer, offerIn) = sigUsdOffer(ctx, h, capital = 1000L, ergFees = Erg,
+        reserve = 30000000L) // $0.06, under 5% of the $1.50
       val terms = Seq(150L, MinBox, MinBox, h.toLong + 50000L, h.toLong + 5000L, Fee, 0L, 15000L, 60L)
       val orderIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.Order, Some(ZcMarket.SigUsd)).contract,
         10 * Erg + Fee, Seq.empty,
@@ -256,7 +236,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val maturedIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract,
         2 * Erg + Reserve, Seq(tok(asset1, 2L)),
         Seq(bytes(asset1), bytes(borrowerHash), longs(2 * Erg, Erg, 2 * Erg, h.toLong - 10, h.toLong - 50, Fee, 0L),
-          tokens(), bytes(expr(ZcExpression.MaturityLiquidation)), longs(Reserve, h.toLong - 100, h.toLong - 10)), Some(h - 100)))
+          tokens(), bytes(expr(ZcExpression.AuctionLiquidation)), longs(Reserve, h.toLong - 100, h.toLong - 10)), Some(h - 100)))
       val matured = read[ZcBond](nodeOf(maturedIn))
 
       // 2. Early oracle bond under its 150% ratio (1 ERG collateral vs 2 ERG repayment -> 50% cover)
@@ -290,8 +270,8 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val oldVault = read[ZcSettlement](nodeOf(oldVaultIn))
 
       val pieces = Seq(
-        ZcBatchTransactions.liquidationPiece(matured, maturedIn, ZcContracts.expression(ZcExpression.MaturityLiquidation, None).bytes, None),
-        ZcBatchTransactions.liquidationPiece(early, earlyIn, ZcContracts.expression(ZcExpression.OracleLiquidation, Some(ZcMarket.Erg)).bytes, Some(oracle)),
+        ZcBatchTransactions.liquidationPiece(ctx, matured, maturedIn, settling(matured, h), None, None),
+        ZcBatchTransactions.liquidationPiece(ctx, early, earlyIn, settling(early, h, Some(500000000L)), None, Some(oracle)),
         ZcBatchTransactions.orderRefundPiece(expOrder, expOrderIn, borrower),
         ZcBatchTransactions.offerRefundPiece(expOffer, expOfferIn, lender),
         ZcBatchTransactions.askRefundPiece(expAsk, expAskIn, seller),
@@ -319,7 +299,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val bondIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract,
         2 * Erg + Reserve, Seq(tok(asset, 2L)),
         Seq(bytes(asset), bytes(borrowerHash), longs(2 * Erg, Erg, 2 * Erg, h.toLong + 10000, h.toLong - 500000, Fee, 0L),
-          tokens(), bytes(expr(ZcExpression.MaturityLiquidation)), longs(Reserve, old.toLong, h.toLong + 10000)), Some(old)))
+          tokens(), bytes(expr(ZcExpression.AuctionLiquidation)), longs(Reserve, old.toLong, h.toLong + 10000)), Some(old)))
       val bond = read[ZcBond](nodeOf(bondIn))
       val piece = ZcBatchTransactions.bondRefreshPiece(ctx, bond, bondIn, borrower, h)
       piece.aged shouldBe true

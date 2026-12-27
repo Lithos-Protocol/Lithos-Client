@@ -8,22 +8,43 @@ import scala.util.Try
 /**
  * The terms a bond's liquidation rule and an offer's policy read: those of a live bond, or of the bond a fill of an
  * order would make (`prospect`), whose collateral is the order's box less its expiry fee. `principalErg` is R4(1):
- * the nanoERG a fill pays the borrower, which is the whole principal on an ERG bond.
+ * the nanoERG a fill pays the borrower, which is the whole principal on an ERG bond. `feeReserve` is what whoever
+ * liquidates the bond keeps.
  */
 final case class ZcBondTerms(market: ZcMarket, repayment: Long, principalErg: Long, payload: IndexedSeq[Long],
-                             liqHash: String, collateralErg: Long, collateral: Seq[NodeAsset], start: Long, maturity: Long)
+                             liqHash: String, collateralErg: Long, collateral: Seq[NodeAsset], start: Long, maturity: Long,
+                             feeReserve: Long = 0L)
 
 object ZcBondTerms {
   def of(b: ZcBond): ZcBondTerms = ZcBondTerms(b.market, b.repayment, b.terms(1), b.terms.drop(7), b.liqHash,
-    b.collateralErg, b.collateral, b.start, b.maturity)
+    b.collateralErg, b.collateral, b.start, b.maturity, b.feeReserve)
 
-  /** The bond a fill of `o` at `start` paying `principal` would make. */
-  def prospect(o: ZcOrder, start: Long, maturity: Long, principal: Long): ZcBondTerms =
+  /** The bond a fill of `o` at `start` paying `principal` would make, with `feeReserve` from its lender. */
+  def prospect(o: ZcOrder, start: Long, maturity: Long, principal: Long, feeReserve: Long = 0L): ZcBondTerms =
     ZcBondTerms(o.market, o.repayment, if (o.market.tokenId.isEmpty) principal else o.principalErg, o.payload, o.liqHash,
-      o.box.value - o.expiryFee, o.box.assets, start, maturity)
+      o.box.value - o.expiryFee, o.box.assets, start, maturity, feeReserve)
 }
 
-/** How a box's liquidation rule reads: the shared maturity rule, its own market's oracle rule, or anything else. */
+/** What a liquidation can do with a bond at one height. */
+sealed trait ZcLiquidation
+
+/**
+ * Anyone may settle the bond now. The vault gets `vaultErg` and `proceeds`; `back` is what the borrower gets, None when
+ * nothing is due. `whole`: all the collateral goes to the lender. `from` is the first height this was allowed at from
+ * maturity on, or the bond's start when the oracle allows it early.
+ */
+final case class ZcSettleNow(vaultErg: Long, proceeds: Seq[NodeAsset], back: Option[(Long, Seq[NodeAsset])],
+                             whole: Boolean, from: Long) extends ZcLiquidation
+
+/**
+ * The collateral is up for sale: `price` in the loan's currency buys all of it, of which `debt` goes to the lender and
+ * the rest to the borrower. Unsold at height `ends`, all of it goes to the lender.
+ */
+final case class ZcOnSale(price: Long, debt: Long, ends: Long) extends ZcLiquidation {
+  def due: Long = price - debt
+}
+
+/** How a box's liquidation rule reads: the maturity auction alone, the oracle rule, or anything else. */
 sealed abstract class ZcRule(val name: String)
 
 object ZcRule {
@@ -58,41 +79,141 @@ object ZcRules {
   private def hashOf(e: ZcExpression, m: ZcMarket): String =
     ZcContracts.expression(e, if (e.perMarket) Some(m) else None).hash
 
-  /** The rule `liqHash` names for a box of market `m`. */
-  def rule(liqHash: String, m: ZcMarket): ZcRule =
-    if (liqHash == hashOf(ZcExpression.MaturityLiquidation, m)) ZcRule.Maturity
-    else if (liqHash == hashOf(ZcExpression.OracleLiquidation, m)) ZcRule.Oracle
+  private lazy val auctionRule = ZcContracts.expression(ZcExpression.AuctionLiquidation, None)
+  private lazy val oracleRule = ZcContracts.expression(ZcExpression.OracleLiquidation, None)
+
+  /** The rule `liqHash` names. Both rules read the loan's currency from the bond, so one of each serves every market. */
+  def rule(liqHash: String): ZcRule =
+    if (liqHash == auctionRule.hash) ZcRule.Maturity
+    else if (liqHash == oracleRule.hash) ZcRule.Oracle
     else ZcRule.Other
 
-  /** Whether `liqHash` is the oracle rule of either market: such a rule may liquidate early. */
-  private def anyOracleRule(liqHash: String): Boolean =
-    ZcMarket.all.exists(m => liqHash == hashOf(ZcExpression.OracleLiquidation, m))
+  /** The expression a liquidation under `liqHash` runs, or None for a rule this client does not know. */
+  def ruleBytes(liqHash: String): Option[Array[Byte]] = rule(liqHash) match {
+    case ZcRule.Maturity => Some(auctionRule.bytes)
+    case ZcRule.Oracle => Some(oracleRule.bytes)
+    case ZcRule.Other => None
+  }
 
-  /** The bond's own early-liquidation ratio, when its rule is an oracle rule carrying one. */
-  def ownRatio(b: ZcBondTerms): Option[Long] =
-    if (anyOracleRule(b.liqHash) && b.payload.nonEmpty) Some(b.payload.head) else None
+  /**
+   * The oracle rule's (ratio bps, oldest oracle in blocks) from a borrower payload, when it can fire before maturity.
+   * The rule reads any other value as never, so terms outside its range promise a protection that does not exist.
+   */
+  def oracleTerms(m: ZcMarket, payload: Seq[Long]): Option[(Long, Long)] = payload match {
+    case Seq(ratio, age, _*) if m.hasOracle && ratio > 0L && age >= 1L && age <= MaxOracleAge => Some(ratio -> age)
+    case _ => None
+  }
+
+  /** The bond's oracle terms, when its rule is the oracle rule and they let it fire before maturity. */
+  def earlyTerms(b: ZcBondTerms): Option[(Long, Long)] =
+    if (rule(b.liqHash) == ZcRule.Oracle) oracleTerms(b.market, b.payload) else None
+
+  /** The bond's own early-liquidation ratio, when its rule can fire before maturity. */
+  def ownRatio(b: ZcBondTerms): Option[Long] = earlyTerms(b).map(_._1)
 
   def cover(b: ZcBondTerms, price: Long): Option[(BigInt, BigInt)] =
     coverOf(b.market, b.collateralErg, b.collateral, b.repayment, price)
 
-  /** The cover as the bond's own oracle rule measures it: in the rule's market, which a bond may hold either of. */
-  def ruleCover(b: ZcBondTerms, price: Long): Option[(BigInt, BigInt)] =
-    ZcMarket.all.find(m => b.liqHash == hashOf(ZcExpression.OracleLiquidation, m)) match {
-      case Some(rm) => coverOf(rm, b.collateralErg, b.collateral, b.repayment, price)
-      case None => cover(b, price)
-    }
-
   /** Whether the bond's collateral is strictly below its own oracle ratio at `price`: anyone may liquidate it. */
   def belowOwnRatio(b: ZcBondTerms, price: Long): Boolean =
-    ownRatio(b).exists(r => ruleCover(b, price).exists { case (c, d) => c * 10000 < d * r })
+    ownRatio(b).exists(r => cover(b, price).exists { case (c, d) => c * 10000 < d * r })
+
+  /** Whether a token is listed twice. Ergo allows such a box, and the SDK this client signs with does not. */
+  def repeatsToken(tokens: Seq[NodeAsset]): Boolean = tokens.map(_.tokenId).distinct.size != tokens.size
+
+  // ─── liquidations ──────────────────────────────────────────────────────────
+
+  /** The maturity auction's opening in bps of the repayment, as the bond's rule reads it: held to 300% to 1,000%. */
+  def auctionOpening(b: ZcBondTerms): Long = {
+    val asked = if (rule(b.liqHash) == ZcRule.Oracle) b.payload.lift(3) else b.payload.headOption
+    math.min(MaxAuctionOpening, math.max(MinAuctionOpening, asked.getOrElse(MinAuctionOpening)))
+  }
+
+  /**
+   * What the bond's own rule allows at `height`, computed exactly as the contract does, or why it allows nothing.
+   * `price` is the oracle's nanoERG per USD, which only an early liquidation reads; its freshness is the caller's.
+   */
+  def liquidationOf(b: ZcBondTerms, height: Long, price: Option[Long]): Either[String, ZcLiquidation] = {
+    val erg = b.market.tokenId.isEmpty
+    val owed = debtOf(b.repayment)
+    val nano = BigInt(b.collateralErg)
+    val ends = b.maturity + AuctionBlocks
+    def whole(from: Long) = ZcSettleNow(b.collateralErg, b.collateral, None, whole = true, from)
+    def held(id: Option[String]): BigInt = b.collateral.filter(t => id.contains(t.tokenId)).map(t => BigInt(t.amount)).sum
+    // The vault's share: `units` of token `id` and `ergs`. The borrower gets the rest, unless it is ERG dust.
+    def split(id: Option[String], units: BigInt, ergs: BigInt, from: Long): ZcSettleNow = {
+      val rest = b.collateral.flatMap { t =>
+        if (!id.contains(t.tokenId)) Some(t)
+        else if (BigInt(t.amount) > units) Some(NodeAsset(t.tokenId, (BigInt(t.amount) - units).toLong)) else None
+      }
+      val proceeds = id.filter(_ => units > 0).map(NodeAsset(_, units.toLong)).toSeq
+      if (rest.isEmpty && nano - ergs < ZcBoxes.MinBox) ZcSettleNow(b.collateralErg, proceeds, None, whole = false, from)
+      else ZcSettleNow(ergs.toLong, proceeds, Some((nano - ergs).toLong -> rest), whole = false, from)
+    }
+    rule(b.liqHash) match {
+      case ZcRule.Other => Left("the bond names a liquidation expression this client does not know")
+      case ZcRule.Maturity if height < b.maturity =>
+        Left(s"the bond matures at height ${b.maturity}; it can be liquidated from then on")
+      case ZcRule.Oracle if height < b.maturity => price match {
+        case _ if !b.market.hasOracle =>
+          Left(s"no oracle prices ${b.market}, so the bond's rule waits for maturity, height ${b.maturity}")
+        case _ if oracleTerms(b.market, b.payload).isEmpty =>
+          Left(s"the bond has no oracle terms its rule accepts; it can be liquidated from maturity, height ${b.maturity}")
+        case None => Left("the oracle price is needed before maturity")
+        case Some(p) if !belowOwnRatio(b, p) =>
+          Left(s"the bond is at ${cover(b, p).map(ratioBps).getOrElse(0L)} bps, not below its ${b.payload.head}; " +
+            s"it can be liquidated at maturity, height ${b.maturity}")
+        case Some(p) =>
+          val usd = Some(ZcContracts.SigUsdId)
+          val have = held(usd)
+          if (nano * 100 + have * p < owed * (if (erg) BigInt(100) else BigInt(p))) Right(whole(b.start))
+          else if (erg) Right(split(usd, if (nano >= owed) 0 else ceilDiv((owed - nano) * 100, p), nano.min(owed), b.start))
+          else {
+            val units = have.min(owed)
+            Right(split(usd, units, ceilDiv((owed - units) * p, 100).max(ZcBoxes.MinBox), b.start))
+          }
+      }
+      case _ =>
+        val have = if (erg) nano else held(b.market.tokenId)
+        val elapsed = height - b.maturity
+        val nothingToSell = b.collateral.forall(t => b.market.tokenId.contains(t.tokenId)) && (erg || nano <= ZcBoxes.MinBox)
+        if (have >= owed)
+          Right(split(b.market.tokenId, if (erg) 0 else owed, if (erg) owed else ZcBoxes.MinBox, b.maturity))
+        else if (nothingToSell) Right(whole(b.maturity))
+        else if (elapsed >= AuctionBlocks) Right(whole(ends))
+        else {
+          val opening = auctionOpening(b)
+          val fallen = BigInt(opening) * AuctionBlocks - BigInt(opening - 10000L - ChargeBps) * elapsed
+          val target = ceilDiv(BigInt(b.repayment) * fallen, BigInt(10000L) * AuctionBlocks).max(owed)
+          if (!target.isValidLong) Left("the auction price is outside the supported amount range")
+          else Right(ZcOnSale(target.toLong, owed.toLong, ends))
+        }
+    }
+  }
+
+  /**
+   * [[liquidationOf]] for a transaction signed at `height` and landing at `landing`, with the oracle it has to read, if
+   * any. An early liquidation needs an oracle fresh at `landing`, and `landing` still before maturity: at maturity the
+   * auction applies and the split would be refused.
+   */
+  def liquidationFor(b: ZcBondTerms, height: Long, landing: Long,
+                     oracle: Option[ZcOracle]): Either[String, (ZcLiquidation, Option[ZcOracle])] =
+    if (height >= b.maturity || earlyTerms(b).isEmpty) liquidationOf(b, height, None).map(_ -> None)
+    else if (landing >= b.maturity) Left(s"the bond matures at height ${b.maturity}, before this could land")
+    else oracle match {
+      case None => Left("no usable oracle")
+      case Some(o) if landing - o.box.creationHeight > b.payload(1) =>
+        Left(s"the oracle price is from height ${o.box.creationHeight}, older than the bond's ${b.payload(1)} blocks")
+      case Some(o) => liquidationOf(b, height, Some(o.price)).map(_ -> Some(o))
+    }
 
   /** Whether `oracle` is fresh enough for an age limit of `age` blocks at a landing height of `height + 1`. */
   def fresh(oracle: ZcOracle, age: Long, height: Long): Boolean = height + 1L - oracle.box.creationHeight <= age
 
   // ─── orders ────────────────────────────────────────────────────────────────
 
-  def yieldOrder(o: ZcOrder): Boolean = o.pricingHash.contains(hashOf(ZcExpression.YieldOrderPricing, o.market))
-  def curveOrder(o: ZcOrder): Boolean = o.pricingHash.contains(hashOf(ZcExpression.CurveOrderPricing, o.market))
+  def yieldOrder(o: ZcOrder): Boolean = o.market.hasOracle && o.pricingHash.contains(hashOf(ZcExpression.YieldOrderPricing, o.market))
+  def curveOrder(o: ZcOrder): Boolean = o.market.hasOracle && o.pricingHash.contains(hashOf(ZcExpression.CurveOrderPricing, o.market))
   def window(o: ZcOrder): Boolean = o.mode == 2L
   def onClose(o: ZcOrder): Boolean = o.mode == 1L
 
@@ -174,6 +295,12 @@ object ZcRules {
         }
       } else if (o.priced && curveOrder(o) && o.pricingTerms.isEmpty) Some("the curve order has no pricing terms")
       else None
+    // A rule that promises an early liquidation it can never make, or that no batcher of this market will price.
+    lazy val oracleRuleIssue = rule(o.liqHash) match {
+      case ZcRule.Oracle if !o.market.hasOracle => Some(s"no oracle prices ${o.market}, so the order's oracle rule never fires before maturity")
+      case ZcRule.Oracle if oracleTerms(o.market, o.payload).isEmpty => Some("the order's oracle rule has terms that never fire before maturity")
+      case _ => None
+    }
     lazy val oneAsset = o.market.tokenId match {
       case None => o.principalTokens.isEmpty && o.principalErg > 0L && o.terms(2) <= o.repayment
       case Some(id) => o.principalTokens.map(_.tokenId) == Seq(id) && o.principalErg <= ZcBoxes.MinBox &&
@@ -194,7 +321,25 @@ object ZcRules {
       .orElse(if (onClose(o) && o.terms(3) < 30L) Some("the duration is under 30 blocks") else None)
       .orElse(if (o.mode == 0L && o.terms(3) <= height + 2L) Some(s"the order matures at ${o.terms(3)}, too close to fill")
         else None)
+      .orElse(if (repeatsToken(o.box.assets)) Some("the order's collateral lists a token twice") else None)
+      .orElse(oracleRuleIssue)
+      .orElse(if (o.guardHash.isDefined && !o.market.hasOracle) Some(s"no oracle prices ${o.market}, so the order's fill guard cannot pass")
+        else None)
   }
+
+  /** The longest borrower script an order of `m` fills for: the bond's own, so a settlement can always pay it in one box. */
+  def longestBorrower(m: ZcMarket): Int = ZcContracts.script(ZcKind.Bond, Some(m)).contract.propBytes.length
+
+  /** Why an order of `m` cannot be filled for a borrower whose script is `bytes` long, or None. */
+  def borrowerRefusal(m: ZcMarket, bytes: Int): Option[String] =
+    if (bytes <= longestBorrower(m)) None
+    else Some(s"the borrower's script is $bytes bytes, over the ${longestBorrower(m)} the order's contract fills for")
+
+  /** Why a claim on `bond` should not be bought by hand, or None: a rule or collateral that may leave its holder nothing. */
+  def claimRefusal(bond: ZcBondTerms): Option[String] =
+    if (rule(bond.liqHash) == ZcRule.Other) Some("the bond names a liquidation expression this client does not know")
+    else if (repeatsToken(bond.collateral)) Some("the bond's collateral lists a token twice, which common wallets cannot sign for")
+    else None
 
   /**
    * Why the order's fill guard would refuse a fill making `bond`, or None when it has none or would pass. The guard must
@@ -203,7 +348,7 @@ object ZcRules {
   def guardRefusal(o: ZcOrder, bond: ZcBondTerms, oracle: Option[ZcOracle], height: Long): Option[String] =
     o.guardHash.flatMap { hash =>
       val p = o.payload
-      if (hash != hashOf(ZcExpression.FillGuard, o.market)) Some("the order names an unknown fill guard")
+      if (!o.market.hasOracle || hash != hashOf(ZcExpression.FillGuard, o.market)) Some("the order names an unknown fill guard")
       else if (p.size < 3 || p(0) <= 0L || p(2) < p(0) || p(1) < 1L || p(1) > MaxOracleAge)
         Some("the order's fill guard terms are malformed")
       else oracle match {
@@ -301,10 +446,10 @@ object ZcRules {
 
   // ─── asks ──────────────────────────────────────────────────────────────────
 
-  def guardedAsk(a: ZcAsk): Boolean = a.pricingHash.contains(hashOf(ZcExpression.GuardedYieldPricing, a.market))
+  def guardedAsk(a: ZcAsk): Boolean = a.market.hasOracle && a.pricingHash.contains(hashOf(ZcExpression.GuardedYieldPricing, a.market))
 
   def yieldAsk(a: ZcAsk): Boolean =
-    guardedAsk(a) || a.pricingHash.contains(hashOf(ZcExpression.YieldAskPricing, a.market))
+    guardedAsk(a) || (a.market.hasOracle && a.pricingHash.contains(hashOf(ZcExpression.YieldAskPricing, a.market)))
 
   def wholeUnits(a: ZcAsk): Long = if (a.priced) a.terms(4) else 1L
 
@@ -499,16 +644,31 @@ object ZcRules {
     else if (token(o) && ergOut * originalCapital(s) > BigInt(spendBudget(o)) * price) Some("over the offer's ERG budget")
     else if (token(o) && BigInt(s.value) - ergOut < BigInt(ZcBoxes.MinBox) + batcherFee(o))
       Some("the fill would spend the offer's refund reserve")
-    else if ((shares || deliversDutch(o)) && bond.collateral.size > ZcSizing.MaxCollateralTokens)
-      Some(s"the bond holds ${bond.collateral.size} collateral tokens, more than a Dutch vault can take")
-    else if (bond.liqHash != hashOf(ZcExpression.OracleLiquidation, o.market)) Some("the bond's rule is not the oracle rule")
+    else if (bond.collateral.size > ZcSizing.MaxCollateralTokens)
+      Some(s"the bond holds ${bond.collateral.size} collateral tokens, over the ${ZcSizing.MaxCollateralTokens} the offer's policy takes")
+    else if (repeatsToken(bond.collateral)) Some("the bond's collateral lists a token twice, which the offer's policy refuses")
+    else if (!primary && bond.feeReserve < feeReserve(o))
+      Some(s"the bond's fee reserve ${bond.feeReserve} is under the ${feeReserve(o)} the offer names")
+    else if (rule(bond.liqHash) != ZcRule.Oracle) Some("the bond's rule is not the oracle rule")
     else if (bond.payload.size < 2 || bond.payload(0) < floorBps(o) || bond.payload(1) < maxAge(o) ||
       bond.payload(1) > MaxOracleAge) Some("the bond's ratio or oracle age is under the offer's")
     else if (oracle.isEmpty) Some("no usable oracle")
     else if (!fresh(oracle.get, maxAge(o), height)) Some(s"the oracle is older than the offer's ${maxAge(o)} blocks")
     else if (!coverNow.exists(atLeast(_, floorBps(o)))) Some("the collateral is under the offer's floor")
     else if (belowOwnRatio(bond, oracle.get.price)) Some("the bond is under its own ratio: liquidate it instead")
+    else if (reserveOverCharge(bond.market, if (primary) feeReserve(o) else bond.feeReserve, bond.repayment, oracle.get.price))
+      Some("the bond's fee reserve is worth more than the 5% charge on its repayment")
     else None
+  }
+
+  /**
+   * Why an offer or a series would refuse a bond asset minted from an order made at `created` in a transaction landing
+   * at `landing`, or None. From [[StorageRentAge]] a box may have been spent without its script, so it proves nothing.
+   */
+  def orderAgeRefusal(created: Option[Int], landing: Long): Option[String] = created match {
+    case None => Some("the age of the order behind the bond is unknown")
+    case Some(c) if !underRentAge(c.toLong, landing) => Some(s"the order behind the bond was made at height $c, too long ago to prove it")
+    case _ => None
   }
 
   /**
@@ -565,7 +725,7 @@ object ZcRules {
           val candidates = (gridPoints ++ knots ++ peaks).filter(m => m >= from && m <= to).distinct.take(MaxWindowCandidates)
           val feasible = candidates.flatMap { m =>
             resolvePrincipal(order, height, m).toOption.flatMap { principal =>
-              val bond = ZcBondTerms.prospect(order, start, m, principal)
+              val bond = ZcBondTerms.prospect(order, start, m, principal, feeReserve(o))
               if (offerRefusal(s, bond, principal, 1L, 1L, oracle, height, primary = true, ignoreYield = ignoreYield,
                 late = late).isEmpty && guardRefusal(order, bond, oracle, height).isEmpty) Some(m -> gap(m, principal))
               else None

@@ -51,7 +51,14 @@ object ZcDrafts {
   private def obj(j: JsValue, field: String): Option[JsObject] = (j \ field).asOpt[JsObject]
 
   private def marketOf(j: JsValue): ZcMarket = (j \ "market").asOpt[String].flatMap(ZcMarket.named)
-    .getOrElse(throw LithosBadRequest("market must be ERG or SigUSD"))
+    .getOrElse(throw LithosBadRequest(s"market must be one of ${ZcMarket.all.mkString(", ")}"))
+
+  /** The body's market, which must have a price oracle: `what` exists in no other. */
+  private def oracleMarketOf(j: JsValue, what: String): ZcMarket = {
+    val m = marketOf(j)
+    check(m.hasOracle, s"no oracle prices $m, so its market has no $what")
+    m
+  }
 
   private def points(j: JsValue): Seq[(Long, Long)] = (j.asOpt[JsArray].map(_.value).getOrElse(Seq.empty)).map { p =>
     (need(p, "bps"), need(p, "blocks"))
@@ -124,7 +131,7 @@ object ZcDrafts {
 
   /** The offer box a create-offer body posts, as the matcher reads one. */
   def offerOf(d: JsObject, h: Long): ZcOffer = {
-    val m = marketOf(d)
+    val m = oracleMarketOf(d, "lend offers")
     val capital = need(d, "capital")
     val minYield = need(d, "minYieldBps")
     val floor = need(d, "floorBps")
@@ -234,9 +241,16 @@ object ZcDrafts {
     check(expiry > h + 1L, "the expiry must be above the current height")
     check(expiryFee >= MinBatchingFee, "the expiry fee must be at least 0.002 ERG")
     val rule = obj(d, "rule").getOrElse(throw LithosBadRequest("rule is required: oracle with ratioBps, or maturity"))
-    val (liq, payload) = (rule \ "kind").asOpt[String] match {
-      case Some("maturity") => (ZcContracts.expression(ZcExpression.MaturityLiquidation, None).hash, IndexedSeq.empty[Long])
+    val opening = long(d, "auctionOpeningBps")
+    opening.foreach(o => check(o >= MinAuctionOpening && o <= MaxAuctionOpening,
+      s"auctionOpeningBps must be $MinAuctionOpening to $MaxAuctionOpening"))
+    // What the liquidation rule reads after R4's seven terms. The oracle rule's opening sits after the fill guard's
+    // ratio, written as 0 when the order has no guard.
+    val (liq, payload, guard) = (rule \ "kind").asOpt[String] match {
+      case Some("maturity") =>
+        (ZcContracts.expression(ZcExpression.AuctionLiquidation, None).hash, opening.toIndexedSeq, Option.empty[Long])
       case Some("oracle") =>
+        check(m.hasOracle, s"no oracle prices $m: its orders take the maturity rule")
         val ratio = need(rule, "ratioBps")
         val age = long(rule, "oracleAge").getOrElse(60L)
         check(ratio > 0L && age >= 1L && age <= MaxOracleAge, "the oracle rule needs a positive ratio and an age of 1 to 100000")
@@ -246,10 +260,12 @@ object ZcDrafts {
           case Some(g) => Some(long(g, "ratioBps").getOrElse(ratio))
         }
         guard.foreach(g => check(g >= ratio, "the fill guard's ratio cannot be under the liquidation ratio"))
-        (exprHash(ZcExpression.OracleLiquidation, m), IndexedSeq(ratio, age) ++ guard.toSeq)
+        (exprHash(ZcExpression.OracleLiquidation, m), IndexedSeq(ratio, age) ++
+          opening.fold(guard.toSeq)(o => Seq(guard.getOrElse(0L), o)), guard)
       case _ => throw LithosBadRequest("rule.kind must be oracle or maturity")
     }
-    val guarded = payload.size == 3
+    check(m.hasOracle || !(d \ "fillGuard").toOption.exists(_ != JsNull), s"no oracle prices $m, so its orders take no fill guard")
+    check(m.hasOracle || pricing == "fixed", s"no oracle prices $m, so its orders have a fixed repayment: no yield or window")
     val col = obj(d, "collateral").getOrElse(throw LithosBadRequest("collateral is required"))
     val colErg = long(col, "nanoErg").getOrElse(0L)
     check(colErg >= ZcBoxes.MinBox, "the collateral must hold at least 0.001 ERG")
@@ -258,7 +274,7 @@ object ZcDrafts {
       case Some(id) => (0L, ZcBoxes.MinBox, Seq(NodeAsset(id, principal)))
     }
     val terms = IndexedSeq(repayment, principalErg, floorErg, maturityTerm, expiry, expiryFee, mode) ++ payload
-    val guardHash = if (guarded) Some(exprHash(ZcExpression.FillGuard, m)) else None
+    val guardHash = if (guard.isDefined) Some(exprHash(ZcExpression.FillGuard, m)) else None
     val (kind, pricingHash, pricingTerms) = pricing match {
       case "fixed" => (ZcKind.Order, None, IndexedSeq.empty[Long])
       case "yield" =>
@@ -309,8 +325,8 @@ object ZcDrafts {
    * maturity-rule order, or with no oracle.
    */
   private def collateralNeeded(o: ZcOrder, funders: Seq[ZcOfferState], matcher: ZcMatcher): Option[String] =
-    matcher.book.currentOracle.filter(_ => o.payload.nonEmpty).map { or =>
-      val target = (o.payload.take(1) ++ o.payload.lift(2).toSeq ++ funders.map(s => floorBps(s.offer)).reduceOption(_ min _).toSeq).max
+    matcher.book.currentOracle.filter(_ => rule(o.liqHash) == ZcRule.Oracle && o.payload.nonEmpty).map { or =>
+      val target = (o.payload.take(1) ++ fillRatio(o).toSeq ++ funders.map(s => floorBps(s.offer)).reduceOption(_ min _).toSeq).max
       val sigUsd = BigInt(o.box.assets.filter(_.tokenId == ZcContracts.SigUsdId).map(_.amount).sum)
       val debt = if (o.market.tokenId.isEmpty) BigInt(o.repayment) * 100 else BigInt(or.price) * o.repayment
       val needed = ((debt * target + 9999) / 10000 - BigInt(or.price) * sigUsd + 99) / 100
@@ -326,7 +342,10 @@ object ZcDrafts {
     price
   }
 
-  /** The ask box a create-ask body posts. A fixed price with a sale guard is a guarded yield ask at 10^15 bps. */
+  /**
+   * The ask box a create-ask body posts. A fixed price with a sale guard is a guarded yield ask at 10^15 bps. `paidIn`
+   * names the currency it sells for: the loan's own, or for a loan no oracle prices also ERG or SigUSD.
+   */
   def askOf(d: JsObject, matcher: ZcMatcher): ZcAsk = {
     val h = matcher.height
     val token = (d \ "tokenId").asOpt[String].map(_.toLowerCase).filter(_.length == 64)
@@ -334,7 +353,11 @@ object ZcDrafts {
     val units = need(d, "units")
     check(units >= 1L, "units must be at least 1")
     val (asset, whole, _) = matcher.claimOf(token).fold(why => throw LithosBadRequest(s"the token is no claim on a ZC bond: $why"), identity)
-    val m = matcher.book.bonds.get(asset).map(_.record.market).getOrElse(throw LithosBadRequest("the bond is not live"))
+    val loan = matcher.book.bonds.get(asset).map(_.record.market).getOrElse(throw LithosBadRequest("the bond is not live"))
+    val m = (d \ "paidIn").asOpt[String].fold(loan)(name =>
+      ZcMarket.named(name).getOrElse(throw LithosBadRequest(s"paidIn must be one of ${ZcMarket.all.mkString(", ")}")))
+    check(m == loan || (m.hasOracle && !loan.hasOracle),
+      if (loan.hasOracle) s"a claim on a $loan bond sells for $loan" else s"a claim on a $loan bond sells for $loan, ERG or SigUSD")
     val expiry = long(d, "expiry").getOrElse(h + 5040L)
     check(expiry > h + 1L, "the expiry must be above the current height")
     val minFill = long(d, "minFill").getOrElse(1L)
@@ -343,6 +366,8 @@ object ZcDrafts {
     guard.foreach { case (ratio, age) => check(ratio > 0L && age >= 1L && age <= MaxOracleAge,
       "a sale guard needs a positive ratioBps and an oracleAge of 1 to 100000") }
     val p = obj(d, "pricing").getOrElse(throw LithosBadRequest("pricing is required"))
+    check(loan.hasOracle || (guard.isEmpty && (p \ "kind").asOpt[String].contains("fixed")),
+      s"no oracle prices $loan: a claim on its bonds sells at a fixed price, with no yield or sale guard")
     val (kind, terms, pricing) = (p \ "kind").asOpt[String] match {
       case Some("fixed") if guard.isEmpty =>
         (ZcKind.SaleOrder, IndexedSeq(fixedPriceOf(p), units, minFill, expiry), None)
@@ -387,7 +412,7 @@ object ZcDrafts {
 
   /** The create-lot body: `market`, `items`, `nanoErg` (token markets only), `opening`, `floor`, `start`, `end`, `expiry`. */
   def lotOf(d: JsObject, h: Long): LotDraft = {
-    val m = marketOf(d)
+    val m = oracleMarketOf(d, "lot auctions")
     val items = tokensOf(d \ "items")
     val erg = long(d, "nanoErg").getOrElse(0L)
     val opening = need(d, "opening")

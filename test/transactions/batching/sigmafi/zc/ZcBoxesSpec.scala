@@ -21,7 +21,7 @@ class ZcBoxesSpec extends AnyFlatSpec with Matchers {
     val o = ZcBoxes.read(order(id(1))).collect { case o: ZcOrder => o }.get
     (o.market, o.repayment, o.principal, o.expiry, o.mode) shouldBe ((ZcMarket.Erg, 2 * Erg, Erg, 1750000L, 0L))
     o.borrowerHash shouldBe hashOf(party(1))
-    o.liqHash shouldBe expr(ZcExpression.MaturityLiquidation)
+    o.liqHash shouldBe expr(ZcExpression.AuctionLiquidation)
     (o.guardHash, o.pricingHash, o.priced) shouldBe ((None, None, false))
   }
 

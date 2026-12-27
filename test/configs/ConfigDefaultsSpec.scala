@@ -151,7 +151,7 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
   "SigmaFiBondsConfig.Default" should "equal what the shipped application.conf parses, at the shipped fee floor" in {
     SigmaFiBondsConfig(shipped) shouldEqual SigmaFiBondsConfig.Default
     SigmaFiBondsConfig(Configuration.empty) shouldEqual SigmaFiBondsConfig.Default
-    SigmaFiBondsConfig.Default.batchingFeeNanoErg shouldBe SigmaFiBatchingConfig.Default.minBatchingFeeNanoErg
+    SigmaFiBondsConfig.Default.batchingFeeNanoErg should be >= SigmaFiBatchingConfig.Default.minBatchingFeeNanoErg
   }
 
   "ZcConfig.Default" should "equal what the shipped application.conf parses, and what an empty one does" in {

@@ -401,10 +401,13 @@ object ZcResolver {
 
   /**
    * The origin `found` proves: spent, under a minting contract. A share request's record carries its terms and the
-   * unit it held; a wrap request's, the token it wrapped.
+   * unit it held; a wrap request's, the token it wrapped. A box spent at the storage-rent age or later proves
+   * nothing: the node lets anyone spend one without running its script.
    */
   private[zc] def minted(found: IndexedBox): Option[ZcOrigin] =
     found.spentTransactionId.flatMap { tx =>
-      ZcBoxes.read(found.box).filter(ZcBook.isMinter).map(r => ZcOrigin.of(r, tx, found.spendingHeight))
+      ZcBoxes.read(found.box).filter(ZcBook.isMinter)
+        .filter(r => found.spendingHeight.forall(h => ZcPricing.underRentAge(r.box.creationHeight.toLong, h.toLong)))
+        .map(r => ZcOrigin.of(r, tx, found.spendingHeight))
     }
 }

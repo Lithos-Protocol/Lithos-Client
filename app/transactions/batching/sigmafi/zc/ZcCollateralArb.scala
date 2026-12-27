@@ -219,7 +219,7 @@ object ZcCollateralArb {
           spotRates match {
             case Some((spot, depth, minAcquire)) =>
               val cur = ZcRules.vaultCurrency(v)
-              ZcMarket.all.find(_.tokenId == cur).flatMap { market =>
+              ZcMarket.of(cur).flatMap { market =>
                 val excess = ZcRules.excessAuction(v)
                 val priceOpt: Option[Long] = if (excess) {
                   if (BigInt(h) >= BigInt(v.auction(6)) + BigInt(v.auction(3))) None
@@ -370,7 +370,7 @@ object ZcCollateralArb {
                     minLegProceeds: Long, pricer: ZcAssetPricer, poolIdx: Option[ZcPoolIndex] = None): Option[ZcArbPlan] = {
     if (!ZcRules.auctionOpen(v) || v.auction(3) < 1L) return None
     val currency = ZcRules.vaultCurrency(v)
-    val market = ZcMarket.all.find(_.tokenId == currency).getOrElse(return None)
+    val market = ZcMarket.of(currency).getOrElse(return None)
     val before = ZcRules.currencyHeld(v)
     val excess = ZcRules.excessAuction(v)
     val (after, price) = if (excess) {

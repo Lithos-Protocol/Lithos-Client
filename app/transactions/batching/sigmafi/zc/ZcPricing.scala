@@ -167,13 +167,43 @@ object ZcPricing {
   private def sigUsdHeld(collateral: Seq[NodeAsset]): BigInt =
     collateral.filter(_.tokenId == ZcContracts.SigUsdId).map(t => BigInt(t.amount)).sum
 
+  /** What a default adds to the repayment in bps: the lender is owed the repayment and this. */
+  final val ChargeBps = 500L
+
+  /** The maturity auction: its opening price's range in bps of the repayment, and the blocks it falls for. */
+  final val MinAuctionOpening = 30000L
+  final val MaxAuctionOpening = 100000L
+  final val AuctionBlocks = 1440L
+
+  /** ERG beside a settlement in the loan's currency alone, up to which neither a Dutch vault nor a series auctions it. */
+  final val SpareLotErg = 10000000L
+
+  /** From this age the node may spend a box for storage rent without its script, so no contract trusts one as proof. */
+  final val StorageRentAge = 1051200L
+
+  /** Whether a box made at `created` still proves its script ran, or authorizes, in a transaction landing at `landing`. */
+  def underRentAge(created: Long, landing: Long): Boolean = landing - created < StorageRentAge
+
+  def ceilDiv(num: BigInt, den: BigInt): BigInt = (num + den - 1) / den
+
+  /** What a lender is owed after a default: the repayment and the charge, rounded up. */
+  def debtOf(repayment: Long): BigInt = ceilDiv(BigInt(repayment) * (10000L + ChargeBps), 10000)
+
+  /**
+   * Whether a fee reserve of `reserve` nanoERG is worth more than the charge on `repayment` at `price`. Whoever
+   * liquidates keeps the reserve, so its lender would lose the difference; the collateral policy refuses such a bond.
+   */
+  def reserveOverCharge(market: ZcMarket, reserve: Long, repayment: Long, price: Long): Boolean =
+    coverOf(market, 0L, Seq.empty, repayment, price).exists { case (_, d) => BigInt(reserve) * 100 * 10000 > d * ChargeBps }
+
   /**
    * Collateral value and debt in the oracle rule's common unit: C = 100 nanoERG + price SigUSD raw, L = 100 R for an
-   * ERG repayment or price R for SigUSD. Other tokens count as zero. None for an unusable price.
+   * ERG repayment or price R for SigUSD. Other tokens count as zero. None for an unusable price, and in a market
+   * without an oracle, whose repayment nothing can value.
    */
   def coverOf(market: ZcMarket, collateralErg: Long, collateral: Seq[NodeAsset], repayment: Long,
               price: Long): Option[(BigInt, BigInt)] =
-    if (price <= 0L) None
+    if (price <= 0L || !market.hasOracle) None
     else {
       val value = BigInt(collateralErg) * 100 + BigInt(price) * sigUsdHeld(collateral)
       val debt = if (market.tokenId.isEmpty) BigInt(repayment) * 100 else BigInt(price) * repayment
@@ -188,12 +218,13 @@ object ZcPricing {
 
   /**
    * The oracle price (nanoERG per USD) where collateral crosses `ratioBps`, and whether prices above it put the
-   * collateral below the ratio. None when no price moves it across.
+   * collateral below the ratio. None when no price moves it across, or in a market without an oracle.
    */
   def crossingPrice(market: ZcMarket, collateralErg: Long, collateral: Seq[NodeAsset], repayment: Long,
                     ratioBps: Long): Option[(BigInt, Boolean)] = {
     val sigUsd = sigUsdHeld(collateral)
-    if (market.tokenId.isEmpty) {
+    if (!market.hasOracle) None
+    else if (market.tokenId.isEmpty) {
       // (100 E + P U) 10000 < 100 R ratio  <=>  P < 100 (R ratio - 10000 E) / (10000 U)
       val gap = BigInt(100) * (BigInt(repayment) * ratioBps - BigInt(10000) * collateralErg)
       if (sigUsd <= 0 || gap <= 0) None else Some((gap / (sigUsd * 10000)) -> false)

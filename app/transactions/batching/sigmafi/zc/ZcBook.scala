@@ -73,16 +73,20 @@ final case class ZcEntry(record: ZcRecord, height: Int) {
  * The box whose id is `token` was spent as INPUTS(0) of `txId` under a minting contract and the token exists:
  * zcs1's origin proof for a bond asset (`Order`, `PricedOrder`), shares (a share mint request) or a receipt
  * (`WrapMint`). For shares `terms` is the request's R8 (N, fees, auction) and `held` the bond unit it held; for a
- * receipt `held` is the wrapped token. `height` is None while the transaction is in the mempool.
+ * receipt `held` is the wrapped token. `height` is None while the transaction is in the mempool. `created` is the
+ * spent box's own creation height, which decides how long offers and series take the token as proven.
  */
 final case class ZcOrigin(token: String, kind: ZcKind, market: Option[ZcMarket], txId: String, height: Option[Int],
-                          terms: IndexedSeq[Long], held: Option[NodeAsset])
+                          terms: IndexedSeq[Long], held: Option[NodeAsset], created: Option[Int] = None)
 
 object ZcOrigin {
   def of(minter: ZcRecord, txId: String, height: Option[Int]): ZcOrigin = minter match {
-    case r: ZcShareRequest => ZcOrigin(r.boxId, r.script.kind, r.script.market, txId, height, r.terms, r.box.assets.headOption)
-    case r: ZcWrapRequest => ZcOrigin(r.boxId, r.script.kind, None, txId, height, IndexedSeq.empty, Some(r.wrapped))
-    case r => ZcOrigin(r.boxId, r.script.kind, r.script.market, txId, height, IndexedSeq.empty, None)
+    case r: ZcShareRequest => ZcOrigin(r.boxId, r.script.kind, r.script.market, txId, height, r.terms,
+      r.box.assets.headOption, Some(r.box.creationHeight))
+    case r: ZcWrapRequest => ZcOrigin(r.boxId, r.script.kind, None, txId, height, IndexedSeq.empty, Some(r.wrapped),
+      Some(r.box.creationHeight))
+    case r => ZcOrigin(r.boxId, r.script.kind, r.script.market, txId, height, IndexedSeq.empty, None,
+      Some(r.box.creationHeight))
   }
 }
 
@@ -94,16 +98,15 @@ final case class ZcApplied(height: Int, headerId: String, parentId: String, remo
 
 /**
  * Every unspent ZC box as of block `headerId` at `height`, kept from blocks. Boxes are indexed by their first token
- * (a bond's or vault's reserve, an ask's token for sale), by the party hash they name, and by eviction score, which
- * decides what stays when the book is full: state boxes strictly outrank non-state boxes, and SigUSD holdings add a
- * conservative ERG-equivalent floor so low-ERG SigUSD boxes are not evicted by dust spam.
+ * (a bond's or vault's reserve, an ask's token for sale), by the party hash they name, and by market and eviction score,
+ * which decide what stays when the book is full ([[ZcBook.victim]]).
  * `oracleBoxes` holds every box carrying the oracle NFT; the oracle is read only when exactly one does. `origins`
  * holds the mints seen for tokens whose state box is in the book. `cut` says any box was evicted or left out;
  * `stateCut` says a state box was evicted or a state-script scan hit the scan limit; `minterCut` says a minter box
  * (`Order`, `PricedOrder`, `ShareRequest`, `WrapRequest`) was evicted or its scan hit the scan limit.
  */
 final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntry], byToken: Map[String, Set[String]],
-                        byParty: Map[String, Set[String]], byValue: TreeSet[(Long, String)],
+                        byParty: Map[String, Set[String]], byValue: Map[String, TreeSet[(Long, String)]],
                         oracleBoxes: Map[String, (NodeBox, Int)], origins: Map[String, ZcOrigin],
                         history: Vector[ZcApplied], cut: Boolean, scannedAt: Int,
                         stateCut: Boolean = false, minterCut: Boolean = false) extends BlockKept[ZcBook] {
@@ -299,13 +302,47 @@ object ZcBook {
     if (isState(e)) StatePriorityOffset + combined else combined
   }
 
+  /** The market `e` counts towards when the book is full, or one name for the boxes every market shares. */
+  private[zc] def quotaOf(e: ZcEntry): String = e.record.script.market.fold("shared")(_.name)
+
+  /** How many groups share a full book: each market, and the boxes with none. */
+  private final val Quotas = ZcMarket.all.size + 1
+
+  /**
+   * The box a full book of `cap` drops to take `e`, or None when `e` stays out. A market under an even share of the book
+   * always finds room, at the expense of the one holding most; past its share a box has to outrank the lowest of those
+   * that also passed theirs. So no market crowds out another, whose boxes hold little that this client can value. A box
+   * that is no token's state never takes the place of one that is.
+   */
+  private[zc] def victim(ranks: Map[String, TreeSet[(Long, String)]], e: ZcEntry, cap: Int): Option[(Long, String)] = {
+    val share = cap / Quotas
+    val own = ranks.get(quotaOf(e)).fold(0)(_.size)
+    val score = evictionScore(e)
+    val lowest =
+      if (own < share) ranks.toSeq.maxBy { case (name, set) => (set.size, name) }._2.headOption
+      else ranks.toSeq.collect { case (name, set) if set.size > share || name == quotaOf(e) => set.head }.sorted.headOption
+        .filter(_._1 < score)
+    lowest.filter(l => isState(e) || l._1 < StatePriorityOffset)
+  }
+
+  private[zc] def ranked(ranks: Map[String, TreeSet[(Long, String)]], e: ZcEntry): Map[String, TreeSet[(Long, String)]] = {
+    val name = quotaOf(e)
+    ranks.updated(name, ranks.getOrElse(name, TreeSet.empty[(Long, String)]) + (evictionScore(e) -> e.boxId))
+  }
+
+  private[zc] def unranked(ranks: Map[String, TreeSet[(Long, String)]], e: ZcEntry): Map[String, TreeSet[(Long, String)]] = {
+    val name = quotaOf(e)
+    val left = ranks.getOrElse(name, TreeSet.empty[(Long, String)]) - (evictionScore(e) -> e.boxId)
+    if (left.isEmpty) ranks - name else ranks.updated(name, left)
+  }
+
   /**
    * A book read from a scan at `height`, with no history. `found` is already within the cap; a box seen twice
    * (one tree scanned across a moving page) is kept once.
    */
   def seeded(height: Int, headerId: String, found: Seq[ZcEntry], oracle: Seq[(NodeBox, Int)], cut: Boolean,
              stateCut: Option[Boolean] = None, minterCut: Option[Boolean] = None): ZcBook = {
-    val b = new Builder(ZcBook(height, headerId, Map.empty, Map.empty, Map.empty, TreeSet.empty, Map.empty, Map.empty,
+    val b = new Builder(ZcBook(height, headerId, Map.empty, Map.empty, Map.empty, Map.empty, Map.empty, Map.empty,
       Vector.empty, cut, height, stateCut.getOrElse(cut), minterCut.getOrElse(cut)))
     found.foreach(e => if (!b.boxes.contains(e.boxId)) b.add(e))
     oracle.foreach(o => b.oracleBoxes += o._1.boxId -> o)
@@ -317,7 +354,7 @@ object ZcBook {
     var boxes: Map[String, ZcEntry] = from.boxes
     var byToken: Map[String, Set[String]] = from.byToken
     var byParty: Map[String, Set[String]] = from.byParty
-    var byValue: TreeSet[(Long, String)] = from.byValue
+    var byValue: Map[String, TreeSet[(Long, String)]] = from.byValue
     var oracleBoxes: Map[String, (NodeBox, Int)] = from.oracleBoxes
     var origins: Map[String, ZcOrigin] = from.origins
     var cut: Boolean = from.cut
@@ -327,7 +364,7 @@ object ZcBook {
     def add(e: ZcEntry): Unit = {
       val id = e.boxId
       boxes += id -> e
-      byValue += evictionScore(e) -> id
+      byValue = ranked(byValue, e)
       firstToken(e).foreach(t => byToken = plus(byToken, t, id))
       e.record.namedHash.foreach(p => byParty = plus(byParty, p, id))
     }
@@ -335,13 +372,13 @@ object ZcBook {
     def remove(e: ZcEntry): Unit = {
       val id = e.boxId
       boxes -= id
-      byValue -= evictionScore(e) -> id
+      byValue = unranked(byValue, e)
       firstToken(e).foreach(t => byToken = minus(byToken, t, id))
       e.record.namedHash.foreach(p => byParty = minus(byParty, p, id))
     }
 
     /**
-     * Adds `e` while the book is under `cap`, or in place of the lowest-ranked box when `e` outranks it.
+     * Adds `e` while the book is under `cap`, or in place of its [[victim]].
      * Returns None when `e` was left out, else the box evicted for it, if any. Sets `stateCut` when a state
      * box is evicted/dropped and `minterCut` when a minter box is evicted/dropped.
      */
@@ -349,8 +386,7 @@ object ZcBook {
       if (boxes.size < cap) { add(e); Some(None) }
       else {
         cut = true
-        val score = evictionScore(e)
-        byValue.headOption.filter(_._1 < score).flatMap(least => boxes.get(least._2)) match {
+        victim(byValue, e, cap).flatMap(least => boxes.get(least._2)) match {
           case Some(evicted) =>
             if (isState(evicted)) stateCut = true
             if (isMinter(evicted.record)) minterCut = true

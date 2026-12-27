@@ -141,16 +141,18 @@ object ZcBatchTransactions {
 
   // ─── packable pieces ───────────────────────────────────────────────────────
 
-  /** Liquidating `bond` into `BondVault` at `height` (maturity or early oracle). */
-  def liquidationPiece(bond: ZcBond, input: InputUTXO, exprBytes: Array[Byte],
-                       oracle: Option[InputUTXO]): ZcPiece = {
+  /**
+   * Liquidating `bond` as `settle` divides it: its vault, then `borrower`'s part when anything is due. The reward is the
+   * bond's value less both outputs, which is its fee reserve unless an output had to be raised to its size minimum.
+   */
+  def liquidationPiece(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, settle: ZcSettleNow,
+                       borrower: Option[Contract], oracle: Option[InputUTXO]): ZcPiece = {
     require(input.id.toString == bond.boxId, "bond input does not match its id")
-    require(bond.feeReserve >= 0L && bond.box.value - bond.feeReserve >= MinBox, "bond fee reserve out of bounds")
-    val settlement = UTXO(script(ZcKind.BondVault, None), bond.box.value - bond.feeReserve, input.tokens,
-      Seq(bytes(bond.boxId), byte(1.toByte)))
-    ZcPiece(bond.boxId,
-      i => input.withCtxVar(0.toByte, raw(exprBytes)).withCtxVar(1.toByte, int(i)),
-      Seq(settlement), bond.feeReserve, oracle = oracle)
+    val outputs = ZcUserTransactions.defaultOutputs(ctx, bond, settle.vaultErg, settle.proceeds, settle.back, borrower)
+    val reward = bond.box.value - outputs.map(_.value).sum
+    require(reward > 0L, "the bond's fee reserve does not cover its outputs' box minimums")
+    ZcPiece(bond.boxId, i => ZcUserTransactions.defaultInput(bond, input, i, settle.back.isDefined), outputs, reward,
+      oracle = oracle)
   }
 
   /** Refunding an expired order to `borrower` for its expiry fee. */
@@ -450,7 +452,9 @@ object ZcBatchTransactions {
     val asset = order.boxId
     val start = height.toLong
     val feeReserve = ZcRules.feeReserve(offer)
-    val rule = ZcRules.rule(order.liqHash, m)
+    ZcRules.borrowerRefusal(m, borrower.propBytes.length).foreach(r =>
+      throw new MatchFault(blameOffer = false, blameSource = true, s"order ${order.boxId}: $r"))
+    val rule = ZcRules.rule(order.liqHash)
     val metadata = ZcMetadata.bond(ZcMetadata.BondFacts(m, asset, order.principal, order.repayment, start, maturity,
       ZcMetadata.ruleFields(rule, order.payload, order.liqHash)))
     val (delivery, deliveryFunding) = try unitDelivery(offer, owner, asset, utf8(metadata)) catch {

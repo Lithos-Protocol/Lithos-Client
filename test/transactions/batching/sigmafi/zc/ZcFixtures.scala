@@ -17,6 +17,9 @@ object ZcFixtures {
 
   val Erg: Long = 1000000000L
 
+  /** When the boxes here were made: shortly before the heights the specs use, so none is old enough for storage rent. */
+  val Made: Int = 1690000
+
   def id(n: Int): String = f"$n%064x"
 
   /** A P2PK tree for party `n`, and its hash as boxes name it. */
@@ -51,7 +54,7 @@ object ZcFixtures {
 
   def box(boxId: String, ergoTree: String, value: Long, assets: Seq[(String, Long)], registers: NodeRegisters,
           txId: String = "ee" * 32, index: Int = 0): NodeBox =
-    NodeBox(boxId, txId, value, index, 1, ergoTree, assets.map { case (t, n) => NodeAsset(t, n) }, registers)
+    NodeBox(boxId, txId, value, index, Made, ergoTree, assets.map { case (t, n) => NodeAsset(t, n) }, registers)
 
   // ─── ZC boxes ────────────────────────────────────────────────────────────
 
@@ -61,13 +64,13 @@ object ZcFixtures {
   def order(boxId: String, value: Long = 3 * Erg, borrower: Int = 1, market: ZcMarket = ZcMarket.Erg,
             terms: Seq[Long] = Seq(2 * Erg, Erg, 0L, 1800000L, 1750000L, 5000000L, 0L)): NodeBox =
     box(boxId, tree(ZcKind.Order, market), value, Seq.empty,
-      regs(longs(terms: _*), tokens(), bytes(hashOf(party(borrower))), bytes(expr(ZcExpression.MaturityLiquidation))))
+      regs(longs(terms: _*), tokens(), bytes(hashOf(party(borrower))), bytes(expr(ZcExpression.AuctionLiquidation))))
 
   /** A `PricedOrder` with a two-point yield and a fill guard. */
   def pricedOrder(boxId: String, value: Long = 3 * Erg, borrower: Int = 1): NodeBox =
     box(boxId, tree(ZcKind.PricedOrder), value, Seq.empty,
       regs(longs(2 * Erg, Erg, 0L, 1800000L, 1750000L, 5000000L, 0L), tokens(), bytes(hashOf(party(borrower))),
-        bytes(expr(ZcExpression.MaturityLiquidation)),
+        bytes(expr(ZcExpression.AuctionLiquidation)),
         bytesList(expr(ZcExpression.YieldOrderPricing), expr(ZcExpression.FillGuard)),
         longs(1700000L, 800L, 1750000L, 900L)))
 
@@ -75,7 +78,7 @@ object ZcFixtures {
   def bond(boxId: String, asset: String, value: Long = 3 * Erg, borrower: Int = 1, collateral: Seq[(String, Long)] = Seq.empty): NodeBox =
     box(boxId, tree(ZcKind.Bond), value, (asset -> 2L) +: collateral,
       regs(bytes(asset), bytes(hashOf(party(borrower))), longs(2 * Erg, Erg, 0L, 1800000L, 1750000L, 5000000L, 0L),
-        tokens(), bytes(expr(ZcExpression.MaturityLiquidation)), longs(50000000L, 1700000L, 1800000L)))
+        tokens(), bytes(expr(ZcExpression.AuctionLiquidation)), longs(50000000L, 1700000L, 1800000L)))
 
   /** A settlement at the bond vault for `asset`, naming the bond box that settled. */
   def settlement(boxId: String, asset: String, bondBox: String, value: Long = 2 * Erg, liquidated: Boolean = false): NodeBox =
@@ -126,6 +129,13 @@ object ZcFixtures {
   /** A wallet box for party `n`, holding `assets`. */
   def wallet(boxId: String, n: Int = 9, assets: Seq[(String, Long)] = Seq.empty): NodeBox =
     box(boxId, party(n), Erg, assets, NodeRegisters.empty)
+
+  /** What `b`'s own rule settles at `height`, at oracle price `price` when it is early. */
+  def settling(b: ZcBond, height: Long, price: Option[Long] = None): ZcSettleNow =
+    ZcRules.liquidationOf(ZcBondTerms.of(b), height, price) match {
+      case Right(s: ZcSettleNow) => s
+      case other => throw new IllegalStateException(s"bond ${b.boxId} does not settle at $height: $other")
+    }
 
   // ─── transactions ────────────────────────────────────────────────────────
 

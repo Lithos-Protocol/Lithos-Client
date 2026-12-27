@@ -106,6 +106,8 @@ final case class ZcSearched(offers: Int, offersSearched: Int, sources: Int, sour
  * window orders at zcs1's maturity rule. Nothing reads the node: `origin` answers from the tracker and the API's cache,
  * and a token it cannot prove is no source.
  *
+ * Only a market with an oracle has lend offers, so the others are never matched.
+ *
  * Work is bounded: per market, at most `maxOffers` offers and `maxSources` sources are searched, each list taken in its
  * own priority order after the checks that need no offer, so a box failing those costs nothing past its own check.
  * `lateBlocks` is how many blocks after the next a fill may land and still be checked: 0 for this miner's own block.
@@ -146,13 +148,19 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
     mint.market.exists(_.tokenId == currency)
   }
 
+  /**
+   * Whether an ask of `a` may sell a claim on a bond of `bond`: for the bond's own currency, or a claim on a loan no
+   * oracle prices for ERG or SigUSD, the currencies its holder can more easily find a buyer in.
+   */
+  private def paidIn(a: ZcMarket, bond: ZcMarket): Boolean = a == bond || (a.hasOracle && !bond.hasOracle)
+
   /** The ask as a source, or why it is not one. */
   def askSource(a: ZcOpen[ZcAsk]): Either[String, ZcAskSource] =
     claimOf(a.record.token.tokenId).flatMap { case (asset, whole, mint) =>
       book.bonds.get(asset) match {
         case None => Left("the bond is not live")
         case Some(bond) if excluded(bond.record) => Left("the bond is excluded")
-        case Some(bond) if bond.record.market != a.record.market => Left("the ask is paid in another market than its bond")
+        case Some(bond) if !paidIn(a.record.market, bond.record.market) => Left("the ask is paid in another market than its bond")
         case Some(_) if a.record.priced && !a.record.pricedAsset.contains(asset) => Left("the ask prices another bond")
         case Some(bond) => Right(ZcAskSource(a, asset, whole, bond, mint))
       }
@@ -185,9 +193,9 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
     else if (minBlocks(o) < 1L || maxBlocks(o) < minBlocks(o)) Some("the offer's maturity bounds are invalid")
     else if (o.market != order.market) Some(s"the offer lends ${o.market}, the bond repays ${order.market}")
     else if (s.capital < order.principal) Some("the offer's capital is short")
-    else if (deliversDutch(o) && order.box.assets.size > ZcSizing.MaxCollateralTokens)
-      Some(s"the bond holds ${order.box.assets.size} collateral tokens, more than a Dutch vault can take")
-    else if (rule(order.liqHash, o.market) != ZcRule.Oracle) Some("the bond's rule is not the oracle rule")
+    else if (order.box.assets.size > ZcSizing.MaxCollateralTokens)
+      Some(s"the bond holds ${order.box.assets.size} collateral tokens, over the ${ZcSizing.MaxCollateralTokens} the offer's policy takes")
+    else if (rule(order.liqHash) != ZcRule.Oracle) Some("the bond's rule is not the oracle rule")
     else if (order.payload.size < 2 || order.payload(0) < floorBps(o) || order.payload(1) < maxAge(o) ||
       order.payload(1) > ZcPricing.MaxOracleAge) Some("the bond's ratio or oracle age is under the offer's")
     else oracle match {
@@ -203,12 +211,13 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
 
   private def evaluateOrder(s: ZcOfferState, order: ZcOrder, ignoreYield: Boolean): Either[String, ZcMatch] = {
     for {
+      _ <- orderAgeRefusal(Some(order.box.creationHeight), height + 1L + lateBlocks).toLeft(())
       _ <- if (window(order)) orderPrecheckRefusal(s, order).toLeft(()) else Right(())
       m <- if (window(order)) windowMaturity(s, order, oracle, height, ignoreYield, lateBlocks)
         .toRight("no maturity in the window suits the offer")
       else orderMaturity(order, height)
       principal <- resolvePrincipal(order, height, m)
-      bond = ZcBondTerms.prospect(order, height, m, principal)
+      bond = ZcBondTerms.prospect(order, height, m, principal, feeReserve(s.offer))
       _ <- offerRefusal(s, bond, principal, 1L, 1L, oracle, height, primary = true, ignoreYield = ignoreYield,
         late = lateBlocks).toLeft(())
       _ <- guardRefusal(order, bond, oracle, height).toLeft(())
@@ -231,6 +240,7 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
     val bond = ZcBondTerms.of(a.bond.record)
     for {
       _ <- fillRefusal(a.ask, units, height).toLeft(())
+      _ <- orderAgeRefusal(origin(a.asset).flatMap(_.created), height + 1L + lateBlocks).toLeft(())
       _ <- (if (a.shares) a.mint.toRight("the shares' mint is unknown").flatMap(m => shareRefusal(s.offer, m).toLeft(()))
         else Right(()))
       quoted <- askPrice(a.ask, units, Some(bond), height)
@@ -322,12 +332,12 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
   def sources(market: ZcMarket): Vector[ZcSource] = {
     val orders = book.orders.iterator.filter { o =>
       o.record.market == market && !excluded(o.record) &&
-        rule(o.record.liqHash, market) == ZcRule.Oracle &&
+        rule(o.record.liqHash) == ZcRule.Oracle &&
         orderRefusal(o.record, height).isEmpty
     }.map(ZcOrderSource)
     val asks = book.asks.iterator.filter(a => a.record.market == market && height + 1L < a.record.expiry && !excluded(a.record))
       .flatMap(a => askSource(a).toOption)
-      .filter(a => rule(a.bond.record.liqHash, market) == ZcRule.Oracle &&
+      .filter(a => a.bond.record.market == market && rule(a.bond.record.liqHash) == ZcRule.Oracle &&
         !oracle.exists(or => belowOwnRatio(ZcBondTerms.of(a.bond.record), or.price)))
     (orders ++ asks).map(s => s -> ownYield(s)).toVector.sortBy { case (s, y) => (-y, s.boxId) }.map(_._1)
   }

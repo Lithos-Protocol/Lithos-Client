@@ -6,7 +6,7 @@ import node.model.NodeBox
 import org.ergoplatform.appkit.BlockchainContext
 import org.slf4j.LoggerFactory
 import sigma.ast.ErgoTree
-import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket}
+import sigmafi.zc.{ZcKind, ZcMarket}
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.candidate.CandidateBudget
 import work.lithos.mutations.{Contract, InputUTXO}
@@ -42,9 +42,10 @@ final case class ZcPrecomputedMatches(headerId: String, height: Int, resolverGen
 /**
  * Pure planner and builder for SigmaFi ZC Standard batching over a confirmed [[ZcBook]].
  *
- * Handles every zcs1 batchable action — bond liquidations (maturity and early oracle), offer matches against orders
+ * Handles every zcs1 batchable action — bond liquidations that need no buyer (splits, and whole collateral after an unsold
+ * auction), offer matches against orders
  * and asks (chaining through continuations), share and wrap mints, vault pulls, expiry refunds and paid storage-rent
- * refreshes — with strict spam bounds: separate fee floors (0.05 ERG liquidations, 0.002 ERG other actions), highest
+ * refreshes — with strict spam bounds: separate fee floors for liquidations and other actions, highest
  * reward first, bounded resolver reads, capped unbuildable failures, binary bisection of failing packs and exact
  * budget enforcement.
  */
@@ -62,6 +63,8 @@ object ZcBatchPlanner {
   final val MaxUnbuildablePerRun = 16
   /** Most packable pieces considered per build pass, highest reward first. */
   final val MaxPackablePieces = 80
+  /** Most live bonds whose borrower one warm pass looks up. */
+  final val MaxWarmedBonds = 80
   /** Most standalone actions (mints, pulls, wrap refreshes) considered per build pass. */
   final val MaxStandaloneActions = 32
 
@@ -123,13 +126,15 @@ object ZcBatchPlanner {
     }
     marketBook.wrapRequests.iterator.filter(r => notUndisclosed(r.record)).take(MaxStandaloneActions)
       .foreach(r => resolver.script(r.record, pending = false, budget))
-    marketBook.bonds.valuesIterator
-      .filter(b => notUndisclosed(b.record) && ZcBatchTransactions.refreshable(b.record.box.creationHeight.toLong, height))
-      .take(MaxPackablePieces).foreach(b => resolver.script(b.record, pending = false, budget))
+    // Every live bond's borrower not looked up yet, the next to mature first: a default may owe them the excess, and
+    // an early one can come at any height, so the script has to be known before the bond is due.
+    marketBook.bonds.valuesIterator.filter(b => resolver.knownDisclosed(b.record).isEmpty).toVector
+      .sortBy(b => (b.record.maturity, b.boxId)).take(MaxWarmedBonds)
+      .foreach(b => resolver.script(b.record, pending = false, budget))
   }
 
   /**
-   * Precomputes zcs1 offer matches across both markets for `book` off the candidate critical path, using only
+   * Precomputes zcs1 offer matches across the markets with lend offers for `book` off the candidate critical path, using only
    * cached origins and known-disclosure flags (zero node reads).
    */
   def precomputeMatches(book: ZcBook, resolver: ZcResolver): ZcPrecomputedMatches = {
@@ -137,7 +142,7 @@ object ZcBatchPlanner {
     val marketBook = ZcMarketBook.of(ZcView(book, None, 0L))
     val matcher = new ZcMatcher(marketBook, resolver.knownOrigin,
       excluded = r => resolver.knownDisclosed(r).contains(false))
-    val runs = ZcMarket.all.map(m => m -> matcher.batch(m, rounds = math.min(ZcMatcher.Rounds, 5))).toMap
+    val runs = ZcMarket.withOracle.map(m => m -> matcher.batch(m, rounds = math.min(ZcMatcher.Rounds, 5))).toMap
     val ordersById = marketBook.orders.map(o => o.boxId -> o.record).toMap
     val asksById = marketBook.asks.map(a => a.boxId -> a.record).toMap
     val offersById = marketBook.offers.map(o => o.boxId -> o.record).toMap
@@ -216,25 +221,22 @@ object ZcBatchPlanner {
       book.boxes.valuesIterator.filterNot(e => claimed.contains(e.boxId)).foreach { entry =>
         entry.record match {
           case b: ZcBond =>
-            val rule = ZcRules.rule(b.liqHash, b.market)
-            val matured = h >= b.maturity
-            val payload = b.terms.drop(7)
-            val earlyOracle = !matured && rule == ZcRule.Oracle && oracle.isDefined && payload.size >= 2 &&
-              oracle.exists(o => ZcRules.fresh(o, payload(1), h - (if (minerFee == 0L) 1L else 0L)) &&
-                ZcRules.belowOwnRatio(ZcBondTerms.of(b), o.price))
-            val canLiq = rule != ZcRule.Other && (matured || earlyOracle) &&
-              b.feeReserve >= minLiq && b.box.value - b.feeReserve >= ZcBoxes.MinBox
-            if (canLiq) {
-              val elig = if (matured) b.maturity else math.max(entry.height.toLong, oracle.get.box.creationHeight.toLong)
+            // What needs no buyer: a split or the whole collateral. Collateral up for sale is the arb's to buy, and a
+            // split owes the borrower, whose script must be disclosed.
+            val settles = if (b.feeReserve < minLiq) None
+              else Try(ZcRules.liquidationFor(ZcBondTerms.of(b), h, next, oracle)).toOption.flatMap(_.toOption).collect {
+                case (s: ZcSettleNow, reads) if s.back.isEmpty || !knownUndisclosed(b) => (s, reads)
+              }
+            if (settles.isDefined) {
+              val (settle, reads) = settles.get
+              val elig = reads.fold(settle.from)(o => math.max(entry.height.toLong, o.box.creationHeight.toLong))
               if (waitCleared(elig)) {
-                val expr = ZcContracts.expression(
-                  if (rule == ZcRule.Maturity) ZcExpression.MaturityLiquidation else ZcExpression.OracleLiquidation,
-                  if (rule == ZcRule.Maturity) None else Some(b.market)).bytes
-                val needsOracle = !matured && rule == ZcRule.Oracle
                 packable += PackItem(b.boxId, b.feeReserve, elig, aged = false, c =>
-                  if (needsOracle && oracleIn.isEmpty) None
-                  else inputOf(b.box, c).map(in =>
-                    ZcBatchTransactions.liquidationPiece(b, in, expr, if (needsOracle) oracleIn else None)))
+                  for {
+                    in <- inputOf(b.box, c)
+                    if reads.isEmpty || oracleIn.isDefined
+                    borrower <- if (settle.back.isEmpty) Some(None) else scriptFor(b).map(Some(_))
+                  } yield ZcBatchTransactions.liquidationPiece(c, b, in, settle, borrower, reads.flatMap(_ => oracleIn)))
               }
             } else if (!knownUndisclosed(b) && ZcBatchTransactions.refreshable(b.box.creationHeight.toLong, h) &&
               (h >= b.maturity || next < b.maturity - ZcPricing.RefreshMaturityGap)) {
@@ -488,119 +490,71 @@ object ZcBatchPlanner {
 
     val computedRuns = mutable.HashMap.empty[ZcMarket, ZcBatchRun]
     var builtCount = 0
-    ZcMarket.all.foreach { market =>
+    ZcMarket.withOracle.foreach { market =>
       if (canContinue() && builtCount < MaxMatchesPerBuild) {
         val run = cached.flatMap(_.runs.get(market)).getOrElse {
           val r = matcher.batch(market, rounds = math.min(ZcMatcher.Rounds, 5), deadline = deadline)
           if (cached.isEmpty && cleanStart && !deadline.exists(_.isOverdue())) computedRuns += market -> r
           r
         }
+        // Offers that could not fill at all here: their owner is not disclosed, or their own box fails its script.
+        val unserved = mutable.HashSet.empty[String]
         // Process each offer in zcs1 priority order, chaining its continuation across its matched sources
-        val orderedOffers = run.taken.keys.toVector.flatMap(offersById.get)
-          .sortBy(o => (-ZcRules.fillFee(ZcOfferState.of(o), o.capital), o.boxId))
-        orderedOffers.foreach { initialOffer =>
-          if (canContinue() && builtCount < MaxMatchesPerBuild && !claimed.contains(initialOffer.boxId)) {
-            val matches = run.taken.getOrElse(initialOffer.boxId, Vector.empty)
-            val ownerOpt = resolver.script(initialOffer, pending = false, readBudget).flatMap(parsedContract)
-            if (ownerOpt.isDefined) {
-              var curOffer = initialOffer
-              var curOfferIn: Option[InputUTXO] = inputOf(initialOffer.box, ctx)
-              var curParent = Option.empty[String]
-              var chainAlive = curOfferIn.isDefined
-              if (!chainAlive) onFailure()
+        def serve(run: ZcBatchRun): Unit = {
+          val orderedOffers = run.taken.keys.toVector.flatMap(offersById.get)
+            .sortBy(o => (-ZcRules.fillFee(ZcOfferState.of(o), o.capital), o.boxId))
+          orderedOffers.foreach { initialOffer =>
+            if (canContinue() && builtCount < MaxMatchesPerBuild && !claimed.contains(initialOffer.boxId)) {
+              val matches = run.taken.getOrElse(initialOffer.boxId, Vector.empty)
+              val ownerOpt = resolver.script(initialOffer, pending = false, readBudget).flatMap(parsedContract)
+              if (ownerOpt.isEmpty) unserved += initialOffer.boxId
+              else {
+                var curOffer = initialOffer
+                var curOfferIn: Option[InputUTXO] = inputOf(initialOffer.box, ctx)
+                var curParent = Option.empty[String]
+                var chainAlive = curOfferIn.isDefined
+                if (!chainAlive) onFailure()
 
-              matches.foreach { m =>
-                if (chainAlive && canContinue() && builtCount < MaxMatchesPerBuild &&
-                  !claimed.contains(m.sourceId) && m.fee >= minAct && waitCleared(initialOffer.boxId, m.sourceId)) {
-                  val owner = ownerOpt.get
-                  val offerInput = curOfferIn.get
-                  ordersById.get(m.sourceId) match {
-                    case Some(order) =>
-                      // Recompute maturity & principal at the exact signing start height so Order/PricedOrder accepts.
-                      val start = signingHeight.toLong
-                      // The rules' height, whose next block is where the transaction lands: the matcher's height.
-                      val ruleHeight = matcherHeight.toLong
-                      val offerState = ZcOfferState.of(curOffer)
-                      val ready = for {
-                        borrower <- resolver.script(order, pending = false, readBudget).flatMap(parsedContract)
-                        maturity <- (
-                          if (ZcRules.window(order))
-                            ZcRules.windowMaturity(offerState, order, book.oracle, ruleHeight, late = lateBlocks)
-                              .filter(mat => mat - start >= order.terms(3) && ZcRules.orderWindow(order).exists(w => mat - start <= w._2))
-                              .orElse(ZcRules.orderMaturity(order, start).toOption)
-                          else ZcRules.orderMaturity(order, start).toOption
-                        )
-                        principal <- ZcRules.resolvePrincipal(order, ruleHeight, maturity).toOption
-                        bond = ZcBondTerms.prospect(order, start, maturity, principal)
-                        if ZcRules.offerRefusal(offerState, bond, principal, 1L, 1L, book.oracle, ruleHeight,
-                          primary = true, late = lateBlocks).isEmpty
-                        if ZcRules.guardRefusal(order, bond, book.oracle, ruleHeight).isEmpty
-                        fee = ZcRules.fillFee(offerState, principal)
-                        if fee >= minAct
-                      } yield (borrower, maturity, principal)
-
-                      // Soft skips (undisclosed/unwarmed script or timing window) leave the offer chain alive and unpenalized.
-                      ready.foreach { case (borrower, maturity, principal) =>
-                        inputOf(order.box, ctx) match {
-                          case None =>
-                            onFailure()
-                            failed += order.boxId
-                            logger.warn(s"Could not match offer ${curOffer.boxId} with order ${order.boxId}: order input invalid")
-                          case Some(orderIn) =>
-                            Try(ZcBatchTransactions.matchOrder(ctx, wallet, curOffer, offerInput, order, orderIn,
-                              borrower, owner, maturity, principal, oracleIn, feeTo, minerFee, signingHeight)) match {
-                              case Success(built) =>
-                                if (recordTx(built.tx, curParent.toSeq)) {
-                                  curOffer = built.nextOffer
-                                  curOfferIn = Some(built.nextOfferInput)
-                                  curParent = Some(built.tx.txId)
-                                  builtCount += 1
-                                } else chainAlive = false
-                              case Failure(f: ZcBatchTransactions.MatchFault) =>
-                                onFailure()
-                                if (f.blameOffer) {
-                                  chainAlive = false
-                                  if (curParent.isEmpty) failed += initialOffer.boxId
-                                }
-                                if (f.blameSource) failed += order.boxId
-                                logger.warn(s"Could not match offer ${curOffer.boxId} with order ${order.boxId}: ${f.getMessage}")
-                              case Failure(ex) =>
-                                onFailure()
-                                chainAlive = false
-                                failed += order.boxId
-                                logger.warn(s"Could not match offer ${curOffer.boxId} with order ${order.boxId}: ${ex.getMessage}")
-                            }
-                        }
-                      }
-
-                    case None =>
-                      asksById.get(m.sourceId).foreach { ask =>
+                matches.foreach { m =>
+                  if (chainAlive && canContinue() && builtCount < MaxMatchesPerBuild &&
+                    !claimed.contains(m.sourceId) && m.fee >= minAct && waitCleared(initialOffer.boxId, m.sourceId)) {
+                    val owner = ownerOpt.get
+                    val offerInput = curOfferIn.get
+                    ordersById.get(m.sourceId) match {
+                      case Some(order) =>
+                        // Recompute maturity & principal at the exact signing start height so Order/PricedOrder accepts.
+                        val start = signingHeight.toLong
+                        // The rules' height, whose next block is where the transaction lands: the matcher's height.
+                        val ruleHeight = matcherHeight.toLong
                         val offerState = ZcOfferState.of(curOffer)
                         val ready = for {
-                          src <- matcher.askSource(ZcOpen(ask, pending = false)).toOption
-                          if !claimed.contains(src.bond.boxId)
-                          liveMatch <- matcher.evaluate(offerState, src).toOption
-                          if liveMatch.fee >= minAct
-                          seller <- resolver.script(ask, pending = false, readBudget).flatMap(parsedContract)
-                          originBytes <- resolver.boxBytes(src.asset, ctx, readBudget)
-                          reqBytes <- if (!src.shares) Some(None)
-                            else resolver.boxBytes(ask.token.tokenId, ctx, readBudget).map(Some(_))
-                        } yield (seller, src, liveMatch, originBytes, reqBytes)
+                          borrower <- resolver.script(order, pending = false, readBudget).flatMap(parsedContract)
+                          maturity <- (
+                            if (ZcRules.window(order))
+                              ZcRules.windowMaturity(offerState, order, book.oracle, ruleHeight, late = lateBlocks)
+                                .filter(mat => mat - start >= order.terms(3) && ZcRules.orderWindow(order).exists(w => mat - start <= w._2))
+                                .orElse(ZcRules.orderMaturity(order, start).toOption)
+                            else ZcRules.orderMaturity(order, start).toOption
+                          )
+                          principal <- ZcRules.resolvePrincipal(order, ruleHeight, maturity).toOption
+                          bond = ZcBondTerms.prospect(order, start, maturity, principal)
+                          if ZcRules.offerRefusal(offerState, bond, principal, 1L, 1L, book.oracle, ruleHeight,
+                            primary = true, late = lateBlocks).isEmpty
+                          if ZcRules.guardRefusal(order, bond, book.oracle, ruleHeight).isEmpty
+                          fee = ZcRules.fillFee(offerState, principal)
+                          if fee >= minAct
+                        } yield (borrower, maturity, principal)
 
-                        ready.foreach { case (seller, src, liveMatch, originBytes, reqBytes) =>
-                          (inputOf(ask.box, ctx), inputOf(src.bond.record.box, ctx)) match {
-                            case (None, _) =>
+                        // Soft skips (undisclosed/unwarmed script or timing window) leave the offer chain alive and unpenalized.
+                        ready.foreach { case (borrower, maturity, principal) =>
+                          inputOf(order.box, ctx) match {
+                            case None =>
                               onFailure()
-                              failed += ask.boxId
-                              logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: ask input invalid")
-                            case (_, None) =>
-                              onFailure()
-                              failed += src.bond.boxId
-                              logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: bond data input invalid")
-                            case (Some(askIn), Some(bondIn)) =>
-                              Try(ZcBatchTransactions.matchAsk(ctx, wallet, curOffer, offerInput, ask, askIn,
-                                seller, owner, liveMatch.units, liveMatch.price, bondIn, oracleIn, originBytes,
-                                reqBytes, feeTo, minerFee, signingHeight)) match {
+                              failed += order.boxId
+                              logger.warn(s"Could not match offer ${curOffer.boxId} with order ${order.boxId}: order input invalid")
+                            case Some(orderIn) =>
+                              Try(ZcBatchTransactions.matchOrder(ctx, wallet, curOffer, offerInput, order, orderIn,
+                                borrower, owner, maturity, principal, oracleIn, feeTo, minerFee, signingHeight)) match {
                                 case Success(built) =>
                                   if (recordTx(built.tx, curParent.toSeq)) {
                                     curOffer = built.nextOffer
@@ -612,29 +566,91 @@ object ZcBatchPlanner {
                                   onFailure()
                                   if (f.blameOffer) {
                                     chainAlive = false
-                                    if (curParent.isEmpty) failed += initialOffer.boxId
+                                    if (curParent.isEmpty) { failed += initialOffer.boxId; unserved += initialOffer.boxId }
                                   }
-                                  if (f.blameSource) failed += ask.boxId
-                                  logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: ${f.getMessage}")
+                                  if (f.blameSource) failed += order.boxId
+                                  logger.warn(s"Could not match offer ${curOffer.boxId} with order ${order.boxId}: ${f.getMessage}")
                                 case Failure(ex) =>
                                   onFailure()
                                   chainAlive = false
-                                  failed += ask.boxId
-                                  logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: ${ex.getMessage}")
+                                  failed += order.boxId
+                                  logger.warn(s"Could not match offer ${curOffer.boxId} with order ${order.boxId}: ${ex.getMessage}")
                               }
                           }
                         }
-                      }
+
+                      case None =>
+                        asksById.get(m.sourceId).foreach { ask =>
+                          val offerState = ZcOfferState.of(curOffer)
+                          val ready = for {
+                            src <- matcher.askSource(ZcOpen(ask, pending = false)).toOption
+                            if !claimed.contains(src.bond.boxId)
+                            liveMatch <- matcher.evaluate(offerState, src).toOption
+                            if liveMatch.fee >= minAct
+                            seller <- resolver.script(ask, pending = false, readBudget).flatMap(parsedContract)
+                            originBytes <- resolver.boxBytes(src.asset, ctx, readBudget)
+                            reqBytes <- if (!src.shares) Some(None)
+                              else resolver.boxBytes(ask.token.tokenId, ctx, readBudget).map(Some(_))
+                          } yield (seller, src, liveMatch, originBytes, reqBytes)
+
+                          ready.foreach { case (seller, src, liveMatch, originBytes, reqBytes) =>
+                            (inputOf(ask.box, ctx), inputOf(src.bond.record.box, ctx)) match {
+                              case (None, _) =>
+                                onFailure()
+                                failed += ask.boxId
+                                logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: ask input invalid")
+                              case (_, None) =>
+                                onFailure()
+                                failed += src.bond.boxId
+                                logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: bond data input invalid")
+                              case (Some(askIn), Some(bondIn)) =>
+                                Try(ZcBatchTransactions.matchAsk(ctx, wallet, curOffer, offerInput, ask, askIn,
+                                  seller, owner, liveMatch.units, liveMatch.price, bondIn, oracleIn, originBytes,
+                                  reqBytes, feeTo, minerFee, signingHeight)) match {
+                                  case Success(built) =>
+                                    if (recordTx(built.tx, curParent.toSeq)) {
+                                      curOffer = built.nextOffer
+                                      curOfferIn = Some(built.nextOfferInput)
+                                      curParent = Some(built.tx.txId)
+                                      builtCount += 1
+                                    } else chainAlive = false
+                                  case Failure(f: ZcBatchTransactions.MatchFault) =>
+                                    onFailure()
+                                    if (f.blameOffer) {
+                                      chainAlive = false
+                                      if (curParent.isEmpty) { failed += initialOffer.boxId; unserved += initialOffer.boxId }
+                                    }
+                                    if (f.blameSource) failed += ask.boxId
+                                    logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: ${f.getMessage}")
+                                  case Failure(ex) =>
+                                    onFailure()
+                                    chainAlive = false
+                                    failed += ask.boxId
+                                    logger.warn(s"Could not match offer ${curOffer.boxId} with ask ${ask.boxId}: ${ex.getMessage}")
+                                }
+                            }
+                          }
+                        }
+                    }
                   }
                 }
               }
             }
           }
         }
+        serve(run)
+        // What an unserved offer was matched with is still open: match once more without it, so it keeps no order or ask
+        // from an offer that can fill it.
+        if (unserved.nonEmpty && canContinue() && builtCount < MaxMatchesPerBuild) {
+          val without = new ZcMatcher(marketBook, originLookup, excluded = r => claimed.contains(r.boxId) ||
+            failed.contains(r.boxId) || unserved.contains(r.boxId) || resolver.knownDisclosed(r).contains(false),
+            lateBlocks = lateBlocks)
+          serve(without.batch(market, rounds = math.min(ZcMatcher.Rounds, 5), deadline = deadline))
+        }
       }
     }
 
-    if (cached.isEmpty && cleanStart && computedRuns.size == ZcMarket.all.size && resolver.generation == startGen &&
+    if (cached.isEmpty && cleanStart && computedRuns.size == ZcMarket.withOracle.size && resolver.generation == startGen &&
       !deadline.exists(_.isOverdue())) {
       val runsMap = computedRuns.toMap
       val askBondIds = runsMap.valuesIterator.flatMap(_.takenBy.keysIterator).flatMap { id =>

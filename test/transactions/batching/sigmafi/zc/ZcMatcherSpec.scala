@@ -42,6 +42,55 @@ class ZcMatcherSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneEle
     m.batch(Mkt).taken shouldBe empty
   }
 
+  "An offer's policy" should "hold a bond to its reserve, its collateral and its order's age, at each limit" in {
+    val m = matcher(Seq(ergOffer(id(20))))
+    val s = offerOf(m, id(20))
+    val oracleNow = m.book.oracle
+    val bond = ZcBondTerms(ZcMarket.Erg, 1100000000L, Erg, IndexedSeq(15000L, 60L), expr(ZcExpression.OracleLiquidation), 3 * Erg,
+      Seq.empty, H - 1000L, 1749600L, feeReserve = 50000000L)
+    def refusal(b: ZcBondTerms, primary: Boolean = false, price: Long = Erg) =
+      ZcRules.offerRefusal(s, b, price, 1L, 1L, oracleNow, H, primary = primary)
+    refusal(bond) shouldBe None
+    // A bought bond carries at least the reserve the offer names; a new one gets it from the offer
+    refusal(bond.copy(feeReserve = 49999999L)).get should include("under the 50000000 the offer names")
+    refusal(bond.copy(feeReserve = 0L), primary = true) shouldBe None
+    // The reserve is worth at most the 5% charge: 0.05 ERG on a repayment of 1 ERG, not on one a nanoERG less
+    refusal(bond.copy(repayment = Erg), price = 900000000L) shouldBe None
+    refusal(bond.copy(repayment = Erg - 1L), price = 900000000L).get should include("5% charge")
+    refusal(bond.copy(repayment = Erg - 1L), primary = true, price = 900000000L).get should include("5% charge")
+    // Thirty tokens, each once
+    val tokens = (1 to 31).map(i => node.model.NodeAsset(id(600 + i), 10L))
+    refusal(bond.copy(collateral = tokens.take(30))) shouldBe None
+    refusal(bond.copy(collateral = tokens)).get should include("31 collateral tokens")
+    refusal(bond.copy(collateral = Seq(tokens.head, tokens(1), tokens.head))).get should include("lists a token twice")
+  }
+
+  it should "take an order as proof of its bond only under the storage-rent age, for a fill and for a resale" in {
+    val lands = H + 1
+    def order(made: Int) = oracleOrder(id(1)).copy(creationHeight = made)
+    val limit = lands - ZcPricing.StorageRentAge.toInt
+    def fills(made: Int): Boolean = matcher(Seq(ergOffer(id(20)), order(made))).batch(Mkt).takenBy.contains(id(1))
+    fills(limit + 1) shouldBe true
+    fills(limit) shouldBe false
+    def resells(made: Option[Int]): Boolean = matcher(Seq(ergOffer(id(20)), oracleBond(id(31), id(30)), ask(id(42), id(30), 1L, Erg, 1L)),
+      Map(id(30) -> unitOrigin(id(30)).copy(created = made))).batch(Mkt).takenBy.contains(id(42))
+    resells(Some(limit + 1)) shouldBe true
+    resells(Some(limit)) shouldBe false
+    resells(None) shouldBe false
+    // A broadcast may land later, so it needs the blocks it may wait as well
+    val late = new ZcMatcher(ZcMarketBook.of(view(Seq(ergOffer(id(20)), order(limit + 1)))), _ => None, lateBlocks = 2L)
+    late.batch(Mkt).takenBy shouldBe empty
+  }
+
+  "Buying a claim by hand" should "be refused on a rule nobody knows, or collateral no wallet can sign for" in {
+    val bond = ZcBondTerms(ZcMarket.Lit, 1000L, 0L, IndexedSeq.empty, expr(ZcExpression.AuctionLiquidation), 3 * Erg, Seq.empty,
+      H - 1000L, 1749600L)
+    ZcRules.claimRefusal(bond) shouldBe None
+    ZcRules.claimRefusal(bond.copy(liqHash = "ab" * 32)).get should include("does not know")
+    val token = node.model.NodeAsset(id(600), 10L)
+    ZcRules.claimRefusal(bond.copy(collateral = Seq(token, token))).get should include("twice")
+  }
+
   "The matching order" should "give offers their turn by most remaining reward, each taking its highest yield" in {
     val m = matcher(Seq(ergOffer(id(20), fee = 5000000L), ergOffer(id(21), fee = 8000000L),
       oracleOrder(id(1), repayment = 1100000000L), oracleOrder(id(2), repayment = 1050000000L)))
@@ -112,7 +161,7 @@ class ZcMatcherSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneEle
     proven.batch(Mkt).taken(id(20)).map(_.sourceId) shouldBe Seq(id(32))
   }
 
-  "Shares" should "not be bought when their bond holds more collateral tokens than a Dutch vault can take" in {
+  "Shares" should "not be bought when their bond holds more collateral tokens than the policy takes" in {
     val share = id(40)
     def book(tokens: Int) = matcher(Seq(ergOffer(id(20), shareBounds = Some((8000L, 3000L))),
       oracleBond(id(31), id(30), collateral = (1 to tokens).map(i => id(600 + i) -> 10L)),
@@ -122,7 +171,7 @@ class ZcMatcherSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneEle
     fits.evaluate(offerOf(fits, id(20)), sourceOf(fits, id(42))).isRight shouldBe true
     val over = book(ZcSizing.MaxCollateralTokens + 1)
     over.evaluate(offerOf(over, id(20)), sourceOf(over, id(42))).left.toOption.get should
-      include("more than a Dutch vault can take")
+      include("the offer's policy takes")
   }
 
   it should "be bought only from a Dutch-pair mint whose auction is inside the offer's bounds" in {
@@ -210,11 +259,16 @@ class ZcMatcherSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneEle
       Some("the offer cannot keep a box minimum after this fill")
   }
 
-  "A bond's own ratio" should "be measured in its oracle rule's market, which may be the other market's" in {
-    val terms = ZcBondTerms(ZcMarket.Erg, 1900000000L, Erg, IndexedSeq(15000L, 60L),
-      expr(ZcExpression.OracleLiquidation, ZcMarket.SigUsd), 3 * Erg, Seq.empty, H - 1000L, H + 10000L)
-    ZcRules.cover(terms, 500000000L).exists(ZcPricing.atLeast(_, 15000L)) shouldBe true
-    ZcRules.belowOwnRatio(terms, 500000000L) shouldBe true
+  "A bond's own ratio" should "count only when its oracle rule can fire" in {
+    def terms(m: ZcMarket, payload: Long*) = ZcBondTerms(m, 1900000000L, Erg, payload.toIndexedSeq,
+      expr(ZcExpression.OracleLiquidation), Erg, Seq.empty, H - 1000L, H + 10000L)
+    ZcRules.belowOwnRatio(terms(ZcMarket.Erg, 15000L, 60L), 500000000L) shouldBe true
+    // No ratio, no age, an age past the rule's most, and a market nothing prices: none ever fires before maturity
+    Seq(terms(ZcMarket.Erg, 0L, 60L), terms(ZcMarket.Erg, 15000L, 0L), terms(ZcMarket.Erg, 15000L, 100001L),
+      terms(ZcMarket.Erg, 15000L), terms(ZcMarket.Lit, 15000L, 60L)).foreach { b =>
+      ZcRules.ownRatio(b) shouldBe None
+      ZcRules.belowOwnRatio(b, 500000000L) shouldBe false
+    }
   }
 
   "A window order" should "be checked at the maturity a lender chooses" in {

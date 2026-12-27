@@ -167,7 +167,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
     client.execute { ctx =>
       val h = ctx.getHeight.toLong
       val asset = "c1" * 32
-      val live = bond(ctx, asset, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.MaturityLiquidation, h - 10, h + 100000, h.toInt - 10)
+      val live = bond(ctx, asset, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.AuctionLiquidation, h - 10, h + 100000, h.toInt - 10)
       val pricing = expr(ZcExpression.YieldAskPricing)
       val ask = read[ZcAsk](nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.PricedAsk, Some(ZcMarket.Erg)).contract,
         3000000L, Seq(token(asset, 1L)), Seq(bytes(ownHash), longs(1L, 1000000000000L, 1L, h + 500L, 1L, h, 900L, h + 500L, 900L),
@@ -253,7 +253,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val h = ctx.getHeight.toLong
       val sigAsset = "d9" * 32
       val collToken = "da" * 32
-      val dueSig = bond(ctx, sigAsset, 2 * Erg, Seq(token(collToken, 50L)), 500L, ZcExpression.MaturityLiquidation,
+      val dueSig = bond(ctx, sigAsset, 2 * Erg, Seq(token(collToken, 50L)), 500L, ZcExpression.AuctionLiquidation,
         h - 1000, h - 1, h.toInt - 1000, market = ZcMarket.SigUsd)
       val dueBond = read[ZcBond](nodeOf(dueSig))
       val dueUnit = funds(ctx, MinBox, token(sigAsset, 1L))
@@ -286,7 +286,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
   "Recollateralizing" should "grow the bond 60 blocks after it moved, and be refused before" in {
     client.execute { ctx =>
       val h = ctx.getHeight
-      val old = bond(ctx, "c2" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.MaturityLiquidation, h - 100, h + 1000, h - 61)
+      val old = bond(ctx, "c2" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.AuctionLiquidation, h - 100, h + 1000, h - 61)
       val b = read[ZcBond](nodeOf(old))
       val auth = funds(ctx, Erg / 10)
       val spend = ZcUserTransactions.recollateralize(b, old, auth, Erg, Seq.empty, h)
@@ -295,7 +295,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val grown = read[ZcBond](out(signed, 0))
       grown.collateralErg shouldBe b.collateralErg + Erg
       grown.box.creationHeight shouldBe h
-      val fresh = bond(ctx, "c3" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.MaturityLiquidation, h - 100, h + 1000, h - 10)
+      val fresh = bond(ctx, "c3" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.AuctionLiquidation, h - 100, h + 1000, h - 10)
       an[Exception] should be thrownBy sign(ctx, ZcUserTransactions.recollateralize(read[ZcBond](nodeOf(fresh)), fresh,
         funds(ctx, Erg / 10), Erg, Seq.empty, h), funds(ctx, 2 * Erg))
     }
@@ -304,16 +304,18 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
   "Liquidating" should "settle a matured bond for its fee reserve, and be refused before maturity" in {
     client.execute { ctx =>
       val h = ctx.getHeight.toLong
-      val due = bond(ctx, "c4" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.MaturityLiquidation, h - 1000, h - 1, h.toInt - 1000)
+      val due = bond(ctx, "c4" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.AuctionLiquidation, h - 1000, h - 1, h.toInt - 1000)
       val b = read[ZcBond](nodeOf(due))
-      val expression = ZcContracts.expression(ZcExpression.MaturityLiquidation, None).bytes
-      val signed = sign(ctx, ZcUserTransactions.liquidate(b, due, expression, None), funds(ctx, Erg))
+      val signed = sign(ctx, ZcUserTransactions.liquidate(ctx, b, due, settling(b, h), Some(me), None), funds(ctx, Erg))
       val settled = read[ZcSettlement](out(signed, 0))
       settled.liquidated shouldBe true
-      settled.box.value shouldBe b.box.value - Reserve
-      val early = bond(ctx, "c5" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.MaturityLiquidation, h - 1000, h + 100, h.toInt - 1000)
-      an[Exception] should be thrownBy sign(ctx, ZcUserTransactions.liquidate(read[ZcBond](nodeOf(early)), early, expression,
-        None), funds(ctx, Erg))
+      // The lender gets the repayment and 5%, and the borrower what is left of the 3 ERG
+      settled.box.value shouldBe 2 * Erg + Erg / 10
+      out(signed, 1).value shouldBe 9 * Erg / 10
+      out(signed, 1).additionalRegisters.get(4) shouldBe Some(bytes(b.boxId).toHex)
+      val early = bond(ctx, "c5" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.AuctionLiquidation, h - 1000, h + 100, h.toInt - 1000)
+      an[Exception] should be thrownBy sign(ctx, ZcUserTransactions.liquidate(ctx, read[ZcBond](nodeOf(early)), early,
+        settling(b, h), Some(me), None), funds(ctx, Erg))
     }
   }
 
@@ -325,8 +327,8 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val b = read[ZcBond](nodeOf(under))
       val o = oracle(ctx, 465116279L, h.toInt - 5)
       ZcRules.belowOwnRatio(ZcBondTerms.of(b), 465116279L) shouldBe true
-      val expression = ZcContracts.expression(ZcExpression.OracleLiquidation, Some(ZcMarket.Erg)).bytes
-      read[ZcSettlement](out(sign(ctx, ZcUserTransactions.liquidate(b, under, expression, Some(o)), funds(ctx, Erg)), 0))
+      read[ZcSettlement](out(sign(ctx, ZcUserTransactions.liquidate(ctx, b, under, settling(b, h, Some(465116279L)), None,
+        Some(o)), funds(ctx, Erg)), 0))
         .liquidated shouldBe true
     }
   }
@@ -383,8 +385,8 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val h = ctx.getHeight.toLong
       val asset = "c7" * 32
       val thin = "c8" * 32
-      val live = bond(ctx, asset, Erg, Seq(token(thin, 50L)), 100 * Erg, ZcExpression.MaturityLiquidation, h - 1000, h - 1,
-        h.toInt - 1000)
+      val live = bond(ctx, asset, Erg, Seq(token(thin, 50L)), 100 * Erg, ZcExpression.AuctionLiquidation, h - 3000,
+        h - ZcPricing.AuctionBlocks, h.toInt - 3000)
       val draft = ZcDrafts.shareRequestOf(Json.obj("vault" -> "selective", "openingBps" -> 10000, "floorBps" -> 9000))
       val reqBox = ZcUserTransactions.shareRequestBox(asset, ZcMarket.Erg, draft.terms, auction = true,
         ZcMetadata.shares(ZcMarket.Erg, draft.auction, None), ownHash)
@@ -396,8 +398,9 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       vault.dutch shouldBe true
       vault.auction.head shouldBe b.repayment
 
-      val expression = ZcContracts.expression(ZcExpression.MaturityLiquidation, None).bytes
-      val settlement = read[ZcSettlement](out(sign(ctx, ZcUserTransactions.liquidate(b, live, expression, None), funds(ctx, Erg)), 0))
+      // Unsold through its maturity auction, so the whole collateral settles
+      val settlement = read[ZcSettlement](out(sign(ctx, ZcUserTransactions.liquidate(ctx, b, live, settling(b, h), None, None),
+        funds(ctx, Erg)), 0))
       val pulled = read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(vault, input(ctx, vault.box), settlement,
         input(ctx, settlement.box), h)), 0))
       pulled.state shouldBe Some(1.toByte)

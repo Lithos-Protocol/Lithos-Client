@@ -108,7 +108,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val maturedIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract,
         2 * Erg + Reserve, Seq(tok("11" * 32, 2L)),
         Seq(bytes("11" * 32), bytes(borrowerHash), longs(2 * Erg, Erg, 2 * Erg, h.toLong - 10, h.toLong - 50, Fee, 0L),
-          tokens(), bytes(expr(ZcExpression.MaturityLiquidation)), longs(Reserve, h.toLong - 100, h.toLong - 10)), Some(h - 100)))
+          tokens(), bytes(expr(ZcExpression.AuctionLiquidation)), longs(Reserve, h.toLong - 100, h.toLong - 10)), Some(h - 100)))
       val oracle = oracleBox(ctx, 500000000L, h - 5)
       val earlyIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract,
         Erg + Reserve, Seq(tok("22" * 32, 2L)),
@@ -131,8 +131,8 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val inputs = Seq(maturedIn, earlyIn, expOrderIn, expOfferIn, expAskIn, expLotIn, oldVaultIn)
       val confirmed = inputs.map(nodeOf)
       val pieces = Seq(
-        ZcBatchTransactions.liquidationPiece(read[ZcBond](confirmed(0)), maturedIn, ZcContracts.expression(ZcExpression.MaturityLiquidation, None).bytes, None),
-        ZcBatchTransactions.liquidationPiece(read[ZcBond](confirmed(1)), earlyIn, ZcContracts.expression(ZcExpression.OracleLiquidation, Some(ZcMarket.Erg)).bytes, Some(oracle)),
+        ZcBatchTransactions.liquidationPiece(ctx, read[ZcBond](confirmed(0)), maturedIn, settling(read[ZcBond](confirmed(0)), h), None, None),
+        ZcBatchTransactions.liquidationPiece(ctx, read[ZcBond](confirmed(1)), earlyIn, settling(read[ZcBond](confirmed(1)), h, Some(500000000L)), None, Some(oracle)),
         ZcBatchTransactions.orderRefundPiece(expOrder, expOrderIn, borrower),
         ZcBatchTransactions.offerRefundPiece(read[ZcOffer](confirmed(3)), expOfferIn, lender),
         ZcBatchTransactions.askRefundPiece(read[ZcAsk](confirmed(4)), expAskIn, seller),
@@ -180,7 +180,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val bondIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract,
         2 * Erg + Reserve, Seq(tok("77" * 32, 2L)),
         Seq(bytes("77" * 32), bytes(borrowerHash), longs(2 * Erg, Erg, 2 * Erg, h.toLong + 10000, h.toLong - 500000, Fee, 0L),
-          tokens(), bytes(expr(ZcExpression.MaturityLiquidation)), longs(Reserve, old.toLong, h.toLong + 10000)), Some(old)))
+          tokens(), bytes(expr(ZcExpression.AuctionLiquidation)), longs(Reserve, old.toLong, h.toLong + 10000)), Some(old)))
       val bondBox = nodeOf(bondIn)
       val piece = ZcBatchTransactions.bondRefreshPiece(ctx, read[ZcBond](bondBox), bondIn, borrower, h)
       val refreshed = ZcBatchTransactions.pack(ctx, wallet, Seq(piece), wallet.contract, minerFee = 0L, height = h)

@@ -51,7 +51,7 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
   def coverBps(b: ZcBondTerms): Option[Long] = currentOracle.flatMap(o => cover(b, o.price)).map(ratioBps)
 
   def rule(liqHash: String, market: ZcMarket, payload: IndexedSeq[Long]): JsObject = {
-    val kind = ZcRules.rule(liqHash, market)
+    val kind = ZcRules.rule(liqHash)
     Json.obj("kind" -> kind.name, "hash" -> liqHash) ++
       (if (kind == ZcRule.Oracle && payload.size >= 2) Json.obj("ratioBps" -> payload(0), "oracleAge" -> payload(1))
        else Json.obj())
@@ -80,8 +80,8 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
     }
 
   def standing(o: ZcOrder): ZcStanding = {
-    val expr = (o.priced && !yieldOrder(o) && !curveOrder(o)) || ZcRules.rule(o.liqHash, o.market) == ZcRule.Other ||
-      o.guardHash.exists(_ != ZcContracts.expression(ZcExpression.FillGuard, Some(o.market)).hash)
+    val expr = (o.priced && !yieldOrder(o) && !curveOrder(o)) || ZcRules.rule(o.liqHash) == ZcRule.Other ||
+      o.guardHash.exists(g => !o.market.hasOracle || g != ZcContracts.expression(ZcExpression.FillGuard, Some(o.market)).hash)
     val disc = disclosure(o)
     val refusal = orderRefusal(o, height)
     val checks = Seq(
@@ -148,9 +148,7 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       rewardBudget(o) >= spendBudget(o) || minFillBps(o) < 100L || minFillBps(o) > 10000L ||
       BigInt(s.value) < BigInt(ZcBoxes.MinBox) + BigInt(batcherFee(o)) + BigInt(MinBatchingFee)))
     val checks = Seq(
-      ZcCheck("origin", Some(true),
-        if (o.script.legacy) "LendOffer script, legacy (cancel and recreate on upgraded contract)"
-        else "LendOffer script, standard"),
+      ZcCheck("origin", Some(true), "LendOffer script, standard"),
       ZcCheck("expression", Some(policy), if (policy) "the market's collateral policy" else "an unknown collateral policy"),
       ZcCheck("curve", Some(curveOk), "points strictly increasing"),
       disc)
@@ -214,15 +212,19 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       "quote" -> orderQuote(o).map(_._1), "coverBps" -> defaultProspect(o).flatMap(coverBps)) ++ standingJson(s)
   }
 
-  /** A resale ask's quote for every unit it holds. */
-  def askQuote(a: ZcAsk, bond: Option[ZcBond], whole: Long): Option[(JsObject, Long, Long)] = {
+  /**
+   * A resale ask's quote for every unit it holds. Paid in another currency than the bond repays, its cost and face do not
+   * compare, so it has no yield.
+   */
+  def askQuote(a: ZcAsk, bond: Option[ZcBond], whole: Long): Option[(JsObject, Option[Long], Long)] = {
     val terms = bond.map(ZcBondTerms.of)
     askPrice(a, a.token.amount, terms, height).toOption.flatMap { price =>
       terms.map { b =>
         val left = b.maturity - (height + 1L)
         val face = BigInt(b.repayment) * a.token.amount / whole.max(1L)
-        val y = ZcPricing.yieldBps(BigInt(b.repayment) * a.token.amount, BigInt(price) * whole, left).getOrElse(0L)
-        val quoted = askLine(a).map(_.bpsAt(height)).getOrElse(y)
+        val y = if (a.market != b.market) None
+          else Some(ZcPricing.yieldBps(BigInt(b.repayment) * a.token.amount, BigInt(price) * whole, left).getOrElse(0L))
+        val quoted = askLine(a).map(_.bpsAt(height)).orElse(y)
         (Json.obj("height" -> height, "maturity" -> b.maturity, "blocksLeft" -> left, "cost" -> str(price),
           "face" -> str(face), "yieldBps" -> y, "quotedYieldBps" -> quoted, "validFrom" -> height,
           "validThrough" -> (if (a.priced) height + QuoteBlocks else a.expiry - 2L)), y, left)
@@ -244,7 +246,7 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       else Json.obj("floor" -> Json.obj("num" -> str(a.terms(0)), "den" -> str(a.terms(1))),
         "yield" -> askLine(a).filter(_ => fixedGuard.isEmpty).map(yieldJson))
     base(a, open.pending, chain = true) ++ Json.obj(
-      "market" -> a.market.name, "kind" -> (if (whole > 1L) "shares" else "unit"), "sellerHash" -> a.sellerHash,
+      "market" -> a.market.name, "paidIn" -> a.market.name, "kind" -> (if (whole > 1L) "shares" else "unit"), "sellerHash" -> a.sellerHash,
       "borrowedByMe" -> bond.exists(b => known.mine(b.borrowerHash)),
       "pricing" -> pricing, "tokenId" -> a.token.tokenId, "units" -> str(a.token.amount), "minFill" -> str(minFill(a)),
       "saleGuard" -> (guard orElse fixedGuard).map { case (bps, age) => Json.obj("ratioBps" -> bps, "oracleAge" -> age) },
@@ -278,7 +280,7 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       "rewardNowNanoErg" -> str(fillFee(st, st.capital)),
       "delivery" -> delivery,
       "originalCapital" -> (if (token(o)) Some(str(o.terms(11))) else chain.map(c => str(c._2)))) ++
-      (if (o.script.legacy) Json.obj("legacy" -> true) else Json.obj()) ++ standingJson(s)
+      standingJson(s)
   }
 
   private def deliveryKind(o: ZcOffer): String = {

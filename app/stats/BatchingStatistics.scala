@@ -342,32 +342,38 @@ private[stats] object BatchingStatistics {
   }
 
   private def zcPacked(tx: BlockTx, inputs: Seq[Option[TxOutput]], minerTree: String): Vector[BatchingFee] = {
-    def refreshPiece(in: TxOutput, i: Int): Option[(Int, String, BigInt)] = for {
+    def refreshPiece(in: TxOutput, i: Int): Option[(Seq[Int], String, BigInt)] = for {
       outIdx <- extInt(tx, i, "9").filter(_ >= 0)
       out <- tx.outputs.lift(outIdx)
       if out.ergoTree == in.ergoTree && out.assets == in.assets && out.registers == in.registers &&
         out.creationHeight > in.creationHeight
       gross = BigInt(in.value) - out.value
       if gross > 0 && gross <= ZcPricing.RefreshBounty
-    } yield (outIdx, in.id, gross)
+    } yield (Seq(outIdx), in.id, gross)
+
+    def tokenTotals(boxes: Seq[TxOutput]): Map[String, BigInt] =
+      boxes.flatMap(_.assets).groupBy(_.id.toString).map { case (id, ts) => id -> ts.map(t => BigInt(t.amount)).sum }
 
     val pieces = inputs.indices.toVector.flatMap { i =>
       if (!notRented(tx, i)) None
       else inputs(i).flatMap(in => ZcBoxes.read(box(in)).flatMap {
         case b: ZcBond =>
           val liq = for {
-            rule <- Some(ZcRules.rule(b.liqHash, b.market)).filter(_ != ZcRule.Other)
-            expected = ZcContracts.expression(
-              if (rule == ZcRule.Maturity) ZcExpression.MaturityLiquidation else ZcExpression.OracleLiquidation,
-              if (rule == ZcRule.Maturity) None else Some(b.market)).bytes
+            expected <- ZcRules.ruleBytes(b.liqHash)
             if extBytes(tx, i, "0").exists(_.sameElements(expected))
             outIdx <- extInt(tx, i, "1").filter(_ >= 0)
             out <- tx.outputs.lift(outIdx)
             s <- ZcBoxes.read(box(out)).collect { case s: ZcSettlement => s }
-            if s.liquidated && s.bondBoxId == b.boxId && s.asset == b.asset && out.assets == in.assets
-            gross = BigInt(in.value) - out.value
+            if s.liquidated && s.bondBoxId == b.boxId && s.asset == b.asset
+            // A split pays the borrower at variable 2. Vault and borrower together hold all the collateral: when they do
+            // not, someone bought it, which is no batching fee.
+            back = extInt(tx, i, "2").filter(at => at >= 0 && at != outIdx).flatMap(at => tx.outputs.lift(at).map(at -> _))
+            if back.forall { case (_, o) => r4Id(o).contains(b.boxId) && treeHash(o.ergoTree).contains(b.borrowerHash) }
+            paid = out +: back.map(_._2).toSeq
+            if tokenTotals(paid) == tokenTotals(Seq(in))
+            gross = BigInt(in.value) - paid.map(o => BigInt(o.value)).sum
             if gross > 0 && gross <= b.feeReserve
-          } yield (outIdx, b.boxId, gross)
+          } yield (outIdx +: back.map(_._1).toSeq, b.boxId, gross)
           liq.orElse(refreshPiece(in, i))
 
         case _: ZcSettlement | _: ZcShareVault | _: ZcWrapVault =>
@@ -379,7 +385,7 @@ private[stats] object BatchingStatistics {
           if out.assets == in.assets && r4Id(out).contains(o.boxId) && treeHash(out.ergoTree).contains(o.borrowerHash)
           gross = BigInt(in.value) - out.value
           if gross > 0 && gross <= o.expiryFee
-        } yield (outIdx, o.boxId, gross)
+        } yield (Seq(outIdx), o.boxId, gross)
 
         case o: ZcOffer => for {
           outIdx <- extInt(tx, i, "0").filter(_ >= 0)
@@ -387,7 +393,7 @@ private[stats] object BatchingStatistics {
           if out.assets == in.assets && r4Id(out).contains(o.boxId) && treeHash(out.ergoTree).contains(o.ownerHash)
           gross = BigInt(in.value) - out.value
           if gross > 0 && gross <= ZcRules.batcherFee(o)
-        } yield (outIdx, o.boxId, gross)
+        } yield (Seq(outIdx), o.boxId, gross)
 
         case a: ZcAsk => for {
           outIdx <- extInt(tx, i, "0").filter(_ >= 0)
@@ -396,7 +402,7 @@ private[stats] object BatchingStatistics {
             treeHash(out.ergoTree).contains(a.sellerHash) && out.value >= ZcBoxes.MinBox
           gross = BigInt(in.value) - out.value
           if gross > 0
-        } yield (outIdx, a.boxId, gross)
+        } yield (Seq(outIdx), a.boxId, gross)
 
         case l: ZcLot => for {
           outIdx <- extInt(tx, i, "0").filter(_ >= 0)
@@ -404,19 +410,19 @@ private[stats] object BatchingStatistics {
           if out.assets == in.assets && r4Id(out).contains(l.boxId) && treeHash(out.ergoTree).contains(l.sellerHash)
           gross = BigInt(in.value) - out.value
           if gross > 0 && gross <= ZcRules.lotRefundFee(l)
-        } yield (outIdx, l.boxId, gross)
+        } yield (Seq(outIdx), l.boxId, gross)
 
         case _ => None
       })
     }
 
-    if (pieces.isEmpty || pieces.map(_._1).distinct.size != pieces.size) Vector.empty
+    if (pieces.isEmpty || pieces.flatMap(_._1).distinct.size != pieces.map(_._1.size).sum) Vector.empty
     else {
       val totalGross = pieces.map(_._3).sum
       val fee = transactionFee(tx)
       if (fee > totalGross) Vector.empty
       else {
-        val protoOuts = pieces.map(_._1).toSet
+        val protoOuts = pieces.flatMap(_._1).toSet
         val local = tx.outputs.zipWithIndex.exists { case (out, i) => !protoOuts(i) && out.ergoTree == minerTree }
         val (share, remainder) = (fee / pieces.size, fee % pieces.size)
         pieces.zipWithIndex.map { case ((_, boxId, gross), k) =>

@@ -79,7 +79,7 @@ class ZcLargeBookBenchmarkSpec extends AnyFlatSpec with Matchers {
       val vaultTree = ZcContracts.script(ZcKind.DutchAuctionVault, None).ergoTreeHex
 
       val liqOracle = bytes(expr(ZcExpression.OracleLiquidation, ZcMarket.Erg))
-      val liqMat = bytes(expr(ZcExpression.MaturityLiquidation))
+      val liqMat = bytes(expr(ZcExpression.AuctionLiquidation))
       val policyBytes = bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg))
       val emptyToks = tokens()
       val emptyLongs = longs()

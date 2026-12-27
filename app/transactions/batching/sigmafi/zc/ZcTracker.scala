@@ -295,7 +295,7 @@ object ZcTracker {
   final val MaxCatchUp = 32
 
   /**
-   * Boxes read per tree in a scan. The scan keeps only the `maxBoxes` boxes holding most ERG as it goes, so this
+   * Boxes read per kind in a scan. The scan keeps only the `maxBoxes` boxes holding most ERG as it goes, so this
    * bounds start-up reads, not memory.
    */
   final val MaxScanned = 20000
@@ -410,7 +410,7 @@ object ZcTracker {
   }
 
   /**
-   * Every ZC tree and the oracle NFT scanned at the node's indexed height, keeping the `cap` boxes holding most ERG,
+   * Every ZC kind and the oracle NFT scanned at the node's indexed height, keeping the `cap` boxes holding most ERG,
    * then for a check the blocks from there to `height` applied as well; `height` -1 keeps the scan where the index
    * is. The index has to hold still while it is read, or the scan fails.
    */
@@ -425,14 +425,16 @@ object ZcTracker {
     var cut = false
     var stateCut = false
     var minterCut = false
-    ZcContracts.allScripts.foreach { script =>
-      val exhausted = scan(p => api.unspentBoxesByErgoTree(script.ergoTreeHex, p, SortDirection.Desc,
-        MempoolOptions.ConfirmedOnly))(b => ZcBoxes.read(b.box, script).foreach(r => best.offer(ZcEntry(r, b.inclusionHeight))))
+    // One scan per kind, by the template every market shares. A box is then told apart by its exact tree, so one under a
+    // pinned template with other constants is not a ZC box.
+    ZcContracts.templates.foreach { case (kind, template) =>
+      val exhausted = scan(utils.PagedScan.byTemplate(api, template))(b =>
+        ZcBoxes.read(b.box).foreach(r => best.offer(ZcEntry(r, b.inclusionHeight))))
       if (!exhausted) {
         cut = true
-        if (ZcBook.StateKinds.contains(script.kind)) stateCut = true
-        if (ZcBook.MinterKinds.contains(script.kind)) minterCut = true
-        logger.warn(s"ZC tracking stopped the ${script.label} scan after $MaxScanned boxes; boxes past it are not tracked")
+        if (ZcBook.StateKinds.contains(kind)) stateCut = true
+        if (ZcBook.MinterKinds.contains(kind)) minterCut = true
+        logger.warn(s"ZC tracking stopped the $kind scan after $MaxScanned boxes; boxes past it are not tracked")
       }
     }
     var oracle = Vector.empty[(node.model.NodeBox, Int)]
@@ -464,34 +466,37 @@ object ZcTracker {
   /** Boxes carrying the oracle NFT kept from a scan; one is expected, and more than one leaves no oracle. */
   final val MaxOracleBoxes = 8
 
-  /** The `cap` highest-priority entries offered to it, using [[ZcBook.evictionScore]] so state and SigUSD boxes stay protected. */
+  /** The entries a book of `cap` keeps of those offered to it, dropping by the book's own rule ([[ZcBook.victim]]). */
   private final class Richest(cap: Int) {
-    private val heap = mutable.PriorityQueue.empty[ZcEntry](
-      Ordering.by[ZcEntry, (Long, String)](e => (ZcBook.evictionScore(e), e.boxId)).reverse)
-    private val ids = mutable.HashSet.empty[String]
+    private var ranks = Map.empty[String, scala.collection.immutable.TreeSet[(Long, String)]]
+    private val kept = mutable.HashMap.empty[String, ZcEntry]
     var dropped = false
     var stateDropped = false
     var minterDropped = false
 
-    def offer(e: ZcEntry): Unit = if (!ids.contains(e.boxId)) {
-      if (heap.size < cap) { heap.enqueue(e); ids += e.boxId }
+    private def lost(e: ZcEntry): Unit = {
+      if (ZcBook.isState(e)) stateDropped = true
+      if (ZcBook.isMinter(e.record)) minterDropped = true
+    }
+
+    private def keep(e: ZcEntry): Unit = { ranks = ZcBook.ranked(ranks, e); kept += e.boxId -> e }
+
+    def offer(e: ZcEntry): Unit = if (!kept.contains(e.boxId)) {
+      if (kept.size < cap) keep(e)
       else {
         dropped = true
-        if (ZcBook.evictionScore(heap.head) < ZcBook.evictionScore(e)) {
-          val evicted = heap.dequeue()
-          if (ZcBook.isState(evicted)) stateDropped = true
-          if (ZcBook.isMinter(evicted.record)) minterDropped = true
-          ids -= evicted.boxId
-          heap.enqueue(e)
-          ids += e.boxId
-        } else {
-          if (ZcBook.isState(e)) stateDropped = true
-          if (ZcBook.isMinter(e.record)) minterDropped = true
+        ZcBook.victim(ranks, e, cap).flatMap(v => kept.get(v._2)) match {
+          case Some(evicted) =>
+            lost(evicted)
+            ranks = ZcBook.unranked(ranks, evicted)
+            kept -= evicted.boxId
+            keep(e)
+          case None => lost(e)
         }
       }
     }
 
-    def result: Seq[ZcEntry] = heap.toVector
+    def result: Seq[ZcEntry] = kept.values.toVector.sortBy(_.boxId)
   }
 
   /** Feeds every box `read` pages through to `keep`, to [[MaxScanned]] boxes, and says whether it reached the end. */

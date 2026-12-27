@@ -78,7 +78,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       2 * Erg + feeReserve, Seq(tok(assetHex, 2L)),
       Seq(bytes(assetHex), bytes(borrowerHash),
         longs(2 * Erg, Erg, 2 * Erg, h.toLong + maturityOffset, h.toLong - 100, Fee, 0L),
-        tokens(), bytes(expr(ZcExpression.MaturityLiquidation)),
+        tokens(), bytes(expr(ZcExpression.AuctionLiquidation)),
         longs(feeReserve, h.toLong - 100, h.toLong + maturityOffset)),
       Some(h - 100))))
 
@@ -92,10 +92,11 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       Some(h - 10))))
   }
 
-  private def ergOfferBox(ctx: BlockchainContext, h: Int, capital: Long = 10 * Erg): NodeBox = {
-    val terms = Seq(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L)
+  private def ergOfferBox(ctx: BlockchainContext, h: Int, capital: Long = 10 * Erg, ownerHash: String = lenderHash,
+                          fee: Long = Fee): NodeBox = {
+    val terms = Seq(500L, 720L, 262800L, fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 0L, 0L)
     nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract, capital, Seq.empty,
-      Seq(bytes(lenderHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
+      Seq(bytes(ownerHash), longs(terms: _*), bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)),
         longs(), ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10))))
   }
 
@@ -124,7 +125,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
         2 * Erg + Reserve, Seq(tok("22" * 32, 2L)),
         Seq(bytes("22" * 32), bytes(borrowerHash),
           longs(2 * Erg, Erg, 2 * Erg, h.toLong + 10000, h.toLong - 500000, Fee, 0L),
-          tokens(), bytes(expr(ZcExpression.MaturityLiquidation)),
+          tokens(), bytes(expr(ZcExpression.AuctionLiquidation)),
           longs(Reserve, old.toLong, h.toLong + 10000)), Some(old))))
 
       // One offer matching two open orders in the same block (chaining offer continuation!)
@@ -663,12 +664,12 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
     zcTracker.ownArbs.boxes should contain allOf(uncertainPlan.targetId, uncertainPlan.poolBox.boxId)
   }
 
-  it should "blame only a poisoned order on leg 1 so the honest offer still fills the next order" in {
+  it should "pass over an order with more collateral than a policy takes, so the honest offer fills the next order" in {
     client.execute { ctx =>
       val h = 1900000
       val oracle = oracleNodeBox(ctx, 500000000L, h - 5)
       val offer = ergOfferBox(ctx, h, capital = 10 * Erg)
-      // Poisoned order offers higher yield (ranks #1 in ZcMatcher) while packing 100 junk tokens so bondOut exceeds 4,096 B
+      // This order offers the higher yield while packing 100 junk tokens, over the 30 every collateral policy takes
       val junkTokens = tok(SigUsd, 2000L) +: (1 to 100).map(i => tok(f"dd${i}%062x", 1L))
       val poisonedOrder = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.Order, Some(ZcMarket.Erg)).contract,
         Fee + MinBox, junkTokens,
@@ -688,11 +689,31 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
         signingHeight = h, minerFee = 0L, feeTo = feeTo, slots = 10, allowance = CandidateBudget.Unbounded,
         deadline = None)
 
-      built.failedIds shouldBe Set(poisonedOrder.boxId)
-      built.failedIds should not contain offer.boxId
+      built.failedIds shouldBe empty
       val matched = built.txs.map(_._1).filter(_.kind == ZcBatchTransactions.KindMatchOrder)
       matched should have size 1
       matched.head.spentIds shouldBe Set(honestOrder.boxId, offer.boxId)
+    }
+  }
+
+  it should "give an order to the next offer when the first cannot be served" in {
+    client.execute { ctx =>
+      val h = 1900000
+      val oracle = oracleNodeBox(ctx, 500000000L, h - 5)
+      // Both offers want the one order, and the richer goes first. Nothing says yet that its owner is not disclosed.
+      val hidden = ergOfferBox(ctx, h, capital = 50 * Erg, ownerHash = "ab" * 32, fee = 4 * Fee)
+      val honest = ergOfferBox(ctx, h, capital = 10 * Erg)
+      val order = ergOrderBox(ctx, h)
+      val chain = new ScriptedChain
+      val resolver = new ZcResolver(() => chain.api, new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default))
+      discloseTx(chain.api, hidden, borrower.ergoTreeHex, h - 10)
+      discloseTx(chain.api, honest, lender.ergoTreeHex, h - 10)
+      discloseTx(chain.api, order, borrower.ergoTreeHex, h - 10)
+      val book = bookOf(h - 1, Some(oracle), hidden -> (h - 10), honest -> (h - 10), order -> (h - 10))
+      ZcBatchPlanner.precomputeMatches(book, resolver).runs(ZcMarket.Erg).taken.keySet shouldBe Set(hidden.boxId)
+      val built = ZcBatchPlanner.build(ctx, wallet, book, resolver, SigmaFiBatchingConfig.Default, signingHeight = h, minerFee = 0L,
+        feeTo = feeTo, slots = 10, allowance = CandidateBudget.Unbounded, deadline = None)
+      built.txs.map(_._1.spentIds) shouldBe Vector(Set(order.boxId, honest.boxId))
     }
   }
 
@@ -801,7 +822,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       val shareVaultBox = ZcBatchTransactions.nodeBoxOf(minted.signed.getOutputsToSpend.get(1), minted.txId, 1)
 
       // Offer has 3 ERG, buys shares, and matches:
-      //  leg 1: poisoned oversized order asking 2 ERG (785% APR -> ranks #1, so ZcMatcher plans leg 2 as partial)
+      //  leg 1: poisoned order (a wrong-typed R8, which its script fails on) asking 2 ERG (785% APR -> ranks #1, so ZcMatcher plans leg 2 as partial)
       //  leg 2: SaleOrder for all 100M shares at 1.5 ERG (173% APR -> ranks #2)
       // When leg 1 fails with MatchFault(blameSource = true), live curOffer still has 3 ERG and re-validation buys all 100M shares!
       val offer = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.LendOffer, Some(ZcMarket.Erg)).contract,
@@ -809,11 +830,10 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 8000L, 5000L),
           bytes(expr(ZcExpression.CollateralPolicy, ZcMarket.Erg)), longs(),
           ZcUserTransactions.bytesList(Seq.empty), bytes("")), Some(h - 10))))
-      val junkTokens = tok(SigUsd, 4000L) +: (1 to 100).map(i => tok(f"de${i}%062x", 1L))
       val poisonedOrder = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.Order, Some(ZcMarket.Erg)).contract,
-        Fee + MinBox, junkTokens,
+        Fee + MinBox, Seq(tok(SigUsd, 4000L)),
         Seq(longs(5 * Erg, 2 * Erg, 5 * Erg, h.toLong + 50000L, h.toLong + 5000L, Fee, 0L, 15000L, 60L), tokens(),
-          bytes(borrowerHash), bytes(expr(ZcExpression.OracleLiquidation, ZcMarket.Erg))), Some(h - 10))))
+          bytes(borrowerHash), bytes(expr(ZcExpression.OracleLiquidation, ZcMarket.Erg)), ErgoValue.of(42L)), Some(h - 10))))
       val shareAsk = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.SaleOrder, Some(ZcMarket.Erg)).contract,
         3000000L, Seq(tok(req.shareId, ZcPricing.ShareCount)),
         Seq(bytes(borrowerHash), longs(3 * Erg / 2, ZcPricing.ShareCount, 1L, h.toLong + 5000L)), Some(h - 5))))

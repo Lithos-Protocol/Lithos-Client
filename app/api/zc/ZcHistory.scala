@@ -302,7 +302,7 @@ object ZcHistory {
       val left = outs.flatMap(_.assets).filter(_.tokenId == v.shareId).map(_.amount).sum
       val mineBurned = ins.filter(mine).flatMap(_.assets).filter(_.tokenId == v.shareId).map(_.amount).sum -
         outs.filter(mine).flatMap(_.assets).filter(_.tokenId == v.shareId).map(_.amount).sum
-      val m = ZcMarket.all.find(_.tokenId == ZcRules.vaultCurrency(v)).getOrElse(ZcMarket.Erg)
+      val m = ZcMarket.of(ZcRules.vaultCurrency(v)).getOrElse(ZcMarket.Erg)
       if (held > left && mineBurned > 0L) {
         val unfrac = v.holding && outs.exists(o => mine(o) && o.assets.exists(_.tokenId == v.bondAsset))
         val refs = Seq("vaultBoxId" -> v.boxId, "bondId" -> v.bondAsset) ++
