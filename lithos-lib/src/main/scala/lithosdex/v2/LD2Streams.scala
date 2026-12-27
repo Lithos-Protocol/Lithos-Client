@@ -306,7 +306,12 @@ object LD2Streams {
       val spent = scala.collection.mutable.LinkedHashMap.empty[ErgoId, Long]
       limit.tokenIn.foreach(id => spent.put(id, fill))
       if (limit.paysLit) spent.put(litId, spent.getOrElse(litId, 0L) + limit.lithosExecFeeLit)
-      input.tokens.map(t => Token(t.id, Math.subtractExact(t.amount, spent.getOrElse(t.id, 0L)))).filter(_.amount > 0L)
+      // A Token cannot hold zero, which a fill of all that is left leaves of the token it sells.
+      input.tokens.flatMap { t =>
+        val kept = Math.subtractExact(t.amount, spent.getOrElse(t.id, 0L))
+        require(kept >= 0L, s"The limit order holds ${t.amount} of ${t.id}, less than its fill spends")
+        if (kept > 0L) Some(Token(t.id, kept)) else None
+      }
     }
 
     /** The successor after a fill at `height`, or on the last fill the refund of what is left. */

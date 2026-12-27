@@ -104,6 +104,8 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
   // passed over for RefusedTtlMs, so a box anyone made to fail cannot hold back the boxes behind it.
   private val refusedBoxes = new AtomicReference(Map.empty[String, Long])
   private val leftOut = new LogOnce(1024)
+  // Orders whose payout check threw, each named in the log once per reason.
+  private val payoutThrew = new LogOnce(1024)
 
   /** Telemetry snapshot from the most recent completed preparation. */
   def lastPreparationMetrics: Option[LD2ScanSupport.PreparationMetrics] = latestMetrics
@@ -1617,21 +1619,26 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         None
     }
 
+  /** [[LD2ArbSource.settledPayoutFits]], naming an order whose check throws in the log once. */
+  private def payoutFits(ctx: BlockchainContext, fill: LD2Orders.Fill): Boolean =
+    settledPayoutFits(ctx, fill, why => payoutThrew(fill.input.id.toString, why)(
+      logger.warn(s"V2 order ${fill.input.id} is not offered: its payout check failed: $why")))
+
   private def parseFillUnchecked(box: NodeBox, ctx: BlockchainContext): Option[LD2Orders.Fill] = {
     val orderedRegs = box.additionalRegisters.ordered
     val minExpiry   = ctx.getHeight + 1
     if (LD2ScanSupport.prefilterOrder(box, orderHex, orderedRegs, minExpiry)) {
       LD2ScanSupport.toInputWithContract(box, scripts.order, orderHex, orderedRegs, ctx)
         .flatMap(in => LD2Orders.parse(in, scripts).toOption)
-        .filter(f => f.terms.expiryHeight > minExpiry && settledPayoutFits(ctx, f))
+        .filter(f => f.terms.expiryHeight > minExpiry && payoutFits(ctx, f))
     } else if (LD2ScanSupport.prefilterStream(box, streamHex, orderedRegs, minExpiry)) {
       LD2ScanSupport.toInputWithContract(box, scripts.streamOrder, streamHex, orderedRegs, ctx)
         .flatMap(in => LD2Streams.parseAny(in, scripts).toOption)
-        .filter(f => f.terms.expiryHeight > minExpiry && settledPayoutFits(ctx, f))
+        .filter(f => f.terms.expiryHeight > minExpiry && payoutFits(ctx, f))
     } else if (LD2ScanSupport.prefilterChain(box, chainHex, orderedRegs, minExpiry)) {
       LD2ScanSupport.toInputWithContract(box, scripts.chainOrder, chainHex, orderedRegs, ctx)
         .flatMap(in => LD2Chains.parse(in, scripts).toOption)
-        .filter(f => f.terms.expiryHeight > minExpiry && settledPayoutFits(ctx, f))
+        .filter(f => f.terms.expiryHeight > minExpiry && payoutFits(ctx, f))
     } else None
   }
 
@@ -1658,7 +1665,7 @@ final class LD2ArbSource private[lithosdex](node: NodeContext,
         case Some((sizeBytes, value)) =>
           sizeBytes <= utils.BoxMinimum.MaxBoxBytes &&
             value >= Math.multiplyExact(sizeBytes.toLong, utils.BoxMinimum.perByte(ctx))
-        case None => settledPayoutFits(ctx, cached.fill)
+        case None => payoutFits(ctx, cached.fill)
       })
 
     val key = LD2ScanSupport.BoxFingerprint.of(box, treeHash, orderedRegs)
@@ -1857,10 +1864,19 @@ object LD2ArbSource {
                                             publicFill: Boolean): Boolean =
     Try(boxFits(ctx, order.payoutBox(probeOut(order), publicFill))).getOrElse(false)
 
-  /** True when a fill's settlement payout at its minimum, and every carry output, meet the node's rules. */
-  private[lithosdex] def settledPayoutFits(ctx: BlockchainContext, fill: LD2Orders.Fill): Boolean =
+  /**
+   * True when a fill's settlement payout at its minimum, and every carry output, meet the node's rules.
+   * False when building one throws, after `onThrow` hears why.
+   */
+  private[lithosdex] def settledPayoutFits(ctx: BlockchainContext, fill: LD2Orders.Fill,
+                                           onThrow: String => Unit = _ => ()): Boolean =
     Try(boxFits(ctx, fill.settledPayout(probeOut(fill))) &&
-      fill.carryOutputs(ctx.getHeight + 1).forall(boxFits(ctx, _))).getOrElse(false)
+      fill.carryOutputs(ctx.getHeight + 1).forall(boxFits(ctx, _))) match {
+      case Success(fits) => fits
+      case Failure(ex) =>
+        onThrow(Option(ex.getMessage).getOrElse(ex.getClass.getSimpleName))
+        false
+    }
 
   private def probeOut(fill: LD2Orders.Fill): Long = fill match {
     case c: LD2Chains.Chain => if (c.chain.tokenOut.isDefined) math.max(1L, c.chain.minOut) else c.chain.minOut

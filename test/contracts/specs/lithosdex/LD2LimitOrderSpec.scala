@@ -133,6 +133,53 @@ class LD2LimitOrderSpec extends AnyPropSpec with LD2SettlementSpecBase {
     Block(child, guardBlock(child.context, h, lender, producer), producer, proverWith(parent, otherSecret), h)
   }
 
+  /** Two fills of an order selling LIT for ERG: part of it, then all that is left. `feeLit` is each fill's LIT fee. */
+  private def sellsLitInTwoFills(ctx: BlockchainContext, feeErg: Long, feeLit: Long)
+                                (check: (LD2Streams.LimitOrder, InputUTXO) => Unit): Unit = {
+    val b1 = block(ctx, ctx.getHeight + 1)
+    val state1 = initialState(b1.ctx, b1.height, Vector(hubVenue(b1.ctx, 1000L * erg, 2000L * erg)))
+    // 200 LIT at 0.475 ERG per LIT or better: the hub meets it for about 96
+    val order = limitAt(b1.ctx, b1.trader, terms(b1.height, 200L * erg, 475L * erg, 1000L * erg, 20L * erg)
+      .copy(tokenIn = Some(litId), tokenOut = None, lithosExecFeeErg = feeErg, lithosExecFeeLit = feeLit))
+    assert(order.lastFill, "a limit is parsed set to sell all it has left")
+    val sized = LD2SettlementBuilder.sizeLimitFill(state1, ergLitPair, Seq.empty, order).get
+    assert(!sized.lastFill && sized.fill > 50L * erg, s"fill ${sized.fill}")
+    val outs1 = allOutputs(accepts(b1.producer, b1.build(state1, Seq(sized)).tx))
+    val next = LD2Streams.parseLimit(outs1.find(_.contract == v2(ctx).streamOrder).get, v2(ctx)).get
+    assert(next.limit.left == 200L * erg - sized.fill)
+    assert(next.input.tokens == Seq(Token(litId, order.input.tokens.head.amount - sized.fill - feeLit)))
+
+    val b2 = block(ctx, b1.height + 1)
+    val state2 = initialState(b2.ctx, b2.height, Vector(hubVenue(b2.ctx, 10000L * erg, 20000L * erg)))
+    val rest = LD2Streams.parseLimit(inputAt(next.input.toUTXO, b2.ctx, 6, "c5" * 32), v2(ctx)).get
+    val last = LD2SettlementBuilder.sizeLimitFill(state2, ergLitPair, Seq.empty, rest).get
+    assert(last.lastFill)
+    val outs2 = allOutputs(accepts(b2.producer, b2.build(state2, Seq(last)).tx))
+    assert(outs2.forall(_.contract != v2(ctx).streamOrder), "the last fill leaves no successor")
+    val refund = outs2.filter(o => o.contract == contractOf(b2.trader) && o.registers.nonEmpty &&
+      o.parseCollReg[Byte](0).sameElements(order.input.id.getBytes) &&
+      o.value == rest.input.value - rest.limit.fillErg(rest.limit.left))
+    assert(refund.size == 1, "one refund of the ERG left")
+    check(rest, refund.head)
+  }
+
+  property("A limit selling LIT fills in part, then sells the rest and refunds ERG and no tokens") {
+    withCtx { ctx =>
+      sellsLitInTwoFills(ctx, params.minLithosFeeErg, 0L) { (_, refund) => assert(refund.tokens.isEmpty) }
+    }
+  }
+
+  property("A limit selling LIT with its fee in LIT refunds the LIT its unused fills had set aside") {
+    withCtx { ctx =>
+      val fee = erg
+      sellsLitInTwoFills(ctx, params.minLitTierErg, fee) { (rest, refund) =>
+        // 200 LIT in fills of at least 20 reserves ten fees, and two fills paid one each
+        assert(refund.tokens == Seq(Token(litId, 8L * fee)))
+        assert(rest.input.tokens.head.amount == rest.limit.left + 9L * fee)
+      }
+    }
+  }
+
   property("A limit fill sells as much as its limit allows, leaves the rest, and a later fill sells the rest and refunds") {
     withCtx { ctx =>
       val b1 = block(ctx, ctx.getHeight + 1)
