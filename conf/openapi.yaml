@@ -6760,6 +6760,8 @@ paths:
       description: >
         Up to 50 token ids, each with its name, decimals and, for a bond unit, shares or receipt, its proven origin.
         `flags` holds `name` when one of those does not have the standard name of its kind. A name proves nothing.
+        Without `markets=all`, a proven token of a market with no oracle is a `token` whose `hidden` holds its
+        `market` and `kind`.
         Pass the `api_key` header to populate `mine` and `borrowedByMe`.
       operationId: lookupZcAssets
       tags:

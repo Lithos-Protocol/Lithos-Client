@@ -802,7 +802,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   /**
    * TokenInfo for each id, read from chain proofs, never from names. Names come from the index within the budget, and
    * `flags` holds `name` for a proven token not named as zcs1 names its kind. A claim in a market left out of the
-   * answer is a plain token there.
+   * answer is a plain token there, with `hidden` naming the market and what the token is.
    */
   private def tokensOf(l: Lookups, s: Snap, ids: Seq[String], hidden: Hidden): JsObject = JsObject(ids.map { id =>
     val origin = l.origin(id)
@@ -811,13 +811,15 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       s.book.shareVaults.contains(id) || s.book.wrapVaults.contains(id) || info.isDefined
     val claimed = if (!mintedExists) None else origin.flatMap(o => if (o.market.isDefined) o.market
       else o.held.flatMap(h => bondMarket(s, l, h.tokenId)))
-    val kind = if (!mintedExists || !hidden.shows(claimed)) "token" else origin.map(_.kind) match {
+    val proven = if (!mintedExists) "token" else origin.map(_.kind) match {
       case Some(ZcKind.Order) | Some(ZcKind.PricedOrder) => "bondUnit"
       case Some(ZcKind.FractionalMint) | Some(ZcKind.DutchAuctionMint) => "shares"
       case Some(ZcKind.WrapMint) => "wrapReceipt"
       case _ => "token"
     }
-    id -> Json.obj("id" -> id, "name" -> info.map(_.name), "decimals" -> info.map(_.decimals),
+    val left = claimed.filter(_ => !hidden.shows(claimed))
+    val kind = if (left.isDefined) "token" else proven
+    id -> (Json.obj("id" -> id, "name" -> info.map(_.name), "decimals" -> info.map(_.decimals),
       "verified" -> (kind != "token"), "kind" -> kind,
       "flags" -> (for (o <- origin.toSeq if kind != "token"; t <- info
         if !ZcMetadata.standardName(o.kind, id, o.held.map(_.tokenId), t.name)) yield "name"),
@@ -826,7 +828,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       "wrap" -> (if (kind == "wrapReceipt") s.book.wrapVaults.get(id).map(v => wrapJson(v.record))
         .orElse(origin.flatMap(_.held).map(t => Json.obj("token" -> t.tokenId, "amount" -> t.amount.toString,
           "state" -> "requested"))) else None),
-      "provision" -> JsNull, "displayPrice" -> JsNull)
+      "provision" -> JsNull, "displayPrice" -> JsNull) ++
+      left.fold(Json.obj())(m => Json.obj("hidden" -> Json.obj("market" -> m.name, "kind" -> proven))))
   })
 
   // ─── 13. portfolio ─────────────────────────────────────────────────────────

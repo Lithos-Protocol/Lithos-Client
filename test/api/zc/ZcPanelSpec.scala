@@ -119,6 +119,15 @@ class ZcPanelSpec extends AnyFlatSpec with Matchers {
     ((z.assets(Seq(litShare)) \ "tokens" \ litShare) \ "kind").as[String] shouldBe "token"
   }
 
+  "A token of a market left out" should "say which market it is of and what it is, and no other token should" in {
+    val z = mixed
+    def hidden(token: String, all: Boolean = false) = (z.assets(Seq(token), all = all) \ "tokens" \ token \ "hidden").toOption
+    hidden(litBond) shouldBe Some(Json.obj("market" -> "LIT", "kind" -> "bondUnit"))
+    hidden(litShare) shouldBe Some(Json.obj("market" -> "LIT", "kind" -> "shares"))
+    // Shown in full, an ERG bond, and a token no ZC contract minted
+    Seq(hidden(litBond, all = true), hidden(ZcPanelWorld.Bond), hidden(id(702))) shouldBe Seq(None, None, None)
+  }
+
   "A token market" should "list its orders and every claim on its bonds, whatever they sell for, with no cover" in {
     val z = mixed
     val f = ZcFilters(coverage = 30000L, matchable = false)
