@@ -8,6 +8,8 @@ import transactions.batching.sigmafi.zc.ZcPricing._
 import transactions.batching.sigmafi.zc.ZcRules._
 import transactions.batching.sigmafi.zc._
 
+import java.nio.charset.StandardCharsets.UTF_8
+
 /** One check a reader ran on a record, as the UI lists it. `ok` None: not checked, for want of a node read. */
 final case class ZcCheck(key: String, ok: Option[Boolean], detail: String)
 
@@ -174,7 +176,8 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       ZcCheck("origin", Some(true), "LendOffer script, standard"),
       ZcCheck("expression", Some(policy), if (policy) "the market's collateral policy" else "an unknown collateral policy"),
       ZcCheck("curve", Some(curveOk), "points strictly increasing"),
-      disc)
+      disc) ++ o.metadata.headOption.map(new String(_, UTF_8)).filterNot(ZcMetadata.standardShareName)
+      .map(n => ZcCheck("name", Some(false), s"the shares it delivers are named '${n.take(60)}', not '${ZcMetadata.ShareName}'"))
     if (height + 1L >= o.expiry) ZcStanding("expired", Seq.empty, checks)
     else if (!policy || !curveOk || disc.ok.contains(false)) ZcStanding("flagged",
       (if (!policy || !curveOk) Seq("expression") else Seq.empty) ++

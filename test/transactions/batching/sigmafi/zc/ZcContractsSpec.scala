@@ -76,16 +76,16 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcKind.Order, Some(Quacks), "8703d14114bf6d0ba43505ffbb2f57a00a2542b43aa2772b4acae012d9e51497", "3372705fee341ad11e4c477dd00493a9dd2cc4b2d474b274bfa3ce118be06591"),
     (ZcKind.SaleOrder, Some(Quacks), "e1992835c85a296eadc0a3c6afe352ed6762cc647bc432e4bc126c1f4f579994", "effd19de7015961d57a7b1f8a092eec0e2a95172fccdd7a3296869d8296f1e40"),
     (ZcKind.DutchAuctionMint, Some(Quacks), "0dd5938502bf94ff5e69a0a4be526afa7e0b97397b1cf45177f7a75370ae9e3e", "9083cf7e060eb59f4c8ff56fdf1e291239cb14f9d1b15e98cd6514457e89276e"),
-    (ZcKind.SeriesMint, Some(Erg), "1a8366b263a1425ef5d740289093817bb188eae7f43b29036b43c783c54edf8c", "e6ddd8b978a12f7568a50de48b45e32f6968d6bedf8afd149234073114a7588d"),
-    (ZcKind.SeriesPool, Some(Erg), "ba4f19785f95e46c7736ae9a3d3cbb8fd09df434d9c9009a7fdc763f67103484", "7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0"),
-    (ZcKind.SeriesSlot, Some(Erg), "13a6f6b01d2d56f399715973edeaac8fdf06dee421280ae4e0fda746f9c09a76", "1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a"),
-    (ZcKind.SeriesIntent, Some(Erg), "60e6bfc51899ad4abf4c21e5a64c27d8cc0d6a44236cba0fdb5fe3a97ee43a5f", "34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94"),
-    (ZcKind.SeriesProtected, Some(Erg), "daa9262409960e8d22c25e2f6417f498fffb2c07fb2c3abee900c0305f18a661", "b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9"),
-    (ZcKind.SeriesMint, Some(SigUsd), "81259eb99c73514004871a20926bd29e9ccad9b19cf9b526659afdcb8a4ad7c9", "e6ddd8b978a12f7568a50de48b45e32f6968d6bedf8afd149234073114a7588d"),
-    (ZcKind.SeriesPool, Some(SigUsd), "2eb75c2207eabbf07390a8e314961bcfef348e12de73850bc06b40e5e4f4c3bf", "7d12b06f20952dd62e71d493ba154d7b86bafa204e92a80ed2566994cd90afa0"),
-    (ZcKind.SeriesSlot, Some(SigUsd), "186fb7b2309ee62f2c9631ba3205951e78927bc4288e469f51a6f65d456dbfb8", "1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a"),
-    (ZcKind.SeriesIntent, Some(SigUsd), "70c203ef5df2cbaeda4a289415c73a56793c5e327edd59f2602f7937f0d7e377", "34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94"),
-    (ZcKind.SeriesProtected, Some(SigUsd), "74201a4d3738c5d377e4f5e517be69adb677fda8036f00d840446669f255de1b", "b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9"))
+    (ZcKind.SeriesMint, Some(Erg), "d1506f708fcd09419bb5c28271343eb69dd6df288ff8d1daf302b9f18e333b67", "322277299d54700bfc2e663e7e61c3f0a687d397ab8ed30ef796fe5195ed2fc3"),
+    (ZcKind.SeriesPool, Some(Erg), "ca1314ae470098fcbc39a949e6c2f1f4f43e42c1325e1af451938ca6531d71c6", "6041e7c35ca03d67c0ebc5badd40b1997eebcd8e2635699141e96e0c5087d7fa"),
+    (ZcKind.SeriesSlot, Some(Erg), "85d4b2a5c3dbb46ffaf3d27cfff58b4f4d4d9bd8814ae579e5426977fda18d4a", "1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a"),
+    (ZcKind.SeriesIntent, Some(Erg), "39a0f9abaf3055a3b40d01da135767f50ab6a329bbac7be6ca60a0c7e0244ca6", "34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94"),
+    (ZcKind.SeriesProtected, Some(Erg), "5164f68880176cc38431031134b5b50b47a44c03972a83871ba5da606549ca18", "b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9"),
+    (ZcKind.SeriesMint, Some(SigUsd), "d1d124bf0f2111d8225ad445e821b21e9efa61f9cad7dc576ff5eab7fcdd5394", "322277299d54700bfc2e663e7e61c3f0a687d397ab8ed30ef796fe5195ed2fc3"),
+    (ZcKind.SeriesPool, Some(SigUsd), "4ca87a7188e17b850cdb69bc9843cfc466734d0de80e191567fb3dd0a2ee423d", "6041e7c35ca03d67c0ebc5badd40b1997eebcd8e2635699141e96e0c5087d7fa"),
+    (ZcKind.SeriesSlot, Some(SigUsd), "84aa5603f323bb5ee865cc6fb95eb3af5b578ae73f6276c63a6e2b6c693d9a1c", "1865a03c33b8b9f8c386480eb4cd735c47804a493ee44c33be35677631cb3e7a"),
+    (ZcKind.SeriesIntent, Some(SigUsd), "ddd9fa541469eeca631d77f2042439d784a8d4de68651140ed86df3ae2a199a9", "34f385ca4ffdbc261e9afc3a4454c721d92fba3683ee0d6c22589cb5be676d94"),
+    (ZcKind.SeriesProtected, Some(SigUsd), "0342dd7abcce22dd68e692781d718e1f1e8f0bd6d5ab78a90b6aef12d8ece03f", "b009c7c8d3d9033e63c0eb7d51290c30f3e4e624ed8ed3313c6b7d384d44f8b9"))
 
   private val expressions: Seq[(ZcExpression, Option[ZcMarket], String)] = Seq(
     (ZcExpression.AuctionLiquidation, None, "91ccbd529a64ca916cd83f846bd9064616213bccf676281be7c50d33a03bef51"),
@@ -102,28 +102,30 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcExpression.YieldAskPricing, Some(SigUsd), "3db4b2da77b72181ae0a87833cdef4f7f2a02b0af681e786809e95aef38f78d8"),
     (ZcExpression.GuardedYieldPricing, Some(SigUsd), "fb096f986a0e3c8e8b3f757de18bfc0683faa61ac2bc5eff2253f2798058c5af"),
     (ZcExpression.CurveOrderPricing, Some(SigUsd), "4e806088778d56053696aabd334d698b78c147bc9cff6d3b52f2df2a6e883b28"),
-    (ZcExpression.SeriesFillPrimary, Some(Erg), "6bb47f60fac154c7b3239a6dcc105e048b4dc34361bb6334dd7c3090fbb61e4e"),
-    (ZcExpression.SeriesBuySecondary, Some(Erg), "b7c19054ead6ac723971cafe3ef421028ce1db92147b2a799015e9bea3270fb6"),
-    (ZcExpression.SeriesDepositRedeem, Some(Erg), "e81f659714d3ef730f1293251b79ea8b95dfdc5c5809f50c52f4be1490f2aedc"),
+    (ZcExpression.SeriesFillPrimary, Some(Erg), "f6aca73ef545773116c74658f6b0c924295dbf6c1fc5b5fa5d1065c88c376491"),
+    (ZcExpression.SeriesBuySecondary, Some(Erg), "90c9f5f8dd7baacaae89b46609fc43d2e1b5c6e96f3ad3c59bdb7fab1a643c9f"),
+    (ZcExpression.SeriesDepositRedeem, Some(Erg), "7d4aa025d78af0006e3b82ee98e890995481eb3925774533f4d66c60c1037192"),
     (ZcExpression.SeriesSweepSlots, Some(Erg), "26d0b11bce46a5364b6d52b1086bd149c5f30a97d3df421f39dcb9d98d8fd607"),
     (ZcExpression.SeriesRefresh, Some(Erg), "aa0b14eff80e2d487b9a14b233b32797554d56a9edb6b266654eb93d386ee211"),
     (ZcExpression.SeriesRefillErg, Some(Erg), "92bb0344b620c881c1fe2d2b9453b322f556867b2c38c6a65d301d6c43673dfd"),
+    (ZcExpression.SeriesRenew, Some(Erg), "b8f5c5042b2f83ccef1a17ef08cf7ce6721f383076bee13302bc764866cadbce"),
     (ZcExpression.SeriesCurvePricing, Some(Erg), "fdf14cf82600f03f94d56cc7b9984d0b470b7cf1c4ad3d7718ac7aedb2d4dc3e"),
     (ZcExpression.SeriesAuctionSettlement, Some(Erg), "faa39df8457249174792c5cb06b62ecbe0a4103b40cd2cc87c3b1f8e4a73eea1"),
-    (ZcExpression.SeriesFillPrimary, Some(SigUsd), "9e245432b1d4b4c27ef0ebbfdc6cf427da47481fb8e1f40f52eb6001e7edf15d"),
-    (ZcExpression.SeriesBuySecondary, Some(SigUsd), "217fd6d68f66d1a511af28b59ce94d26cbb567bcd1c93e4f6390ab3d3e4fc4cd"),
-    (ZcExpression.SeriesDepositRedeem, Some(SigUsd), "d3ccf11e30c20bbb4059dd0a07188f4faa2aa2d5ba4a6f515fd942a0d53c28ea"),
+    (ZcExpression.SeriesFillPrimary, Some(SigUsd), "377fee619cfbf631b43168069b69090339440abfea77344eeaa5646ed45c8bee"),
+    (ZcExpression.SeriesBuySecondary, Some(SigUsd), "9e0ecbbf0c4a3869a3c81077774b3275009f37a7bfc6b2b076e319b0d6a3e394"),
+    (ZcExpression.SeriesDepositRedeem, Some(SigUsd), "0ae074cc2ae725762ea92b3c8748c5589cd68a2d9a108a5cb4c2b16d1253168d"),
     (ZcExpression.SeriesSweepSlots, Some(SigUsd), "8a202b8a5e054be8027f4385ec44c608ebf25ce17bd4ae5d49320d39d5cf3b2c"),
     (ZcExpression.SeriesRefresh, Some(SigUsd), "aa0b14eff80e2d487b9a14b233b32797554d56a9edb6b266654eb93d386ee211"),
     (ZcExpression.SeriesRefillErg, Some(SigUsd), "92bb0344b620c881c1fe2d2b9453b322f556867b2c38c6a65d301d6c43673dfd"),
+    (ZcExpression.SeriesRenew, Some(SigUsd), "2064c28c1afbc180cd7762ae9fa184f050033e05845e268a8cd93f1c3fb0f561"),
     (ZcExpression.SeriesCurvePricing, Some(SigUsd), "31466cb7076eb6213133074fc52d40ad4bb4b5eb340752d3c78f8896848caf7e"),
     (ZcExpression.SeriesAuctionSettlement, Some(SigUsd), "ec81b29c0672b5b5d0b744187662481b86ba635007dd3f82c06115a0525885dd"))
 
-  "The pinned ZC set" should "hold exactly the reference's 72 box contracts and 30 expressions" in {
+  "The pinned ZC set" should "hold exactly the reference's 72 box contracts and 32 expressions" in {
     ZcContracts.scripts.map(s => (s.kind, s.market)) should contain theSameElementsAs trees.map(t => (t._1, t._2))
     ZcContracts.scripts should have size 72
     ZcContracts.expressions.map(e => (e.expression, e.market)) should contain theSameElementsAs expressions.map(e => (e._1, e._2))
-    ZcContracts.expressions should have size 30
+    ZcContracts.expressions should have size 32
   }
 
   it should "find every box contract with one scan per template" in {

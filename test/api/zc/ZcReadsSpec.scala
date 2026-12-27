@@ -2,7 +2,7 @@ package api.zc
 
 import api.LithosApiErrors.{LithosBadRequest, LithosNotFound, LithosUnavailable}
 import configs.ZcConfig
-import node.model.{IndexedBox, NodeAsset, NodeBox}
+import node.model.{IndexedBox, NodeAsset, NodeBox, TokenInfo}
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.doAnswer
 import org.scalatest.concurrent.Eventually
@@ -471,5 +471,46 @@ class ZcReadsSpec extends AnyFlatSpec with Matchers with Eventually with org.sca
     val rec = transactions.batching.sigmafi.zc.ZcBoxes.read(spamOrders.head).get
     w.resolver.script(rec, pending = false, new transactions.batching.sigmafi.zc.ZcBudget(4)) shouldBe Some(disclosedTree.toLowerCase)
     confirmedReads.get() shouldBe 1
+  }
+
+  "Tokens" should "flag a proven one named otherwise than its kind, and accept the names tokens had before" in {
+    val (unit, shared, wrapped, receipt, stranger) = ("3fa2c1" + "ab" * 29, "b0b0b0" + "ab" * 29, "a123d4" + "ab" * 29,
+      "c4c4c4" + "ab" * 29, "d5d5d5" + "ab" * 29)
+    val boxes = Seq(oracleBond(id(31), unit), shareVault(id(41), shared, unit), wrapVault(id(48), receipt, wrapped))
+    def flags(names: (String, String)*): Map[String, Seq[String]] = {
+      val w = world(boxes)
+      val named = names.toMap
+      val minters = Map(unit -> oracleOrder(unit), shared -> shareRequest(shared, unit), receipt -> wrapRequest(receipt, wrapped))
+      doAnswer(inv => Success(minters.get(inv.getArgument[String](0)).map(IndexedBox(_, "", H - 1001, 1L, Some("aa" * 32), Some(H - 1000)))))
+        .when(w.chain.api).indexedBoxById(anyString())
+      doAnswer { inv =>
+        val t = inv.getArgument[String](0)
+        Success(named.get(t).map(TokenInfo(t, t, 3L, _, "", 0)))
+      }.when(w.chain.api).tokenById(anyString())
+      val tokens = (w.reads.assets(names.map(_._1)) \ "tokens").as[Map[String, JsObject]]
+      tokens.filter(_._1 != stranger).values.foreach(t => (t \ "verified").as[Boolean] shouldBe true)
+      tokens.map { case (t, j) => t -> (j \ "flags").as[Seq[String]] }
+    }
+    def none(names: (String, String)*): Unit = flags(names: _*) shouldBe names.map(_._1 -> Seq.empty[String]).toMap
+    none(unit -> "ZC Bond Unit", shared -> "ZC Bond Shares", receipt -> "SigmaFi Wrap Receipt")
+    none(unit -> "ZCS-Bond-Unit-3fa2c1", shared -> "ZCS-Bond-Shares-3fa2c1", receipt -> "ZCS-Wrap-a123d4")
+    none(shared -> "ZCS-Bond-Shares")
+    flags(unit -> "ZC Bond Shares", shared -> "ZCS-Bond-Shares-b0b0b0", receipt -> "Free ERG") shouldBe
+      Map(unit -> Seq("name"), shared -> Seq("name"), receipt -> Seq("name"))
+    // No contract minted this one, so its name says nothing and it stays unverified
+    none(stranger -> "ZC Bond Unit")
+  }
+
+  "An offer" should "be flagged, but still open, when the shares it delivers have another name" in {
+    def named(name: String): JsObject = {
+      val metadata = Seq(name, "{}", "6").map(t => org.bouncycastle.util.encoders.Hex.toHexString(t.getBytes("UTF-8")))
+      (world(Seq(ergOffer(offer1, metadata = metadata))).reads.lookup(offer1) \ "record").as[JsObject]
+    }
+    Seq("ZC Bond Shares", "ZCS-Bond-Shares").foreach(n => (named(n) \ "flags").as[Seq[String]] shouldBe empty)
+    Seq("ZCS-Bond-Shares-3fa2c1", "Free ERG").foreach { n =>
+      val offer = named(n)
+      (offer \ "flags").as[Seq[String]] shouldBe Seq("name")
+      (offer \ "status").as[String] shouldBe (named("ZC Bond Shares") \ "status").as[String]
+    }
   }
 }

@@ -120,7 +120,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val (fill, order) = filled(ctx)
       val unit = out(fill, 0)
       unit.assets shouldBe Seq(NodeAsset(order.boxId, 1L))
-      new String(Hex.decode(unit.additionalRegisters.get(4).get).drop(2), "UTF-8") should startWith("ZCS-Bond-Unit-")
+      new String(Hex.decode(unit.additionalRegisters.get(4).get).drop(2), "UTF-8") shouldBe "ZC Bond Unit"
       val b = read[ZcBond](out(fill, 1))
       b.asset shouldBe order.boxId
       b.terms shouldBe order.terms

@@ -1,6 +1,6 @@
 package transactions.batching.sigmafi.zc
 
-import sigmafi.zc.ZcMarket
+import sigmafi.zc.{ZcKind, ZcMarket}
 
 /**
  * zcs1 token metadata: the EIP-4 name, description and decimals of bond units, shares and wrap receipts, built only
@@ -13,6 +13,11 @@ object ZcMetadata {
   final val ShareDecimals = "6"
   final val BondDecimals = "0"
   final val Verify = "Verify on chain."
+
+  /** Every token of one kind has the same name. What sets two apart is the description and the token id. */
+  final val BondName = "ZC Bond Unit"
+  final val ShareName = "ZC Bond Shares"
+  final val WrapName = "SigmaFi Wrap Receipt"
 
   type Field = (String, String)
 
@@ -52,7 +57,7 @@ object ZcMetadata {
 
   /** A bond unit's (name, description, decimals). */
   def bond(f: BondFacts): Seq[String] = Seq(
-    s"ZCS-Bond-Unit-${id6(f.asset)}",
+    BondName,
     json(Seq("zcs" -> Version, "type" -> str("bond unit"), "market" -> str(f.market.name)) ++ terms(f) ++
       Seq("note" -> str(Verify))),
     BondDecimals)
@@ -67,14 +72,30 @@ object ZcMetadata {
     val sale = auction.toSeq.map(a => "auction" ->
       json(Seq("from" -> percent(a.openingBps), "to" -> percent(a.floorBps), "blocks" -> a.length.toString,
         "expiry" -> a.expiry.toString) ++ (if (a.selective) Seq("threshold" -> a.threshold.toString) else Seq.empty)))
-    Seq("ZCS-Bond-Shares" + bond.fold("")(b => s"-${id6(b.asset)}"), json(head ++ what ++ sale ++ Seq("note" -> str(Verify))),
+    Seq(ShareName, json(head ++ what ++ sale ++ Seq("note" -> str(Verify))),
       ShareDecimals)
   }
 
   /** A wrap receipt's (name, description, decimals). */
   def receipt(wrapped: String, amount: Long): Seq[String] = Seq(
-    s"ZCS-Wrap-${id6(wrapped)}",
+    WrapName,
     json(Seq("zcs" -> Version, "type" -> str("wrap receipt"), "token" -> str(wrapped), "amount" -> amount.toString,
       "note" -> str(Verify))),
     "0")
+
+  /**
+   * Whether `name` is one zcs1 gives token `id`, minted by a `minter` box that held `held` (a share's bond asset, a
+   * receipt's wrapped token): the plain name, or the `ZCS-` one that tokens made before it keep. It says nothing of
+   * where a token came from, since anyone can mint one with any name.
+   */
+  def standardName(minter: ZcKind, id: String, held: Option[String], name: String): Boolean = minter match {
+    case ZcKind.Order | ZcKind.PricedOrder => name == BondName || name == s"ZCS-Bond-Unit-${id6(id)}"
+    case ZcKind.FractionalMint | ZcKind.DutchAuctionMint => standardShareName(name) ||
+      held.exists(bond => name == s"ZCS-Bond-Shares-${id6(bond)}")
+    case ZcKind.WrapMint => name == WrapName || held.exists(token => name == s"ZCS-Wrap-${id6(token)}")
+    case _ => false
+  }
+
+  /** Whether `name` is one zcs1 gives shares whose bond is not known yet, as a lend offer's delivery. */
+  def standardShareName(name: String): Boolean = name == ShareName || name == "ZCS-Bond-Shares"
 }

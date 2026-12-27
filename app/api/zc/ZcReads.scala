@@ -800,8 +800,9 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   }
 
   /**
-   * TokenInfo for each id, read from chain proofs, never from names. Names come from the index within the budget. A claim
-   * in a market left out of the answer is a plain token there.
+   * TokenInfo for each id, read from chain proofs, never from names. Names come from the index within the budget, and
+   * `flags` holds `name` for a proven token not named as zcs1 names its kind. A claim in a market left out of the
+   * answer is a plain token there.
    */
   private def tokensOf(l: Lookups, s: Snap, ids: Seq[String], hidden: Hidden): JsObject = JsObject(ids.map { id =>
     val origin = l.origin(id)
@@ -818,6 +819,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     }
     id -> Json.obj("id" -> id, "name" -> info.map(_.name), "decimals" -> info.map(_.decimals),
       "verified" -> (kind != "token"), "kind" -> kind,
+      "flags" -> (for (o <- origin.toSeq if kind != "token"; t <- info
+        if !ZcMetadata.standardName(o.kind, id, o.held.map(_.tokenId), t.name)) yield "name"),
       "bond" -> (if (kind == "bondUnit") l.json.bondJson(id) else None),
       "shares" -> (if (kind == "shares") l.json.sharesJson(id) else None),
       "wrap" -> (if (kind == "wrapReceipt") s.book.wrapVaults.get(id).map(v => wrapJson(v.record))

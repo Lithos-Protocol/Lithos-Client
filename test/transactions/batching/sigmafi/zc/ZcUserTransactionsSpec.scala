@@ -154,7 +154,7 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
       read.terms shouldBe draft.terms
       read.curve shouldBe Seq(820L -> 21600L)
       read.fractional shouldBe draft.fractional
-      read.metadata.map(new String(_, "UTF-8")) shouldBe Seq("ZCS-Bond-Shares",
+      read.metadata.map(new String(_, "UTF-8")) shouldBe Seq("ZC Bond Shares",
         """{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}""",
         "6")
     }
