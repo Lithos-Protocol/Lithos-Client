@@ -192,6 +192,10 @@ class ZcBatcherStallSpec extends TestKit(ActorSystem("zc-batcher-stall-spec", Zc
   /** A batcher over `boxes` at the offline node's tip, whose node takes a transaction unless it spends one of `refuses`. */
   private class Sending(boxes: BlockchainContext => Seq[NodeBox], refuses: Seq[NodeBox] => Set[String] = _ => Set.empty) {
     @volatile var answering = true
+    @volatile var refusing = false
+    /** The transactions the node's mempool holds, as the next walk finds them. */
+    @volatile var standing = Set.empty[String]
+    val ids = new ConcurrentLinkedQueue[String]()
     val (nodeContext, _, _) = FakeNodeContext(new ScriptedChain().api, numAddresses = 3)
     val tip: Int = nodeContext.getClient.execute { ctx: BlockchainContext => ctx.getHeight }
     val chain = new ScriptedChain
@@ -207,8 +211,8 @@ class ZcBatcherStallSpec extends TestKit(ActorSystem("zc-batcher-stall-spec", Zc
       val tx = Json.parse(json)
       val inputs = (tx \ "inputs").as[Seq[JsObject]].map(i => (i \ "boxId").as[String]).toSet
       if (!answering) Failure(new RuntimeException("no answer in the test"))
-      else if (inputs.exists(refuses(all))) Failure(_root_.node.NodeError.Rejected("refused by the test"))
-      else { sent.add(inputs); Success("\"" + (tx \ "id").as[String] + "\"") }
+      else if (refusing || inputs.exists(refuses(all))) Failure(_root_.node.NodeError.Rejected("refused by the test"))
+      else { sent.add(inputs); ids.add((tx \ "id").as[String]); Success("\"" + (tx \ "id").as[String] + "\"") }
     }.when(chain.api).sendTransaction(anyString())
     val tracker = new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default, retryMs = 20L)
     val scripts: ZcResolver = resolver(chain, all, tracker)
@@ -218,7 +222,7 @@ class ZcBatcherStallSpec extends TestKit(ActorSystem("zc-batcher-stall-spec", Zc
     engine.setAutoPilot(new TestActor.AutoPilot {
       def run(sender: ActorRef, msg: Any): TestActor.AutoPilot = {
         msg match {
-          case CompleteMempool.Refresh => sender ! CompleteMempool.Observation(1L, Some(CompleteMempool.Snapshot(anchor, Set.empty,
+          case CompleteMempool.Refresh => sender ! CompleteMempool.Observation(1L, Some(CompleteMempool.Snapshot(anchor, standing,
             Set.empty, System.nanoTime(), transactions = Vector.empty)), None)
           case _: PinEngineInputs => sender ! true
           case _ => ()
@@ -238,7 +242,11 @@ class ZcBatcherStallSpec extends TestKit(ActorSystem("zc-batcher-stall-spec", Zc
     }
     class Open extends ZcBatcher(withApi, SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(
       broadcast = false, scanIntervalMs = 3600000L)), servesCandidates = false, engine.ref, tracker, scripts, useTrueProp = false) {
+      // Every walk here starts after the sends before it
+      override protected def sendSettleNanos: Long = 0L
       def pass(refused: Map[String, String]): BroadcastResult = broadcastPass(Map.empty, refused)
+      def recheck(): BroadcastResult = retryPass(Map.empty, Map.empty)
+      def subscribes: Boolean = retryPublic
     }
     val batcher: TestActorRef[Open] = TestActorRef[Open](Props(new Open))
     /** One broadcast pass after another, each given what the ones before it refused, as the actor does. */
@@ -265,6 +273,39 @@ class ZcBatcherStallSpec extends TestKit(ActorSystem("zc-batcher-stall-spec", Zc
     s.passes(1) shouldBe empty
     s.answering = true
     s.passes(1) shouldBe Seq(s.all.map(_.boxId).toSet)
+  }
+
+  "A broadcast that drops out of the mempool" should "be sent again by the next check, and one that stands left alone" in {
+    val s = new Sending(ctx => (1 to 3).map(i => matured(ctx, ctx.getHeight, f"$i%02x" * 32)))
+    val batcher = s.batcher.underlyingActor
+    batcher.subscribes shouldBe true
+    s.passes(1) shouldBe Seq(s.all.map(_.boxId).toSet)
+    s.standing = s.ids.asScala.toSet
+    (1 to 3).foreach(_ => batcher.recheck())
+    s.sent should have size 1
+    s.standing = Set.empty
+    batcher.recheck()
+    s.sent should have size 2
+    s.sent.asScala.toSet should have size 1
+  }
+
+  it should "be left out only briefly when the node refuses it then, and a box it never took for the usual time" in {
+    val s = new Sending(ctx => Seq(matured(ctx, ctx.getHeight, "01" * 32)))
+    val batcher = s.batcher.underlyingActor
+    s.passes(1) should have size 1
+    s.refusing = true
+    batcher.recheck()
+    batcher.leftOut(s.all.head.boxId).get should be <= ZcInFlight.ResendHoldMs
+    val never = new Sending(ctx => Seq(matured(ctx, ctx.getHeight, "01" * 32)))
+    never.refusing = true
+    never.passes(1) shouldBe empty
+    never.batcher.underlyingActor.leftOut(never.all.head.boxId).get should be > ZcInFlight.ResendHoldMs
+  }
+
+  "A check on a new block" should "plan everything without waiting for the next scan" in {
+    val s = new Sending(ctx => Seq(matured(ctx, ctx.getHeight, "01" * 32)))
+    s.batcher.underlyingActor.recheck()
+    s.sent should have size 1
   }
 
   // ─── collateral bought with the wallet's ERG ─────────────────────────────

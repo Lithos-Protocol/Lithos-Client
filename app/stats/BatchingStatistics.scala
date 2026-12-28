@@ -103,6 +103,8 @@ private[stats] object BatchingStatistics {
     if (liquidated.nonEmpty) return liquidated
     val zc = sigmaFiZc(tx, inputs, minerTree)
     if (zc.nonEmpty) return zc
+    val refill = zcRefill(tx, inputs, network, minerTree)
+    if (refill.nonEmpty) return refill
     if (inputs.size < 2 || inputs.head.isEmpty || tx.outputs.size < 2) return Vector.empty
     forwardsContracts.flatMap(forwards(tx, inputs, _, registry, minerTree))
       .getOrElse(executions(tx, inputs, network, registry, minerTree))
@@ -274,6 +276,26 @@ private[stats] object BatchingStatistics {
       Vector(BatchingFee(tx.id, id, SigmaFiProtocol, gross.toString, fee.toString, local))
     }
   }
+
+  /**
+   * ERG sold to a SigUSD series against a swap in the same transaction, `[ERG pool, series pool] -> [ERG pool, series pool,
+   * gain, miner fee?]`. The fee is what the swap paid over what the series got.
+   */
+  private def zcRefill(tx: BlockTx, inputs: Seq[Option[TxOutput]], network: NetworkType, minerTree: String): Vector[BatchingFee] =
+    if (inputs.size != 2 || tx.outputs.size < 3 || !inputs.indices.forall(notRented(tx, _))) Vector.empty
+    else (for {
+      venue <- inputs.head
+      in <- inputs(1)
+      before <- ZcBoxes.read(box(in)).collect { case p: ZcSeriesPool => p }
+      after <- ZcBoxes.read(box(tx.outputs(1))).collect { case p: ZcSeriesPool => p }
+      if ZcSeriesRefill.sold(before, after) && poolProtocol(venue, network).isDefined
+      next = tx.outputs.head
+      if next.ergoTree == venue.ergoTree && next.assets.headOption.map(_.id) == venue.assets.headOption.map(_.id)
+      gross = BigInt(venue.value) + in.value - next.value - tx.outputs(1).value
+      fee = transactionFee(tx)
+      if gross > 0 && fee <= gross
+    } yield BatchingFee(tx.id, before.boxId, SigmaFiProtocol, gross.toString, fee.toString,
+      tx.outputs.drop(2).exists(_.ergoTree == minerTree))).toVector
 
   private def zcOfferMatch(tx: BlockTx, inputs: Seq[Option[TxOutput]], minerTree: String): Option[Vector[BatchingFee]] = {
     if (inputs.size < 2 || !notRented(tx, 0) || !notRented(tx, 1)) return None

@@ -87,6 +87,7 @@ object ZcBatchTransactions {
   final val KindSeriesRenew = "sigmafi-zc-series-renew"
   final val KindSeriesRefresh = "sigmafi-zc-series-refresh"
   final val KindSeriesRefund = "sigmafi-zc-series-refund"
+  final val KindSeriesRefill = "sigmafi-zc-series-refill"
 
   /** Most pieces packed into one transaction, matching zcs1 (`StandardBatch.PackLimit`). */
   final val PackLimit = 20

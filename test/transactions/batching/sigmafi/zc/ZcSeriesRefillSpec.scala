@@ -1,0 +1,389 @@
+package transactions.batching.sigmafi.zc
+
+import akka.actor.{ActorSystem, Props}
+import akka.testkit.{TestActorRef, TestKit, TestProbe}
+import configs.{ArbConfig, BatchingConfig, SigmaFiBatchingConfig, ZcConfig}
+import mutations.NodeWallet
+import node.model.{NodeBox, NodeInput, NodeSpendingProof, NodeTransaction}
+import org.ergoplatform.appkit.Parameters
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.Mockito.{doReturn, when}
+import org.scalatest.{BeforeAndAfterAll, LoneElement}
+import org.scalatest.flatspec.AnyFlatSpecLike
+import org.scalatest.matchers.should.Matchers
+import sigmafi.zc.{ZcContracts, ZcMarket}
+import state.synchronization.CompleteMempool
+import state.synchronization.CompleteMempool.MempoolTx
+import support.{FakeNodeContext, LDNodeFixtures}
+import transactions.batching.arb._
+import transactions.batching.ergodex.ErgoDexPool
+import transactions.batching.sigmafi.SigmaFiBoxes
+import transactions.batching.tracking.{ScriptedChain, TrackerFixtures}
+import transactions.candidate.BlockTxMessages.{BlockTxsReady, PrepareBlockTxs, RequestArbTxs}
+import transactions.candidate.CandidateBundle
+import transactions.engine.EngineBroadcast
+import work.lithos.mutations.{Contract, InputUTXO, UTXO}
+
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration._
+import scala.util.{Success, Try}
+
+/**
+ * ERG sold to a SigUSD series against a swap of the SigUSD it pays, in one transaction signed against the pinned series
+ * contracts and the ErgoDEX pool contract: what it prices, where it stops, and how blocks and broadcasts carry it.
+ */
+class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageSpec.config)) with AnyFlatSpecLike with Matchers
+  with LoneElement with BeforeAndAfterAll {
+
+  import ArbFixtures.{nativePool, id => arbId}
+  import ZcFixtures.Erg
+
+  override def afterAll(): Unit = TestKit.shutdownActorSystem(system)
+
+  private val client = FakeNodeContext.offlineClient()
+  private val wallet = NodeWallet(FakeNodeContext.proverWith(client, 3))
+  private val H = 1900000
+  private val SigUsd = ZcContracts.SigUsdId
+  private val MinBox = ZcBoxes.MinBox
+  /** nanoERG a dollar, as [[ZcSeriesWorld]] prices it. */
+  private val Rate = 500000000L
+
+  /** A SigUSD series that keeps 1 ERG and pays 2% over the oracle for it, unless `more` changes that. */
+  private def world(more: Vector[Long] => Vector[Long] = identity)(f: ZcSeriesWorld => Unit): Unit =
+    client.execute(ctx => f(new ZcSeriesWorld(ctx, wallet, ZcMarket.of(Some(SigUsd)).get, H, t => more(t.updated(25, Erg)))))
+
+  private def record(b: NodeBox): ZcSeriesPool = ZcBoxes.read(b).get.asInstanceOf[ZcSeriesPool]
+  private def oracle(b: NodeBox): ZcOracle = ZcBoxes.oracle(b).get
+  /** The series holding `held` nanoERG for its loans and `cash` cents. */
+  private def series(w: ZcSeriesWorld, held: Long = Erg / 5, cash: Long = 200000L, at: Int = H - 100): NodeBox =
+    w.pool(Seq.empty, cash = cash, nano = held + MinBox, at = at)
+  /** An ERG/SigUSD pool of `erg` nanoERG at `rate` nanoERG a dollar. */
+  private def venue(w: ZcSeriesWorld, erg: Long = 100000 * Erg, rate: Long = Rate, n: Int = 1): ArbPoolEntry = {
+    val box = nativePool(w.ctx, arbId(n), SigUsd, erg, (BigInt(erg) * 100 / rate).toLong)
+    ArbPoolEntry(ErgoDexArbPool(ErgoDexPool.parse(box).get), box)
+  }
+  private def best(p: NodeBox, o: NodeBox, v: ArbPoolEntry, h: Long = H, least: Long = MinBox): Option[ZcRefill] =
+    ZcSeriesRefill.best(record(p), oracle(o), Seq(v.pool), h, h, least)
+  private def input(w: ZcSeriesWorld, b: NodeBox): InputUTXO = SigmaFiBoxes.input(b, w.ctx).get
+  private def signed(w: ZcSeriesWorld, r: ZcRefill, v: ArbPoolEntry, o: NodeBox, h: Int = H, fee: Long = 0L): ZcBatchTx =
+    ZcBatchTransactions.signSeries(w.ctx, wallet, ZcSeriesTransactions.refill(r, input(w, r.pool.box), input(w, v.box), input(w, o)),
+      wallet.contract, fee, h, ZcBatchTransactions.KindSeriesRefill)
+  private def output(tx: ZcBatchTx, i: Int): NodeBox = ZcBatchTransactions.nodeBoxOf(tx.signed.getOutputsToSpend.get(i), tx.txId, i)
+  private def counted(tx: ZcBatchTx, boxes: NodeBox*): Seq[(Long, Boolean)] =
+    _root_.stats.ZcCounted(tx, boxes.map(b => b.boxId -> b).toMap.get, wallet.contract.ergoTreeHex)
+
+  // ─── one refill ────────────────────────────────────────────────────────────
+
+  "A refill" should "bring a series to its target from its own SigUSD, with no box of this wallet's" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 3), venue(w))
+    val r = best(p, o, v).get
+    r.added should (be <= 800000000L and be > 797000000L)
+    // 2% over the oracle, less the pool's 0.3% fee
+    r.gain.toDouble / r.added should (be > 0.016 and be < 0.0175)
+    val tx = signed(w, r, v, o)
+    tx.spentIds shouldBe Set(p.boxId, v.box.boxId)
+    tx.signed.getOutputsToSpend.size shouldBe 3
+    val next = record(output(tx, 1))
+    next.ergHeld shouldBe Erg / 5 + r.added
+    next.cash shouldBe 200000L - r.paid
+    (next.state, next.held, next.terms) shouldBe ((record(p).state, record(p).held, record(p).terms))
+    tx.feeBox.get.value shouldBe r.gain
+    counted(tx, p, v.box) shouldBe Seq(r.gain -> true)
+  }
+
+  it should "pay its miner fee from the swap when broadcast" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 3), venue(w))
+    val r = best(p, o, v).get
+    val tx = signed(w, r, v, o, fee = Parameters.MinFee)
+    tx.spentIds shouldBe Set(p.boxId, v.box.boxId)
+    tx.feeBox.get.value shouldBe r.gain - Parameters.MinFee
+    counted(tx, p, v.box) shouldBe Seq(r.gain -> true)
+  }
+
+  it should "gain as much as any size could, stopping short where the pool is thin" in world(_.updated(25, 20 * Erg)) { w =>
+    val (p, o, thin) = (series(w), w.oracle(H - 3), venue(w, erg = 200 * Erg))
+    val r = best(p, o, thin).get
+    r.added should be < 3 * Erg
+    val premium = record(p).terms.refillPremiumBps
+    val most = (1L to 5000L).map { paid =>
+      val added = BigInt(ZcSeriesRefill.MinAdded).max(ZcPricing.ceilDiv(BigInt(paid) * Rate * 10000, BigInt(100) * (10000L + premium)))
+      BigInt(thin.pool.quote(paid, xIn = false)) - added
+    }.max
+    BigInt(r.gain) shouldBe most
+    signed(w, r, thin, o).feeBox.get.value shouldBe r.gain
+  }
+
+  it should "leave a series alone while SigUSD sells for less than it costs, or the gain is under the least asked" in world() { w =>
+    val (p, o) = (series(w), w.oracle(H - 3))
+    // The series pays 2% over the oracle and the swap costs 0.3%
+    best(p, o, venue(w, rate = Rate * 984 / 1000), least = 1L) shouldBe defined
+    best(p, o, venue(w, rate = Rate * 983 / 1000), least = 1L) shouldBe None
+    val gain = best(p, o, venue(w)).get.gain
+    best(p, o, venue(w), least = gain) shouldBe defined
+    best(p, o, venue(w), least = gain + 1L) shouldBe None
+  }
+
+  it should "take the pool that pays most, and never one that trades another token or pays no ERG" in world() { w =>
+    val (p, o) = (series(w), w.oracle(H - 3))
+    val (poor, rich) = (venue(w, n = 1), venue(w, rate = Rate * 101 / 100, n = 2))
+    ZcSeriesRefill.best(record(p), oracle(o), Seq(poor.pool, rich.pool), H, H, MinBox).get.swap.pool.nft shouldBe rich.nft
+    val other = nativePool(w.ctx, arbId(3), "aa" * 32, 100000 * Erg, 1000L)
+    ZcSeriesRefill.best(record(p), oracle(o), Seq(ErgoDexArbPool(ErgoDexPool.parse(other).get)), H, H, MinBox) shouldBe None
+  }
+
+  /** `r`, as if the client's own checks had let it through. */
+  private def forced(p: NodeBox, v: ArbPoolEntry, added: Long, paid: Long): ZcRefill =
+    ZcRefill(record(p), added, paid, v.pool.swap(paid, xIn = false).get)
+
+  it should "stop where the contract does: at the target, by the oracle's age, before maturity and at 0.01 ERG" in world() { w =>
+    val v = venue(w)
+    val maturity = w.maturity
+    def refused(r: ZcRefill, o: NodeBox, h: Int = H) = Try(signed(w, r, v, o, h)).isFailure
+
+    // A gap of exactly the least refill, and one nanoERG under it. It gains under a box minimum, so only the signing shows it.
+    val o = w.oracle(H - 3)
+    val (edge, under) = (series(w, held = Erg - ZcSeriesRefill.MinAdded), series(w, held = Erg - ZcSeriesRefill.MinAdded + 1L))
+    ZcSeriesRefill.refusal(record(edge), oracle(o), H, H) shouldBe None
+    ZcSeriesRefill.refusal(record(under), oracle(o), H, H) shouldBe defined
+    val full = series(w)
+    val whole = best(full, o, v).get
+    refused(whole.copy(added = 800000001L), o) shouldBe true
+    refused(forced(full, v, 800000000L, whole.paid + 1L), o) shouldBe true
+    refused(forced(full, v, ZcSeriesRefill.MinAdded - 1L, 1L), o) shouldBe true
+
+    // The oracle's 30 blocks
+    val (old, older) = (w.oracle(H - 30), w.oracle(H - 31))
+    signed(w, best(full, old, v).get, v, old)
+    best(full, older, v) shouldBe None
+    refused(whole, older) shouldBe true
+
+    // The shortest loan, 400 blocks, no longer fits before maturity
+    val minBlocks = record(full).terms.minBlocks.toInt
+    val (open, shut) = (maturity - minBlocks - 1, maturity - minBlocks)
+    val fresh = w.oracle(open - 3)
+    signed(w, best(full, fresh, v, open).get, v, fresh, open)
+    best(full, fresh, v, shut) shouldBe None
+    refused(whole, fresh, shut) shouldBe true
+  }
+
+  it should "leave the last cent, which keeps the pool's token slot" in world() { w =>
+    val (p, o, v) = (series(w, cash = 100L), w.oracle(H - 3), venue(w))
+    val r = best(p, o, v).get
+    r.paid shouldBe 99L
+    record(output(signed(w, r, v, o), 1)).cash shouldBe 1L
+    best(series(w, cash = 0L), o, v) shouldBe None
+  }
+
+  it should "never be made for an ERG series" in client.execute { ctx =>
+    val w = new ZcSeriesWorld(ctx, wallet, ZcMarket.Erg, H)
+    best(w.pool(Seq.empty), w.oracle(H - 3), venue(w)) shouldBe None
+  }
+
+  // ─── own blocks ────────────────────────────────────────────────────────────
+
+  /** A resolver that has read the series' mint, unless `proven` is off. Its tracker follows a chain, or nothing is kept. */
+  private def resolving(w: ZcSeriesWorld, proven: Boolean): ZcResolver = {
+    val chain = new ScriptedChain
+    chain.extend(H - 200, H - 1)
+    chain.indexed = H - 1
+    doReturn(Success(Some(w.spent(w.minting))), Nil: _*).when(chain.api).indexedBoxById(anyString())
+    val tracker = new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default, retryMs = 20L)
+    tracker.poke()
+    awaitAssert(tracker.book.map(_.height) shouldBe Some(H - 1), 10.seconds, 20.millis)
+    val resolver = new ZcResolver(() => chain.api, tracker)
+    if (proven) resolver.origin(w.units, new ZcBudget(5)) shouldBe defined
+    resolver
+  }
+
+  private def cycles(w: ZcSeriesWorld, o: NodeBox, p: NodeBox, venues: Seq[ArbPoolEntry], basis: ArbBasis = ArbBasis.Empty,
+                     held: Option[Set[String]] = Some(Set.empty), pending: ArbPending = ArbPending.Empty, slots: Int = 10,
+                     proven: Boolean = true, refused: String => Unit = _ => ()): Vector[CandidateBundle] = {
+    val index = ArbDiscovery.index(H - 1, venues).copy(parsed = venues.map(v => v.nft -> v).toMap)
+    val zc = ArbCycles.ZcArbContext(w.book(H - 1, o, p), resolving(w, proven), maxBundles = 5, maxCost = 10 * Erg,
+      minProfit = MinBox, minLegProceeds = 100000L, onRefuse = refused, heldSeries = held)
+    ArbCycles.build(w.ctx, wallet, index, basis, None, Seq.empty, MinBox, H, slots, maxIn = 0L, minProfit = MinBox,
+      profitTo = wallet.contract, selectUntil = Deadline.now + 10.seconds, buildUntil = Deadline.now + 10.seconds,
+      reserve = _ => false, zc = Some(zc), pending = pending)
+  }
+
+  "A block" should "refill a series with no arb stake, its gain going to the pool" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 3), venue(w))
+    val bundle = cycles(w, o, p, Seq(v)).loneElement
+    bundle.members.loneElement.kind shouldBe ZcBatchTransactions.KindSeriesRefill
+    bundle.members.head.inputIds.toSet shouldBe Set(p.boxId, v.box.boxId)
+    bundle.capital.loneElement.value shouldBe best(p, o, v).get.gain
+    bundle.packageParents shouldBe empty
+  }
+
+  it should "leave alone a series that is held, unproven or already refilled, and all of them when refills are off" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 3), venue(w))
+    cycles(w, o, p, Seq(v), held = Some(Set(p.boxId))) shouldBe empty
+    cycles(w, o, p, Seq(v), held = None) shouldBe empty
+    cycles(w, o, p, Seq(v), proven = false) shouldBe empty
+    cycles(w, o, p, Seq(v), slots = 0) shouldBe empty
+    cycles(w, o, series(w, held = Erg), Seq(v)) shouldBe empty
+  }
+
+  it should "build on the series, the ERG pool and the oracle its earlier transactions leave" in world() { w =>
+    val (stale, o, p, before) = (w.oracle(H - 40), w.oracle(H - 1), series(w, held = 2 * Erg), venue(w))
+    val lent = series(w, at = H)
+    val after = venue(w, erg = 100100 * Erg)
+    val basis = ArbBasis(Set(p.boxId, before.box.boxId, stale.boxId),
+      Vector(ArbBasis.Created("a1" * 32, lent), ArbBasis.Created("a2" * 32, after.box), ArbBasis.Created("a3" * 32, o)),
+      Set("a1" * 32, "a2" * 32, "a3" * 32))
+    val bundle = cycles(w, stale, p, Seq(before), basis).loneElement
+    bundle.members.head.inputIds.toSet shouldBe Set(lent.boxId, after.box.boxId)
+    bundle.packageParents.toSet shouldBe basis.txIds
+    // The oracle was spent and nothing readable stands in its place
+    cycles(w, stale, p, Seq(before), basis.copy(created = basis.created.init)) shouldBe empty
+  }
+
+  it should "leave a series to the pending chain that already moves it, and displace what else spends its boxes" in world() { w =>
+    import transactions.candidate.BlockTxMessages.{CandidateTx, Supersede}
+    val (p, o, v) = (series(w), w.oracle(H - 3), venue(w))
+    val theirs = signed(w, best(p, o, v).get, v, o, fee = Parameters.MinFee)
+    val carried = CandidateTx.signed(theirs.signed, CandidateTx.MempoolAncestor)
+    val chain = ArbPending.Chain(v.box.boxId, Vector(carried), output(theirs, 0))
+    val spends = Map(p.boxId -> Vector(carried.id), v.box.boxId -> Vector(carried.id))
+    val (other, plain) = (venue(w, n = 2), ArbPending.Empty.copy(spenders = spends))
+    cycles(w, o, p, Seq(v, other), pending = plain.copy(chains = Map(v.nft -> chain))) shouldBe empty
+    val bundle = cycles(w, o, p, Seq(v), pending = plain).loneElement
+    bundle.interactions should contain(Supersede(Set(carried.id)))
+  }
+
+  it should "leave out a series whose refill cannot be signed" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 3), venue(w))
+    var refused = Vector.empty[String]
+    // A box that does not hash to the id it is listed under
+    val broken = p.copy(boxId = "ee" * 32)
+    cycles(w, o, broken, Seq(v), refused = refused :+= _) shouldBe empty
+    refused shouldBe Vector(broken.boxId)
+  }
+
+  // ─── who is moving a pool ──────────────────────────────────────────────────
+
+  private def pending(id: String, in: Seq[String], out: NodeBox*): MempoolTx =
+    MempoolTx(id * 32, NodeTransaction(id * 32, in.map(NodeInput(_, NodeSpendingProof.empty)), Seq.empty, out), 100)
+
+  "A pending refill" should "not hold its pool for its sender, while a deposit on top of it does" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 3), venue(w))
+    val tx = signed(w, best(p, o, v).get, v, o)
+    val book = w.book(H - 1, o, p)
+    def held(txs: MempoolTx*): Option[Set[String]] = ZcSeriesRefill.held(book, CompleteMempool.Snapshot(book.headerId,
+      txs.map(_.id).toSet, txs.flatMap(_.body.inputs.map(_.boxId)).toSet, 0L, transactions = txs.toVector), ArbBasis.Empty)
+    val refill = pending("a1", tx.spentIds.toSeq, output(tx, 0), output(tx, 1))
+    held(refill) shouldBe Some(Set.empty)
+    held(refill, pending("a2", Seq(output(tx, 1).boxId, "ab" * 32), series(w))) shouldBe Some(Set(p.boxId))
+    // A gift takes nothing for its ERG, so it is its sender's to make
+    held(pending("a3", Seq(p.boxId, "ab" * 32), series(w, held = Erg / 2))) shouldBe Some(Set(p.boxId))
+  }
+
+  "ZcSeriesRefill.held" should "stop refills on another block's mempool, and while an uncarried oracle refresh is pending" in world() { w =>
+    val (p, o) = (series(w), w.oracle(H - 3))
+    val book = w.book(H - 1, o, p)
+    def held(anchor: String, spent: Set[String], basis: ArbBasis = ArbBasis.Empty) =
+      ZcSeriesRefill.held(book, CompleteMempool.Snapshot(anchor, Set.empty, spent, 0L), basis)
+    held(book.headerId, Set.empty) shouldBe Some(Set.empty)
+    held("ff" * 32, Set.empty) shouldBe None
+    held(book.headerId, Set(o.boxId)) shouldBe None
+    held(book.headerId, Set(o.boxId), ArbBasis(Set(o.boxId), Vector.empty, Set.empty)) shouldBe Some(Set.empty)
+  }
+
+  "ZcInFlight" should "call a send dropped only once a walk that must have seen it no longer holds it" in {
+    var now = 1000L
+    val sends = new ZcInFlight(settleNanos = 50L, now = () => now)
+    def walk(ids: String*) = sends.settle(CompleteMempool.Snapshot("", ids.toSet, Set.empty, now))
+    sends.note("a", Set("1", "2"))
+    now += 49L
+    walk() shouldBe false
+    sends.boxes shouldBe Set("1", "2")
+    now += 1L
+    walk("a") shouldBe false
+    sends.boxes shouldBe Set("1", "2")
+    walk() shouldBe true
+    sends.boxes shouldBe empty
+    walk() shouldBe false
+    (sends.sentBefore("1"), sends.sentBefore("3")) shouldBe ((true, false))
+  }
+
+  // ─── the stage and the broadcast pass ──────────────────────────────────────
+
+  /** A scripted chain at H - 1 holding `boxes`, with the series' mint in its index and both trackers read to its tip. */
+  private class Live(w: ZcSeriesWorld, boxes: (NodeBox, Int)*) {
+    val chain = new ScriptedChain
+    val tip: Int = H - 1
+    chain.extend(tip - 200, tip)
+    chain.indexed = tip
+    val anchor: String = chain.header(tip).id
+    chain.scans(boxes.map { case (b, at) => LDNodeFixtures.indexed(b, at) }: _*)
+    when(chain.api.indexerEnabled).thenReturn(true)
+    doReturn(Success(Some(w.spent(w.minting))), Nil: _*).when(chain.api).indexedBoxById(anyString())
+    val node = FakeNodeContext(chain.api, numAddresses = 2)._1
+    val pools = TrackerFixtures.tracker(chain)
+    TrackerFixtures.warmed(chain, pools)
+    val tracker = new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default, retryMs = 20L)
+    tracker.poke()
+    awaitAssert(tracker.book.map(_.headerId) shouldBe Some(anchor), 10.seconds, 50.millis)
+    val resolver = new ZcResolver(() => chain.api, tracker)
+    resolver.origin(w.units, new ZcBudget(5)) shouldBe defined
+    def observed(spent: Set[String] = Set.empty): CompleteMempool.Observation = CompleteMempool.Observation(1L,
+      Some(CompleteMempool.Snapshot(anchor, Set.empty, spent, System.nanoTime())), None)
+  }
+
+  "The arb stage" should "offer a refill with no stake at its address, and none when series are off" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 4), venue(w))
+    val live = new Live(w, p -> (H - 90), o -> (H - 4), v.box -> (H - 90))
+    val view = system.actorOf(Props(new akka.actor.Actor {
+      def receive: Receive = { case CompleteMempool.Latest => sender() ! live.observed() }
+    }))
+    def offered(on: Boolean): Seq[CandidateBundle] = {
+      val stage = system.actorOf(Props(new ArbStage(live.node, ArbConfig.Default.copy(enabled = true), BatchingConfig.Default,
+        Set.empty, live.pools, new ArbStake(() => live.chain.api, ArbFixtures.stakeContract(live.node.getNodeWallet), live.node.getNetwork,
+          10 * Erg), useTrueProp = false, buildBudgetMs = 10000L, zcTracker = Some(live.tracker), zcResolver = Some(live.resolver),
+        mempool = Some(view), refillSeries = on)))
+      val probe = TestProbe()
+      stage ! PrepareBlockTxs(H, 8, live.anchor)
+      probe.send(stage, RequestArbTxs(H, 8, refresh = false, Seq.empty))
+      try probe.expectMsgType[BlockTxsReady](30.seconds).bundles finally system.stop(stage)
+    }
+    offered(on = true).loneElement.members.loneElement.inputIds.toSet shouldBe Set(p.boxId, v.box.boxId)
+    offered(on = false) shouldBe empty
+  }
+
+  private class Sending(live: Live, answer: ZcBatchTx => Option[String], settings: SigmaFiBatchingConfig)
+    extends ZcBatcher(live.node, settings, servesCandidates = false, TestProbe().ref, live.tracker, live.resolver, useTrueProp = false,
+      pools = Some(live.pools)) {
+    override protected def sendRefill(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = answer(tx)
+  }
+
+  "The broadcast pass" should "refill a series once its blocks have passed, through a pool nothing pending spends" in world() { w =>
+    val (p, o, v) = (series(w), w.oracle(H - 4), venue(w))
+    val quiet = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L,
+      broadcast = false))
+    def pass(live: Live, answer: String = EngineBroadcast.Accepted, excluded: Set[String] = Set.empty,
+             settings: SigmaFiBatchingConfig = quiet): (Seq[ZcBatchTx], Set[String]) = {
+      var sent = Vector.empty[ZcBatchTx]
+      val ref = TestActorRef[ZcBatcher](Props(new Sending(live, tx => { sent :+= tx; Some(answer) }, settings)))
+      try live.node.getClient.execute { ctx =>
+        val taken = ref.underlyingActor.refillPass(ctx, live.tracker.book.get, live.observed(excluded), excluded)
+        sent -> taken
+      } finally system.stop(ref)
+    }
+    val live = new Live(w, p -> (H - 90), o -> (H - 4), v.box -> (H - 90))
+    val (sent, taken) = pass(live)
+    sent.loneElement.spentIds shouldBe Set(p.boxId, v.box.boxId)
+    sent.head.feeBox.get.value should be >= MinBox
+    taken shouldBe sent.head.spentIds
+    live.tracker.ownArbs.boxes shouldBe sent.head.spentIds
+    pass(live, excluded = Set(v.box.boxId))._1 shouldBe empty
+    pass(live, excluded = Set(p.boxId))._1 shouldBe empty
+    pass(live, settings = quiet.copy(seriesEnabled = false))._1 shouldBe empty
+    // One block for Lithos blocks alone, so a pool that moved in the tip block waits
+    pass(live, settings = quiet.copy(broadcastAfterBlocks = 90))._1 should have size 1
+    pass(live, settings = quiet.copy(broadcastAfterBlocks = 91))._1 shouldBe empty
+
+    val refusing = new Live(w, p -> (H - 90), o -> (H - 4), v.box -> (H - 90))
+    pass(refusing, answer = EngineBroadcast.Rejected)._1 should have size 1
+    refusing.tracker.ownArbs.boxes shouldBe empty
+  }
+}

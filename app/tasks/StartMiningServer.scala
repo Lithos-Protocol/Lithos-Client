@@ -192,7 +192,8 @@ class StartMiningServer @Inject()(system: ActorSystem, config: Configuration,
               Some(zcTracker),
               Some(zcResolver),
               Some(mempoolView),
-              protectedSource
+              protectedSource,
+              refillSeries = Some(configs.SigmaFiBatchingConfig(config)).exists(c => c.batching.enabled && c.seriesEnabled)
             )),
             "arb-stage"
           )

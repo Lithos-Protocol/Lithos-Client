@@ -150,15 +150,15 @@ object ZcSeries {
       else None
   }
 
-  /**
-   * SigUSD a pool may still pay at `height` for the ERG it is short of, rounded down, at `price` nanoERG a dollar. It stops
-   * buying ERG once its shortest loan no longer fits before maturity.
-   */
-  def refillCost(pool: ZcSeriesPool, height: Long, price: Long): BigInt = {
+  /** nanoERG a SigUSD pool still buys at `height`: none once its shortest loan no longer fits before maturity. */
+  def refillGap(pool: ZcSeriesPool, height: Long): Long = {
     val t = pool.terms
-    val gap = if (pool.market.tokenId.isEmpty || height >= t.maturity - t.minBlocks) 0L else math.max(0L, t.ergTarget - pool.ergHeld)
-    BigInt(gap) * 100 * (10000L + t.refillPremiumBps) / (BigInt(price) * 10000)
+    if (pool.market.tokenId.isEmpty || height >= t.maturity - t.minBlocks) 0L else math.max(0L, t.ergTarget - pool.ergHeld)
   }
+
+  /** SigUSD a pool may still pay at `height` for the ERG it is short of, rounded down, at `price` nanoERG a dollar. */
+  def refillCost(pool: ZcSeriesPool, height: Long, price: Long): BigInt =
+    BigInt(refillGap(pool, height)) * 100 * (10000L + pool.terms.refillPremiumBps) / (BigInt(price) * 10000)
 
   /** nanoERG an ERG pool that renews may still pay whoever opens its withdrawal window. A SigUSD claim counts no ERG. */
   def windowFee(pool: ZcSeriesPool): Long = if (pool.market.tokenId.isEmpty && pool.terms.renews) pool.terms.sweepFee else 0L

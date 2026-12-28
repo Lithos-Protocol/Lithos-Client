@@ -6,7 +6,9 @@ import node.model.NodeBox
 import org.ergoplatform.appkit.{BlockchainContext, SignedTransaction}
 import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.ergodex.{MachinaFill, MachinaKind, MachinaOrder}
-import transactions.batching.sigmafi.zc.{ZcAssetPricer, ZcBook, ZcCollateralArb, ZcResolver}
+import transactions.batching.sigmafi.SigmaFiBoxes
+import transactions.batching.sigmafi.zc.{ZcAssetPricer, ZcBatchTransactions, ZcBook, ZcCollateralArb, ZcResolver, ZcSeriesRefill,
+  ZcSeriesTransactions}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage, IncludeExisting, Supersede}
 import transactions.candidate.{CandidateBundle, CapitalEntry, CapitalOrigin}
 import work.lithos.mutations.{Contract, InputUTXO}
@@ -18,7 +20,8 @@ import scala.util.{Failure, Success, Try}
  * Builds this miner's arb work for one block. Each pool is taken at the last successor the DEX batchers'
  * bundles leave, or, when they leave it alone, where its pending swaps leave it (carried ahead of the first
  * bundle through it) or at its confirmed box, and never where a batcher spent its box without leaving one. ERG/token Machina orders handed over by the ErgoDEX batcher are filled first, needing no
- * stake, so a cycle through the same pool is priced on what the fills left. Token/token grids then run on the stake,
+ * stake, so a cycle through the same pool is priced on what the fills left. SigUSD series pools short of ERG then buy it
+ * through an ERG pool, needing no stake either. Token/token grids then run on the stake,
  * each a fill and the sale of its gap for ERG, and cycles after them, best first on the same stake: each
  * returns the stake whole to the script it came from, which the next cycle spends, and sends its profit to an
  * output the holding top-up folds into the pool. Every carry between legs sits at that script too, so no wallet
@@ -36,6 +39,9 @@ object ArbCycles {
    * budget still holds.
    */
   final val MaxCostlyLegs = 16
+
+  /** Most series pools one build sells ERG to, those short of most first. */
+  final val MaxRefills = 10
 
   private val CostlyKinds: Set[ArbPoolKind] = Set(ArbPoolKind.ErgoDexCl, ArbPoolKind.LithosDexV2)
 
@@ -77,14 +83,16 @@ object ArbCycles {
 
   /**
    * Optional SigmaFi ZC collateral arbitrage parameters for one build: the confirmed book, resolver, profit and
-   * cost bounds, refused box ids, and pluggable asset pricer.
+   * cost bounds, refused box ids, and pluggable asset pricer. `heldSeries` turns on the sale of ERG to SigUSD series pools
+   * short of it, and names the pool boxes left alone for whoever is moving them.
    */
   final case class ZcArbContext(book: ZcBook, resolver: ZcResolver, maxBundles: Int, maxCost: Long, minProfit: Long,
                                 minLegProceeds: Long, refused: Set[String] = Set.empty,
-                                onRefuse: String => Unit = _ => (), pricer: ZcAssetPricer = ZcAssetPricer.Default)
+                                onRefuse: String => Unit = _ => (), pricer: ZcAssetPricer = ZcAssetPricer.Default,
+                                heldSeries: Option[Set[String]] = None)
 
   /**
-   * One bundle per ERG/token Machina fill, then one per token/token grid, ZC collateral arb and pool cycle in the
+   * One bundle per ERG/token Machina fill, then one per sale of ERG to a series pool, then one per token/token grid, ZC collateral arb and pool cycle in the
    * order they spend the stake.
    *
    * @param stake       the arb stake, as last found unspent, at a script this wallet signs for; None builds
@@ -162,6 +170,39 @@ object ArbCycles {
     if (bundles.nonEmpty)
       logger.info(s"Arb fills ${bundles.size} Machina order(s) for block $blockHeight through LithosDex, " +
         s"${bundles.flatMap(_.capital.map(_.value)).sum} nanoERG")
+
+    for (z <- zc; held <- z.heldSeries; (oracle, oracleTx) <- ZcSeriesRefill.oracleAt(z.book, basis)) {
+      // A pending chain that already moves a series pool is carried whole or not at all, so its pool is left to it
+      val pendingSpends = at.valuesIterator.flatMap(_.carry).flatMap(_.inputIds).toSet
+      ZcSeriesRefill.standing(z.book, basis, z.resolver, held ++ z.refused ++ pendingSpends, blockHeight.toLong)
+        .take(MaxRefills).foreach { case (series, seriesTx) =>
+        val free = slots - bundles.map(_.members.size).sum - 1
+        val venues = states.collect { case (nft, p) if !p.legOnly && at(nft).carry.size <= free => p }
+        if (free >= 0 && !buildUntil.isOverdue())
+          ZcSeriesRefill.best(series, oracle, venues, blockHeight.toLong, blockHeight.toLong, ArbStage.MinProfitOutput).foreach { refill =>
+            val nft = refill.swap.pool.nft
+            Try {
+              def read(box: NodeBox): InputUTXO = SigmaFiBoxes.input(box, ctx).filter(_.id.toString == box.boxId)
+                .getOrElse(throw new IllegalStateException(s"box ${box.boxId} does not read back"))
+              ZcBatchTransactions.signSeries(ctx, wallet, ZcSeriesTransactions.refill(refill, read(series.box), input(ctx, at(nft)),
+                read(oracle.box)), profitTo, 0L, blockHeight, ZcBatchTransactions.KindSeriesRefill)
+            } match {
+              case Failure(ex) =>
+                logger.warn(s"Could not sell ERG to series ${series.unitId} through pool ${nft.take(12)} for block " +
+                  s"$blockHeight, leaving it out for a while: ${ex.getMessage}")
+                z.onRefuse(series.boxId)
+              case Success(tx) =>
+                bundles :+= bundleOf(Vector(CandidateTx.signed(tx.signed, tx.kind)), Seq(at(nft)), seriesTx.toSeq ++ oracleTx,
+                  pending, tx.feeBox.toSeq.map(CapitalEntry(CapitalOrigin.ExecutorReward, _, tx.txId)))
+                val successor = InputUTXO(tx.signed.getOutputsToSpend.get(0))
+                states = ArbPool.moved(states, refill.swap.after.withBox(successor.id.toString))
+                ArbPool.keys(refill.swap.after).foreach(k => at += k -> At(Right(successor), Some(tx.txId)))
+                logger.info(s"Arb sells ${refill.added} nanoERG to series ${series.unitId} for block $blockHeight, " +
+                  s"${refill.gain} nanoERG gained")
+            }
+          }
+      }
+    }
 
     bundles ++ stake.toVector.flatMap(box =>
       cycles(ctx, wallet, index, basis, box, grids, states, at, blockHeight, slots - bundles.map(_.members.size).sum,

@@ -10,7 +10,7 @@ import play.api.Configuration
 import play.api.libs.json.JsObject
 import state.synchronization.CompleteMempool
 import transactions.batching.Batcher.{BroadcastResult, Tracked}
-import transactions.batching.arb.{ArbDiscovery, ArbIndex}
+import transactions.batching.arb.{ArbBasis, ArbDiscovery, ArbIndex}
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.batching.lithosdex.LDDeployments
 import transactions.batching.tracking.{PoolDeployment, PoolTracker}
@@ -66,20 +66,32 @@ class ZcBatcher(nodeContext: NodeContext,
 
   /** Off-critical-path precomputed offer matches for the newest confirmed book revision. */
   private val cachedMatches = new AtomicReference[Option[ZcPrecomputedMatches]](None)
-  /** Boxes refused by broadcast, suppressed for `skippedOrderTtlMs` even when the book exceeds `maxTrackedOrders`. */
+  /** What this node broadcast and has not seen mined or dropped, so that a dropped transaction is planned again. */
+  private lazy val inFlight = new ZcInFlight(sendSettleNanos)
+  protected def sendSettleNanos: Long = ZcInFlight.SettleNanos
+  /** The block the last whole broadcast pass planned on. */
+  private val plannedOn = new AtomicReference[String]("")
+  /** Boxes refused by broadcast, each with when it may be tried again, even when the book exceeds `maxTrackedOrders`. */
   private val broadcastRefused = new AtomicReference[Map[String, Long]](Map.empty)
   private val arbRefused = new PublicRetryBackoff(batching.maxSkippedOrders, batching.skippedOrderTtlMs)
+  /** Refills refused for one pool box through one ERG pool box. */
+  private val refillRefused = new PublicRetryBackoff(256, ZcInFlight.ResendHoldMs)
 
   private def activeBroadcastRefused(): Set[String] = {
-    val cutoff = System.currentTimeMillis() - batching.skippedOrderTtlMs
-    broadcastRefused.get.collect { case (id, at) if at > cutoff => id }.toSet
+    val now = System.currentTimeMillis()
+    broadcastRefused.get.collect { case (id, until) if until > now => id }.toSet
   }
 
+  /** How much longer (ms) a refused box is left out, or None when it is not. */
+  private[zc] def leftOut(boxId: String): Option[Long] =
+    broadcastRefused.get.get(boxId).map(_ - System.currentTimeMillis()).filter(_ > 0L)
+
+  /** Leaves `ids` out for `skippedOrderTtlMs`, or briefly those the node took before: only its mempool changed its mind. */
   private def noteBroadcastRefused(ids: Iterable[String]): Unit = if (ids.nonEmpty) {
     val now = System.currentTimeMillis()
-    val cutoff = now - batching.skippedOrderTtlMs
     broadcastRefused.updateAndGet { held =>
-      val live = held.filter { case (_, at) => at > cutoff } ++ ids.iterator.map(_ -> now)
+      val live = held.filter { case (_, until) => until > now } ++ ids.iterator.map(id => id -> (now +
+        (if (inFlight.sentBefore(id)) math.min(ZcInFlight.ResendHoldMs, batching.skippedOrderTtlMs) else batching.skippedOrderTtlMs)))
       if (live.size <= batching.maxSkippedOrders) live
       else live.toSeq.sortBy(-_._2).take(batching.maxSkippedOrders).toMap
     }
@@ -88,18 +100,19 @@ class ZcBatcher(nodeContext: NodeContext,
   /** ZC broadcasts only from confirmed book state; skip idle mempool polling when the book is empty. */
   override protected def broadcastDue(tracked: Tracked): Boolean = tracked.nonEmpty
 
-  override protected def retryPublic: Boolean = settings.collateralArb.broadcast && pools.isDefined
+  /** A candidate rebuild can push this node's own broadcasts out of its mempool, so they are checked after each, and between. */
+  override protected def retryPublic: Boolean = true
 
-  /** Reprice purchases without repeating discovery, resolver warmup or unrelated ZC batching. */
+  /**
+   * Plans everything again on a new block, or once a broadcast of this node's has dropped out of the mempool. Otherwise only
+   * reprices refills and collateral purchases, which change with the pools.
+   */
   override protected def retryPass(orders: Tracked, refused: Map[String, String]): BroadcastResult = {
     tracker.book.filter(_ => tracker.enabled).foreach { book =>
       val observed = observation()
       if (observed.fresh && observed.snapshot.exists(_.anchor == book.headerId)) {
-        nodeContext.getClient.execute { ctx =>
-          if (ctx.getHeight == book.height && lithosdex.v2.LD2CandidateContext.parentId(ctx) == book.headerId) {
-            collateralArbPass(ctx, book, observed, skippedOrders() ++ PublicTxRetry.heldInputs(engine), book.height + 1)
-          }
-        }
+        val dropped = inFlight.settle(observed.snapshot.get)
+        broadcastOn(book, observed, refused, whole = dropped || plannedOn.get != book.headerId)
       }
     }
     BroadcastResult(Map.empty)
@@ -198,57 +211,139 @@ class ZcBatcher(nodeContext: NodeContext,
       case Some(book) =>
         val observed = observation()
         require(observed.fresh, s"no fresh mempool observation: ${observed.failure.getOrElse("too old")}")
-        val snapshot = observed.snapshot.get
-        val oracle = oracleFor(book, snapshot, BatchingMempool.spenders(snapshot))
-        val excluded = skippedOrders() ++ refused.keySet ++ activeBroadcastRefused() ++ snapshot.spent
-        nodeContext.getClient.execute { ctx =>
-          val tip = ctx.getHeight
-          val wallet = nodeContext.getNodeWallet.contract
-          val built = ZcBatchPlanner.build(ctx, nodeContext.getNodeWallet, oracle.book, resolver, settings,
-            signingHeight = tip, minerFee = Parameters.MinFee, feeTo = wallet,
-            slots = batching.maxOrdersPerBlock, allowance = CandidateBudget.Unbounded, deadline = None,
-            excluded = excluded, oracleUsable = oracle.usable,
-            broadcastWait = Some(settings.broadcastAfterBlocks),
-            resolverReads = ZcBatchPlanner.BackgroundResolverReads)
-          built.failedIds.foreach(skipOrder)
-          val sender = broadcaster()
-          // Boxes of a transaction the node refused, left out until `skippedOrderTtlMs` passes
-          val refusedOut = scala.collection.mutable.HashSet.empty[String]
-          val failedTxs = scala.collection.mutable.HashSet.empty[String]
-          // Work reading a pending refresh's box that miners could reach first waits, as do its children
-          val waiting = scala.collection.mutable.HashSet.empty[String]
-          built.txs.foreach { case (tx, parents) =>
-            val held = oracle.pending.filter(r => readsPending(tx, r)).flatMap(r => ZcRefreshGuard.refusal(
-              Parameters.MinFee, tx.sizeBytes, tx.cost, r, System.nanoTime()))
-            if (parents.exists(waiting.contains) || held.isDefined) {
-              waiting += tx.txId
-              held.foreach(r => logger.debug(s"${tx.kind} ${tx.txId} waits for the oracle refresh: $r"))
-            } else if (parents.exists(failedTxs.contains)) failedTxs += tx.txId
-            else sent(sender, tx, observed) match {
-              case Some(EngineBroadcast.Accepted) =>
-              case Some(EngineBroadcast.Rejected) if tx.apart.nonEmpty =>
-                // Each box by itself: what fails alone is left out, and so is a box whose fee cannot pay for a transaction
-                refusedOut ++= tx.apart.filter { case (_, build) =>
-                  build().fold(_ => true, one => sent(sender, one, observed).contains(EngineBroadcast.Rejected)) }.map(_._1)
-              case Some(EngineBroadcast.Rejected) =>
-                failedTxs += tx.txId
-                refusedOut ++= tx.spentIds
-              // Never answered or never sent, which says nothing about its boxes
-              case _ => failedTxs += tx.txId
-            }
-          }
-          noteBroadcastRefused(refusedOut)
-          if (retryPublic && tip == book.height && snapshot.anchor == book.headerId &&
-              lithosdex.v2.LD2CandidateContext.parentId(ctx) == snapshot.anchor) {
-            collateralArbPass(ctx, book, observed,
-              excluded ++ built.txs.flatMap(_._1.spentIds) ++ PublicTxRetry.heldInputs(engine), tip + 1)
-          }
-          BroadcastResult(Map.empty)
-        }
+        inFlight.settle(observed.snapshot.get)
+        broadcastOn(book, observed, refused, whole = true)
     }
 
-  /** The last pool index the collateral arb pass built, which the next one updates rather than rebuilds. */
+  /** One broadcast pass on `book`, all of it when `whole`, else refills and collateral purchases alone. */
+  private[zc] def broadcastOn(book: ZcBook, observed: CompleteMempool.Observation, refused: Map[String, String],
+                              whole: Boolean): BroadcastResult = {
+    val snapshot = observed.snapshot.get
+    val oracle = oracleFor(book, snapshot, BatchingMempool.spenders(snapshot))
+    val excluded = skippedOrders() ++ refused.keySet ++ activeBroadcastRefused() ++ snapshot.spent ++ inFlight.boxes
+    nodeContext.getClient.execute { ctx =>
+      val tip = ctx.getHeight
+      val wallet = nodeContext.getNodeWallet.contract
+      if (whole) plannedOn.set(book.headerId)
+      val built = if (!whole) ZcBatchBuild(Vector.empty, Set.empty)
+        else ZcBatchPlanner.build(ctx, nodeContext.getNodeWallet, oracle.book, resolver, settings,
+        signingHeight = tip, minerFee = Parameters.MinFee, feeTo = wallet,
+        slots = batching.maxOrdersPerBlock, allowance = CandidateBudget.Unbounded, deadline = None,
+        excluded = excluded, oracleUsable = oracle.usable,
+        broadcastWait = Some(settings.broadcastAfterBlocks),
+        resolverReads = ZcBatchPlanner.BackgroundResolverReads)
+      built.failedIds.foreach(skipOrder)
+      val sender = broadcaster()
+      // Boxes of a transaction the node refused, left out until `skippedOrderTtlMs` passes
+      val refusedOut = scala.collection.mutable.HashSet.empty[String]
+      val failedTxs = scala.collection.mutable.HashSet.empty[String]
+      // Work reading a pending refresh's box that miners could reach first waits, as do its children
+      val waiting = scala.collection.mutable.HashSet.empty[String]
+      built.txs.foreach { case (tx, parents) =>
+        val held = oracle.pending.filter(r => readsPending(tx, r)).flatMap(r => ZcRefreshGuard.refusal(
+          Parameters.MinFee, tx.sizeBytes, tx.cost, r, System.nanoTime()))
+        if (parents.exists(waiting.contains) || held.isDefined) {
+          waiting += tx.txId
+          held.foreach(r => logger.debug(s"${tx.kind} ${tx.txId} waits for the oracle refresh: $r"))
+        } else if (parents.exists(failedTxs.contains)) failedTxs += tx.txId
+        else sent(sender, tx, observed) match {
+          case Some(EngineBroadcast.Accepted) => inFlight.note(tx)
+          case Some(EngineBroadcast.Rejected) if tx.apart.nonEmpty =>
+            // Each box by itself: what fails alone is left out, and so is a box whose fee cannot pay for a transaction
+            refusedOut ++= tx.apart.filter { case (_, build) =>
+              build().fold(_ => true, one => {
+                val answer = sent(sender, one, observed)
+                if (answer.contains(EngineBroadcast.Accepted)) inFlight.note(one)
+                answer.contains(EngineBroadcast.Rejected)
+              }) }.map(_._1)
+          case Some(EngineBroadcast.Rejected) =>
+            failedTxs += tx.txId
+            refusedOut ++= tx.spentIds
+          // Never answered or never sent, which says nothing about its boxes
+          case answer =>
+            if (answer.contains(EngineBroadcast.Uncertain)) inFlight.note(tx)
+            failedTxs += tx.txId
+        }
+      }
+      noteBroadcastRefused(refusedOut)
+      // Both price against the pools of the book's own block
+      if (pools.isDefined && tip == book.height && snapshot.anchor == book.headerId &&
+          lithosdex.v2.LD2CandidateContext.parentId(ctx) == snapshot.anchor) {
+        val busy = excluded ++ built.txs.flatMap(_._1.spentIds) ++ PublicTxRetry.heldInputs(engine)
+        // A refresh still pending has a newer price than the box a refill could read
+        val refilled = if (!oracle.usable || oracle.pending.isDefined) Set.empty[String] else refillPass(ctx, book, observed, busy)
+        collateralArbPass(ctx, book, observed, busy ++ refilled, tip + 1)
+      }
+      BroadcastResult(Map.empty)
+    }
+  }
+
+  /** The last pool index a pass built, which the next one updates rather than rebuilds. */
   private val arbIndex = new AtomicReference[Option[ArbIndex]](None)
+
+  /** The pools the pool tracker holds at the block `book` and `snapshot` are of, or None while it is on another. */
+  private def poolIndex(ctx: BlockchainContext, book: ZcBook, snapshot: CompleteMempool.Snapshot): Option[ArbIndex] =
+    pools.flatMap(_.latest).filter(t => t.headerId.equalsIgnoreCase(snapshot.anchor) &&
+      book.headerId.equalsIgnoreCase(snapshot.anchor)).map { tracked =>
+      val nodeApi = nodeContext.getNodeApi
+      val index = ArbDiscovery.index(ctx, tracked, arbIndex.get, ergoDex, deniedPools, {
+        case PoolDeployment.LithosDexNative(c) => LDDeployments.vaultStands(nodeApi, c)
+        case PoolDeployment.LithosDexToken(c) => LDDeployments.vaultStands(nodeApi, c)
+        case _ => true
+      })
+      arbIndex.set(Some(index))
+      index
+    }
+
+  /**
+   * Broadcasts sales of ERG to the SigUSD series pools short of it, each paid for by a swap in the same transaction. Every
+   * one goes through an ERG pool of its own, on confirmed boxes no mempool transaction spends. Returns the boxes they took.
+   */
+  private[zc] def refillPass(ctx: BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation,
+                             excluded: Set[String]): Set[String] = {
+    val tip = book.height
+    val last = tip.toLong + ZcPricing.QuoteBlocks
+    val short = if (!settings.seriesEnabled || !ZcSeriesRefill.wanted(book, last)) Vector.empty
+      else ZcSeriesRefill.standing(book, ArbBasis.Empty, resolver, excluded, last).map(_._1)
+        .filter(p => book.entry(p.boxId).exists(e => tip + 1L >= e.height.toLong + settings.broadcastAfterBlocks))
+        .take(settings.maxSeriesTxsPerPass)
+    var taken = Set.empty[String]
+    for (oracle <- book.oracle if short.nonEmpty; oracleIn <- SigmaFiBoxes.input(oracle.box, ctx);
+         index <- poolIndex(ctx, book, observed.snapshot.get)) {
+      val boxes = index.parsed.map { case (nft, e) => nft -> e.box }
+      val least = math.max(settings.minActionFeeNanoErg, Parameters.MinFee + ZcBoxes.MinBox)
+      def route(pool: ZcSeriesPool, venue: String): String = s"${pool.boxId}/$venue"
+      short.foreach { pool =>
+        val venues = ZcMempoolArb.freePools(index.parsed, excluded ++ taken)
+          .filterNot { case (_, v) => refillRefused.blocked(route(pool, v.boxId)) }
+        ZcSeriesRefill.best(pool, oracle, venues.values, tip.toLong, last, least).foreach { refill =>
+          Try {
+            def read(box: node.model.NodeBox) = SigmaFiBoxes.input(box, ctx).filter(_.id.toString == box.boxId)
+              .getOrElse(throw new IllegalStateException(s"box ${box.boxId} does not read back"))
+            ZcBatchTransactions.signSeries(ctx, nodeContext.getNodeWallet, ZcSeriesTransactions.refill(refill, read(pool.box),
+              read(boxes(refill.swap.pool.nft)), oracleIn), nodeContext.getNodeWallet.contract, Parameters.MinFee, tip,
+              ZcBatchTransactions.KindSeriesRefill)
+          } match {
+            case Failure(ex) =>
+              logger.warn(s"Could not sell ERG to series ${pool.unitId}: ${ex.getMessage}")
+              refillRefused.failed(route(pool, boxes(refill.swap.pool.nft).boxId))
+            case Success(tx) =>
+              taken ++= tx.spentIds
+              sendRefill(tx, observed) match {
+                case Some(EngineBroadcast.Accepted) | Some(EngineBroadcast.Uncertain) =>
+                  inFlight.note(tx)
+                  tracker.ownArbs.note(tx.spentIds.toSeq, tx.txId)
+                case Some(_) => refillRefused.failed(route(pool, boxes(refill.swap.pool.nft).boxId))
+                case None =>
+              }
+          }
+        }
+      }
+    }
+    taken
+  }
+
+  protected def sendRefill(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = sent(broadcaster(), tx, observed)
 
   /**
    * Sends up to [[ZcMempoolArb.MaxPerPass]] collateral arbs, each one transaction through the engine, on the pools
@@ -261,17 +356,10 @@ class ZcBatcher(nodeContext: NodeContext,
     val arb = settings.collateralArb
     val snapshot = observed.snapshot.get
     tracker.ownArbs.prune(snapshot.ids, snapshot.observedAt)
-    val tracked = pools.flatMap(_.latest).filter(t => t.headerId.equalsIgnoreCase(snapshot.anchor) &&
-      book.headerId.equalsIgnoreCase(snapshot.anchor))
-    if (!arb.broadcast || arb.maxErgIn <= 0L || tracked.isEmpty) Set.empty
+    val pooled = if (!arb.broadcast || arb.maxErgIn <= 0L) None else poolIndex(ctx, book, snapshot)
+    if (pooled.isEmpty) Set.empty
     else {
-      val nodeApi = nodeContext.getNodeApi
-      val index = ArbDiscovery.index(ctx, tracked.get, arbIndex.get, ergoDex, deniedPools, {
-        case PoolDeployment.LithosDexNative(c) => LDDeployments.vaultStands(nodeApi, c)
-        case PoolDeployment.LithosDexToken(c) => LDDeployments.vaultStands(nodeApi, c)
-        case _ => true
-      })
-      arbIndex.set(Some(index))
+      val index = pooled.get
       var poolStates = ZcMempoolArb.freePools(index.parsed, snapshot.spent ++ excluded)
       val poolBoxes = index.parsed.map { case (nft, e) => nft -> e.box }
       var skip = excluded ++ snapshot.spent
@@ -389,7 +477,7 @@ class ZcBatcher(nodeContext: NodeContext,
   }
 
   /** The outcome of sending `tx`, or None when it never reached the node. */
-  private def sent(sender: EngineBroadcast, tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] =
+  protected def sent(sender: EngineBroadcast, tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] =
     Try(sender.sendOwned(tx.signed, Seq.empty, tx.kind, () => alive.get(), observed = Some(observed))) match {
       case Success(s) if s.outcome == EngineBroadcast.Accepted =>
         logger.info(s"Broadcast ${tx.kind} ${s.txId} (${tx.spentIds.size} box(es), ${tx.fees} nanoERG reward)")
@@ -401,6 +489,49 @@ class ZcBatcher(nodeContext: NodeContext,
         logger.warn(s"${tx.kind} was not sent: ${ex.getMessage}")
         None
     }
+}
+
+/**
+ * This node's ZC broadcasts that spend no wallet box, from when the node took each until a mempool walk well after that no
+ * longer holds it: mined, or dropped, as a candidate rebuild can do. What dropped is planned again from confirmed boxes.
+ */
+private[zc] final class ZcInFlight(settleNanos: Long = ZcInFlight.SettleNanos, now: () => Long = () => System.nanoTime()) {
+
+  import ZcInFlight._
+
+  private var held = Map.empty[String, (Set[String], Long)]
+  /** Boxes the node took a transaction for within the last hour, by when. */
+  private var taken = Map.empty[String, Long]
+
+  def note(tx: ZcBatchTx): Unit = note(tx.txId, tx.spentIds)
+
+  def note(txId: String, boxes: Set[String]): Unit = synchronized {
+    val at = now()
+    held += txId -> (boxes -> at)
+    val recent = taken.filter { case (_, t) => at - t < TakenNanos } ++ boxes.map(_ -> at)
+    taken = if (recent.size <= MaxTaken) recent else recent.toVector.sortBy(-_._2).take(MaxTaken).toMap
+  }
+
+  /** Forgets what `snapshot` no longer holds, and says whether there was any. A walk may have missed what was just sent. */
+  def settle(snapshot: CompleteMempool.Snapshot): Boolean = synchronized {
+    val (standing, gone) = held.partition { case (id, (_, at)) => snapshot.ids.contains(id) || snapshot.observedAt - at < settleNanos }
+    held = standing
+    gone.nonEmpty
+  }
+
+  /** The boxes the broadcasts still standing spend. */
+  def boxes: Set[String] = synchronized(held.valuesIterator.flatMap(_._1).toSet)
+
+  def sentBefore(boxId: String): Boolean = synchronized(taken.get(boxId).exists(at => now() - at < TakenNanos))
+}
+
+private[zc] object ZcInFlight {
+  /** How long after a send a finished walk is trusted to have seen it: less than the wait between two checks. */
+  final val SettleNanos: Long = 5L * 1000000000L
+  /** How long a box is left out when the node refuses a transaction for it that it took before. */
+  final val ResendHoldMs: Long = 120000L
+  private final val TakenNanos: Long = 3600L * 1000000000L
+  private final val MaxTaken = 4096
 }
 
 object ZcBatcher {

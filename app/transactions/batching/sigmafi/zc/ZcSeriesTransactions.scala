@@ -31,6 +31,7 @@ final case class ZcFinishedLoan(slot: ZcSeriesSlot, input: InputUTXO, repaid: Op
  *   deposit                 IN  pool, wallet                OUT pool, units
  *   redeem                  IN  pool, wallet                OUT pool                             (the units return to it)
  *   renew, refresh          IN  pool                        OUT pool
+ *   refill through a swap   IN  ERG pool, pool              OUT ERG pool, pool
  * }}}
  */
 object ZcSeriesTransactions {
@@ -72,6 +73,19 @@ object ZcSeriesTransactions {
       token(r.boxId, ZcSeries.Issued - units) +: r.box.assets.map(a => token(a.tokenId, a.amount)),
       Seq(longs(Seq.fill(5)(0L)), longs(r.terms.values), bytes(trusts)))
     ZcSpend(Seq(in), Seq(issue, pool), minted = Some(r.boxId))
+  }
+
+  // ─── refills ───────────────────────────────────────────────────────────────
+
+  /** Sells `r`'s series its ERG and the SigUSD it pays to the ERG pool `venue`, whose box must price as `r` was planned. */
+  def refill(r: ZcRefill, in: InputUTXO, venue: InputUTXO, oracleIn: InputUTXO): ZcSpend = {
+    val p = r.pool
+    val swap = r.swap.pool.withBox(venue.id.toString).swap(r.swap.amountIn, r.swap.xIn).filter(_.amountOut == r.swap.amountOut)
+      .getOrElse(throw new IllegalStateException(s"pool ${r.swap.pool.nft} no longer pays as priced"))
+    ZcSpend(Seq(swap.pool.input(venue), poolInput(p, in, ZcExpression.SeriesRefillErg, 4 -> int(1))),
+      Seq(swap.pool.successor(venue, swap.after),
+        nextPool(p, in, Math.addExact(p.box.value, r.added), Math.subtractExact(p.cash, r.paid), p.held, p.state)),
+      dataInputs = Seq(oracleIn))
   }
 
   // ─── lending ───────────────────────────────────────────────────────────────

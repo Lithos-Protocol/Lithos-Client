@@ -5,7 +5,7 @@ import configs.{ArbConfig, BatchingConfig, NodeContext}
 import node.model.NodeBox
 import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.lithosdex.{LD2ArbSource, LDDeployments}
-import transactions.batching.sigmafi.zc.{ZcBook, ZcResolver, ZcTracker}
+import transactions.batching.sigmafi.zc.{ZcBook, ZcResolver, ZcSeriesRefill, ZcTracker}
 import akka.pattern.ask
 import akka.util.Timeout
 import state.synchronization.CompleteMempool
@@ -39,6 +39,7 @@ import scala.util.{Failure, Success, Try}
  * @param machina       where the ErgoDEX batcher hands over the Machina orders a LithosDex pool pays more for, and
  *                      token/token grids
  * @param mempool       the mempool view, asked only for the observation it holds
+ * @param refillSeries  whether SigUSD series pools short of ERG are sold some, with or without a stake
  */
 class ArbStage(nodeContext: NodeContext,
                arb: ArbConfig,
@@ -52,7 +53,8 @@ class ArbStage(nodeContext: NodeContext,
                zcTracker: Option[ZcTracker] = None,
                zcResolver: Option[ZcResolver] = None,
                mempool: Option[ActorRef] = None,
-               protectedSource: Option[LD2ArbSource] = None) extends Actor {
+               protectedSource: Option[LD2ArbSource] = None,
+               refillSeries: Boolean = false) extends Actor {
 
   import ArbStage._
 
@@ -333,6 +335,9 @@ class ArbStage(nodeContext: NodeContext,
             val wait = (buildBudgetMs / 8).milliseconds.min(selectUntil.timeLeft).max(Duration.Zero)
             zt.at(blockHeight - 1, wait).orElse(zt.book.filter(_.height == blockHeight - 1))
           }
+        // The mempool is read only when some series needs ERG
+        val heldSeries: Option[Set[String]] = zcBook.filter(b => refillSeries && ZcSeriesRefill.wanted(b, blockHeight.toLong))
+          .flatMap(b => latestMempool(selectUntil).filter(_.fresh).flatMap(_.snapshot).flatMap(ZcSeriesRefill.held(b, _, basis)))
         val zcCtx: Option[ArbCycles.ZcArbContext] = for {
           book <- zcBook
           res <- zcResolver
@@ -341,7 +346,7 @@ class ArbStage(nodeContext: NodeContext,
           // A box this client's own broadcast already buys is left to that transaction, which the block can carry
           ArbCycles.ZcArbContext(book, res, arb.zcMaxBundlesPerBlock, cap,
             math.max(arb.zcMinProfitNanoErg, MinProfitOutput), arb.zcMinLegProceedsNanoErg,
-            skippedZc() ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes), refuseZc)
+            skippedZc() ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes), refuseZc, heldSeries = heldSeries)
         }
         def built(stake: Option[NodeBox], stakeParent: Option[String], maxIn: Long,
                   reserve: String => Boolean): Seq[CandidateBundle] =
@@ -357,7 +362,7 @@ class ArbStage(nodeContext: NodeContext,
             val maxIn = math.min(arb.stakeNanoErg, start.value - ArbLeg.MinCarryValue)
             val key = BuildKey(blockHeight, tracked.headerId, stake.boxId, basis, limit, maxIn, minProfit,
               orders.map(o => o.boxId -> o.poolNft), zcBook.map(_.headerId).getOrElse(""),
-              zcResolver.map(_.generation).getOrElse(0L), pending.key, None)
+              zcResolver.map(_.generation).getOrElse(0L), pending.key, None, heldSeries)
             def reserve(boxId: String): Boolean = stakes.handOn(stake.boxId, boxId, blockHeight)
             previousBuild.filter(b => b.key == key && b.routes.eq(found.routes) && b.reserved.forall(reserve)) match {
               case Some(same) => Outcome(Some(found), Some(same), same.bundles)
@@ -373,8 +378,8 @@ class ArbStage(nodeContext: NodeContext,
                 Outcome(Some(found), if (complete) Some(LastBuild(key, found.routes, reserved, bundles)) else None,
                   bundles)
             }
-          case None if orders.nonEmpty =>
-            logger.debug(s"No arb stake to build on for block $blockHeight; offering Machina fills only")
+          case None if orders.nonEmpty || heldSeries.isDefined =>
+            logger.debug(s"No arb stake to build on for block $blockHeight; offering only what needs none")
             Outcome(Some(found), None, built(None, None, 0L, _ => false))
           case None =>
             logger.debug(s"No arb stake to build on for block $blockHeight; offering no cycles")
@@ -451,14 +456,16 @@ object ArbStage {
   /**
    * Everything a build's fills, ZC arbs and cycles follow from besides the pool states, which `headerId` and the
    * basis fix: `machina` is each handed-over order's box id and pool; `zcHeader` and `zcGen` track ZC state;
-   * `pending` names the pending pool spends the build carried or displaced, and `reopening` the V2 close it could use.
+   * `pending` names the pending pool spends the build carried or displaced, `reopening` the V2 close it could use, and
+   * `heldSeries` the series pools it left alone, when it sold ERG to any.
    */
   private[arb] final case class BuildKey(blockHeight: Int, headerId: String, stakeId: String, basis: ArbBasis,
                                          limit: Int, maxIn: Long, minProfit: Long,
                                          machina: Vector[(String, String)] = Vector.empty,
                                          zcHeader: String = "", zcGen: Long = 0L,
                                          pending: Vector[String] = Vector.empty,
-                                         reopening: Option[String] = None)
+                                         reopening: Option[String] = None,
+                                         heldSeries: Option[Set[String]] = None)
 
   /**
    * A complete build: its key, the routes it priced, the stake outputs it had the wallet hold, in order, and the

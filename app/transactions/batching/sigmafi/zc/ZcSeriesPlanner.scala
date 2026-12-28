@@ -440,20 +440,25 @@ object ZcSeriesPlanner {
   /**
    * The pool boxes of `book` that a person is moving themself: a mempool transaction spending one, or one of the pools it
    * leaves, also spends a box no ZC contract holds, as a direct deposit or redemption does. Batchers' own work is anyone's to
-   * run and to replace in a block, but replacing this would undo what its owner signed for.
+   * run and to replace in a block, but replacing this would undo what its owner signed for. A sale of ERG to a pool counts as
+   * batchers' work, whatever box pays for it: it is open to anyone, and one replaced costs its sender nothing.
    */
   def movedByHand(book: ZcBook, spenders: BatchingMempool.Spenders, creators: Map[String, CompleteMempool.MempoolTx]): Set[String] = {
     def contracts(boxId: String): Boolean = book.boxes.contains(boxId) ||
       creators.get(boxId).flatMap(_.body.outputs.find(_.boxId == boxId)).exists(b => ZcContracts.classify(b.ergoTree).isDefined)
     book.boxes.valuesIterator.map(_.record).collect { case p: ZcSeriesPool if spenders.contains(p.boxId) => p }.filter { p =>
-      var next = List(p.boxId)
+      var next = List(p)
       var left = MaxFollowed
       var byHand = false
       while (!byHand && next.nonEmpty && left > 0) {
-        val txs = next.flatMap(spenders.getOrElse(_, Vector.empty)).take(left)
-        left -= txs.size
-        byHand = txs.exists(_.body.inputs.exists(in => !contracts(in.boxId)))
-        next = txs.flatMap(_.body.outputs.find(_.assets.headOption.exists(_.tokenId == p.unitId)).map(_.boxId))
+        val moves = next.flatMap(from => spenders.getOrElse(from.boxId, Vector.empty).map { tx =>
+          (from, tx, tx.body.outputs.find(_.assets.headOption.exists(_.tokenId == p.unitId)).flatMap(ZcBoxes.read(_))
+            .collect { case to: ZcSeriesPool => to })
+        }).take(left)
+        left -= moves.size
+        byHand = moves.exists { case (from, tx, to) =>
+          !to.exists(ZcSeriesRefill.sold(from, _)) && tx.body.inputs.exists(in => !contracts(in.boxId)) }
+        next = moves.flatMap(_._3)
       }
       byHand
     }.map(_.boxId).toSet
