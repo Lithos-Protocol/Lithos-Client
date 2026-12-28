@@ -137,7 +137,7 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
     val size = limit.getOrElse(ZcReads.DefaultPage)
     if (size < 1 || size > ZcReads.MaxPage) throw LithosBadRequest(s"limit must be 1 to ${ZcReads.MaxPage}")
     kind.foreach(k => if (!Set("new", "resale", "shares").contains(k)) throw LithosBadRequest("kind must be new, resale or shares"))
-    via.foreach(v => if (!Set("offer", "wallet").contains(v)) throw LithosBadRequest("via must be offer or wallet"))
+    via.foreach(v => if (!Set("offer", "wallet", "series").contains(v)) throw LithosBadRequest("via must be offer, wallet or series"))
     val page = fillIndex.fills(m, fromHeight.getOrElse(0), kind, via, cursor, size)
     Json.obj("status" -> page.status, "observedAt" -> page.observedAt, "indexedTo" -> page.indexedTo,
       "items" -> page.fills, "next" -> page.next)
@@ -224,6 +224,8 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
   def recollateralize(assetId: String): Action[AnyContent] = zc("recollateralize", Some(assetId), send = true)
   def checkLiquidate(assetId: String): Action[AnyContent] = zc("liquidate", Some(assetId), send = false)
   def liquidate(assetId: String): Action[AnyContent] = zc("liquidate", Some(assetId), send = true)
+  def checkBuyCollateral(assetId: String): Action[AnyContent] = zc("buyCollateral", Some(assetId), send = false)
+  def buyCollateral(assetId: String): Action[AnyContent] = zc("buyCollateral", Some(assetId), send = true)
   // Keyed: checks borrower ownership and whether this wallet holds the bond unit / shares
   def checkExtinguish(assetId: String): Action[AnyContent] = zc("extinguish", Some(assetId), send = false, keyedCheck = true)
   def extinguish(assetId: String): Action[AnyContent] = zc("extinguish", Some(assetId), send = true)
@@ -238,6 +240,22 @@ class ZcApiController @Inject()(cc: ControllerComponents, tracker: ZcTracker, re
   def unwrap(receiptId: String): Action[AnyContent] = zc("unwrap", Some(receiptId), send = true)
   def checkMint(boxId: String): Action[AnyContent] = zc("mint", Some(boxId), send = false)
   def mint(boxId: String): Action[AnyContent] = zc("mint", Some(boxId), send = true)
+
+  def checkDepositSeries(seriesId: String): Action[AnyContent] = zc("depositSeries", Some(seriesId), send = false)
+  def depositSeries(seriesId: String): Action[AnyContent] = zc("depositSeries", Some(seriesId), send = true)
+  // Keyed: the check reads how many units this wallet holds
+  def checkRedeemSeries(seriesId: String): Action[AnyContent] = zc("redeemSeries", Some(seriesId), send = false, keyedCheck = true)
+  def redeemSeries(seriesId: String): Action[AnyContent] = zc("redeemSeries", Some(seriesId), send = true)
+  def checkBuyPosition(boxId: String): Action[AnyContent] = zc("buyPosition", Some(boxId), send = false)
+  def buyPosition(boxId: String): Action[AnyContent] = zc("buyPosition", Some(boxId), send = true)
+
+  /** GET /sigmafi/zc/series */
+  def series(market: Option[String], cursor: Option[String], limit: Option[Int], ifRevision: Option[Long]): Action[AnyContent] =
+    heavyRead(ifRevision)(authed => reads.series(market, cursor, limit, includeOwn = authed))
+
+  /** GET /sigmafi/zc/series/:id */
+  def seriesById(id: String, ifRevision: Option[Long]): Action[AnyContent] =
+    heavyRead(ifRevision)(authed => reads.seriesById(id, includeOwn = authed))
 
   /** GET /sigmafi/zc/portfolio */
   def portfolio(markets: Option[String], ifRevision: Option[Long]): Action[AnyContent] =

@@ -212,12 +212,14 @@ object ZcHistory {
     ts.groupBy(_.tokenId).map { case (id, xs) => id -> xs.map(x => BigInt(x.amount)).sum }
 
   /** What `b` holds of `m`'s asset. */
-  private def holds(b: NodeBox, m: ZcMarket): Long = m.tokenId.fold(b.value)(id => b.assets.filter(_.tokenId == id).map(_.amount).sum)
+  private def holds(b: NodeBox, m: ZcMarket): Long = holds(b, m.tokenId)
+  private def holds(b: NodeBox, token: Option[String]): Long = token.fold(b.value)(id => b.assets.filter(_.tokenId == id).map(_.amount).sum)
 
   /**
    * What one transaction did for the wallet whose trees hash to `wallet`, from its input and output boxes: fills,
    * purchases and sales, lots, repayments, liquidations and purchases of defaulted collateral, claims, share and wrap
-   * mints, unwraps, posts and returns. `marketOf` names a bond asset's market, which a settlement does not.
+   * mints, unwraps, posts and returns, and deposits into, redemptions from and lots bought of series pools, each of which names
+   * its series in `seriesId`. `marketOf` names a bond asset's market, which a settlement does not.
    */
   def classify(tx: IndexedTransaction, wallet: Set[String],
                marketOf: String => Option[ZcMarket] = _ => None): Seq[ZcEvent] = {
@@ -352,6 +354,36 @@ object ZcHistory {
       if (!outs.exists(_.assets.exists(_.tokenId == v.receiptId)) && net(Some(v.wrapped.tokenId)) > 0)
         ev("unwrapped", None, Some(v.receiptId), 1L, 0, "tokenId" -> v.wrapped.tokenId)
     }
+    // series pools: units bought or given up directly, or through a resting order
+    val pool = zin.flatten.collectFirst { case p: ZcSeriesPool => p }
+    val intents = zin.flatten.collect { case i: ZcSeriesIntent => i }
+    pool.filter(_ => intents.isEmpty).foreach { p =>
+      val next = zout.flatten.collectFirst { case n: ZcSeriesPool if n.unitId == p.unitId => n }
+      val units = net(Some(p.unitId))
+      if (units > 0) next.foreach(n => ev("seriesDeposited", Some(p.market), Some(p.unitId), units.toLong, BigInt(n.cash) - p.cash, "seriesId" -> p.unitId))
+      else if (units < 0) ev("seriesRedeemed", Some(p.market), Some(p.unitId), (-units).toLong, BigInt(p.cash) - next.fold(0L)(_.cash), "seriesId" -> p.unitId)
+    }
+    intents.filter(i => wallet(i.ownerHash)).foreach { i =>
+      val refs = Seq("seriesId" -> i.unitId, "orderBoxId" -> i.boxId)
+      outs.find(o => tag(o).contains(i.boxId)).filter(_ => pool.exists(_.unitId == i.unitId)) match {
+        case Some(o) if i.deposit => ev("seriesDeposited", Some(i.market), Some(i.unitId), holds(o, Some(i.unitId)), i.amount, refs: _*)
+        // In ERG, what the order's own box held beside its fee is no payout
+        case Some(o) => ev("seriesRedeemed", Some(i.market), Some(i.unitId), i.amount,
+          BigInt(holds(o, i.market)) - (if (i.market.tokenId.isEmpty) i.box.value - i.fee else 0L), refs: _*)
+        case None => ev("returned", Some(i.market), None, 0L, 0, Seq("boxId" -> i.boxId) ++ refs.take(1): _*)
+      }
+    }
+    zin.flatten.collect { case o: ZcSeriesProtected if wallet(o.ownerHash) => o }.foreach(o =>
+      if (outs.exists(b => mine(b) && holds(b, o.market) >= holds(o.box, o.market) - o.refundFee))
+        ev("returned", Some(o.market), None, 0L, 0, "boxId" -> o.boxId, "seriesId" -> o.unitId))
+    zin.flatten.collect { case s: ZcSeriesSlot => s }.foreach { s =>
+      // A default's surplus, whether its payout was divided at the pull or its collateral sold
+      if (wallet(s.borrowerHash)) outs.find(o => tag(o).contains(s.boxId)).foreach(o =>
+        ev("surplusReturned", Some(s.market), None, 0L, holds(o, s.market), "slotBoxId" -> s.boxId, "seriesId" -> s.unitId))
+      if (s.auctioning && !ZcSeriesMath.cashLot(s) && ins.exists(mine)) zout.flatten.collectFirst { case n: ZcSeriesSlot if n.ready && n.marker == s.marker => n }
+        .foreach(n => ev("positionBought", Some(s.market), None, 0L, ZcSeriesMath.held(n) - ZcSeriesMath.held(s) +
+          outs.find(o => tag(o).contains(s.boxId)).fold(0L)(holds(_, s.market)), "slotBoxId" -> s.boxId, "seriesId" -> s.unitId))
+    }
     // orders and offers returned to this wallet, unfilled
     zin.flatten.foreach {
       case o: ZcOrder if !consumed(o.boxId) && wallet(o.borrowerHash) =>
@@ -370,10 +402,16 @@ object ZcHistory {
         case _ => false
       }
       val named = r match {
-        case _: ZcOrder | _: ZcOffer | _: ZcAsk | _: ZcLot | _: ZcShareRequest | _: ZcWrapRequest => r.namedHash.exists(wallet)
+        case _: ZcOrder | _: ZcOffer | _: ZcAsk | _: ZcLot | _: ZcShareRequest | _: ZcWrapRequest | _: ZcSeriesIntent | _: ZcSeriesProtected =>
+          r.namedHash.exists(wallet)
         case _ => false
       }
-      if (named && !continues) ev("posted", r.script.market, None, 0L, 0, "boxId" -> r.boxId, "contract" -> r.script.kind.name)
+      val series = r match {
+        case i: ZcSeriesIntent => Seq("seriesId" -> i.unitId)
+        case o: ZcSeriesProtected => Seq("seriesId" -> o.unitId)
+        case _ => Seq.empty
+      }
+      if (named && !continues) ev("posted", r.script.market, None, 0L, 0, Seq("boxId" -> r.boxId, "contract" -> r.script.kind.name) ++ series: _*)
     }
     found.toVector
   }
@@ -389,7 +427,7 @@ object ZcHistory {
     val realized = mutable.Map.empty[String, BigInt]
     events.foreach { e =>
       (e.kind, e.token) match {
-        case ("lent" | "bought", Some(t)) =>
+        case ("lent" | "bought" | "seriesDeposited", Some(t)) =>
           val before = costs.get(t)
           costs(t) = ZcCost(before.fold(BigInt(0))(_.paid) + e.amount, before.fold(0L)(_.units) + e.units, e.market,
             e.height, e.txId, e.refs.get("viaOffer"))
@@ -397,7 +435,7 @@ object ZcHistory {
           e.refs.get("bondId").foreach { bondId =>
             costs.remove(shares).foreach(c => costs(bondId) = c.copy(units = 1L, height = e.height, txId = e.txId))
           }
-        case ("sold" | "claimed", Some(t)) =>
+        case ("sold" | "claimed" | "seriesRedeemed", Some(t)) =>
           costs.get(t).filter(_.units > 0L).foreach { c =>
             val u = math.min(e.units, c.units)
             val part = c.paid * u / c.units

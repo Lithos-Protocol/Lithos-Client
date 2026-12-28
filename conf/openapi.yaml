@@ -6692,13 +6692,15 @@ paths:
       description: >
         Lot auctions with their price now, phase, and (when authenticated with the `api_key` header) `mine` and
         `borrowedByMe` / `borrowedBondIds` when a lot carries a bond unit or shares from a live loan this wallet
-        borrowed, and share vaults whose floor or excess auction is open, with what a buyer pays now.
+        borrowed, share vaults whose floor or excess auction is open, with what a buyer pays now, and `bonds`, matured
+        collateral for sale. With `markets=all`, `positions` lists the defaulted loans series pools are auctioning.
       operationId: listZcAuctions
       tags:
         - sigmafi-zc
       parameters:
         - $ref: '#/components/parameters/ZcMarketQuery'
         - $ref: '#/components/parameters/ZcIfRevision'
+        - $ref: '#/components/parameters/ZcMarkets'
       responses:
         '200':
           description: The auctions
@@ -6712,11 +6714,75 @@ paths:
           $ref: '#/components/responses/ZcBadRequest'
         '503':
           $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series:
+    get:
+      summary: List series pools
+      description: >
+        Open series pools whose units a standard mint made, those worth most first. Each has its `terms`, `phase`
+        (`deposits`, `lending`, `settling` or `withdrawals`), units in circulation, cash, value now, the part that
+        is lent and its loans by state. `value` and `unitPrice` count every loan in full until it is swept.
+        `unitPrice.scaled` divided by `unitPrice.scale` is what one whole unit is worth in raw units of the
+        currency. `deposits.safe` is false while a defaulted loan is unswept, since a deposit could then pay for its
+        loss. `warnings` names what the price leaves out. `unverified` counts pool boxes left out because no
+        standard mint of their units is known.
+      operationId: listZcSeries
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcMarketQuery'
+        - $ref: '#/components/parameters/ZcCursor'
+        - $ref: '#/components/parameters/ZcLimit'
+        - $ref: '#/components/parameters/ZcIfRevision'
+      responses:
+        '200':
+          description: One page of series
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZcObject'
+        '304':
+          $ref: '#/components/responses/ZcNotModified'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '429':
+          $ref: '#/components/responses/ZcTooManyRequests'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/{id}:
+    get:
+      summary: One series pool
+      description: >
+        A series pool by the id of its unit token, as in the list, with every loan in `positions` and every resting
+        order in `orders`. A position at auction has its `lot` and the `sale` price now. Pass the `api_key` header
+        to populate `mine`.
+      operationId: getZcSeries
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcSeriesPathId'
+        - $ref: '#/components/parameters/ZcIfRevision'
+      responses:
+        '200':
+          description: The series
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZcObject'
+        '304':
+          $ref: '#/components/responses/ZcNotModified'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '429':
+          $ref: '#/components/responses/ZcTooManyRequests'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
   /sigmafi/zc/lookup/{id}:
     get:
       summary: Look up an id
       description: >
-        Any ZC box id, bond asset, share token or wrap receipt: its record, the current box of its chain,
+        Any ZC box id, bond asset, share token, wrap receipt or, with `markets=all`, series unit: its record, the current box of its chain,
         the pending transaction spending it, and its checks. Pass the `api_key` header to populate `mine` and `borrowedByMe`.
       operationId: lookupZc
       tags:
@@ -6724,6 +6790,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ZcAnyId'
         - $ref: '#/components/parameters/ZcIfRevision'
+        - $ref: '#/components/parameters/ZcMarkets'
       responses:
         '200':
           description: The record
@@ -6751,6 +6818,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ZcQuery'
         - $ref: '#/components/parameters/ZcIfRevision'
+        - $ref: '#/components/parameters/ZcMarkets'
       responses:
         '200':
           description: The hits
@@ -6771,11 +6839,13 @@ paths:
         Up to 50 token ids, each with its name, decimals and, for a bond unit, shares or receipt, its proven origin.
         `flags` holds `name` when one of those does not have the standard name of its kind. A name proves nothing.
         Without `markets=all`, a proven token of a market with no oracle is a `token` whose `hidden` holds its
-        `market` and `kind`.
+        `market` and `kind`, and so are the units of a series pool. With it they have `kind` `seriesUnit` and their `series`.
         Pass the `api_key` header to populate `mine` and `borrowedByMe`.
       operationId: lookupZcAssets
       tags:
         - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcMarkets'
       requestBody:
         required: true
         content:
@@ -6802,7 +6872,8 @@ paths:
         borrowed bond unit); the bonds it borrows on (with `holdsUnit` and `extinguish` availability); its open
         orders, asks, offers, lots and requests; its wraps; unrealized and realized P&L per market. `history` is
         the wallet history's status: `off`, `not-configured`, `loading`, `ready` or `unavailable`. Units with no
-        recorded acquisition have `cost` null.
+        recorded acquisition have `cost` null. With `markets=all`, `series` lists the series units held, each with its
+        `worth` now, and `open.seriesOrders` this wallet's resting series orders.
       operationId: getZcPortfolio
       security:
         - ApiKeyAuth: []
@@ -6810,6 +6881,7 @@ paths:
         - sigmafi-zc
       parameters:
         - $ref: '#/components/parameters/ZcIfRevision'
+        - $ref: '#/components/parameters/ZcMarkets'
       responses:
         '200':
           description: The portfolio
@@ -6838,6 +6910,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ZcCursor'
         - $ref: '#/components/parameters/ZcLimit'
+        - $ref: '#/components/parameters/ZcMarkets'
       responses:
         '200':
           description: One page of events
@@ -7656,6 +7729,71 @@ paths:
           $ref: '#/components/responses/ZcUnprocessable'
         '503':
           $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/bonds/{assetId}/collateral/buy/check:
+    post:
+      summary: Buy matured collateral (quote)
+      description: >
+        What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers 200 with
+        its `refusals`.
+      operationId: checkBuyZcCollateral
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcAssetId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcLimitsOnly'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcQuoted'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '429':
+          $ref: '#/components/responses/ZcTooManyRequests'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/bonds/{assetId}/collateral/buy:
+    post:
+      summary: Buy matured collateral
+      description: >
+        Buy a matured bond's collateral whole at its price now, in the loan's currency, with the bond's fee reserve.
+        The price falls every block from the bond's opening to its debt, the repayment plus 5%, over 1,440 blocks.
+        The lender's vault gets the debt and the borrower the rest. Any of the loan's currency among the collateral
+        pays part of the price. `terms.saleEnds` is the last height of the sale; unsold, all the collateral goes to
+        the lender.
+      operationId: buyZcCollateral
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcAssetId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcLimitsOnly'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcSent'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '403':
+          $ref: '#/components/responses/ZcForbidden'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '409':
+          $ref: '#/components/responses/ZcConflict'
+        '422':
+          $ref: '#/components/responses/ZcUnprocessable'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
   /sigmafi/zc/bonds/{assetId}/extinguish/check:
     post:
       summary: Extinguish a bond (quote)
@@ -8012,7 +8150,7 @@ paths:
       summary: Cancel a box
       description: >
         Take back
-        an order, offer, ask, lot, share request or wrap request this wallet made, with one of its boxes at the creator's
+        an order, offer, ask, lot, share request, wrap request or resting series order this wallet made, with one of its boxes at the creator's
         address as consent. A box past its expiry may be refunded by anyone first.
       operationId: cancelZcBox
       security:
@@ -8021,6 +8159,256 @@ paths:
         - sigmafi-zc
       parameters:
         - $ref: '#/components/parameters/ZcBoxId'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcSent'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '403':
+          $ref: '#/components/responses/ZcForbidden'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '409':
+          $ref: '#/components/responses/ZcConflict'
+        '422':
+          $ref: '#/components/responses/ZcUnprocessable'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/{seriesId}/deposit/check:
+    post:
+      summary: Deposit into a series (quote)
+      description: >
+        What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers 200 with
+        its `refusals`.
+      operationId: checkDepositZcSeries
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcSeriesId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcSeriesDepositRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcQuoted'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '429':
+          $ref: '#/components/responses/ZcTooManyRequests'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/{seriesId}/deposit:
+    post:
+      summary: Deposit into a series
+      description: >
+        Lend through a series pool at its price now, or with `queue` leave a resting order that a batcher fills at
+        the price then. Units arrive in this wallet and are redeemed from the series' maturity on. Refused after the
+        deposit cutoff, for a series on rules this client does not know, and while a defaulted loan is unswept
+        unless `allowUnswept` is set. A SigUSD deposit also pays for its units' part of the pool's ERG.
+      operationId: depositZcSeries
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcSeriesId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcSeriesDepositRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcSent'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '403':
+          $ref: '#/components/responses/ZcForbidden'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '409':
+          $ref: '#/components/responses/ZcConflict'
+        '422':
+          $ref: '#/components/responses/ZcUnprocessable'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/{seriesId}/redeem/check:
+    post:
+      summary: Redeem from a series (quote)
+      description: >
+        What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers 200 with
+        its `refusals`. Needs the key, since the quote reads how many units this wallet holds.
+      operationId: checkRedeemZcSeries
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcSeriesId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcSeriesRedeemRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcQuoted'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '403':
+          $ref: '#/components/responses/ZcForbidden'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '429':
+          $ref: '#/components/responses/ZcTooManyRequests'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/{seriesId}/redeem:
+    post:
+      summary: Redeem from a series
+      description: >
+        Return units for their part of what the pool holds now, from its maturity on, or with `queue` leave them for
+        a batcher to redeem once every loan is swept. While loans are unswept a redemption gives them up, which
+        needs `early`. A wallet holding every unit ends the series and takes all of it, at any height once no loan
+        is out.
+      operationId: redeemZcSeries
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcSeriesId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcSeriesRedeemRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcSent'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '403':
+          $ref: '#/components/responses/ZcForbidden'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '409':
+          $ref: '#/components/responses/ZcConflict'
+        '422':
+          $ref: '#/components/responses/ZcUnprocessable'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/orders/{boxId}/cancel/check:
+    post:
+      summary: Cancel a resting series order (quote)
+      description: >
+        What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers 200 with
+        its `refusals`. Needs the key, since the quote checks this wallet owns the order.
+      operationId: checkCancelZcSeriesOrder
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcBoxId'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcQuoted'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '403':
+          $ref: '#/components/responses/ZcForbidden'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '429':
+          $ref: '#/components/responses/ZcTooManyRequests'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/orders/{boxId}/cancel:
+    post:
+      summary: Cancel a resting series order
+      description: >
+        Take back a deposit or redemption resting for a series, with one of this wallet's boxes at the creator's
+        address as consent. From its expiry anyone may return it to its owner for its batcher fee.
+      operationId: cancelZcSeriesOrder
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcBoxId'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcSent'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '403':
+          $ref: '#/components/responses/ZcForbidden'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '409':
+          $ref: '#/components/responses/ZcConflict'
+        '422':
+          $ref: '#/components/responses/ZcUnprocessable'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/positions/{boxId}/buy/check:
+    post:
+      summary: Buy a series' defaulted collateral (quote)
+      description: >
+        What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers 200 with
+        its `refusals`.
+      operationId: checkBuyZcSeriesPosition
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcBoxId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcLimitsOnly'
+      responses:
+        '200':
+          $ref: '#/components/responses/ZcQuoted'
+        '400':
+          $ref: '#/components/responses/ZcBadRequest'
+        '404':
+          $ref: '#/components/responses/ZcNotFound'
+        '429':
+          $ref: '#/components/responses/ZcTooManyRequests'
+        '503':
+          $ref: '#/components/responses/ZcUnavailable'
+  /sigmafi/zc/series/positions/{boxId}/buy:
+    post:
+      summary: Buy a series' defaulted collateral
+      description: >
+        Buy the collateral a series pool is auctioning after a default, whole, at its price now. The price falls
+        every block. The pool keeps what it is owed and the borrower gets the rest. A position whose payout is
+        already in the pool's currency has nothing for sale: this then divides it, for the miner fee alone, so that
+        the pool can collect it.
+      operationId: buyZcSeriesPosition
+      security:
+        - ApiKeyAuth: []
+      tags:
+        - sigmafi-zc
+      parameters:
+        - $ref: '#/components/parameters/ZcBoxId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZcLimitsOnly'
       responses:
         '200':
           $ref: '#/components/responses/ZcSent'
@@ -8841,10 +9229,10 @@ components:
       name: market
       required: true
       description: >
-        The market: `ERG` or `SigUSD`.
+        The market. Only `ERG` and `SigUSD` have lend offers, curves and an order book.
       schema:
         type: string
-        enum: [ERG, SigUSD]
+        enum: [ERG, SigUSD, RSN, LIT, CYPX, SigRSV, rsBTC, rsFIRO, rsADA, HNS, MEOW, QUACKS]
     ZcMarketQuery:
       in: query
       name: market
@@ -8873,15 +9261,6 @@ components:
       schema:
         type: string
         enum: [all, new, resale, shares, units]
-    ZcMarkets:
-      in: query
-      name: markets
-      required: false
-      description: >
-        `all` lists asks of units of series pools too.
-      schema:
-        type: string
-        enum: [all]
     ZcMatchable:
       in: query
       name: matchable
@@ -9001,10 +9380,10 @@ components:
       name: via
       required: false
       description: >
-        `offer` or `wallet`.
+        `offer`, `wallet` or `series`: whether a lend offer, a person or a series pool lent.
       schema:
         type: string
-        enum: [offer, wallet]
+        enum: [offer, wallet, series]
     ZcQuery:
       in: query
       name: q
@@ -9031,6 +9410,34 @@ components:
       schema:
         type: string
         pattern: '^[0-9a-fA-F]{64}$'
+    ZcSeriesPathId:
+      in: path
+      name: id
+      required: true
+      description: >
+        A series' unit token id.
+      schema:
+        type: string
+        pattern: '^[0-9a-fA-F]{64}$'
+    ZcSeriesId:
+      in: path
+      name: seriesId
+      required: true
+      description: >
+        A series' unit token id.
+      schema:
+        type: string
+        pattern: '^[0-9a-fA-F]{64}$'
+    ZcMarkets:
+      in: query
+      name: markets
+      required: false
+      description: >
+        `all` also answers for the markets with no price oracle and for series pools. Left out, `hiddenMarkets` counts
+        what was left out by market, series under `series`.
+      schema:
+        type: string
+        enum: [all]
     ZcAssetId:
       in: path
       name: assetId
@@ -9331,7 +9738,8 @@ components:
             age: {type: integer}
             pending: {type: boolean, description: "The oracle is the box one pending refresh creates; trades price and read it while it confirms."}
             refreshPending: {type: boolean, description: "Competing pending refreshes spend the confirmed oracle box; trades reading it wait a block."}
-        markets: {type: array, items: {type: object, additionalProperties: true}}
+        markets: {type: array, items: {type: object, additionalProperties: true}, description: "ERG and SigUSD, which a price oracle covers."}
+        tokenMarkets: {type: array, items: {type: object, additionalProperties: true}, description: "The markets without one: no lend offers, series pools or early liquidation."}
         defaults: {type: object, additionalProperties: true}
     ZcFills:
       type: object
@@ -9358,7 +9766,8 @@ components:
                 type: string
                 description: >
                   lent, borrowed, bought, sold, lotBought, lotSold, repaid, liquidated, extinguished, recollateralized,
-                  claimed, pulled, sharesMinted, wrapped, unwrapped, posted, returned; pending events are posted or spending.
+                  claimed, pulled, sharesMinted, wrapped, unwrapped, collateralBought, seriesDeposited, seriesRedeemed,
+                  positionBought, surplusReturned, posted, returned; pending events are posted or spending.
               status: {type: string, enum: [pending, confirmed]}
               market: {type: string, nullable: true}
               refs: {type: object, additionalProperties: {type: string}}
@@ -9389,7 +9798,7 @@ components:
       description: >
         Bounds on the rebuilt transaction. For fills, buys, repays, recollateralizations and claims, amounts are in the
         action's market unit (nanoERG for ERG, fee included; raw units for SigUSD; nanoERG for actions with no market).
-        For posts (orders, offers, asks, lots, fractionalize and wraps), `maxPay` is always in nanoERG (box value plus
+        For posts (orders, offers, asks, lots, fractionalize, wraps and queued series orders), `maxPay` is always in nanoERG (box value plus
         miner fee), since any token capital or collateral is fixed directly by the request body. Outside them the send
         answers 409.
       properties:
@@ -9414,8 +9823,13 @@ components:
     ZcOrderRequest:
       type: object
       required: [market, principal, repayment, timing, collateral, rule]
+      description: >
+        Outside ERG and SigUSD no oracle prices the loan: it takes fixed pricing, a fixed or term timing and the maturity
+        rule, with no fill guard.
       properties:
-        market: {type: string, enum: [ERG, SigUSD]}
+        market:
+          type: string
+          enum: [ERG, SigUSD, RSN, LIT, CYPX, SigRSV, rsBTC, rsFIRO, rsADA, HNS, MEOW, QUACKS]
         pricing: {type: string, enum: [fixed, yield, window], description: "Default fixed."}
         principal: {type: string, description: "Exact for fixed pricing; the floor for yield and window pricing."}
         repayment: {type: string}
@@ -9461,6 +9875,12 @@ components:
             ratioBps: {type: integer, format: int64}
         expiry: {type: integer, format: int64}
         expiryFeeNanoErg: {type: string, description: "Default 5000000."}
+        auctionOpeningBps:
+          type: integer
+          format: int64
+          minimum: 30000
+          maximum: 100000
+          description: "The price unpaid collateral goes up for sale at, in bps of the repayment. Default 30000."
         allowLiquidatable: {type: boolean}
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcOfferRequest:
@@ -9535,6 +9955,7 @@ components:
           properties:
             ratioBps: {type: integer, format: int64}
             oracleAge: {type: integer, format: int64}
+        paidIn: {type: string, description: "The currency it sells for. Default the loan's own. A claim on a loan no oracle prices may also sell for ERG or SigUSD, at a fixed price."}
         minFill: {type: string, description: "1 to `units`. Default 1, and for units of a series those that claim one raw unit of its currency."}
         expiry: {type: integer, format: int64}
         limits: {$ref: '#/components/schemas/ZcLimits'}
@@ -9552,11 +9973,32 @@ components:
         expiry: {type: integer, format: int64, description: "Default `end`. From then anyone may return the lot for its refund fee."}
         refundFeeNanoErg: {type: string, description: "Default 2000000. On a SigUSD lot the buyer takes the box's whole nanoERG, this fee included."}
         limits: {$ref: '#/components/schemas/ZcLimits'}
+    ZcSeriesDepositRequest:
+      type: object
+      required: [amount]
+      properties:
+        amount: {type: string, description: "Raw units of the series' currency to lend."}
+        minimumUnits: {type: string, description: "The fewest units accepted. A resting deposit defaults to 95% of what the latest fill would buy now."}
+        allowUnswept: {type: boolean, description: "Deposit even while a defaulted loan is unswept and its loss is not in the price."}
+        queue: {type: boolean, description: "Leave a resting order for a batcher instead of depositing now."}
+        batcherFeeNanoErg: {type: string, description: "With `queue`: the batcher's fee, at least 2000000. Default 5000000."}
+        expiry: {type: integer, format: int64, description: "With `queue`: at most the deposit cutoff. Default 5,040 blocks on, or the cutoff if sooner."}
+        limits: {$ref: '#/components/schemas/ZcLimits'}
+    ZcSeriesRedeemRequest:
+      type: object
+      properties:
+        units: {type: string, description: "Default all this wallet holds."}
+        minimum: {type: string, description: "The least accepted, in raw units of the series' currency. Required for an early resting order."}
+        early: {type: boolean, description: "Redeem while loans are unswept, giving up their value to the holders who stay."}
+        queue: {type: boolean, description: "Leave a resting order for a batcher, filled from the series' maturity on."}
+        batcherFeeNanoErg: {type: string, description: "With `queue`: the batcher's fee, at least 2000000. Default 5000000."}
+        expiry: {type: integer, format: int64, description: "With `queue`: after the series' maturity. Default 5,040 blocks after it."}
+        limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcFillRequest:
       type: object
       properties:
         maturity: {type: integer, format: int64, description: "Window orders only. Default the earliest grid height in the window, else its shortest."}
-        reserveNanoErg: {type: string, description: "The bond's liquidation fee reserve, at least and by default 50000000."}
+        reserveNanoErg: {type: string, description: "The bond's liquidation fee reserve, at least 5000000. Default 50000000."}
         allowLiquidatable: {type: boolean}
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcBuyRequest:

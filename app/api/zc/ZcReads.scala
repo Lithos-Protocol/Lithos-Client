@@ -99,6 +99,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     /** A matcher that also sees what this request looked up. */
     lazy val matcher = new ZcMatcher(s.book, t => origin(t), excluded = resolver.passedOver)
     lazy val json = new ZcJson(matcher, known)
+    lazy val series = new ZcSeriesJson(matcher, known)
   }
 
   /**
@@ -109,7 +110,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     if (warming.compareAndSet(false, true)) Future {
       try {
         val budget = new ZcBudget(warmReads)
-        val tokens = s.book.asks.iterator.map(_.record.token.tokenId) ++ s.book.shareVaults.valuesIterator
+        val tokens = s.book.pools.keysIterator ++ s.book.asks.iterator.map(_.record.token.tokenId) ++ s.book.shareVaults.valuesIterator
           .flatMap(v => Iterator(v.record.shareId, v.record.bondAsset)) ++ s.book.bonds.keysIterator
         tokens.takeWhile(_ => budget.remaining > 0).foreach(t => resolver.origin(t, budget))
         val named = (s.book.orders.iterator ++ s.book.asks.iterator ++ s.book.offers.iterator).filter(o =>
@@ -171,7 +172,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
 
   /** Whether `r` is a box of a series pool itself. */
   private def ofSeries(r: ZcRecord): Boolean = r match {
-    case _: ZcSeriesRequest | _: ZcSeriesPool | _: ZcSeriesSlot => true
+    case _: ZcSeriesRequest | _: ZcSeriesPool | _: ZcSeriesSlot | _: ZcSeriesIntent | _: ZcSeriesProtected => true
     case _ => false
   }
 
@@ -670,7 +671,44 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val bonds = s.book.bonds.values.toVector.filter(b => m.forall(_ == b.record.market) && onSale(s, b.record))
       .filter(b => m.isDefined || hidden.shows(Some(b.record.market))).sortBy(b => (b.record.maturity, b.boxId)).take(MaxPage)
       .map(b => l.json.bondJson(b.record.asset))
-    withAt(s, Json.obj("lots" -> lots, "vaults" -> vaults, "bonds" -> bonds) ++ hidden.json)
+    // A series' defaulted loans, whose slots anyone but their own pool's could imitate: only those of a proven pool are listed
+    val positions = s.book.slots.values.flatten.toVector.filter(o => o.record.auctioning && m.forall(_ == o.record.market) &&
+      ownPool(l, o.record).isDefined)
+      .filter(_ => hidden.showsSeries()).sortBy(_.boxId).take(MaxPage).map(o => l.series.position(o.record) ++ Json.obj("pending" -> o.pending))
+    withAt(s, Json.obj("lots" -> lots, "vaults" -> vaults, "bonds" -> bonds) ++
+      (if (all) Json.obj("positions" -> positions) else Json.obj()) ++ hidden.json)
+  }
+
+  // ─── series ────────────────────────────────────────────────────────────────
+
+  /** The proven pool that owns `slot`. */
+  private def ownPool(l: Lookups, slot: ZcSeriesSlot): Option[ZcSeriesPool] =
+    l.matcher.unitPool(slot.unitId).filter(p => p.slotToken == slot.marker.tokenId)
+
+  /**
+   * GET /sigmafi/zc/series: every open series whose units a standard mint made, those worth most first. `unverified` counts the
+   * pool boxes left out because their mint was not found, or not looked up yet.
+   */
+  def series(marketName: Option[String], cursor: Option[String], limit: Option[Int], includeOwn: Boolean = true): JsObject = {
+    val s = snap()
+    val l = new Lookups(s, Some(ownHashes(includeOwn)))
+    val m = marketName.map(offerMarket)
+    val (proven, rest) = s.book.pools.values.toVector.filter(p => m.forall(_ == p.record.market))
+      .partition(p => l.matcher.unprovenUnits(p.record).isEmpty)
+    val price = s.book.currentOracle.fold(BigInt(0))(o => BigInt(o.price))
+    def worth(p: ZcSeriesPool): BigInt = ZcSeriesMath.value(p, s.book.height) * (if (p.market.tokenId.isEmpty) BigInt(100) else price)
+    withAt(s, paged(proven.sortBy(p => (-worth(p.record), p.record.unitId)), cursor, limit, (p: ZcOpen[ZcSeriesPool]) => p.pending)(
+      l.series.record(_, detail = false)) ++ Json.obj("unverified" -> rest.size))
+  }
+
+  /** GET /sigmafi/zc/series/:id: one series by its unit token id, with every loan and resting order. */
+  def seriesById(id0: String, includeOwn: Boolean = true): JsObject = {
+    val id = hexId(id0)
+    val s = snap()
+    val l = new Lookups(s, Some(ownHashes(includeOwn)))
+    val pool = s.book.pools.getOrElse(id, throw LithosNotFound(s"no open series has units $id"))
+    l.matcher.unprovenUnits(pool.record).foreach(why => throw LithosNotFound(why))
+    withAt(s, Json.obj("series" -> l.series.record(pool, detail = true)))
   }
 
   // ─── 10. lookup ────────────────────────────────────────────────────────────
@@ -680,7 +718,10 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val s = snap()
     val l = new Lookups(s, Some(ownHashes(includeOwn)))
     val held = s.view.record(id).map(_._1).orElse(s.view.book.entry(id).map(_.record))
-    if (held.exists(ofSeries) || s.book.pools.contains(id)) throw LithosNotFound(s"$id is part of a series pool, which lookups do not cover")
+    if (held.exists(ofSeries) || s.book.pools.contains(id)) {
+      if (!all) throw LithosNotFound(s"$id is part of a series pool: ask with markets=all")
+      return seriesLookup(s, l, id, held)
+    }
     if (!all && held.exists(sellsUnits(l, _)))
       throw LithosNotFound(s"$id sells units of a series pool: ask with markets=all")
     if (!all) s.view.record(id).map(_._1).orElse(s.view.book.entry(id).map(_.record))
@@ -700,7 +741,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       case r: ZcWrapRequest => "wrapRequest" -> Json.obj("boxId" -> r.boxId, "token" -> r.wrapped.tokenId,
         "amount" -> r.wrapped.amount.toString, "mintFeeNanoErg" -> r.mintFee.toString, "mine" -> l.known.mine(r.ownerHash))
       case v: ZcWrapVault => "wrap" -> wrapJson(v)
-      case r => throw LithosNotFound(s"${r.boxId} is part of a series pool, which lookups do not cover")
+      case r => throw LithosNotFound(s"${r.boxId} is part of a series pool")
     }
     def answer(kind: String, record: JsObject, current: Option[String], spentBy: Option[String],
                successor: Option[String], note: Option[String] = None): JsObject =
@@ -734,6 +775,26 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     }
   }
 
+  /** The box or units `id` of a series pool, as a lookup answers any other. */
+  private def seriesLookup(s: Snap, l: Lookups, id: String, held: Option[ZcRecord]): JsObject = {
+    def proven(p: ZcSeriesPool): JsObject = {
+      l.matcher.unprovenUnits(p).foreach(why => throw LithosNotFound(why))
+      l.series.record(ZcOpen(p, s.view.record(p.boxId).exists(_._2)), detail = true)
+    }
+    val (kind, record, current) = held match {
+      case None => ("series", proven(s.book.pools(id).record), Some(s.book.pools(id).boxId))
+      case Some(p: ZcSeriesPool) => ("series", proven(p), Some(p.boxId))
+      case Some(x: ZcSeriesSlot) =>
+        if (ownPool(l, x).isEmpty) throw LithosNotFound(s"$id does not carry the slot token of an open standard series")
+        ("position", l.series.position(x), Some(id))
+      case Some(i: ZcSeriesIntent) => ("seriesOrder", l.series.order(ZcOpen(i, s.view.record(id).exists(_._2))), Some(id))
+      case Some(r) => ("seriesRequest", Json.obj("boxId" -> r.boxId, "contract" -> r.script.kind.name, "market" -> r.script.market.map(_.name),
+        "mine" -> r.namedHash.exists(l.known.mine)), Some(id))
+    }
+    withAt(s, Json.obj("type" -> kind, "record" -> record, "current" -> current.filter(s.view.record(_).isDefined), "spentBy" -> s.view.spentBy(id),
+      "successorId" -> JsNull, "note" -> JsNull))
+  }
+
   /**
    * An id the book does not hold: read from the index, and when spent, followed forward through the transactions
    * that spent it to the box that continues it, at most [[MaxLookupHops]] hops within the request's reads.
@@ -744,7 +805,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       else Try(node().indexedBoxById(id).get).getOrElse(throw LithosUnavailable("the node's index could not be read"))
     val found = first.getOrElse(throw LithosNotFound(s"$id is not a ZC box, bond asset, share or receipt"))
     val record = ZcBoxes.read(found.box).getOrElse(throw LithosNotFound(s"$id is not a ZC box"))
-    if (ofSeries(record)) throw LithosNotFound(s"$id is part of a series pool, which lookups do not cover")
+    if (ofSeries(record)) throw LithosNotFound(s"$id was part of a series pool and is spent, which lookups do not follow")
     val kind = record match {
       case _: ZcOrder => "order"; case _: ZcAsk => "ask"; case _: ZcOffer => "offer"; case _: ZcBond => "bond"
       case _: ZcLot => "lot"; case _: ZcShareRequest => "mintRequest"; case _: ZcWrapRequest => "wrapRequest"; case _ => "vault"
@@ -823,6 +884,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       Some(l.json.standing(o.record).status), Some(o.record.terms(0))))
     s.book.lots.foreach(o => hit(o.boxId, "lot", Some(o.record.market), "Lot auction", None, None,
       o.record.box.assets.exists(a => borrowedAsset(s, l, a.tokenId).isDefined)))
+    s.book.pools.filterKeys(_.startsWith(q)).foreach { case (t, p) => if (l.matcher.unitPool(t).isDefined)
+      hit(t, "series", Some(p.record.market), "Series pool", None, None, units = true) }
     withAt(s, Json.obj("q" -> q, "hits" -> hits.values.toSeq) ++ hidden.json)
   }
 
@@ -845,7 +908,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val origin = l.origin(id)
     val info = if (l.budget.take()) Try(node().tokenById(id).get).toOption.flatten else None
     val mintedExists = s.book.bonds.contains(id) || s.book.settlements.contains(id) ||
-      s.book.shareVaults.contains(id) || s.book.wrapVaults.contains(id) || info.isDefined
+      s.book.shareVaults.contains(id) || s.book.wrapVaults.contains(id) || s.book.pools.contains(id) || info.isDefined
     val claimed = if (!mintedExists) None else origin.flatMap(o => if (o.market.isDefined) o.market
       else o.held.flatMap(h => bondMarket(s, l, h.tokenId)))
     val proven = if (!mintedExists) "token" else origin.map(_.kind) match {
@@ -854,8 +917,11 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       case Some(ZcKind.WrapMint) => "wrapReceipt"
       case _ => "token"
     }
-    val left = claimed.filter(_ => !hidden.shows(claimed))
-    val kind = if (left.isDefined) "token" else proven
+    // Units of an open series its mint proves. A series that ended leaves none, so nothing else is one
+    val units = l.matcher.unitPool(id)
+    val left = if (units.isDefined) units.map(_.market).filter(_ => !hidden.showsSeries()) else claimed.filter(_ => !hidden.shows(claimed))
+    val proof = if (units.isDefined) "seriesUnit" else proven
+    val kind = if (left.isDefined) "token" else proof
     id -> (Json.obj("id" -> id, "name" -> info.map(_.name), "decimals" -> info.map(_.decimals),
       "verified" -> (kind != "token"), "kind" -> kind,
       "flags" -> (for (o <- origin.toSeq if kind != "token"; t <- info
@@ -866,7 +932,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
         .orElse(origin.flatMap(_.held).map(t => Json.obj("token" -> t.tokenId, "amount" -> t.amount.toString,
           "state" -> "requested"))) else None),
       "provision" -> JsNull, "displayPrice" -> JsNull) ++
-      left.fold(Json.obj())(m => Json.obj("hidden" -> Json.obj("market" -> m.name, "kind" -> proven))))
+      (if (kind == "seriesUnit") Json.obj("series" -> l.series.record(s.book.pools(id), detail = false)) else Json.obj()) ++
+      left.fold(Json.obj())(m => Json.obj("hidden" -> Json.obj("market" -> m.name, "kind" -> proof))))
   })
 
   // ─── 13. portfolio ─────────────────────────────────────────────────────────
@@ -910,7 +977,16 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
             action("buyCollateral", onSale(s, r), Some("the collateral is not for sale"))))
       }
     val named = s.book.view.open.filter { case (r, _) => r.namedHash.exists(hashes.contains) }
-      .filter { case (r, _) => !listsOpen(r) || (if (sellsUnits(l, r)) hidden.showsSeries() else hidden.shows(marketOf(s, l, r))) }.toVector
+      .filter { case (r, _) => !listsOpen(r) || (if (sellsUnits(l, r) || ofSeries(r)) hidden.showsSeries() else hidden.shows(marketOf(s, l, r))) }.toVector
+    // This wallet's units of open series, at what they are worth now, which counts every loan in full
+    val seriesHeld = held.flatMap(t => l.matcher.unitPool(t.tokenId).filter(_ => hidden.showsSeries()).map { p =>
+      val worth = ZcSeriesMath.worth(p, t.amount, h)
+      val paid = ledger.flatMap(_.costs.get(t.tokenId)).filter(c => c.units >= t.amount && c.units > 0L).map(c => c.paid * t.amount / c.units)
+      Json.obj("series" -> l.series.record(s.book.pools(t.tokenId), detail = false), "units" -> t.amount.toString, "worth" -> worth.toString,
+        "pnl" -> paid.map(c => (worth - c).toString), "actions" -> Seq(
+          action("redeem", h >= p.terms.maturity, Some(s"redemptions open at height ${p.terms.maturity}")),
+          action("sell", h + 1L < p.terms.maturity, Some("the series has matured: redeem the units"))))
+    })
     def openOf[A](pick: PartialFunction[(ZcRecord, Boolean), JsObject]): Seq[JsObject] = named.collect(pick)
     val open = Json.obj(
       "orders" -> openOf { case (o: ZcOrder, p) => l.json.orderJson(ZcOpen(o, p)) },
@@ -918,7 +994,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       "offers" -> openOf { case (o: ZcOffer, p) => l.json.offerJson(ZcOpen(o, p)) },
       "lots" -> openOf { case (o: ZcLot, p) => Json.obj("boxId" -> o.boxId, "pending" -> p) },
       "mintRequests" -> openOf { case (o: ZcShareRequest, p) => Json.obj("boxId" -> o.boxId, "bondId" -> o.bondAsset, "pending" -> p) },
-      "wrapRequests" -> openOf { case (o: ZcWrapRequest, p) => Json.obj("boxId" -> o.boxId, "token" -> o.wrapped.tokenId, "pending" -> p) })
+      "wrapRequests" -> openOf { case (o: ZcWrapRequest, p) => Json.obj("boxId" -> o.boxId, "token" -> o.wrapped.tokenId, "pending" -> p) }) ++
+      (if (all) Json.obj("seriesOrders" -> openOf { case (o: ZcSeriesIntent, p) => l.series.order(ZcOpen(o, p)) }) else Json.obj())
     val wraps = held.flatMap(t => s.book.wrapVaults.get(t.tokenId).map(v => wrapJson(v.record) ++ Json.obj("inWallet" -> true)))
     val attention = borrowing.count(j => (j \ "status").as[String] != "live" ||
       (j \ "bond" \ "maturity").asOpt[Long].exists(_ - h <= AttentionBlocks) ||
@@ -932,12 +1009,12 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       "unrealized" -> unrealized,
       "realized" -> ledger.fold(Map.empty[String, String])(_.realized.collect {
         case (m, v) if all || ZcMarket.named(m).forall(_.hasOracle) => m -> v.toString }),
-      "history" -> ledger.fold("off")(_.status)) ++ hidden.json)
+      "history" -> ledger.fold("off")(_.status)) ++ (if (all) Json.obj("series" -> seriesHeld) else Json.obj()) ++ hidden.json)
   }
 
   /** Whether the portfolio's open boxes list `r`. */
   private def listsOpen(r: ZcRecord): Boolean = r match {
-    case _: ZcOrder | _: ZcAsk | _: ZcOffer | _: ZcLot | _: ZcShareRequest | _: ZcWrapRequest => true
+    case _: ZcOrder | _: ZcAsk | _: ZcOffer | _: ZcLot | _: ZcShareRequest | _: ZcWrapRequest | _: ZcSeriesIntent => true
     case _ => false
   }
 
@@ -974,7 +1051,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
           .flatMap(e => mp.spentBy.get(e.boxId).filter(_ => shows(e.record))
             .map(tx => pendingJson(tx, "spending", e.record)))
     }
-    val confirmed = hs.all().filter(e => hidden.shows(e.market))
+    val confirmed = hs.all().filter(e => if (e.refs.contains("seriesId")) hidden.showsSeries() else hidden.shows(e.market))
     val page = confirmed.slice(offset, offset + size)
     withAt(s, Json.obj("status" -> hs.status, "items" -> (pending ++ page.map(e => ZcHistory.json(e, "confirmed"))),
       "next" -> (if (offset + size < confirmed.size) Some((offset + size).toString) else None)) ++ hidden.json)
@@ -1117,6 +1194,10 @@ object ZcReads {
   final val AttentionBlocks = 2160L
   final val AttentionCoverBps = 12500L
 
+  /** The fee and the life of an order resting for a series, when the request names none. */
+  final val SeriesOrderFee = 5000000L
+  final val SeriesOrderBlocks = 5040L
+
   /** The zcs1 defaults table, so the UI hardcodes none of it. */
   val Defaults: JsObject = Json.obj(
     "minerFeeNanoErg" -> "1000000", "gridBlocks" -> Grid, "blocksPerYear" -> BlocksPerYear,
@@ -1124,6 +1205,7 @@ object ZcReads {
     "offerMinBlocks" -> 1, "offerMaxBlocks" -> BlocksPerYear, "offerExpiryBlocks" -> 5040, "askExpiryBlocks" -> 5040,
     "batcherFeeNanoErg" -> "5000000", "tokenOfferMinFillBps" -> 100, "tokenOfferRewardBudgetNanoErg" -> "200000000",
     "reserveNanoErg" -> "50000000", "mintFeeNanoErg" -> "5000000", "pullFeeNanoErg" -> "5000000",
+    "seriesOrderFeeNanoErg" -> SeriesOrderFee.toString, "seriesOrderExpiryBlocks" -> SeriesOrderBlocks,
     "askRefundFeeNanoErg" -> "2000000", "tokenOfferErgFundingNanoErg" -> "500000000", "askMinFill" -> "1",
     "offerMinPrice" -> "1", "fillGuard" -> "on at the order's own ratio", "saleGuardOracleAge" -> 30,
     "shareCount" -> ShareCount.toString, "shareDecimals" -> 6, "shareVault" -> "selective", "selectiveThreshold" -> "100",

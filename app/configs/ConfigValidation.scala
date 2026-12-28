@@ -377,6 +377,11 @@ object Configs {
       2000000L, 100000000000L, "least batching fee a bond pays to be liquidated; must cover a broadcast's miner fee")
     v.longRange("batching.sigmafi.minActionFeeNanoErg", v.long("batching.sigmafi.minActionFeeNanoErg"),
       2000000L, 100000000000L, "least fee a ZC match, mint, pull, refund or refresh must pay")
+    v.bool("batching.sigmafi.seriesEnabled")
+    v.range("batching.sigmafi.maxSeriesTxsPerPass", v.int("batching.sigmafi.maxSeriesTxsPerPass"), 0, 100,
+      "transactions one build or pass spends on series pools")
+    v.range("batching.sigmafi.maxSeriesTracked", v.int("batching.sigmafi.maxSeriesTracked"), 0, 1000,
+      "series pools worked in one build or pass")
     v.longRange("batching.sigmafi.skippedOrderTtlMs", v.long("batching.sigmafi.skippedOrderTtlMs"),
       60000L, 86400000L, "ms an unbuildable bond is left out")
     v.range("batching.sigmafi.maxSkippedOrders", v.int("batching.sigmafi.maxSkippedOrders"), 0, 100000,

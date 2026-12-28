@@ -65,7 +65,8 @@ class ZcUnitAsksSpec extends AnyFlatSpec with Matchers with LoneElement {
     ids(plain) should not contain ask.boxId
     (plain \ "hiddenUnits").as[Int] shouldBe 1
     (the[LithosBadRequest] thrownBy reads.asks("ERG", every.copy(kind = "units"), None, None, None, None, None)).reason should include("markets=all")
-    (reads.portfolio() \ "hiddenMarkets" \ "series").as[Int] shouldBe 1
+    // The ask, and the units this wallet holds
+    (reads.portfolio() \ "hiddenMarkets" \ "series").as[Int] shouldBe 2
     (reads.portfolio(all = true) \ "open" \ "asks").as[Seq[JsObject]].map(i => (i \ "boxId").as[String]) should contain(ask.boxId)
     (reads.search(ask.boxId.take(8)) \ "hits").as[Seq[JsObject]] shouldBe empty
     (reads.search(ask.boxId.take(8), all = true) \ "hits").as[Seq[JsObject]] should have size 1
@@ -73,7 +74,7 @@ class ZcUnitAsksSpec extends AnyFlatSpec with Matchers with LoneElement {
     (reads.lookup(ask.boxId, all = true) \ "record" \ "kind").as[String] shouldBe "units"
     // The pool's own boxes, and the units, whose id is their mint request's
     Seq(pool.boxId, good.slot.boxId, w.units).foreach(x =>
-      (the[LithosNotFound] thrownBy reads.lookup(x, all = true)).reason should include("part of a series pool"))
+      (the[LithosNotFound] thrownBy reads.lookup(x)).reason should include("part of a series pool"))
   }
 
   it should "leave every answer the panel reads as it was, but for the offers that now buy it" in shown() { s =>

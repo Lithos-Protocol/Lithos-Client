@@ -172,7 +172,8 @@ class ZcBatcher(nodeContext: NodeContext,
                 signingHeight = blockHeight, minerFee = 0L, feeTo = feeTo, slots = slots, allowance = allowance,
                 deadline = Some(deadline), excluded = skippedOrders(), oracleUsable = oracle.usable,
                 broadcastWait = None, precomputed = cachedMatches.get(),
-                onComputed = p => cachedMatches.set(Some(p)))
+                onComputed = p => cachedMatches.set(Some(p)),
+                heldPools = ZcSeriesPlanner.movedByHand(book, spenders, BatchingMempool.creators(snapshot)))
               built.failedIds.foreach(skipOrder)
               built.txs.map { case (tx, parents) =>
                 val bundle = tx.bundle(BatchingMempool.competitors(spenders, tx.spentIds.toSeq), parents)

@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory
 import sigma.ast.ErgoTree
 import sigmafi.zc.{ZcKind, ZcMarket}
 import transactions.batching.sigmafi.SigmaFiBoxes
+import transactions.batching.sigmafi.zc.ZcBatchTransactions.dataInputIds
 import transactions.candidate.CandidateBudget
 import work.lithos.mutations.{Contract, InputUTXO}
 
@@ -47,8 +48,8 @@ final case class ZcPrecomputedMatches(headerId: String, height: Int, resolverGen
  *
  * Handles every zcs1 batchable action — bond liquidations that need no buyer (splits, and whole collateral after an unsold
  * auction), offer matches against orders
- * and asks (chaining through continuations), share and wrap mints, vault pulls, expiry refunds and paid storage-rent
- * refreshes — with strict spam bounds: separate fee floors for liquidations and other actions, highest
+ * and asks (chaining through continuations), the work of series pools ([[ZcSeriesPlanner]]), share and wrap mints, vault pulls,
+ * expiry refunds and paid storage-rent refreshes — with strict spam bounds: separate fee floors for liquidations and other actions, highest
  * reward first, bounded resolver reads, capped unbuildable failures, binary bisection of failing packs and exact
  * budget enforcement.
  */
@@ -134,7 +135,11 @@ object ZcBatchPlanner {
     marketBook.bonds.valuesIterator.filter(b => resolver.knownDisclosed(b.record).isEmpty).toVector
       .sortBy(b => (b.record.maturity, b.boxId)).take(MaxWarmedBonds)
       .foreach(b => resolver.script(b.record, pending = false, budget))
+    if (settings.seriesEnabled) ZcSeriesPlanner.warm(marketBook, resolver, budget, seriesSettings(settings))
   }
+
+  private def seriesSettings(s: SigmaFiBatchingConfig): ZcSeriesPlanner.Settings =
+    ZcSeriesPlanner.Settings(s.maxSeriesTxsPerPass, s.maxSeriesTracked)
 
   /** The least fee a match, mint, pull or wrap refresh is run for. */
   private def leastAction(settings: SigmaFiBatchingConfig, minerFee: Long): Long =
@@ -178,6 +183,7 @@ object ZcBatchPlanner {
    * @param broadcastWait  `Some(broadcastAfterBlocks)` on broadcast passes; `None` on candidate builds
    * @param precomputed    optional off-critical-path match runs for `book` (reused when revision and resolver match)
    * @param onComputed     optional callback receiving freshly computed clean match runs for later refreshes
+   * @param heldPools      series pool boxes no work may move, which offers may still read
    */
   def build(ctx: BlockchainContext, wallet: NodeWallet, book: ZcBook, resolver: ZcResolver,
             settings: SigmaFiBatchingConfig, signingHeight: Int, minerFee: Long, feeTo: Contract,
@@ -186,7 +192,8 @@ object ZcBatchPlanner {
             broadcastWait: Option[Int] = None,
             resolverReads: Int = CandidateResolverReads,
             precomputed: Option[ZcPrecomputedMatches] = None,
-            onComputed: ZcPrecomputedMatches => Unit = _ => ()): ZcBatchBuild = {
+            onComputed: ZcPrecomputedMatches => Unit = _ => (),
+            heldPools: Set[String] = Set.empty): ZcBatchBuild = {
     if (slots <= 0) ZcBatchBuild(Vector.empty, Set.empty)
     else {
       val readBudget = new ZcBudget(resolverReads)
@@ -214,6 +221,11 @@ object ZcBatchPlanner {
       var usedSlots = 0
       var remainingBudget = allowance
       var unbuildable = 0
+      // The rules' height, whose next block is where the work lands, and the book sorted at it: the precomputed one when it is the same
+      val matcherHeight = if (minerFee == 0L) signingHeight - 1 else signingHeight
+      lazy val marketBook = precomputed.filter(p => p.headerId == book.headerId && p.height == matcherHeight &&
+        p.oracleBoxId == book.oracle.map(_.box.boxId)).map(_.marketBook).getOrElse(
+        ZcMarketBook.of(ZcView(if (book.height == matcherHeight) book else book.copy(height = matcherHeight), None, 0L)))
 
       def fits(tx: ZcBatchTx): Boolean =
         usedSlots < slots && tx.sizeBytes <= remainingBudget.maxBytes && tx.cost <= remainingBudget.maxCost
@@ -290,6 +302,12 @@ object ZcBatchPlanner {
               for (in <- inputOf(l.box, c); seller <- scriptFor(l))
                 yield ZcBatchTransactions.lotRefundPiece(l, in, seller))
 
+          case i: ZcSeriesIntent if settings.seriesEnabled && !knownUndisclosed(i) && h >= i.expiry &&
+            i.fee >= settings.minActionFeeNanoErg && waitCleared(i.expiry) =>
+            packable += PackItem(i.boxId, i.fee, i.expiry, aged = false, c =>
+              for (in <- inputOf(i.box, c); owner <- scriptFor(i))
+                yield ZcBatchTransactions.seriesRefundPiece(i, in, owner))
+
           case s: ZcSettlement if ZcBatchTransactions.refreshable(s.box.creationHeight.toLong, h) =>
             val bounty = s.box.value - ZcBatchTransactions.refreshedValue(s.box.value, ZcBoxes.MinBox)
             val elig = s.box.creationHeight.toLong + ZcPricing.RefreshAge + 1L
@@ -365,13 +383,28 @@ object ZcBatchPlanner {
 
       // ─── 2. Offer matches (zcs1 matching order, chaining offer continuations) ─
       if (!overdue && usedSlots < slots && oracleIn.isDefined && unbuildable < MaxUnbuildablePerRun) {
-        buildOfferMatches(ctx, wallet, book, resolver, readBudget, settings, signingHeight, minerFee, feeTo,
+        buildOfferMatches(ctx, wallet, book, marketBook, resolver, readBudget, settings, signingHeight, minerFee, feeTo,
           oracleIn.get, minAct, broadcastWait, deadline, precomputed, onComputed, claimed, failed,
           () => usedSlots < slots && !overdue && unbuildable < MaxUnbuildablePerRun,
           recordTx, () => { unbuildable += 1 })
       }
 
-      // ─── 3. Standalone actions (pulls, share mints, wrap mints, wrap refreshes) ─
+      // ─── 3. Series pools: after the offers, which take orders and asks first and read pools as they stand ─
+      if (settings.seriesEnabled && !overdue && usedSlots < slots && unbuildable < MaxUnbuildablePerRun &&
+        book.boxes.valuesIterator.exists(e => ZcKind.series.contains(e.record.script.kind))) {
+        // A purchase of units sent apart is lost if its pool is spent first. Within one block the order is this client's
+        val read = if (minerFee == 0L) Set.empty[String] else built.result().flatMap { case (tx, _) => dataInputIds(tx) }.toSet
+        Try(new ZcSeriesPlanner(ctx, wallet, marketBook, resolver, readBudget, seriesSettings(settings), ZcSeriesPlanner.Build(
+          signingHeight, minerFee, feeTo, minAct, oracle.filter(_ => oracleIn.isDefined), oracleIn,
+          claimed = id => claimed.contains(id) || failed.contains(id), leftAlone = read ++ heldPools, waitCleared = waitCleared,
+          canContinue = () => usedSlots < slots && !overdue && unbuildable < MaxUnbuildablePerRun, record = recordTx,
+          onFailure = () => { unbuildable += 1 }, fail = ids => { failed ++= ids })).run()) match {
+          case Success(_) =>
+          case Failure(ex) => logger.warn(s"Series pool work stopped at $signingHeight: ${ex.getMessage}")
+        }
+      }
+
+      // ─── 4. Standalone actions (pulls, share mints, wrap mints, wrap refreshes) ─
       if (!overdue && usedSlots < slots && unbuildable < MaxUnbuildablePerRun) {
         val standalone = Vector.newBuilder[StandaloneItem]
         val settlementsByAsset = book.boxes.valuesIterator
@@ -461,7 +494,7 @@ object ZcBatchPlanner {
           }
       }
 
-      // ─── 4. Aged bond refreshes (packed apart per EIP-39) ──────────────────
+      // ─── 5. Aged bond refreshes (packed apart per EIP-39) ──────────────────
       if (!overdue && usedSlots < slots && agedItems.nonEmpty && unbuildable < MaxUnbuildablePerRun) {
         val resolvedAged = agedItems.filterNot(i => claimed.contains(i.boxId))
           .flatMap(pieceOf)
@@ -476,7 +509,7 @@ object ZcBatchPlanner {
    * Runs zcs1's matcher across both markets and builds signed match transactions, chaining through each offer's
    * live continuation box so one offer can fill multiple orders/asks in the same block.
    */
-  private def buildOfferMatches(ctx: BlockchainContext, wallet: NodeWallet, book: ZcBook, resolver: ZcResolver,
+  private def buildOfferMatches(ctx: BlockchainContext, wallet: NodeWallet, book: ZcBook, marketBook: ZcMarketBook, resolver: ZcResolver,
                                 readBudget: ZcBudget, settings: SigmaFiBatchingConfig, signingHeight: Int,
                                 minerFee: Long, feeTo: Contract, oracleIn: InputUTXO, minAct: Long,
                                 broadcastWait: Option[Int], deadline: Option[Deadline],
@@ -490,10 +523,7 @@ object ZcBatchPlanner {
     val startGen = resolver.generation
     val cleanStart = claimed.isEmpty && book.height == matcherHeight
     val cached = precomputed.filter(_.matches(book, matcherHeight, startGen, claimed))
-    val marketBook = cached.map(_.marketBook).getOrElse {
-      val adjustedBook = if (book.height == matcherHeight) book else book.copy(height = matcherHeight)
-      ZcMarketBook.of(ZcView(adjustedBook, None, 0L))
-    }
+
     val originLookup: String => Option[ZcOrigin] = token => resolver.origin(token, readBudget)
     // A broadcast may land in any of the blocks a priced order is quoted over; this miner's block lands next.
     val lateBlocks = if (minerFee == 0L) 0L else ZcPricing.QuoteBlocks - 1L

@@ -159,7 +159,7 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
    * creating transaction was read and does not carry it, None not looked up. A box naming no script discloses nothing
    * it needs to.
    */
-  def knownDisclosed(record: ZcRecord): Option[Boolean] = record.namedHash match {
+  def knownDisclosed(record: ZcRecord): Option[Boolean] = record.scriptHash match {
     case None => Some(true)
     case Some(h) if knownScript(h).isDefined => Some(true)
     case Some(_) if tried("s:" + record.boxId) => Some(false)
@@ -171,18 +171,18 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
    * a match pays it in, or an ask's token has no proof to show. It then keeps no counterparty from a box that can be served.
    */
   def passedOver(record: ZcRecord): Boolean = knownDisclosed(record).contains(false) ||
-    record.namedHash.flatMap(knownScript).exists(t => ZcSizing.unserved(record, t.length / 2)) || (record match {
+    record.scriptHash.flatMap(knownScript).exists(t => ZcSizing.unserved(record, t.length / 2)) || (record match {
       case a: ZcAsk => tried("b:" + a.token.tokenId)
       case _ => false
     })
 
   /**
    * The script `record` names by hash: from the box's creating transaction (variable 64 on any input, then every
-   * input and output tree), and for a bond, also the fill that minted its asset, which paid the borrower. None when
-   * neither discloses it: zcs1 batchers then skip the box.
+   * input and output tree), for a bond, also the fill that minted its asset, which paid the borrower, and for a series' slot,
+   * also those of the slots it came from. None when none discloses it: zcs1 batchers then skip the box.
    */
   def script(record: ZcRecord, pending: Boolean, budget: ZcBudget): Option[String] =
-    record.namedHash.flatMap { hash =>
+    record.scriptHash.flatMap { hash =>
       knownScript(hash).orElse {
         val key = "s:" + record.boxId
         if (tried(key)) None
@@ -190,6 +190,7 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
           val fromFill = record match {
             case b: ZcBond if !fromBox.contains(hash) =>
               knownOrigin(b.asset).flatMap(o => carried(o.txId, o.height.isEmpty, budget))
+            case s: ZcSeriesSlot if !fromBox.contains(hash) && !pending => slotHistory(s, hash, budget)
             case _ => Some(Map.empty[String, String])
           }
           val found = fromBox.get(hash).orElse(fromFill.flatMap(_.get(hash)))
@@ -200,6 +201,31 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
         }
       }
     }
+
+  /**
+   * The borrower's script behind `slot`, by hash, from the transactions that made the slots it came from, or the fill that
+   * minted the bond one of them held. Empty when none carries it, and None when a read was refused before that was known.
+   */
+  private def slotHistory(slot: ZcSeriesSlot, hash: String, budget: ZcBudget): Option[Map[String, String]] = {
+    def viaFill(s: ZcSeriesSlot): Option[Map[String, String]] = s.asset match {
+      case None => Some(Map.empty)
+      case Some(asset) => origin(asset, budget) match {
+        case Some(o) => carried(o.txId, o.height.isEmpty, budget)
+        case None => if (tried("o:" + asset)) Some(Map.empty) else None
+      }
+    }
+    def along(s: ZcSeriesSlot, hops: Int): Option[Map[String, String]] = viaFill(s).flatMap { found =>
+      if (found.contains(hash) || hops == 0) Some(found)
+      else read(budget)(_.indexedTransactionById(s.box.transactionId)).flatten.flatMap { tx =>
+        tx.inputs.flatMap(i => ZcBoxes.read(i.box)).collectFirst { case p: ZcSeriesSlot if p.marker == s.marker => p } match {
+          case None => Some(Map.empty[String, String])
+          case Some(before) => carried(before.box.transactionId, pending = false, budget)
+            .flatMap(c => if (c.contains(hash)) Some(c) else along(before, hops - 1))
+        }
+      }
+    }
+    along(slot, MaxSlotHops)
+  }
 
   /**
    * The scripts a transaction carries, by hash: None when the node could not be asked OR does not have the
@@ -217,7 +243,7 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
     else {
       val answered: Option[(Seq[Map[String, String]], Seq[String], Set[String])] =
         if (pending) read(budget)(_.unconfirmedTransactionById(txId)).flatten.map { tx =>
-          val needed = tx.outputs.flatMap(b => ZcBoxes.read(b)).flatMap(_.namedHash).toSet
+          val needed = tx.outputs.flatMap(b => ZcBoxes.read(b)).flatMap(_.scriptHash).toSet
           (tx.inputs.map(_.spendingProof.extension), tx.outputs.map(_.ergoTree), needed)
         }
         else read(budget)(_.indexedTransactionById(txId)).flatten
@@ -405,6 +431,9 @@ object ZcResolver {
 
   final val MaxEntries = 50000
   final val MaxScriptChars = 8000000L
+
+  /** Slots walked back for a borrower's script: a purchase, a pull and refreshes. */
+  final val MaxSlotHops = 4
 
   /** Predecessors walked per chain lookup; a longer chain resumes from the cache on the next request. */
   final val MaxChainSteps = 64

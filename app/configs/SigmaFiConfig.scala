@@ -11,10 +11,16 @@ import play.api.{ConfigLoader, Configuration}
  * @param minBatchingFeeNanoErg least fee reserve a ZC bond liquidation must pay
  * @param minActionFeeNanoErg   least reward a ZC match, share/wrap mint, pull, refund or refresh must pay
  * @param collateralArb         the `collateralArb` block: ZC collateral arb broadcast in one transaction each
+ * @param seriesEnabled         whether series pools are worked at all: their mints, loans, sweeps, resting orders and renewals
+ * @param maxSeriesTxsPerPass   most transactions one candidate build or broadcast pass spends on series pools
+ * @param maxSeriesTracked      most series pools one build or pass works, those holding most first
  */
 case class SigmaFiBatchingConfig(batching: BatchingConfig, broadcastAfterBlocks: Int, minBatchingFeeNanoErg: Long,
                                  minActionFeeNanoErg: Long = SigmaFiBatchingConfig.ShippedMinActionFee,
-                                 collateralArb: ZcCollateralArbConfig = ZcCollateralArbConfig.Default)
+                                 collateralArb: ZcCollateralArbConfig = ZcCollateralArbConfig.Default,
+                                 seriesEnabled: Boolean = true,
+                                 maxSeriesTxsPerPass: Int = SigmaFiBatchingConfig.ShippedMaxSeriesTxs,
+                                 maxSeriesTracked: Int = SigmaFiBatchingConfig.ShippedMaxSeriesTracked)
 
 /**
  * The `batching.sigmafi.collateralArb` block: buying a ZC lot, Dutch vault auction, sale order or matured bond and selling its
@@ -58,6 +64,9 @@ object SigmaFiBatchingConfig {
   /** The shipped floor for non-liquidation ZC actions (0.002 ERG), matching the zcs1 contract floor. */
   final val ShippedMinActionFee: Long = 2000000L
 
+  final val ShippedMaxSeriesTxs = 10
+  final val ShippedMaxSeriesTracked = 50
+
   /** Mirrors `batching.sigmafi` in application.conf; keep the two in step. */
   val Default: SigmaFiBatchingConfig = SigmaFiBatchingConfig(
     BatchingConfig.Default.copy(scanIntervalMs = 30000L, maxOrdersPerBlock = 20),
@@ -65,7 +74,13 @@ object SigmaFiBatchingConfig {
     minBatchingFeeNanoErg = ShippedMinBatchingFee,
     minActionFeeNanoErg = ShippedMinActionFee)
 
-  def apply(config: Configuration): SigmaFiBatchingConfig =
+  def apply(config: Configuration): SigmaFiBatchingConfig = {
+    def count(name: String, default: Int): Int = {
+      val key = s"batching.$Name.$name"
+      val n = config.getOptional(key)(ConfigLoader.intLoader).getOrElse(default)
+      if (n < 0) Configs.fail(key, "cannot be negative")
+      n
+    }
     SigmaFiBatchingConfig(
       BatchingConfig(config, Name, Default.batching),
       config.getOptional(s"batching.$Name.broadcastAfterBlocks")(ConfigLoader.intLoader)
@@ -74,7 +89,11 @@ object SigmaFiBatchingConfig {
         .getOrElse(Default.minBatchingFeeNanoErg),
       config.getOptional(s"batching.$Name.minActionFeeNanoErg")(ConfigLoader.longLoader)
         .getOrElse(Default.minActionFeeNanoErg),
-      ZcCollateralArbConfig(config, s"batching.$Name"))
+      ZcCollateralArbConfig(config, s"batching.$Name"),
+      config.getOptional(s"batching.$Name.seriesEnabled")(ConfigLoader.booleanLoader).getOrElse(Default.seriesEnabled),
+      count("maxSeriesTxsPerPass", Default.maxSeriesTxsPerPass),
+      count("maxSeriesTracked", Default.maxSeriesTracked))
+  }
 }
 
 /**

@@ -196,7 +196,7 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
               if (isState(e)) firstToken(e).foreach(emptied += _)
             }
             added :+= record.boxId
-            record.namedHash.filterNot(h => known(h) || found.contains(h))
+            record.scriptHash.filterNot(h => known(h) || found.contains(h))
               .foreach(h => tx.carried.get(h).foreach(tree => found += h -> tree))
           }
         }
@@ -311,15 +311,18 @@ object ZcBook {
 
   /**
    * Eviction score for `e`: state boxes always outrank non-state boxes, and SigUSD holdings add a conservative
-   * ERG-equivalent floor so low-ERG SigUSD positions are not evicted by dust spam.
+   * ERG-equivalent floor so low-ERG SigUSD positions are not evicted by dust spam. A series' slots rank as state boxes: they
+   * hold little, and a pool missing one is not worked.
    */
   def evictionScore(e: ZcEntry): Long = {
     val sigUsd = e.record.box.assets.collect {
       case a if a.tokenId.equalsIgnoreCase(ZcContracts.SigUsdId) => BigInt(a.amount)
     }.sum
     val combined = (BigInt(e.value) + sigUsd * SigUsdRankFloorPerRaw).min(BigInt(MaxTierValue)).toLong
-    if (isState(e)) StatePriorityOffset + combined else combined
+    if (outranks(e)) StatePriorityOffset + combined else combined
   }
+
+  private def outranks(e: ZcEntry): Boolean = isState(e) || e.record.script.kind == ZcKind.SeriesSlot
 
   /** The market `e` counts towards when the book is full, or one name for the boxes every market shares. */
   private[zc] def quotaOf(e: ZcEntry): String = e.record.script.market.fold("shared")(_.name)
@@ -341,7 +344,7 @@ object ZcBook {
       if (own < share) ranks.toSeq.maxBy { case (name, set) => (set.size, name) }._2.headOption
       else ranks.toSeq.collect { case (name, set) if set.size > share || name == quotaOf(e) => set.head }.sorted.headOption
         .filter(_._1 < score)
-    lowest.filter(l => isState(e) || l._1 < StatePriorityOffset)
+    lowest.filter(l => outranks(e) || l._1 < StatePriorityOffset)
   }
 
   private[zc] def ranked(ranks: Map[String, TreeSet[(Long, String)]], e: ZcEntry): Map[String, TreeSet[(Long, String)]] = {

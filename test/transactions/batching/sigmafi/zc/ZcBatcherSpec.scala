@@ -484,7 +484,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
 
       built.txs should have size 1
       built.txs.head._1.spentIds shouldBe Set(agedMatured.boxId)
-      built.txs.head._1.feeBox.value shouldBe Reserve - Parameters.MinFee
+      built.txs.head._1.feeBox.get.value shouldBe Reserve - Parameters.MinFee
     }
   }
 

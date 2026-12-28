@@ -24,12 +24,13 @@ import scala.util.Try
  * One completed ZC exchange: a new bond from an order (`kind` "new"), or an ask purchase of a bond unit ("resale")
  * or of shares ("shares"). Values are at the fill: `cost` paid, `face` the repayment it buys, `blocksLeft` to maturity.
  * `id` is the transaction id and the input index of the order or ask, so it is stable. `loanMarket` names the bond's
- * market when a claim sold for another currency; `face` is then in the bond's currency, and there is no yield.
+ * market when a claim sold for another currency; `face` is then in the bond's currency, and there is no yield. `seriesId` is
+ * the series that lent, when `via` is "series".
  */
 final case class ZcFill(id: String, txId: String, height: Int, timestamp: Long, market: String, kind: String, via: String,
                         offerId: Option[String], sourceId: String, bondId: String, blocksLeft: Long, cost: Long,
                         face: Long, yieldBps: Option[Long], maturity: Long, coverBps: Option[Long],
-                        loanMarket: Option[String] = None)
+                        loanMarket: Option[String] = None, seriesId: Option[String] = None)
 
 object ZcFill {
   implicit val format: OFormat[ZcFill] = Json.format[ZcFill]
@@ -178,6 +179,13 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
     txs.foreach { tx =>
       val first = tx.inputs.headOption.map(_.boxId)
       val offerMatch = viaOffer(tx)
+      // A series lends when the unit goes into a slot of the pool this transaction moves on
+      lazy val outputsRead = tx.outputs.flatMap(o => ZcBoxes.read(o))
+      def seriesFor(asset: String): Option[String] = outputsRead.collectFirst { case s: ZcSeriesSlot if s.asset.contains(asset) => s }
+        .filter(s => outputsRead.exists { case p: ZcSeriesPool => p.unitId == s.unitId && p.slotToken == s.marker.tokenId; case _ => false })
+        .map(_.unitId)
+      def via(asset: String): (String, Option[String]) = if (offerMatch.isDefined) "offer" -> None
+        else seriesFor(asset).fold[(String, Option[String])]("wallet" -> None)(id => "series" -> Some(id))
       val inputBoxCache = scala.collection.mutable.HashMap.empty[String, Option[_root_.node.model.NodeBox]]
       def lookupInputBox(boxId: String): Option[_root_.node.model.NodeBox] =
         inputBoxCache.getOrElseUpdate(boxId, node.indexedBoxById(boxId).get.map(_.box))
@@ -189,10 +197,11 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
           val principal = if (b.market.tokenId.isEmpty) b.terms(1) else b.principalTokens.headOption.fold(0L)(_.amount)
           val left = b.maturity - h.height
           bonds += b.asset -> BondFacts(b.market.name, b.repayment, b.maturity)
+          val (how, series) = via(b.asset)
           fills :+= ZcFill(s"${tx.id}:0", tx.id, h.height, h.timestamp, b.market.name, "new",
-            if (offerMatch.isDefined) "offer" else "wallet", offerMatch, b.asset, b.asset, left, principal,
+            how, offerMatch, b.asset, b.asset, left, principal,
             b.repayment, ZcPricing.yieldBps(BigInt(b.repayment), BigInt(principal), left), b.maturity,
-            oracleCover(tx, ZcBondTerms.of(b)))
+            oracleCover(tx, ZcBondTerms.of(b)), seriesId = series)
         }
       }
       // A share mint: a share vault holding N+1 of INPUTS(0)'s id
@@ -253,11 +262,12 @@ final class ZcFills(settings: ZcConfig, openStore: () => ZcFillStore, api: () =>
                   seenAsks += askId
                   val face = (BigInt(facts.repayment) * units / whole).toLong
                   val left = facts.maturity - h.height
+                  val (how, series) = via(asset)
                   fills :+= ZcFill(s"${tx.id}:$index", tx.id, h.height, h.timestamp, a.market.name,
-                    if (whole > 1L) "shares" else "resale", if (offerMatch.isDefined) "offer" else "wallet", offerMatch,
+                    if (whole > 1L) "shares" else "resale", how, offerMatch,
                     askId, asset, left, paid, face,
                     if (facts.market == a.market.name) ZcPricing.yieldBps(BigInt(face), BigInt(paid), left) else None,
-                    facts.maturity, None, Some(facts.market).filter(_ != a.market.name))
+                    facts.maturity, None, Some(facts.market).filter(_ != a.market.name), series)
                 }
               }
             }

@@ -26,10 +26,11 @@ import scala.util.control.NonFatal
 
 /**
  * One signed, self-funded ZC batching transaction: never spends a wallet box, pays its reward less any miner fee
- * into `feeBox`, and names every protocol box it spends so the planner never spends a box twice. `apart` makes the work of a
- * pack once more for each of its boxes, one transaction a box, for a sender whose node refuses the pack.
+ * into `feeBox`, and names every protocol box it spends so the planner never spends a box twice. `feeBox` is None for work
+ * that pays nothing itself and lets other work be paid, which only this miner's own block can carry. `apart` makes the work of
+ * a pack once more for each of its boxes, one transaction a box, for a sender whose node refuses the pack.
  */
-final case class ZcBatchTx(signed: SignedTransaction, kind: String, spentIds: Set[String], feeBox: InputUTXO,
+final case class ZcBatchTx(signed: SignedTransaction, kind: String, spentIds: Set[String], feeBox: Option[InputUTXO],
                            fees: Long, apart: Vector[(String, () => Try[ZcBatchTx])] = Vector.empty) {
   def txId: String = CandidateTx.txId(signed)
   def candidateTx: CandidateTx = CandidateTx.signed(signed, kind)
@@ -40,7 +41,7 @@ final case class ZcBatchTx(signed: SignedTransaction, kind: String, spentIds: Se
   def bundle(competitors: Set[String] = Set.empty, parents: Seq[String] = Seq.empty): CandidateBundle =
     CandidateBundle(Vector(candidateTx),
       parents.distinct.map(ChainFromPackage) ++ (if (competitors.isEmpty) Seq.empty else Seq(Supersede(competitors))),
-      Seq(CapitalEntry(CapitalOrigin.ExecutorReward, feeBox, txId)))
+      feeBox.toSeq.map(CapitalEntry(CapitalOrigin.ExecutorReward, _, txId)))
 }
 
 /**
@@ -77,6 +78,15 @@ object ZcBatchTransactions {
   final val KindPull = "sigmafi-zc-pull"
   final val KindMintWrap = "sigmafi-zc-mint-wrap"
   final val KindWrapRefresh = "sigmafi-zc-wrap-refresh"
+  final val KindSeriesMint = "sigmafi-zc-series-mint"
+  final val KindSeriesPull = "sigmafi-zc-series-pull"
+  final val KindSeriesDivide = "sigmafi-zc-series-divide"
+  final val KindSeriesSweep = "sigmafi-zc-series-sweep"
+  final val KindSeriesFill = "sigmafi-zc-series-fill"
+  final val KindSeriesLend = "sigmafi-zc-series-lend"
+  final val KindSeriesRenew = "sigmafi-zc-series-renew"
+  final val KindSeriesRefresh = "sigmafi-zc-series-refresh"
+  final val KindSeriesRefund = "sigmafi-zc-series-refund"
 
   /** Most pieces packed into one transaction, matching zcs1 (`StandardBatch.PackLimit`). */
   final val PackLimit = 20
@@ -114,6 +124,15 @@ object ZcBatchTransactions {
   private def payable(ctx: BlockchainContext, outputs: Seq[UTXO]): Unit = outputs.zipWithIndex.foreach { case (o, i) =>
     ZcSizing.refusal(ctx, o, floor = 0L).foreach(r => throw new UnpayableOutput(s"output $i would be $r")) }
 
+  /**
+   * Signs `spend`, one operation of a series pool, paying `feeTo` what it leaves over the miner fee. One that leaves exactly
+   * nothing is signed without an output for it, which needs no miner fee either.
+   */
+  def signSeries(ctx: BlockchainContext, wallet: NodeWallet, spend: ZcUserTransactions.ZcSpend, feeTo: Contract, minerFee: Long,
+                 height: Int, kind: String): ZcBatchTx =
+    signSelfFunded(ctx, wallet, spend.inputs, spend.outputs, feeTo, ZcSeriesTransactions.reward(spend), minerFee, height, kind,
+      spend.inputs.map(_.id.toString).toSet, spend.dataInputs, spend.burn, spend.named)
+
   /** Signs a self-funded transaction at `height`, asserting zero change and node output minimums. */
   private def signSelfFunded(ctx: BlockchainContext, wallet: NodeWallet, inputs: Seq[InputUTXO], outputs: Seq[UTXO],
                              feeTo: Contract, reward: Long, minerFee: Long, height: Int, kind: String,
@@ -121,9 +140,9 @@ object ZcBatchTransactions {
                              burn: Seq[Token] = Seq.empty, named: Seq[Contract] = Seq.empty): ZcBatchTx = {
     require(minerFee >= 0L, "miner fee cannot be negative")
     val net = reward - minerFee
-    require(net >= MinBox, s"reward $reward does not cover miner fee $minerFee and a minimum output")
-    val feeOut = UTXO(feeTo, net, creationHeight = Some(height))
-    val allOutputs = outputs :+ feeOut
+    val unpaid = reward == 0L && minerFee == 0L
+    require(unpaid || net >= MinBox, s"reward $reward does not cover miner fee $minerFee and a minimum output")
+    val allOutputs = if (unpaid) outputs else outputs :+ UTXO(feeTo, net, creationHeight = Some(height))
     payable(ctx, allOutputs)
     val finalInputs = ZcUserTransactions.disclosedAll(inputs, allOutputs, named)
     val unsigned = TxBuilder(ctx)
@@ -136,11 +155,15 @@ object ZcBatchTransactions {
     val expectedOutputs = allOutputs.size + (if (minerFee > 0L) 1 else 0)
     require(signed.getOutputsToSpend.size == expectedOutputs,
       s"$kind produced ${signed.getOutputsToSpend.size} outputs, expected $expectedOutputs (no change allowed)")
-    val feeBox = InputUTXO(signed.getOutputsToSpend.get(outputs.size))
-    require(feeBox.value == net && feeBox.tokens.isEmpty,
-      s"$kind reward output holds ${feeBox.value} nanoERG and ${feeBox.tokens.size} token(s), expected $net")
+    val feeBox = if (unpaid) None else Some(InputUTXO(signed.getOutputsToSpend.get(outputs.size)))
+    require(feeBox.forall(b => b.value == net && b.tokens.isEmpty),
+      s"$kind reward output holds ${feeBox.map(_.value)} nanoERG and ${feeBox.map(_.tokens.size)} token(s), expected $net")
     ZcBatchTx(signed, kind, spentIds, feeBox, reward)
   }
+
+  /** The boxes `tx` reads and does not spend. */
+  def dataInputIds(tx: ZcBatchTx): Seq[String] =
+    tx.signed.asInstanceOf[org.ergoplatform.appkit.impl.SignedTransactionImpl].getTx.dataInputs.map(d => Hex.toHexString(d.boxId))
 
   /** Converts a signed output back to a `NodeBox` so a chained fill can read it as a live ZC record. */
   def nodeBoxOf(out: InputBox, txId: String, index: Int): NodeBox =
@@ -189,6 +212,13 @@ object ZcBatchTransactions {
     require(fee > 0L, "ask carries no refund fee above MinBox")
     val refund = UTXO(seller, MinBox, input.tokens, Seq(bytes(ask.boxId)))
     ZcPiece(ask.boxId, i => input.withCtxVar(0.toByte, int(i)), Seq(refund), fee)
+  }
+
+  /** Refunding an expired resting series order to `owner` for its batcher fee. */
+  def seriesRefundPiece(order: ZcSeriesIntent, input: InputUTXO, owner: Contract): ZcPiece = {
+    require(input.id.toString == order.boxId, "series order input does not match its id")
+    val refund = UTXO(owner, order.box.value - order.fee, input.tokens, Seq(bytes(order.boxId)))
+    ZcPiece(order.boxId, i => input.withCtxVar(0.toByte, int(i)), Seq(refund), order.fee)
   }
 
   /** Refunding an expired lot auction to `seller` for its refund fee. */
@@ -449,7 +479,7 @@ object ZcBatchTransactions {
     val feeBox = InputUTXO(signed.getOutputsToSpend.get(outputs.size))
     require(feeBox.value == net && feeBox.tokens.isEmpty,
       s"$kind reward output holds ${feeBox.value} nanoERG and ${feeBox.tokens.size} token(s), expected $net")
-    ZcBatchTx(signed, kind, spentIds, feeBox, reward)
+    ZcBatchTx(signed, kind, spentIds, Some(feeBox), reward)
   }
 
   /**

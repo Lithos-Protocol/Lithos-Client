@@ -115,7 +115,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val first = ZcBatchTransactions.matchOrder(ctx, wallet, offer, offerIn, order1, order1In, borrower, lender,
         order1.terms(3), order1.principal, oracle, feeTo, minerFee = 0L, height = h)
       first.tx.fees shouldBe Fee
-      first.tx.feeBox.value shouldBe Fee
+      first.tx.feeBox.get.value shouldBe Fee
       first.tx.candidateTx.kind shouldBe ZcBatchTransactions.KindMatchOrder
       first.nextOffer.predecessor shouldBe Some(offer.boxId)
       read[ZcBond](out(first.tx.signed, 1)).asset shouldBe order1.boxId
@@ -123,7 +123,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       // Chain second fill directly off first.nextOfferInput, with a broadcast miner fee
       val second = ZcBatchTransactions.matchOrder(ctx, wallet, first.nextOffer, first.nextOfferInput, order2, order2In,
         borrower, lender, order2.terms(3), order2.principal, oracle, feeTo, minerFee = Parameters.MinFee, height = h)
-      second.tx.feeBox.value shouldBe Fee - Parameters.MinFee
+      second.tx.feeBox.get.value shouldBe Fee - Parameters.MinFee
       second.nextOffer.predecessor shouldBe Some(first.nextOffer.boxId)
     }
   }
@@ -189,7 +189,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
         seller, lender, units = 1L, price = Erg, bondIn, oracle, originBytes, None, feeTo, minerFee = 0L, height = h)
       matched.nextAsk shouldBe None
       matched.tx.fees shouldBe Fee + 3000000L
-      matched.tx.feeBox.value shouldBe Fee + 3000000L
+      matched.tx.feeBox.get.value shouldBe Fee + 3000000L
       ZcBoxes.payoutTag(out(matched.tx.signed, 0)) shouldBe Some(ask.boxId -> 1L)
     }
   }
@@ -281,13 +281,13 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val packed = ZcBatchTransactions.pack(ctx, wallet, pieces, feeTo, minerFee = 0L, height = h)
       val expectedReward = Reserve + Reserve + Fee + Fee + Fee + Fee + RefreshBounty
       packed.fees shouldBe expectedReward
-      packed.feeBox.value shouldBe expectedReward
+      packed.feeBox.get.value shouldBe expectedReward
       packed.spentIds.size shouldBe 7
       packed.candidateTx.kind shouldBe ZcBatchTransactions.KindPack
 
       // Broadcast variant with 0.001 ERG miner fee
       val broadcast = ZcBatchTransactions.pack(ctx, wallet, pieces, feeTo, minerFee = Parameters.MinFee, height = h)
-      broadcast.feeBox.value shouldBe expectedReward - Parameters.MinFee
+      broadcast.feeBox.get.value shouldBe expectedReward - Parameters.MinFee
     }
   }
 

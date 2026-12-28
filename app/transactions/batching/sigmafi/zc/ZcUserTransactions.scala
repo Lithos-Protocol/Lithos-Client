@@ -50,13 +50,13 @@ object ZcUserTransactions {
 
   def hashOf(tree: Array[Byte]): String = Hex.toHexString(Blake2b256.hash(tree))
 
-  private def bytes(hex: String): ErgoValue[_] = ErgoValue.of(Colls.fromArray(Hex.decode(hex)), scalaByteType)
-  private def raw(b: Array[Byte]): ErgoValue[_] = ErgoValue.of(Colls.fromArray(b), scalaByteType)
-  private def longs(xs: Seq[Long]): ErgoValue[_] = ErgoValue.of(Colls.fromArray(xs.toArray), scalaLongType)
-  private def int(i: Int): ErgoValue[_] = ErgoValue.of(i)
-  private def byte(b: Byte): ErgoValue[_] = ErgoValue.of(b)
-  private def long(l: Long): ErgoValue[_] = ErgoValue.of(l)
-  private def utf8(texts: Seq[String]): Seq[ErgoValue[_]] = texts.map(t => raw(t.getBytes(UTF_8)))
+  private[zc] def bytes(hex: String): ErgoValue[_] = ErgoValue.of(Colls.fromArray(Hex.decode(hex)), scalaByteType)
+  private[zc] def raw(b: Array[Byte]): ErgoValue[_] = ErgoValue.of(Colls.fromArray(b), scalaByteType)
+  private[zc] def longs(xs: Seq[Long]): ErgoValue[_] = ErgoValue.of(Colls.fromArray(xs.toArray), scalaLongType)
+  private[zc] def int(i: Int): ErgoValue[_] = ErgoValue.of(i)
+  private[zc] def byte(b: Byte): ErgoValue[_] = ErgoValue.of(b)
+  private[zc] def long(l: Long): ErgoValue[_] = ErgoValue.of(l)
+  private[zc] def utf8(texts: Seq[String]): Seq[ErgoValue[_]] = texts.map(t => raw(t.getBytes(UTF_8)))
 
   def bytesList(items: Seq[Array[Byte]]): ErgoValue[_] =
     ErgoValue.of(Colls.fromArray(items.map(i => Colls.fromArray(i)).toArray)(sigma.collRType(sigma.ByteType)),
@@ -69,11 +69,11 @@ object ZcUserTransactions {
 
   private def tokens(r: ZcRecord): Seq[Token] = r.box.assets.map(a => Token(ErgoId.create(a.tokenId), a.amount))
 
-  private def token(id: String, n: Long): Token = Token(ErgoId.create(id), n)
+  private[zc] def token(id: String, n: Long): Token = Token(ErgoId.create(id), n)
 
   private def contract(r: ZcRecord): Contract = r.script.contract
 
-  private def script(kind: ZcKind, market: Option[ZcMarket]): Contract = ZcContracts.script(kind, market).contract
+  private[zc] def script(kind: ZcKind, market: Option[ZcMarket]): Contract = ZcContracts.script(kind, market).contract
 
   // ─── spends ────────────────────────────────────────────────────────────────
 

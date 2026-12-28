@@ -329,6 +329,59 @@ class ZcCollateralArbSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  // ─── series lots ───────────────────────────────────────────────────────────
+
+  /** A defaulted loan of `market` repaying `face`, at auction for `since` blocks: from 300% to 90% over 360, held to 1,080. */
+  private def auctioned(ctx: BlockchainContext, h: Int, market: ZcMarket, face: Long, since: Long, tokens: Token*): ZcSeriesSlot = {
+    val sweepFee = 2000000L
+    read[ZcSeriesSlot](nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.SeriesSlot, Some(market)).contract, 2 * MinBox + sweepFee +
+      (if (market.tokenId.isEmpty) Erg / 10 else Erg / 5), tok("ad" * 32, 1L) +: tokens, Seq(bytes(""), bytes(""), bytes(""),
+      bytes("be" * 32 + Hex.toHexString(borrower.hashedPropBytes) + ZcSeries.standardRules(market).settlement),
+      longs(face, face * 9 / 10, 2000000L, sweepFee, 30000L, 9000L, 360L, 1080L, 360L, h.toLong - since, 0L, 50000000L, face * 21 / 20, 0L),
+      byte(1)), Some(h - 20)))))
+  }
+
+  "A series' lot" should "be bought once its price falls under its collateral, in both markets, the borrower getting what is over the debt" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val pSigUsd = poolEntry(nativePool(ctx, arbId(1), SigUsd, 1000 * Erg, 200000L)) // 200 cents ~= 1 ERG
+      val pA = poolEntry(nativePool(ctx, arbId(2), TokenA, 1000 * Erg, 1000000L)) // 1000 TokenA ~= 1 ERG
+      def plan(s: ZcSeriesSlot) = {
+        val pools = Seq(pSigUsd, pA)
+        ZcCollateralArb.bestPlan(bookOf(h - 1, s.box), Seq.empty, pools.map(p => p.nft -> p.pool).toMap, _ => Some(borrower), h, 15 * Erg,
+          MinBox, 6, 100000L, Set.empty).map { case (found, _) =>
+          val stake = SigmaFiBoxes.input(arbStakeBox(ctx, wallet, 20 * Erg), ctx).get
+          val (legs, _, carry, profit) = ZcCollateralArb.sign(ctx, wallet, found,
+            nft => SigmaFiBoxes.input(pools.find(_.nft == nft).get.box, ctx).get, stake, h, profitTo, MinBox).get
+          (carry.value, carry.tokens, profit.value) shouldBe ((stake.value, Seq.empty, found.netProfit))
+          found.target.asInstanceOf[ZcSlotTarget] -> legs
+        }
+      }
+      // $4 or 2 ERG owed, on about 3 ERG of TokenA: too dear at the opening's 300%, under it after the fall
+      Seq(ZcMarket.Erg -> 2 * Erg, ZcMarket.SigUsd -> 400L).foreach { case (m, face) => withClue(s"$m: ") {
+        def at(since: Long) = auctioned(ctx, h, m, face, since, tok(TokenA, 3100L))
+        plan(at(10L)) shouldBe None
+        val s = at(300L)
+        val (target, legs) = plan(s).get
+        target.kept shouldBe s.owed
+        target.surplus should be > 0L
+        val leg = legs.find(_.getSignedInputs.get(0).getId.toString == s.boxId).get
+        val next = read[ZcSeriesSlot](out(leg, 0))
+        (next.ready, ZcSeriesMath.held(next)) shouldBe ((true, BigInt(target.kept)))
+        val back = out(leg, 1)
+        back.ergoTree shouldBe borrower.ergoTreeHex
+        (if (m.tokenId.isEmpty) back.value else back.assets.head.amount) shouldBe target.surplus
+        // A borrower who cannot be found keeps no one from the lot once nothing is due to them
+        val late = plan(at(1200L)).get._1
+        (late.borrower, late.surplus) shouldBe ((None, 0L))
+      }}
+      // A rule this client does not know prices it: nobody buys before the contract's own last resort
+      val odd = at0(ctx, h)
+      ZcCollateralArb.evaluateSlot(odd, Map.empty, _ => Some(borrower), h.toLong, 15 * Erg, 6, 100000L, ZcAssetPricer.Default) shouldBe None
+    }
+  }
+  private def at0(ctx: BlockchainContext, h: Int): ZcSeriesSlot = auctioned(ctx, h, ZcMarket.Erg, Erg, 1000L, tok(TokenA, 9000L)).copy(settlement = "ab" * 32)
+
   // ─── strict profit-safety & refusal tests ──────────────────────────────────
 
   "Profit safety" should "refuse unprofitable auctions, unpriced-only baskets, self-currency lots and sweep-cost losses" in {

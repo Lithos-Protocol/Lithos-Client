@@ -226,7 +226,53 @@ private[stats] object BatchingStatistics {
     if (inputs.isEmpty || tx.outputs.size < 2) return Vector.empty
     zcOfferMatch(tx, inputs, minerTree)
       .orElse(zcStandalone(tx, inputs, minerTree))
+      .orElse(zcSeries(tx, inputs, minerTree))
       .getOrElse(zcPacked(tx, inputs, minerTree))
+  }
+
+  /**
+   * One step of a series pool's work, a mint of one, or the refund of a protected deposit, by a sender who added no box of
+   * their own. What the inputs hold over the outputs the contracts require is the fee, and never more than the step pays: a
+   * holder's own deposit or redemption brings a wallet box, and a lot's buyer pays for it, so neither counts.
+   */
+  private def zcSeries(tx: BlockTx, inputs: Seq[Option[TxOutput]], minerTree: String): Option[Vector[BatchingFee]] = {
+    val boxes = inputs.flatten
+    val records = boxes.flatMap(b => ZcBoxes.read(box(b)))
+    if (records.size != inputs.size || !inputs.indices.forall(notRented(tx, _))) return None
+    val step: Option[(String, BigInt)] = records match {
+      case Seq(r: ZcSeriesRequest) => Some(r.boxId -> BigInt(r.mintFee))
+      case Seq(o: ZcSeriesProtected) => Some(o.boxId -> BigInt(o.refundFee))
+      case Seq(s: ZcSeriesSlot) if extInt(tx, 0, "9").isDefined => Some(s.boxId -> BigInt(ZcPricing.RefreshBounty))
+      case Seq(s: ZcSeriesSlot) if ZcSeriesMath.cashLot(s) => Some(s.boxId -> (BigInt(s.box.value) - s.sweepFee - ZcBoxes.MinBox))
+      case Seq(s: ZcSeriesSlot, v: ZcSettlement) if s.asset.contains(v.asset) => Some(s.boxId -> BigInt(s.pullFee))
+      case _ => records.collect { case p: ZcSeriesPool => p } match {
+        case Seq(p) => (records.filterNot(_ eq p) match {
+          case Seq() => Some(BigInt(math.max(p.terms.sweepFee, ZcPricing.RefreshBounty)))
+          case Seq(_: ZcOrder) => Some(BigInt(p.terms.fillFee))
+          case Seq(a: ZcAsk) => Some(BigInt(p.terms.fillFee) + a.box.value)
+          case rest =>
+            val fees = rest.map {
+              case i: ZcSeriesIntent => Some(BigInt(i.fee))
+              case s: ZcSeriesSlot => Some(BigInt(s.sweepFee) + (if (s.holding) s.pullFee else 0L))
+              case _: ZcSettlement => Some(BigInt(0))
+              case _ => None
+            }
+            if (fees.contains(None)) None else Some(fees.flatten.sum)
+        }).map(p.boxId -> _)
+        case _ => None
+      }
+    }
+    val ids = boxes.map(_.id).toSet
+    val mints = records.headOption.exists(_.isInstanceOf[ZcSeriesRequest])
+    // Every box a step must make is a contract's, names the box it pays for in R4, or is a new series' first units
+    val required = tx.outputs.indices.filter(i => ZcContracts.classify(tx.outputs(i).ergoTree).isDefined ||
+      r4Id(tx.outputs(i)).exists(ids) || (mints && i == 0)).toSet
+    val gross = boxes.map(b => BigInt(b.value)).sum - required.toSeq.map(i => BigInt(tx.outputs(i).value)).sum
+    val fee = transactionFee(tx)
+    step.filter { case (_, most) => gross > 0 && gross <= most && fee <= gross }.map { case (id, _) =>
+      val local = tx.outputs.zipWithIndex.exists { case (o, i) => !required(i) && o.ergoTree == minerTree }
+      Vector(BatchingFee(tx.id, id, SigmaFiProtocol, gross.toString, fee.toString, local))
+    }
   }
 
   private def zcOfferMatch(tx: BlockTx, inputs: Seq[Option[TxOutput]], minerTree: String): Option[Vector[BatchingFee]] = {
@@ -385,6 +431,14 @@ private[stats] object BatchingStatistics {
           if out.assets == in.assets && r4Id(out).contains(o.boxId) && treeHash(out.ergoTree).contains(o.borrowerHash)
           gross = BigInt(in.value) - out.value
           if gross > 0 && gross <= o.expiryFee
+        } yield (Seq(outIdx), o.boxId, gross)
+
+        case o: ZcSeriesIntent => for {
+          outIdx <- extInt(tx, i, "0").filter(_ >= 0)
+          out <- tx.outputs.lift(outIdx)
+          if out.assets == in.assets && r4Id(out).contains(o.boxId) && treeHash(out.ergoTree).contains(o.ownerHash)
+          gross = BigInt(in.value) - out.value
+          if gross > 0 && gross <= o.fee
         } yield (Seq(outIdx), o.boxId, gross)
 
         case o: ZcOffer => for {
@@ -547,6 +601,13 @@ private[stats] object BatchingStatistics {
           BigInt(b.market.tokenId.fold(s.box.value)(id => s.proceeds.filter(_.tokenId == id).map(_.amount).sum)) >=
             ZcPricing.debtOf(b.repayment) =>
           if (tx.outputs.lift(1).exists(o => r4Id(o).contains(b.boxId) && treeHash(o.ergoTree).contains(b.borrowerHash))) 2 else 1
+      }
+
+    // A series' lot bought: its slot as cash for a sweep, then the borrower's surplus when there is one
+    case s: ZcSeriesSlot if s.auctioning && !ZcSeriesMath.cashLot(s) =>
+      tx.outputs.headOption.flatMap(o => ZcBoxes.read(box(o))).collect {
+        case next: ZcSeriesSlot if next.ready && next.box.ergoTree == s.box.ergoTree && next.marker == s.marker && next.unitId == s.unitId =>
+          if (tx.outputs.lift(1).exists(o => r4Id(o).contains(s.boxId) && treeHash(o.ergoTree).contains(s.borrowerHash))) 2 else 1
       }
 
     case a: ZcAsk if !a.priced =>

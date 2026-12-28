@@ -14,6 +14,8 @@ sealed trait ZcRecord {
   def boxId: String = box.boxId
   /** The party the box names by script hash, which zcs1 script disclosure covers. */
   def namedHash: Option[String]
+  /** The hash of the script a spend of the box may have to pay: the party it names, or the borrower behind a series' loan. */
+  def scriptHash: Option[String] = namedHash
 }
 
 /**
@@ -156,12 +158,23 @@ final case class ZcSeriesRules(policy: String, pricing: String, settlement: Stri
  * opens at 16 and falls over 18 blocks to 17, both in bps of the repayment, holds until 19, then reaches nothing over 20.
  */
 final case class ZcSeriesTerms(values: IndexedSeq[Long]) {
+  def baseBps: Long = values(0)
   def minBlocks: Long = values(1)
   def maturity: Long = values(2)
+  /** What a loan pays whoever makes it. */
+  def fillFee: Long = values(3)
   def reserve: Long = values(4)
   def floorBps: Long = values(5)
   def cutoff: Long = values(6)
+  def minLoan: Long = values(7)
   def oracleAge: Long = values(8)
+  def kinkBps: Long = values(9)
+  def kinkRateBps: Long = values(10)
+  def fullRateBps: Long = values(11)
+  /** The most of the pool that may be lent, in bps. */
+  def capBps: Long = values(12)
+  def minDeposit: Long = values(13)
+  def pullFee: Long = values(14)
   /** What a sweep pays, and what whoever opens a renewing pool's withdrawal window may keep. */
   def sweepFee: Long = values(15)
   def auctionOpeningBps: Long = values(16)
@@ -169,7 +182,22 @@ final case class ZcSeriesTerms(values: IndexedSeq[Long]) {
   def auctionFall: Long = values(18)
   def auctionHold: Long = values(19) - values(18)
   def auctionFallback: Long = values(20)
+  def maxTokens: Long = values(21)
+  /** The first lending height, or 0 to lend at once. */
+  def lendFrom: Long = values(22)
+  def loanCharge: Long = values(23)
+  def liquidationChargeBps: Long = values(24)
   def cycle: Long = values(27)
+  /** The least blocks holders have to leave between cycles. */
+  def window: Long = values(28)
+  /** The height an open withdrawal window ends at, or 0 while the series runs. */
+  def windowEnd: Long = values(29)
+  /** Blocks from the deposit cutoff to maturity, the same in every cycle. */
+  def gap: Long = maturity - cutoff
+  /** The most blocks a cycle can hold the money of someone who missed the window before it. */
+  def longestLock: Long = cycle + gap + window
+  /** Parameters only the series' own rules read. The standard rules use none. */
+  def extra: IndexedSeq[Long] = values.drop(ZcSeriesTerms.Count)
   def ergTarget: Long = values(25)
   def refillPremiumBps: Long = values(26)
   def renews: Boolean = cycle > 0L
@@ -184,11 +212,17 @@ object ZcSeriesTerms {
   private val Dates = Seq(2, 6, 22, 29)
 }
 
-/** A series waiting to be minted, whose own id becomes its units'. Holds the series' slot tokens first. */
+/**
+ * A series waiting to be minted, whose own id becomes its units'. Holds the series' slot tokens first. `ergReserve` is the
+ * ERG a SigUSD pool starts with, and `metadata` what the units are named.
+ */
 final case class ZcSeriesRequest(box: NodeBox, script: ZcScript, market: ZcMarket, creatorHash: String,
-                                 terms: ZcSeriesTerms, rules: ZcSeriesRules) extends ZcRecord {
+                                 terms: ZcSeriesTerms, rules: ZcSeriesRules, mintFee: Long, ergReserve: Long,
+                                 metadata: Seq[Array[Byte]]) extends ZcRecord {
   def namedHash: Option[String] = Some(creatorHash)
   def slotToken: NodeAsset = box.assets.head
+  /** The capital the creator starts the pool with. */
+  def seed: BigInt = if (market.tokenId.isEmpty) BigInt(box.value) - mintFee - 2L * ZcBoxes.MinBox else BigInt(box.assets(1).amount)
 }
 
 /**
@@ -201,9 +235,17 @@ final case class ZcSeriesPool(box: NodeBox, script: ZcScript, market: ZcMarket, 
   def namedHash: Option[String] = None
   def unitId: String = box.assets.head.tokenId
   def slotToken: String = box.assets(1).tokenId
+  /** The units not in circulation, which the pool holds. */
+  def held: Long = box.assets.head.amount
   /** Units in circulation. */
-  def supply: Long = ZcSeries.Issued - box.assets.head.amount
+  def supply: Long = ZcSeries.Issued - held
   def loans: Long = state(0)
+  def face: Long = state(1)
+  /** What its open loans were bought for in all. */
+  def principal: Long = state(2)
+  def slope: Long = state(3)
+  def reserves: Long = state(4)
+  def empty: Boolean = loans == 0L
   private def erg: Boolean = market.tokenId.isEmpty
   /** What it holds of its currency now. */
   def cash: Long = if (erg) box.value - ZcBoxes.MinBox else box.assets.lift(2).fold(0L)(_.amount)
@@ -212,19 +254,59 @@ final case class ZcSeriesPool(box: NodeBox, script: ZcScript, market: ZcMarket, 
 }
 
 /**
- * One loan in a series' custody. While `holding`, it has the bond unit first and the slot token after it; once pulled,
- * the slot token first. `terms` is R8: 0 the repayment, 1 the price paid, 10 the slope, 11 the reserve counted.
+ * One loan in a series' custody. `state` is R9: 0 while it is `holding` the bond unit, which is first with the slot token
+ * after it; once pulled, with the slot token first, 1 while its collateral is at auction and 2 once it is cash for a sweep.
+ * `terms` is R8: 0 the repayment, 1 the price paid, 4 to 8 the auction's opening, floor, fall, expiry and fallback, 9 its
+ * start, 10 the slope, 11 the reserve counted, 12 the most a default leaves with the series. `settlement` is the hash of the
+ * rule that divides what a default recovered.
  */
-final case class ZcSeriesSlot(box: NodeBox, script: ZcScript, market: ZcMarket, unitId: String, terms: IndexedSeq[Long],
-                              holding: Boolean) extends ZcRecord {
+final case class ZcSeriesSlot(box: NodeBox, script: ZcScript, market: ZcMarket, unitId: String, borrowerHash: String,
+                              settlement: String, terms: IndexedSeq[Long], state: Byte) extends ZcRecord {
+  /** The borrower does not own the box, so it is no party's: only its surplus may have to be paid. */
   def namedHash: Option[String] = None
+  override def scriptHash: Option[String] = Some(borrowerHash)
+  def holding: Boolean = state == 0
+  def auctioning: Boolean = state == 1
+  def ready: Boolean = state == 2
   /** The bond it holds a unit of, before its pull. */
   def asset: Option[String] = if (holding) box.assets.headOption.map(_.tokenId) else None
   def marker: NodeAsset = box.assets(if (holding) 1 else 0)
   def face: Long = terms(0)
   def price: Long = terms(1)
+  def pullFee: Long = terms(2)
+  def sweepFee: Long = terms(3)
+  def start: Long = terms(9)
   def slope: Long = terms(10)
   def reserve: Long = terms(11)
+  def owed: Long = terms(12)
+}
+
+/**
+ * A resting order for a series pool. `terms` is R6: 0 the action (0 deposits, 1 redeems once every loan is swept, 2 redeems
+ * from maturity whatever is left), 1 the least it accepts, in units or in the pool's currency, 2 its batcher's fee, 3 its expiry.
+ */
+final case class ZcSeriesIntent(box: NodeBox, script: ZcScript, market: ZcMarket, ownerHash: String, unitId: String,
+                                terms: IndexedSeq[Long]) extends ZcRecord {
+  def namedHash: Option[String] = Some(ownerHash)
+  def deposit: Boolean = terms(0) == 0L
+  /** Whether it redeems even while loans are not swept, giving them up. */
+  def early: Boolean = terms(0) == 2L
+  def minimum: Long = terms(1)
+  def fee: Long = terms(2)
+  def expiry: Long = terms(3)
+  /** Capital to lend, or units to redeem. */
+  def amount: Long = if (deposit && market.tokenId.isEmpty) box.value - fee - ZcBoxes.MinBox else box.assets.head.amount
+}
+
+/**
+ * A deposit only a Lithos block fills, beside a proof that every loan was live one block before. This client reads it to
+ * return it once expired, and does not fill it. `terms` is R6: least units, fill fee, refund fee, expiry.
+ */
+final case class ZcSeriesProtected(box: NodeBox, script: ZcScript, market: ZcMarket, ownerHash: String, unitId: String,
+                                   terms: IndexedSeq[Long]) extends ZcRecord {
+  def namedHash: Option[String] = Some(ownerHash)
+  def refundFee: Long = terms(2)
+  def expiry: Long = terms(3)
 }
 
 /** The USD oracle pool box: R4 the price in nanoERG per USD, R5 its epoch. */
@@ -273,8 +355,8 @@ object ZcBoxes {
       case ZcKind.SeriesMint => seriesRequest(box, script)
       case ZcKind.SeriesPool => seriesPool(box, script)
       case ZcKind.SeriesSlot => seriesSlot(box, script)
-      // Resting series orders are not read
-      case ZcKind.SeriesIntent | ZcKind.SeriesProtected => None
+      case ZcKind.SeriesIntent => seriesIntent(box, script)
+      case ZcKind.SeriesProtected => seriesProtected(box, script)
     }
   }.toOption.flatten
 
@@ -417,10 +499,11 @@ object ZcBoxes {
     m <- market(script)
     hashes <- bytes(box, 7).map(hex) if hashes.length == 256
     config <- longs(box, 8) if seriesTermsShape(config.length - 2)
+    metadata <- bytesList(box, 9) if metadata.size == 3
     if box.assets.size == (if (m.tokenId.isEmpty) 1 else 2) && box.assets.head.amount == Long.MaxValue
     if m.tokenId.forall(_ == box.assets(1).tokenId)
   } yield ZcSeriesRequest(box, script, m, hashes.take(64), ZcSeriesTerms(config.drop(2)),
-    ZcSeriesRules(hashes.slice(64, 128), hashes.slice(128, 192), hashes.drop(192)))
+    ZcSeriesRules(hashes.slice(64, 128), hashes.slice(128, 192), hashes.drop(192)), config(0), config(1), metadata)
 
   /**
    * R6 is what the pool trusts: its policy, slot script, intent script, pricing and settlement. One that names another
@@ -447,9 +530,29 @@ object ZcBoxes {
     terms <- longs(box, 8) if terms.length >= SlotTerms && terms.length <= SlotTerms + ZcSeriesTerms.Most - ZcSeriesTerms.Count
     state <- byte(box, 9) if state >= 0 && state <= 2
     if box.assets.size >= (if (state == 0) 2 else 1)
-  } yield ZcSeriesSlot(box, script, m, ids.take(64), terms, state == 0)
+  } yield ZcSeriesSlot(box, script, m, ids.take(64), ids.slice(64, 128), ids.drop(128), terms, state)
 
   private final val SlotTerms = 14
+
+  /** A resting order its own script and the pool's would both take: its tokens, fee and minimum as its action needs them. */
+  private def seriesIntent(box: NodeBox, script: ZcScript): Option[ZcSeriesIntent] = for {
+    m <- market(script)
+    owner <- bytes(box, 4).map(hex) if owner.length == 64
+    unit <- bytes(box, 5).map(hex) if unit.length == 64
+    terms <- longs(box, 6) if terms.length == 4 && terms(0) >= 0L && terms(0) <= 2L
+    if terms(1) >= (if (terms(0) == 2L) 1L else 0L) && terms(2) >= ZcPricing.MinBatchingFee && terms(2) <= box.value - MinBox
+    if (if (terms(0) != 0L) box.assets.size == 1 && box.assets.head.tokenId == unit
+        else if (m.tokenId.isEmpty) box.assets.isEmpty && terms(2) < box.value - MinBox
+        else box.assets.size == 1 && m.tokenId.contains(box.assets.head.tokenId))
+  } yield ZcSeriesIntent(box, script, m, owner, unit, terms)
+
+  private def seriesProtected(box: NodeBox, script: ZcScript): Option[ZcSeriesProtected] = for {
+    m <- market(script)
+    owner <- bytes(box, 4).map(hex) if owner.length == 64
+    ids <- bytes(box, 5).map(hex) if ids.length == 128
+    terms <- longs(box, 6) if terms.length == 4
+    if m.tokenId.fold(box.assets.isEmpty)(id => box.assets.size == 1 && box.assets.head.tokenId == id)
+  } yield ZcSeriesProtected(box, script, m, owner, ids.take(64), terms)
 
   // ─── registers ───────────────────────────────────────────────────────────
 

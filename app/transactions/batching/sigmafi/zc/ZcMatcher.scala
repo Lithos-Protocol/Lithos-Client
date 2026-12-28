@@ -9,7 +9,7 @@ final case class ZcOpen[A <: ZcRecord](record: A, pending: Boolean) {
 
 /**
  * One tracker snapshot sorted for the market reads: every open box by kind, the state box of each bond asset, share,
- * receipt and series unit, each series' slots by its slot token, and the oracle. `currentOracle` is the box a trade
+ * receipt and series unit, each series' slots by its slot token, the orders resting for series, and the oracle. `currentOracle` is the box a trade
  * reads: the one pending refresh's successor (`oraclePending`), else the confirmed box. `oracle` is the same, but None while competing refreshes spend the
  * confirmed box (`refreshPending`), since nothing can tell which of them will confirm.
  */
@@ -19,7 +19,9 @@ final case class ZcMarketBook(view: ZcView, orders: Vector[ZcOpen[ZcOrder]], ask
                               bonds: Map[String, ZcOpen[ZcBond]], settlements: Map[String, ZcOpen[ZcSettlement]],
                               shareVaults: Map[String, ZcOpen[ZcShareVault]], wrapVaults: Map[String, ZcOpen[ZcWrapVault]],
                               pools: Map[String, ZcOpen[ZcSeriesPool]],
-                              slots: Map[String, Vector[ZcOpen[ZcSeriesSlot]]]) {
+                              slots: Map[String, Vector[ZcOpen[ZcSeriesSlot]]],
+                              seriesRequests: Vector[ZcOpen[ZcSeriesRequest]], seriesOrders: Vector[ZcOpen[ZcSeriesIntent]],
+                              protectedOrders: Vector[ZcOpen[ZcSeriesProtected]]) {
   def height: Int = view.book.height
   def revision: Long = view.revision
   def currentOracle: Option[ZcOracle] = view.oracle
@@ -39,6 +41,9 @@ object ZcMarketBook {
     val shareRequests = Vector.newBuilder[ZcOpen[ZcShareRequest]]
     val wrapRequests = Vector.newBuilder[ZcOpen[ZcWrapRequest]]
     val slots = Vector.newBuilder[ZcOpen[ZcSeriesSlot]]
+    val seriesRequests = Vector.newBuilder[ZcOpen[ZcSeriesRequest]]
+    val seriesOrders = Vector.newBuilder[ZcOpen[ZcSeriesIntent]]
+    val protectedOrders = Vector.newBuilder[ZcOpen[ZcSeriesProtected]]
     val states = Vector.newBuilder[(String, ZcOpen[ZcRecord])]
     view.open.foreach { case (record, pending) =>
       record match {
@@ -49,6 +54,9 @@ object ZcMarketBook {
         case r: ZcShareRequest => shareRequests += ZcOpen(r, pending)
         case r: ZcWrapRequest => wrapRequests += ZcOpen(r, pending)
         case r: ZcSeriesSlot => slots += ZcOpen(r, pending)
+        case r: ZcSeriesRequest => seriesRequests += ZcOpen(r, pending)
+        case r: ZcSeriesIntent => seriesOrders += ZcOpen(r, pending)
+        case r: ZcSeriesProtected => protectedOrders += ZcOpen(r, pending)
         case r if ZcBook.StateKinds.contains(r.script.kind) =>
           r.box.assets.headOption.foreach(t => states += t.tokenId -> ZcOpen(r, pending))
         case _ =>
@@ -61,7 +69,8 @@ object ZcMarketBook {
       b.result().sortBy(_.boxId)
     ZcMarketBook(view, byId(orders), byId(asks), byId(offers), byId(lots), byId(shareRequests), byId(wrapRequests),
       only { case b: ZcBond => b }, only { case s: ZcSettlement => s }, only { case v: ZcShareVault => v },
-      only { case v: ZcWrapVault => v }, only { case p: ZcSeriesPool => p }, slots.result().groupBy(_.record.marker.tokenId))
+      only { case v: ZcWrapVault => v }, only { case p: ZcSeriesPool => p }, slots.result().groupBy(_.record.marker.tokenId),
+      byId(seriesRequests), byId(seriesOrders), byId(protectedOrders))
   }
 }
 

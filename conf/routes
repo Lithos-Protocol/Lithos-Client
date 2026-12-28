@@ -272,6 +272,8 @@ GET  /sigmafi/zc/matches/:id                   controllers.ZcApiController.match
 + nocsrf
 POST /sigmafi/zc/simulate                       controllers.ZcApiController.simulate(ifRevision: Option[Long])
 GET  /sigmafi/zc/auctions                       controllers.ZcApiController.auctions(market: Option[String], markets: Option[String], ifRevision: Option[Long])
+GET  /sigmafi/zc/series                         controllers.ZcApiController.series(market: Option[String], cursor: Option[String], limit: Option[Int], ifRevision: Option[Long])
+GET  /sigmafi/zc/series/:id                     controllers.ZcApiController.seriesById(id: String, ifRevision: Option[Long])
 GET  /sigmafi/zc/lookup/:id                     controllers.ZcApiController.lookup(id: String, markets: Option[String], ifRevision: Option[Long])
 GET  /sigmafi/zc/search                         controllers.ZcApiController.search(q: String, markets: Option[String], ifRevision: Option[Long])
 + nocsrf
@@ -337,9 +339,29 @@ POST /sigmafi/zc/bonds/:assetId/liquidate/check controllers.ZcApiController.chec
 + nocsrf
 POST /sigmafi/zc/bonds/:assetId/liquidate       controllers.ZcApiController.liquidate(assetId: String)
 + nocsrf
+POST /sigmafi/zc/bonds/:assetId/collateral/buy/check controllers.ZcApiController.checkBuyCollateral(assetId: String)
++ nocsrf
+POST /sigmafi/zc/bonds/:assetId/collateral/buy  controllers.ZcApiController.buyCollateral(assetId: String)
++ nocsrf
 POST /sigmafi/zc/bonds/:assetId/extinguish/check controllers.ZcApiController.checkExtinguish(assetId: String)
 + nocsrf
 POST /sigmafi/zc/bonds/:assetId/extinguish      controllers.ZcApiController.extinguish(assetId: String)
++ nocsrf
+POST /sigmafi/zc/series/:seriesId/deposit/check controllers.ZcApiController.checkDepositSeries(seriesId: String)
++ nocsrf
+POST /sigmafi/zc/series/:seriesId/deposit       controllers.ZcApiController.depositSeries(seriesId: String)
++ nocsrf
+POST /sigmafi/zc/series/:seriesId/redeem/check  controllers.ZcApiController.checkRedeemSeries(seriesId: String)
++ nocsrf
+POST /sigmafi/zc/series/:seriesId/redeem        controllers.ZcApiController.redeemSeries(seriesId: String)
++ nocsrf
+POST /sigmafi/zc/series/orders/:boxId/cancel/check controllers.ZcApiController.checkCancel(boxId: String)
++ nocsrf
+POST /sigmafi/zc/series/orders/:boxId/cancel    controllers.ZcApiController.cancel(boxId: String)
++ nocsrf
+POST /sigmafi/zc/series/positions/:boxId/buy/check controllers.ZcApiController.checkBuyPosition(boxId: String)
++ nocsrf
+POST /sigmafi/zc/series/positions/:boxId/buy    controllers.ZcApiController.buyPosition(boxId: String)
 + nocsrf
 POST /sigmafi/zc/claims/:tokenId/check          controllers.ZcApiController.checkClaim(tokenId: String)
 + nocsrf

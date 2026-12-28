@@ -56,7 +56,8 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
                     walletHoldsUnit: Boolean = false, bondMatured: Boolean = false,
                     bondOwnedByMe: Boolean = true,
                     capability: Seq[String] => Set[String] = _ => Set.empty,
-                    more: Seq[NodeBox] = Seq.empty, minted: Map[String, IndexedBox] = Map.empty): World = {
+                    more: Seq[NodeBox] = Seq.empty, minted: Map[String, IndexedBox] = Map.empty,
+                    units: Option[(String, Long)] = None): World = {
     val c = new ScriptedChain
     val (ctx0, _, wallet) = FakeNodeContext(c.api)
     val ownHash = Hex.toHexString(wallet.contract.hashedPropBytes)
@@ -99,7 +100,7 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     when(c.api.boxesWithPoolByIds(any[Seq[String]])).thenAnswer(inv =>
       Success(inv.getArgument[Seq[String]](0).flatMap(boxes.get)))
     when(c.api.walletBalancesWithUnconfirmed()).thenReturn(Success(WalletBalances(h, 5 * Erg,
-      if (walletHoldsUnit) Seq(NodeAsset(asset, 1L)) else Seq.empty)))
+      (if (walletHoldsUnit) Seq(NodeAsset(asset, 1L)) else Seq.empty) ++ units.map { case (id, n) => NodeAsset(id, n) })))
     val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
     t.poke()
     eventually(t.view.map(_.book.height) shouldBe Some(h))
@@ -232,6 +233,138 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
       "end" -> (w.order.creationHeight + 1000))
     val warnings = (w.exec.createLot(body, send = false) \ "warnings").as[Seq[String]]
     warnings.exists(_.contains("refund fee goes to the lot's buyer")) shouldBe true
+  }
+
+  "Matured collateral" should "be quoted at its price now, with what the lender, the borrower and the buyer get" in {
+    val client = FakeNodeContext.offlineClient()
+    client.execute { ctx: BlockchainContext =>
+      val w = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight - 20)
+      val h = ctx.getHeight.toLong
+      /** A bond repaying 2 ERG that matured `since` blocks ago, holding half an ERG, its 0.05 ERG reserve and a token. */
+      def matured(asset: String, since: Long, erg: Long = Erg / 2) = w.seeded(UTXO(w.script(ZcKind.Bond), erg + 50000000L,
+        Seq(w.tok(asset, 2L), w.tok("77" * 32, 9L)), Seq(bytes(asset), bytes(w.sellerHash), longs(2 * Erg, Erg, 2 * Erg, h - since, h - since - 900L, 5000000L, 0L),
+          tokens(), bytes(expr(ZcExpression.AuctionLiquidation)), longs(50000000L, h - since - 1000L, h - since))))
+      val (onSale, over, covered, young) = (matured("a1" * 32, 720L), matured("a2" * 32, 1440L), matured("a3" * 32, 0L, 3 * Erg), matured("a4" * 32, -1L))
+      val (closing, closed) = (matured("a5" * 32, 1438L), matured("a6" * 32, 1439L))
+      val exec = world(more = Seq(onSale, over, covered, young, closing, closed)).exec
+      val quote = exec.buyCollateral("a1" * 32, Json.obj(), send = false)
+      notes(quote, "refusals") shouldBe empty
+      // Half way from 300% down to the debt's 105%
+      val price = 2 * Erg * 20250L / 10000L
+      val debt = 2 * Erg * 105L / 100L
+      ((quote \ "terms" \ "price").as[String], (quote \ "terms" \ "debt").as[String]) shouldBe ((price.toString, debt.toString))
+      (quote \ "terms" \ "toLender" \ "nanoErg").as[String] shouldBe debt.toString
+      (quote \ "terms" \ "toBorrower" \ "nanoErg").as[String] shouldBe (price - debt).toString
+      // Its own ERG and its reserve pay part of the price, and this wallet is also the borrower, who gets the rest back
+      (quote \ "paysNanoErgs").as[String] shouldBe (debt - Erg / 2 - 50000000L + ZcUserTransactions.TxFee).toString
+      (quote \ "receivesTokens").as[Seq[JsObject]].map(t => (t \ "tokenId").as[String]) shouldBe Seq("77" * 32)
+      (quote \ "validThrough").as[Long] shouldBe h - 720L + 1440L - 2L
+      def refused(asset: String) = exec.buyCollateral(asset, Json.obj(), send = false)
+      Seq("a2", "a3").foreach { a =>
+        notes(refused(a * 32), "refusals").loneElement should include("can be settled now")
+        notes(refused(a * 32), "requires") shouldBe Seq("liquidate")
+      }
+      notes(refused("a4" * 32), "refusals").loneElement should include("matures at height")
+      // The next block is the sale's last, or the first after it
+      notes(refused("a5" * 32), "refusals") shouldBe empty
+      notes(refused("a6" * 32), "refusals").loneElement should include("before this could land")
+      // A sale refuses to liquidate and names this call
+      notes(exec.liquidate("a1" * 32, Json.obj(), send = false), "refusals").loneElement should include("collateral/buy")
+    }
+  }
+
+  private var lastSlot = Option.empty[ZcSeriesSlot]
+  /** A series still taking deposits, with a loan at auction when `lost`, over the write layer. */
+  private def series(lost: Boolean = false, held: Long = 0L, left: Int = 500, terms: Vector[Long] => Vector[Long] = identity,
+                     slotToken: Option[String] = None)
+                    (f: (ZcWriteExecution, ZcSeriesWorld) => Unit): Unit = {
+    val client = FakeNodeContext.offlineClient()
+    client.execute { ctx: BlockchainContext =>
+      val w = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight - 20,
+        t => terms(t.updated(6, ctx.getHeight.toLong + left)))
+      val loan = w.loan("11" * 32)
+      val cash = w.pulled(loan)
+      val slot = w.seeded(UTXO(w.script(ZcKind.SeriesSlot), cash.value, Seq(w.tok(slotToken.getOrElse(w.marker), 1L), w.tok("77" * 32, 5L)),
+        (4 to 9).map(i => org.ergoplatform.appkit.ErgoValue.fromHex(cash.additionalRegisters.get(i).get).asInstanceOf[org.ergoplatform.appkit.ErgoValue[_]])
+          .updated(4, longs(ZcBoxes.read(cash).collect { case s: ZcSeriesSlot => s }.get.terms.updated(9, ctx.getHeight - 100L): _*))))
+      lastSlot = ZcBoxes.read(slot).collect { case s: ZcSeriesSlot => s }
+      f(world(more = Seq(w.pool(if (lost) Seq(loan) else Nil), w.oracle(ctx.getHeight - 3)) ++ (if (lost) Seq(slot) else Nil),
+        minted = Map(w.units -> w.spent(w.minting)), units = if (held > 0L) Some(w.units -> held) else None).exec, w)
+    }
+  }
+
+  "A series deposit" should "quote the units it buys, and be refused past the cutoff or beside an unswept default" in {
+    val body = Json.obj("amount" -> (3 * Erg).toString)
+    series() { (exec, w) =>
+      val quote = exec.depositSeries(w.units, body, send = false)
+      notes(quote, "refusals") shouldBe empty
+      // Nothing lent yet: a nanoERG buys a unit
+      (quote \ "terms" \ "units").as[String] shouldBe (3 * Erg).toString
+      (quote \ "paysNanoErgs").as[String] shouldBe (3 * Erg + ZcUserTransactions.TxFee).toString
+      (quote \ "receivesTokens").as[Seq[JsObject]].map(t => (t \ "tokenId").as[String] -> (t \ "amount").as[String]) shouldBe Seq(w.units -> (3 * Erg).toString)
+      a[LithosStateChanged] should be thrownBy exec.depositSeries(w.units, body ++ Json.obj("minimumUnits" -> (3 * Erg + 1L).toString), send = false)
+
+      val queued = exec.depositSeries(w.units, body ++ Json.obj("queue" -> true), send = false)
+      (queued \ "terms" \ "minimumUnits").as[String] shouldBe (3 * Erg * 95L / 100L).toString
+      (queued \ "terms" \ "expiry").as[Long] shouldBe w.terms(6)
+      (queued \ "paysNanoErgs").as[String] shouldBe (3 * Erg + 5000000L + ZcBoxes.MinBox + ZcUserTransactions.TxFee).toString
+      an[api.LithosApiErrors.LithosBadRequest] should be thrownBy exec.depositSeries(w.units, body ++ Json.obj("queue" -> true, "expiry" -> (w.terms(6) + 1L)), send = false)
+      an[api.LithosApiErrors.LithosNotFound] should be thrownBy exec.depositSeries("dd" * 32, body, send = false)
+    }
+    series(left = 1) { (exec, w) => notes(exec.depositSeries(w.units, body, send = false), "refusals").loneElement should include("stopped taking deposits") }
+    series(lost = true) { (exec, w) =>
+      val refused = exec.depositSeries(w.units, body, send = false)
+      notes(refused, "refusals").loneElement should include("could pay for a loss")
+      notes(refused, "requires") shouldBe Seq("sweep")
+      notes(exec.depositSeries(w.units, body ++ Json.obj("allowUnswept" -> true), send = false), "warnings").mkString should include("could pay for a loss")
+    }
+    // A pool that renews says how long it can hold the money
+    series(terms = _.updated(27, 25000L).updated(28, 720L)) { (exec, w) =>
+      notes(exec.depositSeries(w.units, body, send = false), "warnings").mkString should (include("the series renews") and include("another cycle of 25000 blocks"))
+    }
+  }
+
+  "A series redemption" should "wait for maturity unless this wallet holds every unit, and name what leaving early gives up" in {
+    series(held = Erg) { (exec, w) =>
+      notes(exec.redeemSeries(w.units, Json.obj(), send = false), "refusals").loneElement should include("pays out from its maturity")
+      val queued = exec.redeemSeries(w.units, Json.obj("queue" -> true, "units" -> "500"), send = false)
+      ((queued \ "terms" \ "units").as[String], (queued \ "terms" \ "expiry").as[Long]) shouldBe (("500", w.maturity + 5040L))
+      an[api.LithosApiErrors.LithosBadRequest] should be thrownBy exec.redeemSeries(w.units, Json.obj("queue" -> true, "early" -> true), send = false)
+      an[api.LithosApiErrors.LithosBadRequest] should be thrownBy exec.redeemSeries(w.units, Json.obj("units" -> (Erg + 1L).toString), send = false)
+    }
+    series(held = 20 * Erg) { (exec, w) =>
+      val quote = exec.redeemSeries(w.units, Json.obj(), send = false)
+      notes(quote, "refusals") shouldBe empty
+      (quote \ "terms" \ "closes").as[Boolean] shouldBe true
+      (quote \ "receivesNanoErgs").as[String] shouldBe (20 * Erg + ZcBoxes.MinBox - ZcUserTransactions.TxFee).toString
+    }
+    series() { (exec, w) => notes(exec.redeemSeries(w.units, Json.obj(), send = false), "refusals").loneElement should include("holds no units") }
+    series(lost = true, held = 20 * Erg) { (exec, w) =>
+      notes(exec.redeemSeries(w.units, Json.obj(), send = false), "refusals").loneElement should include("pays out from its maturity") }
+  }
+
+  "A series position" should "be quoted at its auction's price, and refused when no standard pool owns it" in {
+    series(lost = true) { (exec, w) =>
+      val slot = lastSlot.get
+      val quote = exec.buyPosition(slot.boxId, Json.obj(), send = false)
+      notes(quote, "refusals") shouldBe empty
+      (quote \ "terms" \ "toSeries").as[String] shouldBe slot.owed.toString
+      (quote \ "terms" \ "items").as[Seq[JsObject]].map(t => (t \ "tokenId").as[String]) shouldBe Seq("77" * 32)
+    }
+    series(lost = true, slotToken = Some("ee" * 32)) { (exec, _) =>
+      notes(exec.buyPosition(lastSlot.get.boxId, Json.obj(), send = false), "refusals").loneElement should include("does not carry the slot token")
+    }
+  }
+
+  "A loan in a token no oracle prices" should "come with what its borrower and its lender must know" in {
+    val w = world()
+    val h = w.order.creationHeight
+    val body = Json.obj("market" -> "LIT", "pricing" -> "fixed", "principal" -> "1000000000", "repayment" -> "1100000000",
+      "timing" -> Json.obj("mode" -> "fixed", "maturity" -> (h + 50000), "exact" -> true),
+      "collateral" -> Json.obj("nanoErg" -> "3000000000"), "rule" -> Json.obj("kind" -> "maturity"))
+    val said = notes(w.exec.createOrder(body, send = false), "warnings").mkString(" ")
+    said should (include("you must hold LIT again before maturity") and include("nothing if no buyer comes") and include("able to unlock it"))
+    notes(w.exec.createOrder(body ++ Json.obj("market" -> "ERG"), send = false), "warnings").mkString should not include "you must hold"
   }
 
   "A refused write" should "answer its refusals on the check and 422 on the send" in {

@@ -154,6 +154,24 @@ class ZcMempoolArbSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "buy a series' lot in one transaction, its slot at output 1 and the borrower at output 2" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight + 1
+      val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
+      val slotIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.SeriesSlot, Some(ZcMarket.Erg)).contract, 104000000L,
+        Seq(tok("ad" * 32, 1L), tok(TokenA, 5000L)), Seq(bytes(""), bytes(""), bytes(""),
+          bytes("be" * 32 + sellerHash + ZcSeries.standardRules(ZcMarket.Erg).settlement),
+          longs(2 * Erg, 2 * Erg, 2000000L, 2000000L, 30000L, 9000L, 360L, 1080L, 360L, h.toLong - 300L, 0L, 50000000L, 2100000000L, 0L), byte(1)),
+        Some(h - 20)))
+      val (planned, tx, funding) = signed(ctx, h, pA, slotIn)
+      val target = planned.plan.target.asInstanceOf[ZcSlotTarget]
+      val next = ZcBoxes.read(ZcBatchTransactions.nodeBoxOf(outputs(tx)(1), "00" * 32, 1)).get.asInstanceOf[ZcSeriesSlot]
+      (next.ready, ZcSeriesMath.held(next)) shouldBe ((true, BigInt(target.kept)))
+      (outputs(tx)(2).getValue, tree(outputs(tx)(2))) shouldBe ((target.surplus, seller.ergoTreeHex))
+      outputs(tx)(3).getValue - funding.value shouldBe planned.net
+    }
+  }
+
   it should "buy part of a sale order in one transaction, its continuation at output 2" in {
     client.execute { ctx =>
       val h = ctx.getHeight + 1
