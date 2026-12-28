@@ -153,7 +153,10 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       (if (!ZcRules.token(draft) && BigInt(ZcRules.batcherFee(draft)) * 5 >= BigInt(draft.capital))
         Seq("the batcher fee is at least a fifth of the capital, and an expiry refund pays it too") else Seq.empty) ++
       (if (draft.terms(10) > 0L && draft.terms(9) == 0L)
-        Seq("a 0 bps least auction floor takes shares whose auction opens at 0 bps, which never auction") else Seq.empty)
+        Seq("a 0 bps least auction floor takes shares whose auction opens at 0 bps, which never auction") else Seq.empty) ++
+      (if (ZcRules.pooledUnits(draft).contains(true)) Seq("the offer also buys units of series pools, which this wallet redeems from " +
+        s"the pool from its maturity on. A pool may renew: miss its withdrawal window and they stay in for one more cycle, within the " +
+        s"offer's longest term of ${ZcRules.maxBlocks(draft)} blocks") else Seq.empty)
     val terms = Json.obj("contract" -> "LendOffer", "policyHash" -> draft.policyHash, "unitRuleHash" -> draft.unitRule,
       "pooledUnits" -> ZcJson.pooledUnits(draft), "terms" -> draft.terms.map(_.toString),
       "funding" -> draft.box.value.toString)
@@ -168,6 +171,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       c => if (c.left.isEmpty) Seq.empty else Seq(s"${c.left.size} of the series' ${pool.loans} loans count as nothing here: " +
         c.left.map(_._2).distinct.mkString("; ")))
     lost ++ (if (h + 1L >= t.maturity) Seq("the series has matured: its units are redeemed from the pool")
+      else if (selling && ZcSeries.termsRefusal(t).isDefined) Seq(s"no lend offer buys units of this series, only a person can: ${ZcSeries.termsRefusal(t).get}")
       else if (selling && h + 1L < t.cutoff) Seq(s"lend offers buy units only from the deposit cutoff, height ${t.cutoff}; until then a person can")
       else if (!selling) Seq(s"units are redeemed from the pool from height ${t.maturity}, once its loans are settled; a default can delay that by up to five days") ++
         (if (t.renews) Seq("the series renews: units not redeemed in its withdrawal window stay in for another cycle") else Seq.empty)

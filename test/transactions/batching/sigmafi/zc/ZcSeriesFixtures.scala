@@ -16,7 +16,8 @@ final case class SeriesLoan(slot: NodeBox, bond: NodeBox, asset: String, face: L
  * reference CLI writes. Every box has its real id, so a match built from them signs against the pinned contracts. `h` is
  * the height the deposits closed at; the series matures 20,000 blocks later. An ERG costs $2.
  */
-final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val market: ZcMarket, val h: Int) {
+final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val market: ZcMarket, val h: Int,
+                          change: Vector[Long] => Vector[Long] = identity) {
 
   import ZcFixtures._
 
@@ -43,10 +44,13 @@ final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val ma
   def money(n: Long): Seq[Token] = if (erg || n == 0L) Nil else Seq(tok(SigUsd, n))
   def script(kind: ZcKind): Contract = ZcContracts.script(kind, Some(market)).contract
 
-  /** The series' terms; index 25 is the ERG a SigUSD pool keeps, which is 0 unless a spec asks for a refill. */
-  val terms: Vector[Long] = Vector(400L, 30L, maturity.toLong, Fee, Reserve, 13000L, h.toLong, 1L, 30L, 8000L, 1000L, 5000L,
-    9800L, 1L, 2000000L, 2000000L, 30000L, 9000L, 100L, 200L, 100L, 30L, 0L, if (erg) 100000L else 3L, 500L, 0L,
-    if (erg) 0L else 200L, 0L, 0L, 0L)
+  /**
+   * The series' terms, which `change` may alter; index 25 is the ERG a SigUSD pool keeps, which is 0 unless a spec asks for a
+   * refill. A lend offer buys units of a pool on them.
+   */
+  val terms: Vector[Long] = change(Vector(400L, 30L, maturity.toLong, Fee, Reserve, 13000L, h.toLong, 1L, 30L, 8000L, 1000L, 5000L,
+    9800L, 1L, 2000000L, 2000000L, 30000L, 9000L, 360L, 1080L, 360L, 30L, 0L, if (erg) 100000L else 3L, 500L, 0L,
+    if (erg) 0L else 200L, 0L, 0L, 0L))
   val marker: String = "ad" * 32
   val rules: ZcSeriesRules = ZcSeries.standardRules(market)
   val seed: Long = if (erg) 20 * Erg else 200000L
@@ -80,7 +84,7 @@ final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val ma
 
   private def slotRegisters(face: Long, price: Long, slope: Long, reserve: Long, state: Byte, series: String): Seq[ErgoValue[_]] =
     Seq(bytes(""), bytes(""), bytes(""), bytes(series + sellerHash + rules.settlement),
-      longs(face, price, 2000000L, 2000000L, 30000L, 9000L, 100L, 200L, 100L, 0L, slope, reserve, face * 21 / 20, 0L), byte(state))
+      longs(face, price, 2000000L, 2000000L, 30000L, 9000L, 360L, 1080L, 360L, 0L, slope, reserve, face * 21 / 20, 0L), byte(state))
 
   /** `l`'s slot once pulled: its collateral at auction, its slot token first. */
   def pulled(l: SeriesLoan): NodeBox = seeded(UTXO(script(ZcKind.SeriesSlot), 10 * Erg, Seq(tok(marker, 1L)),

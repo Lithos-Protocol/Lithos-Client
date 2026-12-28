@@ -111,7 +111,7 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcExpression.SeriesRenew, Some(Erg), "b8f5c5042b2f83ccef1a17ef08cf7ce6721f383076bee13302bc764866cadbce"),
     (ZcExpression.SeriesCurvePricing, Some(Erg), "fdf14cf82600f03f94d56cc7b9984d0b470b7cf1c4ad3d7718ac7aedb2d4dc3e"),
     (ZcExpression.SeriesAuctionSettlement, Some(Erg), "faa39df8457249174792c5cb06b62ecbe0a4103b40cd2cc87c3b1f8e4a73eea1"),
-    (ZcExpression.SeriesUnitClaim, Some(Erg), "9d75e300ae4f8122a2bf03085112816f32943c62d781d15cf3a7b9f317254424"),
+    (ZcExpression.SeriesUnitClaim, Some(Erg), "975bbf7e390243ed021ebe9157e45d2ac6a3c6adb1845db476d5a0d26477053d"),
     (ZcExpression.SeriesFillPrimary, Some(SigUsd), "377fee619cfbf631b43168069b69090339440abfea77344eeaa5646ed45c8bee"),
     (ZcExpression.SeriesBuySecondary, Some(SigUsd), "9e0ecbbf0c4a3869a3c81077774b3275009f37a7bfc6b2b076e319b0d6a3e394"),
     (ZcExpression.SeriesDepositRedeem, Some(SigUsd), "0ae074cc2ae725762ea92b3c8748c5589cd68a2d9a108a5cb4c2b16d1253168d"),
@@ -121,7 +121,7 @@ class ZcContractsSpec extends AnyFlatSpec with Matchers {
     (ZcExpression.SeriesRenew, Some(SigUsd), "2064c28c1afbc180cd7762ae9fa184f050033e05845e268a8cd93f1c3fb0f561"),
     (ZcExpression.SeriesCurvePricing, Some(SigUsd), "31466cb7076eb6213133074fc52d40ad4bb4b5eb340752d3c78f8896848caf7e"),
     (ZcExpression.SeriesAuctionSettlement, Some(SigUsd), "ec81b29c0672b5b5d0b744187662481b86ba635007dd3f82c06115a0525885dd"),
-    (ZcExpression.SeriesUnitClaim, Some(SigUsd), "445da3d2fe966e019868bdd0884b1e3fd8fea001fad6af177b1cb9b03a391c2b"))
+    (ZcExpression.SeriesUnitClaim, Some(SigUsd), "351468316b950d306074ad320cb406bfc13eed29e818e30d39c6a0e47850978f"))
 
   "The pinned ZC set" should "hold exactly the reference's 72 box contracts and 34 expressions" in {
     ZcContracts.scripts.map(s => (s.kind, s.market)) should contain theSameElementsAs trees.map(t => (t._1, t._2))

@@ -98,6 +98,9 @@ object ZcCollateralArb {
 
   private final val MinBox: Long = ZcBoxes.MinBox
 
+  /** A lot's payout names the lot in R4. */
+  private final val LotTagBytes = 34
+
   private def bytes(hex: String): ErgoValue[_] = ErgoValue.of(Colls.fromArray(Hex.decode(hex)), scalaByteType)
   private def int(i: Int): ErgoValue[_] = ErgoValue.of(i)
   private def long(l: Long): ErgoValue[_] = ErgoValue.of(l)
@@ -363,7 +366,7 @@ object ZcCollateralArb {
             math.min(ZcCollateralPricing.MaxLiquidationLegs, maxLegs - 1), minLegProceeds, poolIdx)
           val net = valn.totalErgOut - price - valn.sweepErgCost
           if (net <= 0L || Try(Math.addExact(price, valn.sweepErgCost)).getOrElse(Long.MaxValue) > maxErgIn) None
-          else resolveScript(lot).map(seller =>
+          else resolveScript(lot).filter(s => ZcSizing.pays(s.propBytes.length, lot.box.value + price, Seq.empty, LotTagBytes)).map(seller =>
             ZcArbPlan(ZcLotTarget(lot, seller, price), None, valn, price, net, valn.poolsAfter))
         }
 
@@ -384,7 +387,7 @@ object ZcCollateralArb {
               val peakErg = math.max(acq.amountIn, afterPurchaseDraw)
               val net = valn.totalErgOut - acq.amountIn - valn.sweepErgCost
               if (net <= 0L || peakErg > maxErgIn) None
-              else resolveScript(lot).map(seller =>
+              else resolveScript(lot).filter(s => ZcSizing.pays(s.propBytes.length, MinBox, Seq(price), LotTagBytes)).map(seller =>
                 ZcArbPlan(ZcLotTarget(lot, seller, price), Some(acq), valn, acq.amountIn, net, valn.poolsAfter))
             }
           }
@@ -652,7 +655,7 @@ object ZcCollateralArb {
 
     bestUnits.flatMap { case (units, rawPrice, acq, valn, net) =>
       val ergCost = valn.totalErgOut - net - valn.sweepErgCost
-      resolveScript(ask).map(seller =>
+      resolveScript(ask).filter(s => ZcSizing.paysSeller(ask.market, s.propBytes.length, rawPrice)).map(seller =>
         ZcArbPlan(ZcSaleOrderTarget(ask, seller, units, rawPrice), acq, valn, ergCost, net, valn.poolsAfter))
     }
   }

@@ -42,7 +42,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   /** One snapshot and what was derived from it; replaced when the tracker's revision or the resolver's cache moves. */
   private final class Snap(val view: ZcView, val generation: Long) {
     val book: ZcMarketBook = ZcMarketBook.of(view)
-    val matcher = new ZcMatcher(book, resolver.knownOrigin, excluded = r => resolver.knownDisclosed(r).contains(false))
+    val matcher = new ZcMatcher(book, resolver.knownOrigin, excluded = resolver.passedOver)
     private val runs = new ConcurrentHashMap[ZcMarket, ZcBatchRun]()
     def run(m: ZcMarket): ZcBatchRun = runs.computeIfAbsent(m, mm => matcher.batch(mm))
     val derived = new Lru[String, JsObject](CacheEntries)
@@ -97,7 +97,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     }
     val known: ZcKnown = ZcKnown(origin, disclosed, h => mine.contains(h), chain)
     /** A matcher that also sees what this request looked up. */
-    lazy val matcher = new ZcMatcher(s.book, t => origin(t), excluded = r => resolver.knownDisclosed(r).contains(false))
+    lazy val matcher = new ZcMatcher(s.book, t => origin(t), excluded = resolver.passedOver)
     lazy val json = new ZcJson(matcher, known)
   }
 

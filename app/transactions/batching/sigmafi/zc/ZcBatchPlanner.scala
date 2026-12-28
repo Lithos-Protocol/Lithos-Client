@@ -34,9 +34,12 @@ final case class ZcPrecomputedMatches(headerId: String, height: Int, resolverGen
                                       askReads: Map[String, Set[String]] = Map.empty, oracleBoxId: Option[String] = None) {
   def matches(book: ZcBook, matcherHeight: Int, gen: Long, claimed: scala.collection.Set[String]): Boolean =
     headerId == book.headerId && height == matcherHeight && resolverGen == gen &&
-      oracleBoxId == book.oracle.map(_.box.boxId) &&
-      runs.values.forall(r => !r.taken.keys.exists(claimed.contains) && !r.takenBy.keys.exists(claimed.contains)) &&
-      !askReads.values.exists(_.exists(claimed.contains))
+      oracleBoxId == book.oracle.map(_.box.boxId) && !uses(claimed)
+
+  /** Whether a match here spends or reads a box in `ids`. */
+  def uses(ids: scala.collection.Set[String]): Boolean =
+    runs.values.exists(r => r.taken.keys.exists(ids.contains) || r.takenBy.keys.exists(ids.contains)) ||
+      askReads.values.exists(_.exists(ids.contains))
 }
 
 /**
@@ -133,15 +136,22 @@ object ZcBatchPlanner {
       .foreach(b => resolver.script(b.record, pending = false, budget))
   }
 
+  /** The least fee a match, mint, pull or wrap refresh is run for. */
+  private def leastAction(settings: SigmaFiBatchingConfig, minerFee: Long): Long =
+    math.max(settings.minActionFeeNanoErg, minerFee + ZcBoxes.MinBox)
+
   /**
    * Precomputes zcs1 offer matches across the markets with lend offers for `book` off the candidate critical path, using only
-   * cached origins and known-disclosure flags (zero node reads).
+   * cached origins and scripts (zero node reads). `skipped` boxes take no part, or a build that skips them would have to
+   * match the whole book again.
    */
-  def precomputeMatches(book: ZcBook, resolver: ZcResolver): ZcPrecomputedMatches = {
+  def precomputeMatches(book: ZcBook, resolver: ZcResolver, settings: SigmaFiBatchingConfig = SigmaFiBatchingConfig.Default,
+                        skipped: Set[String] = Set.empty): ZcPrecomputedMatches = {
     val gen = resolver.generation
     val marketBook = ZcMarketBook.of(ZcView(book, None, 0L))
     val matcher = new ZcMatcher(marketBook, resolver.knownOrigin,
-      excluded = r => resolver.knownDisclosed(r).contains(false))
+      excluded = r => skipped.contains(r.boxId) || resolver.passedOver(r), spent = skipped.contains,
+      leastFee = leastAction(settings, 0L))
     val runs = ZcMarket.withOracle.map(m => m -> matcher.batch(m, rounds = math.min(ZcMatcher.Rounds, 5))).toMap
     val ordersById = marketBook.orders.map(o => o.boxId -> o.record).toMap
     val asksById = marketBook.asks.map(a => a.boxId -> a.record).toMap
@@ -185,7 +195,7 @@ object ZcBatchPlanner {
       val oracle = if (oracleUsable) book.oracle else None
       val oracleIn = oracle.flatMap(o => inputOf(o.box, ctx))
       val minLiq = math.max(settings.minBatchingFeeNanoErg, minerFee + ZcBoxes.MinBox)
-      val minAct = math.max(settings.minActionFeeNanoErg, minerFee + ZcBoxes.MinBox)
+      val minAct = leastAction(settings, minerFee)
 
       def waitCleared(eligibleAt: Long): Boolean =
         broadcastWait.forall(wait => next >= eligibleAt + wait.toLong)
@@ -304,25 +314,37 @@ object ZcBatchPlanner {
       val (agedItems, regularItems) = packable.result().sortBy(i => (-i.reward, i.boxId))
         .take(MaxPackablePieces).partition(_.aged)
 
-      /** `item`'s piece, or None when it cannot be built here, such as a refresh whose box cannot pay its own size. */
+      /**
+       * `item`'s piece, or None when it cannot be built here, such as a refresh whose box cannot pay its own size, or a refund
+       * the node would refuse. Nothing is signed for it, so it does not count towards [[MaxUnbuildablePerRun]].
+       */
       def pieceOf(item: PackItem): Option[ZcPiece] =
         if (overdue) None
-        else Try(item.build(ctx)) match {
+        else Try(item.build(ctx).map { piece =>
+          piece.outputs.foreach(o => ZcSizing.refusal(ctx, o, floor = 0L).foreach(r =>
+            throw new IllegalArgumentException(s"an output would be $r")))
+          piece
+        }) match {
           case Success(piece) => piece
           case Failure(ex) =>
-            unbuildable += 1
             failed += item.boxId
             logger.warn(s"Could not build ZC pack piece ${item.boxId} at $signingHeight: ${ex.getMessage}")
             None
         }
+
+      def packed(pieces: Vector[ZcPiece]): Try[ZcBatchTx] =
+        Try(ZcBatchTransactions.pack(ctx, wallet, pieces, feeTo, minerFee, signingHeight))
 
       /** Signs a chunk of pieces, bisecting on signing failure or budget overflow so one bad box costs only itself. */
       def buildPackChunk(pieces: Vector[ZcPiece]): Unit = {
         if (pieces.isEmpty || usedSlots >= slots || overdue || unbuildable >= MaxUnbuildablePerRun) return
         val total = pieces.map(_.reward).sum
         if (total - minerFee < ZcBoxes.MinBox) return
-        Try(ZcBatchTransactions.pack(ctx, wallet, pieces, feeTo, minerFee, signingHeight)) match {
-          case Success(tx) if fits(tx) => recordTx(tx)
+        packed(pieces) match {
+          case Success(tx) if fits(tx) =>
+            // Only a broadcast hears that the node refused it
+            recordTx(if (minerFee == 0L || pieces.size == 1) tx
+              else tx.copy(apart = pieces.map(p => p.boxId -> (() => packed(Vector(p))))))
           case Success(_) if pieces.size == 1 => ()
           case Failure(ex) if pieces.size == 1 =>
             unbuildable += 1
@@ -431,7 +453,7 @@ object ZcBatchPlanner {
               item.build(ctx, feeTo, minerFee, signingHeight).foreach {
                 case Success(tx) => recordTx(tx)
                 case Failure(ex) =>
-                  unbuildable += 1
+                  if (!ex.isInstanceOf[ZcBatchTransactions.UnpayableOutput]) unbuildable += 1
                   failed ++= item.ids
                   logger.warn(s"Could not build standalone ZC tx for ${item.ids.mkString(",")}: ${ex.getMessage}")
               }
@@ -476,8 +498,8 @@ object ZcBatchPlanner {
     // A broadcast may land in any of the blocks a priced order is quoted over; this miner's block lands next.
     val lateBlocks = if (minerFee == 0L) 0L else ZcPricing.QuoteBlocks - 1L
     val matcher = new ZcMatcher(marketBook, originLookup,
-      excluded = r => claimed.contains(r.boxId) || resolver.knownDisclosed(r).contains(false), lateBlocks = lateBlocks,
-      spent = claimed.contains)
+      excluded = r => claimed.contains(r.boxId) || resolver.passedOver(r), lateBlocks = lateBlocks,
+      spent = claimed.contains, leastFee = minAct)
 
     val ordersById = cached.map(_.ordersById).getOrElse(marketBook.orders.map(o => o.boxId -> o.record).toMap)
     val asksById = cached.map(_.asksById).getOrElse(marketBook.asks.map(a => a.boxId -> a.record).toMap)
@@ -503,6 +525,8 @@ object ZcBatchPlanner {
         }
         // Offers that could not fill at all here: their owner is not disclosed, or their own box fails its script.
         val unserved = mutable.HashSet.empty[String]
+        // Orders and asks an offer was matched with and did not take, though it had the time and the room to.
+        val untaken = mutable.HashSet.empty[String]
         // Process each offer in zcs1 priority order, chaining its continuation across its matched sources
         def serve(run: ZcBatchRun): Unit = {
           val orderedOffers = run.taken.keys.toVector.flatMap(offersById.get)
@@ -549,6 +573,7 @@ object ZcBatchPlanner {
                           if fee >= minAct
                         } yield (borrower, maturity, principal)
 
+                        if (ready.isEmpty) untaken += order.boxId
                         // Soft skips (undisclosed/unwarmed script or timing window) leave the offer chain alive and unpenalized.
                         ready.foreach { case (borrower, maturity, principal) =>
                           inputOf(order.box, ctx) match {
@@ -595,6 +620,7 @@ object ZcBatchPlanner {
                             proof <- askProof(ctx, matcher, resolver, readBudget, curOffer, ask, src, oracleIn)
                           } yield (seller, liveMatch, proof)
 
+                          if (ready.isEmpty) untaken += ask.boxId
                           ready.foreach { case (seller, liveMatch, proof) =>
                             (inputOf(ask.box, ctx), proof.dataInputs) match {
                               case (None, _) =>
@@ -651,12 +677,14 @@ object ZcBatchPlanner {
           }
         }
         serve(run)
-        // What an unserved offer was matched with is still open: match once more without it, so it keeps no order or ask
-        // from an offer that can fill it.
-        if (unserved.nonEmpty && canContinue() && builtCount < MaxMatchesPerBuild) {
+        // What an unserved offer was matched with is still open, and so is an offer whose order or ask failed: match once
+        // more without those that failed, so they keep nothing from a box that can be served.
+        val open = run.taken.keys.exists(id => !claimed.contains(id))
+        val stuck = unserved.nonEmpty || untaken.nonEmpty || run.takenBy.keys.exists(failed.contains)
+        if (open && stuck && canContinue() && builtCount < MaxMatchesPerBuild) {
           val without = new ZcMatcher(marketBook, originLookup, excluded = r => claimed.contains(r.boxId) ||
-            failed.contains(r.boxId) || unserved.contains(r.boxId) || resolver.knownDisclosed(r).contains(false),
-            lateBlocks = lateBlocks, spent = claimed.contains)
+            failed.contains(r.boxId) || unserved.contains(r.boxId) || untaken.contains(r.boxId) || resolver.passedOver(r),
+            lateBlocks = lateBlocks, spent = id => claimed.contains(id) || failed.contains(id), leastFee = minAct)
           serve(without.batch(market, rounds = math.min(ZcMatcher.Rounds, 5), deadline = deadline))
         }
       }

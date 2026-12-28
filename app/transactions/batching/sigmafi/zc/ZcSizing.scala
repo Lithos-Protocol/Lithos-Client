@@ -2,6 +2,7 @@ package transactions.batching.sigmafi.zc
 
 import node.model.NodeBox
 import org.ergoplatform.appkit.BlockchainContext
+import sigmafi.zc.ZcMarket
 import utils.BoxMinimum
 import work.lithos.mutations.UTXO
 
@@ -38,10 +39,10 @@ object ZcSizing {
   /** The least `u` may hold. */
   def least(ctx: BlockchainContext, u: UTXO): Long = sized(ctx, u, ZcBoxes.MinBox).value
 
-  /** Why the node would refuse `u` at the value it holds, or None. */
-  def refusal(ctx: BlockchainContext, u: UTXO): Option[String] = {
+  /** Why the node would refuse `u` at the value it holds, or a ZC contract would when that is under `floor`, or None. */
+  def refusal(ctx: BlockchainContext, u: UTXO, floor: Long = ZcBoxes.MinBox): Option[String] = {
     val size = bytes(ctx, u)
-    val need = math.max(ZcBoxes.MinBox, Math.multiplyExact(size.toLong, perByte(ctx)))
+    val need = math.max(floor, Math.multiplyExact(size.toLong, perByte(ctx)))
     if (size > MaxBoxBytes) Some(s"$size bytes, over the node's $MaxBoxBytes-byte limit")
     else if (u.value < need) Some(s"${u.value} nanoERG, under the $need its $size bytes need")
     else None
@@ -60,6 +61,41 @@ object ZcSizing {
   def offerRestLeast(box: NodeBox): Long = {
     val r6 = box.additionalRegisters.get(6).fold(0)(_.length / 2)
     math.max(ZcBoxes.MinBox, (bytes(box) - r6 + OfferRestR6Bytes).toLong * DefaultPerByte)
+  }
+
+  /**
+   * Whether a box of `nanoErg` at a script of `script` bytes, holding `amounts` of that many tokens and `registers` bytes
+   * of registers, would be one the node takes at [[DefaultPerByte]].
+   */
+  def pays(script: Int, nanoErg: Long, amounts: Seq[Long], registers: Int): Boolean = {
+    val size = vlq(nanoErg) + script + HeightBytes + 1 + amounts.map(a => 32 + vlq(a)).sum + 1 + registers + BoxMinimum.RefBytes
+    size <= MaxBoxBytes && nanoErg >= size.toLong * DefaultPerByte
+  }
+
+  /** A creation height of today, and a register holding one box id. */
+  private final val HeightBytes = 3
+  private final val IdBytes = 34
+
+  /** Whether a sale of `units` tagged with its ask can pay its seller, whose script is `script` bytes, `price` of `m`. */
+  def paysSeller(m: ZcMarket, script: Int, price: Long): Boolean =
+    // R4 the ask's id, R5 the units in at least a type and a byte
+    if (m.tokenId.isEmpty) pays(script, math.max(price, ZcBoxes.MinBox), Seq.empty, IdBytes + 2)
+    else pays(script, ZcBoxes.MinBox, Seq(price), IdBytes + 2)
+
+  /**
+   * Whether no match can serve `r`, whose named script is `script` bytes: its borrower could not be paid by a liquidation, its
+   * seller by any price it asks, or its owner sent a unit. A lower bound on each box's size, so a builder may still refuse
+   * one this lets by.
+   */
+  def unserved(r: ZcRecord, script: Int): Boolean = r match {
+    case o: ZcOrder => ZcRules.borrowerRefusal(o.market, script).isDefined
+    case a: ZcAsk =>
+      // A priced ask's floor says nothing of the most it can be paid
+      val most = if (a.priced) BigInt(Long.MaxValue) else ZcRules.fixedPrice(a, a.token.amount)
+      !paysSeller(a.market, script, most.min(BigInt(Long.MaxValue)).max(BigInt(1)).toLong)
+    // Three empty registers, then the offer's id. An offer that delivers into shares sends its owner none of its bond units
+    case o: ZcOffer => !ZcRules.delivers(o) && !pays(script, ZcBoxes.MinBox, Seq(1L), 6 + IdBytes)
+    case _ => false
   }
 
   private def vlq(n: Long): Int = {

@@ -33,7 +33,8 @@ class ZcUnitAsksSpec extends AnyFlatSpec with Matchers with LoneElement {
     val reads: ZcReads = ZcPanelWorld.reads(boxes, Map(w.units -> w.spent(w.minting)), Seq(NodeAsset(w.units, 7L)))
   }
   private def shown[A](cutoff: Int = H - 10)(f: Shown => A): A =
-    client.execute { ctx: BlockchainContext => f(Shown(new ZcSeriesWorld(ctx, wallet, ZcMarket.Erg, cutoff), cutoff)) }
+    // The offers of the panel's market ask a floor of 150%, so the series does too
+    client.execute { ctx: BlockchainContext => f(Shown(new ZcSeriesWorld(ctx, wallet, ZcMarket.Erg, cutoff, _.updated(5, 15000L)), cutoff)) }
 
   private val every = ZcFilters(coverage = 0L, matchable = false)
   private def rows(j: JsObject): Seq[JsObject] = (j \ "items").as[Seq[JsObject]]
@@ -104,6 +105,13 @@ class ZcUnitAsksSpec extends AnyFlatSpec with Matchers with LoneElement {
     standing(H + 1) shouldBe (("ok", Seq.empty))
     // The series matures 20,000 blocks after its cutoff
     standing(H + 1 - 20000) shouldBe (("paused", Seq("matured")))
+  }
+
+  it should "be paused when no offer buys units of a series on its terms, and say why" in client.execute { ctx: BlockchainContext =>
+    val s = Shown(new ZcSeriesWorld(ctx, wallet, ZcMarket.Erg, H - 10, _.updated(16, 10499L)), H - 10)
+    val row = rows(s.reads.asks("ERG", every, None, None, None, None, None, all = true)).find(i => (i \ "boxId").as[String] == s.ask.boxId).get
+    ((row \ "status").as[String], (row \ "reasons").as[Seq[String]]) shouldBe (("paused", Seq("seriesState")))
+    (row \ "checks").as[Seq[JsObject]].map(c => (c \ "detail").as[String]).mkString should include("its auction opens at 10499 bps")
   }
 
   "An ask of a token in a forged pool" should "stay an unproven claim, flagged" in client.execute { ctx: BlockchainContext =>

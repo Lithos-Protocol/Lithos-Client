@@ -134,8 +134,9 @@ class ZcBatcher(nodeContext: NodeContext,
         val planned = tracker.view.filter(_.book.headerId == book.headerId).flatMap(_.pendingOracle)
           .fold(book)(book.withOracle)
         val key = (book.headerId, book.height, resolver.generation, planned.oracle.map(_.box.boxId))
-        if (!cachedMatches.get().exists(p => (p.headerId, p.height, p.resolverGen, p.oracleBoxId) == key))
-          cachedMatches.set(Some(ZcBatchPlanner.precomputeMatches(planned, resolver)))
+        val skipped = skippedOrders()
+        if (!cachedMatches.get().exists(p => (p.headerId, p.height, p.resolverGen, p.oracleBoxId) == key && !p.uses(skipped)))
+          cachedMatches.set(Some(ZcBatchPlanner.precomputeMatches(planned, resolver, settings, skipped)))
         // Return a lightweight summary map so Batcher's broadcastDue triggers when the ZC book is non-empty.
         book.boxes.keysIterator.take(batching.maxTrackedOrders).map(id => id -> "zc").toMap
     }
@@ -210,7 +211,8 @@ class ZcBatcher(nodeContext: NodeContext,
             resolverReads = ZcBatchPlanner.BackgroundResolverReads)
           built.failedIds.foreach(skipOrder)
           val sender = broadcaster()
-          val refusedOut = scala.collection.mutable.Map.empty[String, String]
+          // Boxes of a transaction the node refused, left out until `skippedOrderTtlMs` passes
+          val refusedOut = scala.collection.mutable.HashSet.empty[String]
           val failedTxs = scala.collection.mutable.HashSet.empty[String]
           // Work reading a pending refresh's box that miners could reach first waits, as do its children
           val waiting = scala.collection.mutable.HashSet.empty[String]
@@ -220,21 +222,27 @@ class ZcBatcher(nodeContext: NodeContext,
             if (parents.exists(waiting.contains) || held.isDefined) {
               waiting += tx.txId
               held.foreach(r => logger.debug(s"${tx.kind} ${tx.txId} waits for the oracle refresh: $r"))
-            } else if (parents.exists(failedTxs.contains)) {
-              failedTxs += tx.txId
-              tx.spentIds.foreach(id => refusedOut += id -> id)
-            } else if (!sent(sender, tx, observed)) {
-              failedTxs += tx.txId
-              tx.spentIds.foreach(id => refusedOut += id -> id)
+            } else if (parents.exists(failedTxs.contains)) failedTxs += tx.txId
+            else sent(sender, tx, observed) match {
+              case Some(EngineBroadcast.Accepted) =>
+              case Some(EngineBroadcast.Rejected) if tx.apart.nonEmpty =>
+                // Each box by itself: what fails alone is left out, and so is a box whose fee cannot pay for a transaction
+                refusedOut ++= tx.apart.filter { case (_, build) =>
+                  build().fold(_ => true, one => sent(sender, one, observed).contains(EngineBroadcast.Rejected)) }.map(_._1)
+              case Some(EngineBroadcast.Rejected) =>
+                failedTxs += tx.txId
+                refusedOut ++= tx.spentIds
+              // Never answered or never sent, which says nothing about its boxes
+              case _ => failedTxs += tx.txId
             }
           }
-          noteBroadcastRefused(refusedOut.keys)
+          noteBroadcastRefused(refusedOut)
           if (retryPublic && tip == book.height && snapshot.anchor == book.headerId &&
               lithosdex.v2.LD2CandidateContext.parentId(ctx) == snapshot.anchor) {
             collateralArbPass(ctx, book, observed,
               excluded ++ built.txs.flatMap(_._1.spentIds) ++ PublicTxRetry.heldInputs(engine), tip + 1)
           }
-          BroadcastResult(refusedOut.toMap)
+          BroadcastResult(Map.empty)
         }
     }
 
@@ -244,7 +252,8 @@ class ZcBatcher(nodeContext: NodeContext,
   /**
    * Sends up to [[ZcMempoolArb.MaxPerPass]] collateral arbs, each one transaction through the engine, on the pools
    * the pool tracker holds at the observation's block. A ZC box or pool any mempool transaction spends is skipped,
-   * and so is each box an earlier send in this pass took. Returns the ZC boxes whose arb was refused or failed.
+   * and so is each box an earlier send in this pass took. A refused arb leaves its pool to the next best. Returns the ZC
+   * boxes whose arb was refused or failed.
    */
   private[zc] def collateralArbPass(ctx: BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation,
                                     excluded: Set[String], height: Int): Set[String] = {
@@ -271,22 +280,30 @@ class ZcBatcher(nodeContext: NodeContext,
       var refused = Set.empty[String]
       var sent = 0
       var attempts = 0
+      var held = 0
+      // Pools an arb through was refused once: the target may have been at fault, but a second refusal gives the pool up
+      var doubted = Set.empty[String]
+      def failed(planned: ZcMempoolPlan): Unit = {
+        val nft = planned.swap.pool.nft
+        if (doubted.contains(nft)) poolStates -= nft else doubted += nft
+      }
       val passDeadline = Deadline.now + collateralArbPassBudget
       var going = true
       while (going && sent < ZcMempoolArb.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
-        !passDeadline.isOverdue() && observed.fresh && alive.get()) {
+        held < ZcBatcher.MaxHeldArbsPerPass && !passDeadline.isOverdue() && observed.fresh && alive.get()) {
         ZcMempoolArb.best(book, poolStates, poolBoxes, resolveScript, height, arb, minLegProceeds, skip,
           deadline = Some(passDeadline)) match {
           case None => going = false
           case Some(planned) =>
-            attempts += 1
             skip += planned.targetId
-            poolStates -= planned.swap.pool.nft
             val route = s"${planned.targetId}/${planned.poolBox.boxId}/${planned.paid}"
-            if (!arbRefused.blocked(route)) submitArb(planned) match {
+            val blocked = arbRefused.blocked(route)
+            if (blocked) held += 1 else attempts += 1
+            if (!blocked) submitArb(planned) match {
               case Success(result) if (result \ "outcome").asOpt[String].contains(EngineBroadcast.Accepted) =>
                 val txId = (result \ "txId").as[String]
                 tracker.ownArbs.note(Seq(planned.targetId, planned.poolBox.boxId), txId)
+                poolStates -= planned.swap.pool.nft
                 sent += 1
                 logger.info(s"Broadcast ZC collateral arb $txId for ${planned.targetId} through pool " +
                   s"${planned.swap.pool.nft}: ${(result \ "netNanoErg").asOpt[String].getOrElse("?")} nanoERG net " +
@@ -299,6 +316,7 @@ class ZcBatcher(nodeContext: NodeContext,
                 logger.warn(s"ZC collateral arb for ${planned.targetId} had uncertain broadcast outcome: $result; stopping pass")
               case Success(result) =>
                 arbRefused.failed(route)
+                failed(planned)
                 refused += planned.targetId
                 logger.warn(s"ZC collateral arb for ${planned.targetId} was not accepted: $result")
               case Failure(ex: java.util.concurrent.TimeoutException) =>
@@ -307,6 +325,7 @@ class ZcBatcher(nodeContext: NodeContext,
                 logger.warn(s"ZC collateral arb for ${planned.targetId} timed out waiting on engine: ${ex.getMessage}; stopping pass")
               case Failure(ex) =>
                 arbRefused.failed(route)
+                failed(planned)
                 refused += planned.targetId
                 logger.warn(s"ZC collateral arb for ${planned.targetId} was not sent: ${ex.getMessage}")
             }
@@ -368,17 +387,18 @@ class ZcBatcher(nodeContext: NodeContext,
       .exists(d => org.bouncycastle.util.encoders.Hex.toHexString(d.boxId) == o.box.boxId)
   }
 
-  private def sent(sender: EngineBroadcast, tx: ZcBatchTx, observed: CompleteMempool.Observation): Boolean =
+  /** The outcome of sending `tx`, or None when it never reached the node. */
+  private def sent(sender: EngineBroadcast, tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] =
     Try(sender.sendOwned(tx.signed, Seq.empty, tx.kind, () => alive.get(), observed = Some(observed))) match {
       case Success(s) if s.outcome == EngineBroadcast.Accepted =>
         logger.info(s"Broadcast ${tx.kind} ${s.txId} (${tx.spentIds.size} box(es), ${tx.fees} nanoERG reward)")
-        true
+        Some(s.outcome)
       case Success(s) =>
         logger.warn(s"${tx.kind} ${s.txId} was ${s.outcome}: ${s.reason.getOrElse("no reason given")}")
-        false
+        Some(s.outcome)
       case Failure(ex) =>
         logger.warn(s"${tx.kind} was not sent: ${ex.getMessage}")
-        false
+        None
     }
 }
 
@@ -386,6 +406,9 @@ object ZcBatcher {
 
   /** Most collateral arb submissions attempted in one broadcast pass, whether accepted or refused. */
   final val MaxArbAttemptsPerPass: Int = ZcMempoolArb.MaxPerPass * 2
+
+  /** Most collateral arbs one broadcast pass passes over because the same one was refused before. */
+  final val MaxHeldArbsPerPass = 64
 
   /** Wall-clock ceiling for one collateral arb broadcast pass so engine slowness cannot stall ZC discovery. */
   final val CollateralArbPassBudget: FiniteDuration = 90.seconds

@@ -73,7 +73,7 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
     val wasTried = Option(missing.get(key)).exists(_ > h)
     bound(missing)
     missing.put(key, h + RetryBlocks)
-    if (!wasTried && key.startsWith("s:")) learned.incrementAndGet()
+    if (!wasTried && (key.startsWith("s:") || key.startsWith("b:"))) learned.incrementAndGet()
   }
 
   private def bound[K, V](m: ConcurrentHashMap[K, V]): Unit = if (m.size >= maxEntries) {
@@ -165,6 +165,16 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
     case Some(_) if tried("s:" + record.boxId) => Some(false)
     case _ => None
   }
+
+  /**
+   * Whether a matcher leaves `record` out, from what is already known: its script is undisclosed or too long for the boxes
+   * a match pays it in, or an ask's token has no proof to show. It then keeps no counterparty from a box that can be served.
+   */
+  def passedOver(record: ZcRecord): Boolean = knownDisclosed(record).contains(false) ||
+    record.namedHash.flatMap(knownScript).exists(t => ZcSizing.unserved(record, t.length / 2)) || (record match {
+      case a: ZcAsk => tried("b:" + a.token.tokenId)
+      case _ => false
+    })
 
   /**
    * The script `record` names by hash: from the box's creating transaction (variable 64 on any input, then every

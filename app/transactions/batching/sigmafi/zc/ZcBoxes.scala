@@ -151,15 +151,28 @@ final case class ZcSeriesRules(policy: String, pricing: String, settlement: Stri
 
 /**
  * A series' terms, R5 of its pool: 1 the shortest loan and 2 the maturity, 6 the deposit cutoff, 25 the ERG a SigUSD
- * pool keeps and 26 the premium it pays for more, 27 the blocks of a cycle (0 for a series that closes).
+ * pool keeps and 26 the premium it pays for more, 27 the blocks of a cycle (0 for a series that closes). Its loans are
+ * bought at a least reserve (4) and collateral floor (5), on an oracle of at most an age (8). A liquidated loan's auction
+ * opens at 16 and falls over 18 blocks to 17, both in bps of the repayment, holds until 19, then reaches nothing over 20.
  */
 final case class ZcSeriesTerms(values: IndexedSeq[Long]) {
   def minBlocks: Long = values(1)
   def maturity: Long = values(2)
+  def reserve: Long = values(4)
+  def floorBps: Long = values(5)
   def cutoff: Long = values(6)
+  def oracleAge: Long = values(8)
+  /** What a sweep pays, and what whoever opens a renewing pool's withdrawal window may keep. */
+  def sweepFee: Long = values(15)
+  def auctionOpeningBps: Long = values(16)
+  def auctionFloorBps: Long = values(17)
+  def auctionFall: Long = values(18)
+  def auctionHold: Long = values(19) - values(18)
+  def auctionFallback: Long = values(20)
+  def cycle: Long = values(27)
   def ergTarget: Long = values(25)
   def refillPremiumBps: Long = values(26)
-  def renews: Boolean = values(27) > 0L
+  def renews: Boolean = cycle > 0L
   /** The terms without the dates a renewal moves, which a renewed pool no longer shares with its mint request. */
   def undated: IndexedSeq[Long] = ZcSeriesTerms.Dates.foldLeft(values)((v, i) => v.updated(i, 0L))
 }

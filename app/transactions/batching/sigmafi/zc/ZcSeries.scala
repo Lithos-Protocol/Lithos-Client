@@ -39,13 +39,25 @@ final case class ZcUnitClaim(pool: ZcSeriesPool, counted: Vector[(ZcSeriesSlot, 
 /**
  * Series pools as a lend offer reads them, exact to what the pinned unit rule (`ZC_Series_UnitClaim`) accepts. A unit is a
  * claim on a known amount at a known height from the deposit cutoff on: no more units are issued, and every loan earns more
- * than it costs, so without a default what a unit repays can only stay or rise.
+ * than it costs, so without a default what a unit repays can only stay or rise, but for a refill of ERG and the fee for
+ * opening a withdrawal window, which a claim leaves out.
  */
 object ZcSeries {
 
   /** The most units ever in circulation. One pool box holds the rest of [[Issued]], so always the majority. */
   final val MaxUnits = 1000000000000000L
   final val Issued: Long = 2L * MaxUnits + 1L
+
+  /**
+   * What the unit rule asks of a pool's own auction, whatever the offer: its opening and floor in bps of the repayment, and
+   * the blocks of its fall, of its hold and of its fallback. Also the oldest oracle price, in blocks, the pool may lend on.
+   */
+  final val LeastOpeningBps = 10500L
+  final val LeastFloorBps = 8000L
+  final val LeastFall = 360L
+  final val LeastHold = 720L
+  final val LeastFallback = 360L
+  final val MostOracleAge = 720L
 
   /** The most loans one match shows. Each costs about 485 of the block's cost and 64 bytes. */
   final val MaxLoans = 200
@@ -91,6 +103,39 @@ object ZcSeries {
     else if (!ZcPricing.underRentAge(pool.box.creationHeight.toLong, last)) Some("the pool box is too old to prove its units")
     else None
 
+  /**
+   * Why no offer buys units of a series on terms `t`, or None. The pool goes on lending after a purchase, so the unit rule
+   * wants an auction in which a loan's collateral cannot be had for nothing, and loans made on a recent price.
+   */
+  def termsRefusal(t: ZcSeriesTerms): Option[String] =
+    if (t.auctionOpeningBps < LeastOpeningBps || t.auctionFloorBps < LeastFloorBps)
+      Some(s"its auction opens at ${t.auctionOpeningBps} bps and holds at ${t.auctionFloorBps} bps of the repayment, and offers ask " +
+        s"for at least $LeastOpeningBps and $LeastFloorBps")
+    else if (t.auctionFall < LeastFall || t.auctionFallback < LeastFallback)
+      Some(s"its auction falls over ${t.auctionFall} blocks and its fallback over ${t.auctionFallback}, and offers ask for at least " +
+        s"$LeastFall and $LeastFallback")
+    else if (t.auctionHold < LeastHold)
+      Some(s"its auction holds at its floor for ${t.auctionHold} blocks, and offers ask for at least $LeastHold")
+    else if (t.oracleAge > MostOracleAge)
+      Some(s"it lends on an oracle price up to ${t.oracleAge} blocks old, and offers ask for at most $MostOracleAge")
+    else None
+
+  /**
+   * Why offer `o` buys no units of a series on terms `t` in a transaction whose script may run from height `first` on, or
+   * None: the pool must ask of its loans what the offer does. Whoever misses a renewing pool's window stays for a cycle,
+   * so the maturity after the next one must be within the offer's longest term too.
+   */
+  def offerRefusal(t: ZcSeriesTerms, o: ZcOffer, first: Long): Option[String] = {
+    val bounds = ZcLoanBounds.of(o)
+    val last = BigInt(t.maturity) + t.cycle - first
+    if (t.reserve < bounds.reserve) Some(s"the series' liquidation reserve of ${t.reserve} is under the offer's ${bounds.reserve}")
+    else if (t.floorBps < bounds.floorBps) Some(s"the series lends at a ${t.floorBps} bps collateral floor, under the offer's ${bounds.floorBps}")
+    else if (t.oracleAge < bounds.maxAge) Some(s"the series' oracle age of ${t.oracleAge} blocks is under the offer's ${bounds.maxAge}")
+    else if (last > ZcRules.maxBlocks(o)) Some(s"the units may stay in the series for $last blocks" +
+      (if (t.renews) ", its next cycle included" else "") + s", over the offer's longest term of ${ZcRules.maxBlocks(o)}")
+    else None
+  }
+
   /** Why `loan` counts as nothing for an offer asking `bounds`, at oracle price `price`, or None. */
   def uncounted(loan: ZcSeriesLoan, bounds: ZcLoanBounds, price: Long): Option[String] = loan.bond match {
     case None => Some(loan.ended)
@@ -115,6 +160,9 @@ object ZcSeries {
     BigInt(gap) * 100 * (10000L + t.refillPremiumBps) / (BigInt(price) * 10000)
   }
 
+  /** nanoERG an ERG pool that renews may still pay whoever opens its withdrawal window. A SigUSD claim counts no ERG. */
+  def windowFee(pool: ZcSeriesPool): Long = if (pool.market.tokenId.isEmpty && pool.terms.renews) pool.terms.sweepFee else 0L
+
   /** What an unsigned sort gets wrong: the unit rule compares ids as signed 256-bit numbers. */
   private def signed(id: String): BigInt = BigInt(org.bouncycastle.util.encoders.Hex.decode(id))
 
@@ -132,7 +180,7 @@ object ZcSeries {
       // An ERG sweep returns the reserve counted and two box minimums beside each repayment
       val due = counted.map { case (s, _) =>
         BigInt(s.face) + (if (pool.market.tokenId.isEmpty) BigInt(s.reserve) + 2L * ZcBoxes.MinBox else BigInt(0)) }.sum
-      val total = BigInt(pool.cash) + due - refillCost(pool, height, or.price)
+      val total = BigInt(pool.cash) - windowFee(pool) + due - refillCost(pool, height, or.price)
       if (total <= 0 || !total.isValidLong) Left("nothing the pool holds can be counted")
       else Right(ZcUnitClaim(pool, counted, others.map(_._1), others.map { case (s, why) => s.boxId -> why }, total.toLong))
     }

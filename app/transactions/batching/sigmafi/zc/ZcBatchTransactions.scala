@@ -26,10 +26,11 @@ import scala.util.control.NonFatal
 
 /**
  * One signed, self-funded ZC batching transaction: never spends a wallet box, pays its reward less any miner fee
- * into `feeBox`, and names every protocol box it spends so the planner never spends a box twice.
+ * into `feeBox`, and names every protocol box it spends so the planner never spends a box twice. `apart` makes the work of a
+ * pack once more for each of its boxes, one transaction a box, for a sender whose node refuses the pack.
  */
 final case class ZcBatchTx(signed: SignedTransaction, kind: String, spentIds: Set[String], feeBox: InputUTXO,
-                           fees: Long) {
+                           fees: Long, apart: Vector[(String, () => Try[ZcBatchTx])] = Vector.empty) {
   def txId: String = CandidateTx.txId(signed)
   def candidateTx: CandidateTx = CandidateTx.signed(signed, kind)
   def sizeBytes: Long = CandidateTx.signedSize(signed).toLong
@@ -106,6 +107,13 @@ object ZcBatchTransactions {
   /** Whether a box made at `created` is old enough to refresh at signing height `height`. */
   def refreshable(created: Long, height: Long): Boolean = created < height - ZcPricing.RefreshAge
 
+  /** An output the node would refuse, found before anything was signed. */
+  final class UnpayableOutput(message: String) extends IllegalArgumentException(message)
+
+  /** Refuses `outputs` when the node would not take one of them, which a wallet signs all the same. */
+  private def payable(ctx: BlockchainContext, outputs: Seq[UTXO]): Unit = outputs.zipWithIndex.foreach { case (o, i) =>
+    ZcSizing.refusal(ctx, o, floor = 0L).foreach(r => throw new UnpayableOutput(s"output $i would be $r")) }
+
   /** Signs a self-funded transaction at `height`, asserting zero change and node output minimums. */
   private def signSelfFunded(ctx: BlockchainContext, wallet: NodeWallet, inputs: Seq[InputUTXO], outputs: Seq[UTXO],
                              feeTo: Contract, reward: Long, minerFee: Long, height: Int, kind: String,
@@ -116,6 +124,7 @@ object ZcBatchTransactions {
     require(net >= MinBox, s"reward $reward does not cover miner fee $minerFee and a minimum output")
     val feeOut = UTXO(feeTo, net, creationHeight = Some(height))
     val allOutputs = outputs :+ feeOut
+    payable(ctx, allOutputs)
     val finalInputs = ZcUserTransactions.disclosedAll(inputs, allOutputs, named)
     val unsigned = TxBuilder(ctx)
       .setInputs(finalInputs: _*)

@@ -6941,7 +6941,8 @@ paths:
     post:
       summary: Create a lend offer
       description: >
-        Post a `LendOffer` that batchers fill from orders and asks it accepts.
+        Post a `LendOffer` that batchers fill from orders and asks it accepts. When the offer buys pooled units, `warnings`
+        says that a pool may renew, and that units not redeemed in its withdrawal window stay in for one more cycle.
       operationId: createZcOffer
       security:
         - ApiKeyAuth: []
@@ -9507,7 +9508,11 @@ components:
           description: >
             Also buy units of series pools, from a pool's deposit cutoff to its maturity, by the offer's own yield, term
             and cover terms. They arrive in this wallet, which redeems them from the pool from maturity on. A series that
-            renews keeps the units of a holder who does nothing. false buys none.
+            renews keeps the units of a holder who misses its withdrawal window for one more cycle, so an offer buys them
+            only when that cycle also ends within `maxBlocks`. It passes over a pool whose own collateral floor, oracle age
+            or liquidation reserve is under the offer's, or whose auction could give a loan's collateral away: one that opens
+            under 105% of the repayment, holds under 80% or for under 720 blocks, or falls or falls back in under 360. It
+            also passes over one that lends on oracle prices over 720 blocks old. false buys none.
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcAskRequest:
       type: object

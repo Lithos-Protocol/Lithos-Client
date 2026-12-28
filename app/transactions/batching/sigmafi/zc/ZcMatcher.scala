@@ -128,12 +128,13 @@ final case class ZcSearched(offers: Int, offersSearched: Int, sources: Int, sour
  * own priority order after the checks that need no offer, so a box failing those costs nothing past its own check.
  * `lateBlocks` is how many blocks after the next a fill may land and still be checked: 0 for this miner's own block, whose
  * scripts also run at the next height, where a broadcast's first run at this one, to be signed. `spent` names boxes
- * another transaction already takes, which a purchase of pooled units may not read.
+ * another transaction already takes, which a purchase of pooled units may not read. A purchase paying under `leastFee` is
+ * none, so an offer the caller would not run for its fee keeps no source from another.
  */
 final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin],
                       maxOffers: Int = ZcMatcher.MaxOffers, maxSources: Int = ZcMatcher.MaxSources,
                       excluded: ZcRecord => Boolean = _ => false, lateBlocks: Long = 0L,
-                      spent: String => Boolean = _ => false) {
+                      spent: String => Boolean = _ => false, leastFee: Long = ZcMatcher.MinerFee + 1L) {
 
   import ZcRules._
 
@@ -226,10 +227,14 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
   def unitClaim(state: ZcSeriesState, bounds: ZcLoanBounds): Either[String, ZcUnitClaim] =
     claims.getOrElseUpdate((state.pool.boxId, bounds), ZcSeries.claim(state, bounds, oracle, height))
 
-  /** Why no offer can buy units of `u`'s series now, whatever its terms, or None: its time, its age or its rules. */
+  /** The first height a script may run at: a broadcast is signed at this one, and this miner's block is the next. */
+  private val firstRun: Long = if (lateBlocks > 0L) height else height + 1L
+
+  /** Why no offer can buy units of `u`'s series now, whatever the offer, or None: its rules, its terms, its time or its age. */
   def unitTimeRefusal(u: ZcUnitSource): Option[String] =
     if (u.series.pool.rules != ZcSeries.standardRules(u.market)) Some("the series does not run on the standard rules")
-    else ZcSeries.timeRefusal(u.series.pool, u.minted, if (lateBlocks > 0L) height else height + 1L, height + 1L + lateBlocks)
+    else ZcSeries.termsRefusal(u.series.pool.terms)
+      .orElse(ZcSeries.timeRefusal(u.series.pool, u.minted, firstRun, height + 1L + lateBlocks))
 
   /** The ask as a source of units of a proven series, or why it is not one. */
   def unitSource(a: ZcOpen[ZcAsk]): Either[String, ZcUnitSource] = seriesOf(a.record.token.tokenId).flatMap { case (state, minted) =>
@@ -322,7 +327,7 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
 
   /** The whole ask, or the most units of it the offer can pay for. */
   private def evaluateUnits(s: ZcOfferState, u: ZcUnitSource, ignoreYield: Boolean): Either[String, ZcMatch] = for {
-    _ <- unitRuleRefusal(s.offer).orElse(unitTimeRefusal(u)).toLeft(())
+    _ <- unitRuleRefusal(s.offer).orElse(unitTimeRefusal(u)).orElse(ZcSeries.offerRefusal(u.series.pool.terms, s.offer, firstRun)).toLeft(())
     claim <- unitClaim(u.series, ZcLoanBounds.of(s.offer))
     all = u.ask.token.amount
     whole = evaluateUnitCount(s, u, claim, all, ignoreYield)
@@ -397,6 +402,7 @@ final class ZcMatcher(val book: ZcMarketBook, origin: String => Option[ZcOrigin]
   private def purchase(s: ZcOfferState, sourceId: String, units: Long, whole: Long, price: Long, repayment: Long,
                        maturity: Long, fee: Long, ergOut: Long): Either[String, ZcMatch] =
     if (fee <= ZcMatcher.MinerFee) Left("the batcher reward does not cover a miner fee")
+    else if (fee < leastFee) Left(s"the batcher reward is under $leastFee")
     else if (ergOut < 0L || BigInt(s.value) - BigInt(ergOut) < BigInt(s.offer.restLeast))
       Left("the offer cannot keep a box minimum after this fill")
     else {

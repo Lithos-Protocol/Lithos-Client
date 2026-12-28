@@ -139,10 +139,11 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
   }
 
   /** An ERG series past its cutoff holding one good loan and one liquidated, an ask of its units, and the write layer over them. */
-  private def pooled(proven: Boolean = true)(f: (ZcWriteExecution, ZcSeriesWorld, NodeBox) => Unit): Unit = {
+  private def pooled(proven: Boolean = true, terms: Vector[Long] => Vector[Long] = identity)
+                    (f: (ZcWriteExecution, ZcSeriesWorld, NodeBox) => Unit): Unit = {
     val client = FakeNodeContext.offlineClient()
     client.execute { ctx: BlockchainContext =>
-      val w = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight - 20)
+      val w = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight - 20, terms)
       val Seq(good, lost) = Seq("81", "11").map(b => w.loan(b * 32))
       val ask = w.ask(20 * Erg)
       val boxes = Seq(w.pool(Seq(good, lost)), ask, good.slot, good.bond, w.pulled(lost), w.oracle(ctx.getHeight - 3))
@@ -158,6 +159,10 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     ((terms \ "pooledUnits").as[Boolean], (terms \ "unitRuleHash").as[String]) shouldBe ((true, expr(ZcExpression.SeriesUnitClaim)))
     val none = (exec.createOffer(body ++ Json.obj("pooledUnits" -> false), send = false) \ "terms").as[JsObject]
     ((none \ "pooledUnits").as[Boolean], (none \ "unitRuleHash").asOpt[String]) shouldBe ((false, None))
+    // A pool may renew, and the offer's longest term is what bounds the stay
+    def renews(more: JsObject) = notes(exec.createOffer(body ++ more, send = false), "warnings").filter(_.contains("may renew"))
+    renews(Json.obj("maxBlocks" -> 50000)).loneElement should include("longest term of 50000 blocks")
+    renews(Json.obj("pooledUnits" -> false)) shouldBe empty
   }
 
   "An ask of pooled units" should "be posted with what they claim, and refused when no series mint made their pool" in {
@@ -168,6 +173,10 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
       (quote \ "terms" \ "contract").as[String] shouldBe "SaleOrder"
       (quote \ "terms" \ "series" \ "loans" \ "counted").as[Int] shouldBe 1
       notes(quote, "warnings").loneElement should include("1 of the series' 2 loans count as nothing here: it was liquidated")
+    }
+    // An auction that holds at its floor for a block less than offers ask
+    pooled(terms = _.updated(19, 1079L)) { (exec, w, _) =>
+      notes(exec.createAsk(body(w), send = false), "warnings").mkString should include("no lend offer buys units of this series, only a person can")
     }
     pooled(proven = false) { (exec, w, _) =>
       (the[api.LithosApiErrors.LithosBadRequest] thrownBy exec.createAsk(body(w), send = false)).reason should include("claims nothing")

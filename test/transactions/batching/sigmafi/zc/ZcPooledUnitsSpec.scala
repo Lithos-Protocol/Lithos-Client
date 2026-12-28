@@ -253,8 +253,12 @@ class ZcPooledUnitsSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
       val boxes = Seq(w.pool(loans), w.offer(rich(w)), w.ask(under(w, loans))) ++ loans.reverse.flatMap(l => Seq(l.bond, l.slot))
       dataInputs(scene(w, boxes).sold().loneElement).slice(2, 8) shouldBe loans.map(_.slot.boxId)
       // None counted, so that every slot goes by its own box id
+      val terms = w.terms.updated(5, 15001L)
+      val minting = w.request(terms)
+      val others = assets.map(w.loan(_, series = minting.boxId))
       val none = w.offer(rich(w), floor = 15001L)
-      val tx = scene(w, Seq(w.pool(loans), none, w.ask(under(w, Nil))) ++ loans.flatMap(l => Seq(l.bond, l.slot))).sold().loneElement
+      val tx = scene(w, Seq(w.pool(others, series = minting.boxId, terms = terms), none, w.ask(under(w, Nil), token = minting.boxId)) ++
+        others.flatMap(l => Seq(l.bond, l.slot)), mints = _ => Map(minting.boxId -> w.spent(minting))).sold().loneElement
       val shown = dataInputs(tx).drop(2)
       shown.map(id => Integer.parseInt(id.take(2), 16) >= 128).distinct should have size 2
       shown should have size 6
@@ -274,6 +278,60 @@ class ZcPooledUnitsSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     // A pool stops buying ERG once its shortest loan, 30 blocks, no longer fits: the claim is worked out a block before it lands
     repays(w.maturity - 30) shouldBe w.repays(Seq(l)) - 102L
     repays(w.maturity - 29) shouldBe w.repays(Seq(l))
+  }
+
+  // ─── the pool's own terms ────────────────────────────────────────────────
+
+  /** A pool with no loans minted on `terms`, an ask of its units and an offer, and what anyone may claim for them. */
+  private def onTerms(w: ZcSeriesWorld, terms: Vector[Long], landing: Int = H): (Run, NodeBox, NodeBox, NodeBox) = {
+    val minting = w.request(terms)
+    val (ask, offer) = (w.ask(under(w, Nil), token = minting.boxId), w.offer(rich(w)))
+    (scene(w, Seq(w.pool(Nil, series = minting.boxId, terms = terms), ask, offer), landing, mints = _ => Map(minting.boxId -> w.spent(minting))),
+      minting, ask, offer)
+  }
+
+  /** Signs the purchase of `scene`'s whole ask with the claim `change` makes, whatever the client's own rules say of it. */
+  private def signed(w: ZcSeriesWorld, scene: (Run, NodeBox, NodeBox, NodeBox), change: ZcUnitClaim => ZcUnitClaim = identity): ZcAskMatchBuilt = {
+    val (r, minting, ask, offer) = scene
+    val m = new ZcMatcher(ZcMarketBook.of(ZcView(r.book, None, 0L)), r.resolver.origin(_, new ZcBudget(5)))
+    val c = change(m.unitClaim(m.seriesOf(minting.boxId).toOption.get._1, ZcLoanBounds.of(offerIn(offer))).toOption.get)
+    def in(b: NodeBox) = SigmaFiBoxes.input(b, w.ctx).get
+    ZcBatchTransactions.matchUnits(w.ctx, wallet, offerIn(offer), in(offer), ZcBoxes.read(ask).collect { case a: ZcAsk => a }.get, in(ask),
+      w.seller, w.lender, w.supply, under(w, Nil), c, c.dataInputs(r.oracle).map(in), in(minting).bytes, wallet.contract, 0L, H)
+  }
+
+  it should "buy units of a pool at each limit on its terms, and none one step past it, as the contract does" in {
+    markets.foreach(world(_) { w =>
+      // Each term at its limit and one step past: the offer asks a 0.05 ERG reserve, a 130% floor and a 30-block oracle,
+      // and takes units that may stay in for 262,800 blocks, of which 20,000 are left to maturity
+      val limits = Seq("reserve" -> (4, w.Reserve, -1), "floor" -> (5, 13000L, -1), "oracle age" -> (8, 30L, -1), "oldest price" -> (8, 720L, 1),
+        "opening" -> (16, 10500L, -1), "auction floor" -> (17, 8000L, -1), "fall" -> (18, 360L, -1), "hold" -> (19, 1080L, -1),
+        "fallback" -> (20, 360L, -1), "cycle" -> (27, 242800L, 1))
+      limits.foreach { case (name, (index, limit, step)) => withClue(s"$name: ") {
+        val (at, past) = (onTerms(w, w.terms.updated(index, limit)), onTerms(w, w.terms.updated(index, limit + step)))
+        at._1.sold() should have size 1
+        past._1.sold() shouldBe empty
+        signed(w, at)
+        val fault = the[ZcBatchTransactions.MatchFault] thrownBy signed(w, past)
+        fault.blameSource shouldBe true
+        fault.getMessage should include("offer input failed script reduction")
+      }}
+      // A broadcast is signed a block before the first it can land in
+      Seq(242800L, 242801L).map(c => onTerms(w, w.terms.updated(27, c), landing = H + 1)._1.sold(broadcast = true).size) shouldBe Seq(1, 0)
+    })
+  }
+
+  it should "leave out the fee an ERG pool that renews may pay for opening its window, and nothing in SigUSD" in {
+    markets.foreach(world(_) { w =>
+      // A sweep fee unlike any other amount here
+      val fee = 7654321L
+      def claimedBy(cycle: Long): Long = claimed(onTerms(w, w.terms.updated(15, fee).updated(27, cycle))._1.sold().loneElement).head
+      claimedBy(0L) shouldBe w.seed
+      claimedBy(21600L) shouldBe w.seed - (if (w.erg) fee else 0L)
+      val renewing = onTerms(w, w.terms.updated(15, fee).updated(27, 21600L))
+      signed(w, renewing)
+      a[ZcBatchTransactions.MatchFault] should be thrownBy signed(w, renewing, c => c.copy(repayment = c.repayment + 1L))
+    })
   }
 
   // ─── what never matches ──────────────────────────────────────────────────
