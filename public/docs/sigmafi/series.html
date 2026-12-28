@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Series pools | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/sigmafi/series"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Series pools | Lithos Client"><meta data-rh="true" name="description" content="Lending through a SigmaFi series pool, with deposits, units, redemptions, renewals, what a default costs, and the work batchers do for every pool."><meta data-rh="true" property="og:description" content="Lending through a SigmaFi series pool, with deposits, units, redemptions, renewals, what a default costs, and the work batchers do for every pool."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/sigmafi/series"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/series" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/series" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.7e73c025.css">
-<script src="/assets/js/runtime~main.ebb6efc2.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.747a1962.js" defer="defer"></script>
 <script src="/assets/js/main.8bbb345b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -81,8 +81,11 @@ pool a batcher does the following, in this order:</p>
 <li>Refreshes pools and loans over two years old.</li>
 </ol>
 <p>Each step pays a fee the pool&#x27;s terms or the resting order set, so your client never spends its own ERG on it.
-A SigUSD pool pays its loans&#x27; ERG costs from its own ERG. When that runs out the pool stops lending until
-someone sells it more, which the Lithos client does not do.</p>
+A SigUSD pool pays its loans&#x27; ERG costs from its own ERG, and stops lending when that runs out. Below its ERG
+target it buys more from anyone, at the oracle price plus a premium set by its creator. The Lithos client sells
+it that ERG when an ERG/SigUSD pool pays more for the SigUSD. The swap and the sale are one transaction, so it
+spends none of the miner&#x27;s own ERG. While SigUSD trades below the oracle price by more than the premium, nobody
+gains from this, and the pool waits.</p>
 <p>The settings are in <a href="/assets/docs/configuration/batching#sigmafi-bond-liquidations">Batching and orders</a>.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="next-steps">Next steps<a href="#next-steps" class="hash-link" aria-label="Direct link to Next steps" title="Direct link to Next steps">​</a></h2>
 <ul>
