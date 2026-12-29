@@ -128,8 +128,10 @@ object RollupTransactions {
     val nextState = RollupInfoState.evaluation(
       blockHeight.toLong, state.genesisBlockHeight, state.totalBond)
 
+    // R4 to R7 only. R8 names the block's finder and R9 is free for extensions; no later phase reads
+    // either, and a fraud proof takes R8 from the genesis transaction rather than from a live box.
     val output = UTXO(eval, holdingInput.value, holdingInput.tokens,
-      registers = holdingInput.registers.updated(3, nextState.ergoValue))
+      registers = holdingInput.registers.take(4).updated(3, nextState.ergoValue))
     // Attach context vars like this until SigmaMap impl in sigma state
     val holdingLogic = logicVar(ctx)
     val inputWithContext = DexContracts.attachCtxVars (holdingInput,

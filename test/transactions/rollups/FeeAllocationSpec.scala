@@ -144,6 +144,30 @@ class FeeAllocationSpec extends AnyPropSpec with RollupSpecBase {
     }
   }
 
+  property("a transform keeps R4 to R7 and drops the finder and extension registers") {
+    withWallet { (ctx, wallet) =>
+      val tree = nispTree(ctx, wallet.contract.hashedPropBytes, totalScore = 4000L, reward = 0L)
+      val plain = rollupInput(ctx, wallet.contract, tree, value = 60000000L, reward = 0L, holding = true)
+      val finder = ErgoValue.of(Array.fill(32)(7.toByte))
+      val height = ctx.getHeight + 1
+
+      Seq(Seq.empty, Seq(finder), Seq(finder, ErgoValue.of(9L))).foreach { extra =>
+        val in = UTXO(wallet.contract, plain.value, plain.tokens, plain.registers ++ extra)
+          .toInput(ctx, ErgoId.create(dummyTxId), 0.toShort)
+        withClue(s"${extra.size} registers past R7: ") {
+          in.registers should have size (4 + extra.size)
+          val signed = RollupTransactions.genHoldingTransform(ctx, wallet, in,
+            Seq(funding(ctx, wallet.contract)), feeOutputs(wallet.contract), height)
+          val out = InputUTXO(signed.getOutputsToSpend.get(0))
+
+          out.registers.map(_.toHex) shouldEqual
+            in.registers.take(3).map(_.toHex) :+
+              RollupInfoState.evaluation(height.toLong, 100L, RollupProtocol.bondForScore(4000L)).ergoValue.toHex
+        }
+      }
+    }
+  }
+
   // ─── the refusal ──────────────────────────────────────────────────────────
 
   property("no fee output means no allocations rather than a guess") {
