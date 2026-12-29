@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Trading bonds and shares | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/sigmafi/trading"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Trading bonds and shares | Lithos Client"><meta data-rh="true" name="description" content="Selling and buying SigmaFi bonds and shares through asks, splitting a bond into shares, share-vault auctions, lot auctions and custody wraps."><meta data-rh="true" property="og:description" content="Selling and buying SigmaFi bonds and shares through asks, splitting a bond into shares, share-vault auctions, lot auctions and custody wraps."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/sigmafi/trading"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/trading" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/trading" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.7e73c025.css">
-<script src="/assets/js/runtime~main.bf4ee303.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.4bce79c0.js" defer="defer"></script>
 <script src="/assets/js/main.8bbb345b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -60,7 +60,7 @@ into a mint request. A batcher then mints the shares for the mint fee:</p>
 </ul>
 <p>You choose one of the following vaults:</p>
 <table><thead><tr><th>Vault</th><th>After a liquidation</th></tr></thead><tbody><tr><td>Selective (default)</td><td>Collateral that splits pro rata is paid out in kind. Only items too thin to split, under 100 raw units such as an NFT, go to auction</td></tr><tr><td>Dutch</td><td>All the collateral goes to auction for the loan&#x27;s currency</td></tr><tr><td>Plain</td><td>Everything is paid out in kind. Lend offers do not buy plain shares</td></tr></tbody></table>
-<p><strong>Read the warning before you split a loan in a <a href="/assets/docs/sigmafi/overview#token-markets">token market</a>.</strong> Its collateral was
+<p><strong>Auctions on token loans may not clear effectively.</strong> In a <a href="/assets/docs/sigmafi/overview#token-markets">token market</a>, the collateral was
 already offered down to 105% of the repayment when the loan matured. If nobody bought it, the vault you chose decides
 what happens next:</p>
 <ul>
@@ -69,7 +69,7 @@ what happens next:</p>
 can be auctioned as in a Dutch vault.</li>
 <li><strong>Plain:</strong> the collateral is never auctioned.</li>
 </ul>
-<p>The client returns this in <code>warnings</code> and still makes the shares.</p>
+<p>The client warns about this for Selective and Dutch shares, and still makes them.</p>
 <p>A Selective or Dutch vault also takes auction terms: an <strong>opening</strong> and a <strong>floor</strong> price, in percent of
 the repayment, an auction <strong>length</strong> (default 720 blocks) and an <strong>expiry</strong> (default the greater of
 2,160 blocks and the length). The mint fee and the pull fee default to 0.005 ERG each.</p>
