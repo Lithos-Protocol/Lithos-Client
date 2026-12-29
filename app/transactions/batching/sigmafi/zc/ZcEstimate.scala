@@ -19,8 +19,9 @@ private[zc] final case class ZcRoute(a: Double, k: Double, cap: Double) {
 
   /** The most that selling between `lo` and `hi` leaves over `unit` for each one sold. */
   def gain(unit: Double, lo: Double, hi: Double): Double = {
-    val best = if (k <= 0.0) (if (cap.isInfinite) hi else cap * a) else if (unit <= 0.0) hi else (math.sqrt(a / unit) - a) / k
-    val n = math.max(lo, math.min(best, hi))
+    val best = if (k <= 0.0) hi else if (unit <= 0.0) hi else (math.sqrt(a / unit) - a) / k
+    // Past what fills the cap, more is sold for nothing
+    val n = math.max(lo, math.min(math.min(best, hi), in(cap)))
     out(n) - n * unit
   }
 }
@@ -103,22 +104,35 @@ private[zc] object ZcEstimate {
 /**
  * The boxes searches priced and found nothing in, by when, the last [[ZcTried.Most]] of them. A search prices only so many boxes, and
  * those it priced for nothing go behind the rest at the next, so no number of worthless ones keeps another from its turn.
+ *
+ * A search goes through several sets of pools, each with its own share of the time, and what one set cannot buy another may. So each
+ * set, by its number under [[ZcTried.Sets]], keeps its own order: a box one priced for nothing keeps its place in every other.
  */
 final class ZcTried {
-  private var turn = 0L
-  private val at = new java.util.LinkedHashMap[String, java.lang.Long]
+  import ZcTried._
 
-  /** 0 for a box not found worthless, else higher the later it was. */
-  def order(boxId: String): Long = synchronized(Option(at.get(boxId)).fold(0L)(_.longValue))
+  private var turn = 0
+  private val at = new java.util.LinkedHashMap[String, Array[Int]]
 
-  def note(boxIds: Iterable[String]): Unit = synchronized {
+  /** 0 for a box `set` did not find worthless, else higher the later it did. */
+  def order(boxId: String, set: Int = 0): Long = synchronized(Option(at.get(boxId)).fold(0L)(_(set).toLong))
+
+  /** Notes that `set` priced `boxIds` for nothing. */
+  def note(boxIds: Iterable[String], set: Int = 0): Unit = synchronized {
     turn += 1
-    boxIds.foreach { id => at.remove(id); at.put(id, turn) }
+    boxIds.foreach { id =>
+      val turns = Option(at.remove(id)).getOrElse(new Array[Int](Sets))
+      turns(set) = turn
+      at.put(id, turns)
+    }
     val it = at.entrySet().iterator()
-    while (at.size > ZcTried.Most) { it.next(); it.remove() }
+    while (at.size > Most) { it.next(); it.remove() }
   }
 }
 
 object ZcTried {
   final val Most = 16384
+
+  /** The most sets of pools one search has: every pool by where it may stand, and three for each market's token. */
+  val Sets: Int = 3 + 3 * sigmafi.zc.ZcMarket.all.size
 }

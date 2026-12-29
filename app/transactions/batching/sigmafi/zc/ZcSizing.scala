@@ -64,6 +64,16 @@ object ZcSizing {
   }
 
   /**
+   * What a sale order's continuation has to hold, at [[DefaultPerByte]]: at least the order's own nanoERG, and its minimum with R6 naming
+   * the order it continues. None when it would be larger than the node takes, so that only the whole order can be bought.
+   */
+  def askRest(box: NodeBox): Option[Long] = {
+    // Its height is today's, and its value may take a byte more
+    val size = bytes(box) - box.additionalRegisters.get(6).fold(0)(_.length / 2) + IdBytes - vlq(box.creationHeight.toLong) + HeightBytes + 2
+    if (size > MaxBoxBytes) None else Some(math.max(box.value, size.toLong * DefaultPerByte))
+  }
+
+  /**
    * Whether a box of `nanoErg` at a script of `script` bytes, holding `amounts` of that many tokens and `registers` bytes
    * of registers, would be one the node takes at [[DefaultPerByte]].
    */

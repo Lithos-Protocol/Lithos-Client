@@ -531,6 +531,8 @@ object ZcBoxes {
       ZcSeriesMath.auctionPossible(terms(4), terms(5), terms(6), terms(7), terms(8))
     state <- byte(box, 9) if state >= 0 && state <= 2
     if box.assets.size >= (if (state == 0) 2 else 1)
+    // The slot's contract takes one slot token and no other count, whichever way it is spent
+    if box.assets(if (state == 0) 1 else 0).amount == 1L
   } yield ZcSeriesSlot(box, script, m, ids.take(64), ids.slice(64, 128), ids.drop(128), terms, state)
 
   private final val SlotTerms = 14

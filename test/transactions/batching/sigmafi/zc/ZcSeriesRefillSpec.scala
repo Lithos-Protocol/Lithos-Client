@@ -189,7 +189,8 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     doReturn(Success(Some(w.spent(w.minting))), Nil: _*).when(chain.api).indexedBoxById(anyString())
     val tracker = new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default, retryMs = 20L)
     tracker.poke()
-    awaitAssert(tracker.book.map(_.height) shouldBe Some(H - 1), 10.seconds, 20.millis)
+    // The view, which follows the book: a mint proven before it is there is not kept
+    awaitAssert(tracker.view.map(_.book.height) shouldBe Some(H - 1), 10.seconds, 20.millis)
     val resolver = new ZcResolver(() => chain.api, tracker)
     if (proven) resolver.origin(w.units, new ZcBudget(5)) shouldBe defined
     resolver
@@ -323,7 +324,7 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     TrackerFixtures.warmed(chain, pools)
     val tracker = new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default, retryMs = 20L)
     tracker.poke()
-    awaitAssert(tracker.book.map(_.headerId) shouldBe Some(anchor), 10.seconds, 50.millis)
+    awaitAssert(tracker.view.map(_.book.headerId) shouldBe Some(anchor), 10.seconds, 50.millis)
     val resolver = new ZcResolver(() => chain.api, tracker)
     resolver.origin(w.units, new ZcBudget(5)) shouldBe defined
     def observed(spent: Set[String] = Set.empty): CompleteMempool.Observation = CompleteMempool.Observation(1L,
@@ -584,29 +585,66 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     (blind.bought, blind.selections) shouldBe ((Vector.empty, 0))
   }
 
-  it should "not be held up by a record this wallet never made" in world() { w =>
+  /** Has the node hold `made`'s transaction unconfirmed, spending `in`, and nothing of it in its index. */
+  private def unconfirmed(live: Live, made: NodeBox, in: String*): Unit = {
+    spending(live, made)
+    doReturn(Success(if (in.isEmpty) None else Some(NodeTransaction(made.transactionId, in.map(NodeInput(_, NodeSpendingProof.empty)), Nil, Seq(made)))), Nil: _*)
+      .when(live.chain.api).unconfirmedTransactionById(made.transactionId)
+  }
+  /** A box at this wallet's script with the record of `like`, sent by transaction `by`, for more than any pool will pay. */
+  private def recorded(w: ZcSeriesWorld, like: NodeBox, by: Int): NodeBox = {
+    val h = ZcFundedPurchase.held(like).get
+    val in = UTXO(new Contract(sigma.ast.ErgoTree.fromHex(like.ergoTree)), like.value, Seq(work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(h.tokenId), 1L)), Seq(
+      ZcFixtures.longs(1000 * Erg, h.fee), ZcFixtures.bytes(h.source), ZcFixtures.bytes(org.bouncycastle.util.encoders.Hex.toHexString("lithos-zc-collateral".getBytes("UTF-8")))))
+      .toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create(f"f1$by%062x"), 0)
+    ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
+  }
+
+  it should "not be held up by a record this wallet never made, in a block or on its way to one" in world() { w =>
     val (a, _, one, _, live) = twoSwaps(w)
     val first = new Buyer(live)
     first.pass()
-    // The same record on a box someone else sent, for more than any pool will ever pay
-    val forged = first.collateral.copy(boxId = "f0" * 32, transactionId = "f1" * 32)
     val ours = live.node.getNodeWallet.contract.ergoTreeHex
+    val wallets = a.box.copy(boxId = "ab" * 32, ergoTree = ours)
+    val forged = recorded(w, first.collateral, 1)
+    ZcFundedPurchase.held(forged).map(_.source) shouldBe Some(one.boxId)
     standing(live, Seq(forged), forged)
-    val b = new Buyer(live)
-    // Until it is known who made it, nothing is bought
-    spending(live, forged)
-    b.pass()
-    (b.bought, b.sold) shouldBe ((Vector.empty, Vector.empty))
     // One that spent the ZC box and no box of this wallet's, or a box of this wallet's and another ZC box
-    Seq(Seq(one.boxId -> one.ergoTree, "ab" * 32 -> a.box.ergoTree), Seq("ac" * 32 -> one.ergoTree, "ab" * 32 -> ours)).foreach { in =>
+    Seq(Seq(one.boxId -> one.ergoTree, "ac" * 32 -> a.box.ergoTree), Seq("ad" * 32 -> one.ergoTree, "ab" * 32 -> ours)).foreach { in =>
       spending(live, forged, in: _*)
       val again = new Buyer(live)
       again.pass()
       again.bought.loneElement.spentIds should contain(one.boxId)
-      again.sold.flatMap(_.spentIds) should not contain forged.boxId
+      again.sold should have size 1
     }
+    // A new one in the mempool at every pass, each made by someone else's boxes
+    val b = new Buyer(live)
+    val more = (2 to 4).map(recorded(w, first.collateral, _))
+    more.foreach(unconfirmed(live, _, one.boxId, a.box.boxId))
+    standing(live, more, more ++ Seq(one, a.box): _*)
     b.pass()
     b.bought should have size 1
+    // While the node has its transaction nowhere, who made it is not known, and nothing is bought
+    val unknown = new Buyer(live)
+    more.foreach(unconfirmed(live, _))
+    unknown.pass()
+    (unknown.bought, unknown.sold) shouldBe ((Vector.empty, Vector.empty))
+  }
+
+  it should "still count as open while pending across a restart" in world() { w =>
+    val (a, usd, one, two, live) = twoSwaps(w)
+    val first = new Buyer(live)
+    first.answer = tx => if (tx.spentIds(a.box.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted
+    first.pass()
+    val left = first.collateral
+    val paid = a.box.copy(boxId = "ab" * 32, ergoTree = live.node.getNodeWallet.contract.ergoTreeHex)
+    unconfirmed(live, left, usd.box.boxId, one.boxId, paid.boxId)
+    standing(live, Seq(left), left, usd.box, one, paid)
+    val again = new Buyer(live)
+    again.pass(Seq(pending("a7", Seq(usd.box.boxId, one.boxId, paid.boxId), dex(w, 13, SigUsd, erg = 100001L).box, left)))
+    again.bought shouldBe empty
+    // Its sale is made up for, on the box the mempool holds
+    again.sold.loneElement.spentIds shouldBe Set(a.box.boxId, left.boxId)
   }
 
   it should "be over once its collateral is gone, unless the engine may still send it" in world() { w =>
@@ -782,5 +820,58 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     val sent = purchases(live, ageNanos = 7000000000L)._1
     (System.nanoTime() - start).nanos should be < 8.seconds
     sent.head.spentIds should contain(honest.boxId)
+  }
+
+  "Another batcher's purchase" should "give way in a block, through an unconfirmed pool box or a V2 pool, and a swap it was built on with it" in world() { w =>
+    import transactions.candidate.BlockTxMessages.Supersede
+    val a = dex(w, 11, tokenA)
+    val sale = forSale(w, 1, tokenA -> 200000L)
+    val next = dex(w, 11, tokenA, erg = 100001L).box
+    val live = new Live(w, Seq(a.box, sale).map(_ -> (H - 90)): _*)
+    // A person's own swap, then a purchase on the pool box it makes. The collateral goes first: the swap is not kept
+    val (swap, theirs) = (pending("a1", Seq(a.box.boxId, "ab" * 32), next), pending("a2", Seq(next.boxId, sale.boxId), dex(w, 11, tokenA, erg = 99900L).box, sale.copy(boxId = "f4" * 32)))
+    val taken = stageOffers(live, swap, theirs).loneElement
+    taken.members.loneElement.inputIds.toSet shouldBe Set(a.box.boxId, sale.boxId)
+    taken.interactions should contain(Supersede(Set(swap.id, theirs.id)))
+    // With no purchase on it, the swap is carried and the purchase built on what it leaves
+    val carried = stageOffers(live, swap).loneElement
+    carried.members.map(_.id).head shouldBe swap.id
+    carried.members.last.inputIds.toSet shouldBe Set(next.boxId, sale.boxId)
+    // Nobody tracks a V2 pool's box here, so the node is asked what script it is at
+    val tree = transactions.batching.lithosdex.LD2PublicPools.trees(live.node.getNetwork).head
+    val (public, key) = (a.box.copy(boxId = "f2" * 32, ergoTree = tree), a.box.copy(boxId = "f3" * 32, ergoTree = live.node.getNodeWallet.contract.ergoTreeHex))
+    standing(live, Nil, public, key)
+    stageOffers(live, pending("a3", Seq(public.boxId, sale.boxId))).loneElement.members.loneElement.inputIds should contain(sale.boxId)
+    stageOffers(live, pending("a3", Seq(public.boxId, sale.boxId, key.boxId))) shouldBe empty
+  }
+
+  "A purchase pass on an old view" should "look for nothing it could no longer send" in world() { w =>
+    val live = new Live(w, Seq(dex(w, 11, tokenA).box, forSale(w, 1, tokenA -> 200000L)).map(_ -> (H - 90)): _*)
+    purchases(live)._1 should have size 1
+    // 15 seconds is all it is good for, and 4 are kept to sign and send
+    purchases(live, ageNanos = 11500000000L)._1 shouldBe empty
+  }
+
+  "A failing pass" should "end neither the other nor what the broadcast already sent" in world() { w =>
+    val live = new Live(w, Seq(dex(w, 11, tokenA).box, forSale(w, 1, tokenA -> 200000L)).map(_ -> (H - 90)): _*)
+    var steps = Vector.empty[String]
+    def run(failing: String): Unit = {
+      val quiet = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L, broadcast = false))
+      val ref = TestActorRef[ZcBatcher](Props(new ZcBatcher(live.node, quiet, servesCandidates = false, TestProbe().ref, live.tracker, live.resolver,
+        useTrueProp = false, pools = Some(live.pools)) {
+        private def step(name: String): Set[String] = { steps :+= name; if (name == failing) throw new IllegalStateException("in the test") else Set(name) }
+        override private[zc] def refillPass(ctx: org.ergoplatform.appkit.BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation,
+                                            excluded: Set[String]): Set[String] = step("refill")
+        override private[zc] def collateralArbPass(ctx: org.ergoplatform.appkit.BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation,
+                                                   excluded: Set[String], height: Int): Set[String] = { steps ++= excluded.toVector.map("without " + _); step("purchase") }
+      }))
+      try live.node.getClient.execute(ctx => ref.underlyingActor.tradingPasses(ctx, live.tracker.book.get, live.observed(), Set.empty, refills = true))
+      finally system.stop(ref)
+    }
+    run("refill")
+    steps shouldBe Vector("refill", "purchase")
+    steps = Vector.empty
+    run("purchase")
+    steps shouldBe Vector("refill", "without refill", "purchase")
   }
 }

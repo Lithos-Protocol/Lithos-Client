@@ -231,7 +231,8 @@ object ZcCollateralArb {
             }
             val all = worth(e, Seq(a.token), a.market, 1)
             val whole = a.box.value.toDouble + all - owed(n)
-            val part = if (least >= n || all <= 0.0) 0.0 else {
+            val rest = ZcSizing.askRest(a.box)
+            val part = if (least >= n || all <= 0.0 || rest.isEmpty) 0.0 else {
               val unit = a.terms(0).toDouble / a.terms(1).toDouble * a.market.tokenId.fold(1.0)(e.unit)
               math.min(e.gain(id, unit, least, n, two = legCap > (if (token) 3 else 2)), all - owed(least))
             }
@@ -275,6 +276,7 @@ object ZcCollateralArb {
 
       val ranked = candidates.result().map { case (rec, by, score) => (rec, by, (order(rec.boxId), -score, rec.boxId)) }.sortBy(_._3)
         .iterator.take(MaxEvaluatedTargets)
+      var first = true
       while (ranked.hasNext && !deadline.exists(_.isOverdue())) {
         val (rec, parentTx, _) = ranked.next()
         val evaluated = contained(rec.boxId)(rec match {
@@ -287,8 +289,9 @@ object ZcCollateralArb {
           case _ => None
         })
         val useful = evaluated.exists(consider(_, parentTx))
-        // One cut short was not found worthless
-        if (useful || !deadline.exists(_.isOverdue())) priced(rec.boxId, useful)
+        // One cut short was not found worthless, unless it had all of the time there was, as it would have again
+        if (useful || first || !deadline.exists(_.isOverdue())) priced(rec.boxId, useful)
+        first = false
       }
       best
     }
@@ -377,8 +380,9 @@ object ZcCollateralArb {
       (if (back) resolveScript(b).map(Some(_)) else Some(None)).map(ZcBondTarget(b, _, sale)))
   }
 
-  /** What buying `s`'s lot at `height` leaves with the series and its borrower, when it is for sale. */
-  private def slotSale(s: ZcSeriesSlot, height: Long): Option[(Long, Long)] = ZcSeriesMath.sale(s, height).toOption
+  /** What buying `s`'s lot at `height` leaves with the series and its borrower, when it is for sale. A pull never stamps a start ahead of its block. */
+  private def slotSale(s: ZcSeriesSlot, height: Long): Option[(Long, Long)] = Some(s).filter(_.start <= height)
+    .flatMap(ZcSeriesMath.sale(_, height).toOption)
     .filter { case (kept, surplus) => (BigInt(kept) + surplus).isValidLong }
 
   /** Evaluates buying the collateral a series is auctioning in `s` at `height`, as [[evaluateBond]] does a bond's. */
@@ -511,6 +515,8 @@ object ZcCollateralArb {
     if (ask.priced || height >= ask.expiry || ask.token.amount < 1L || maxLegs < 2 || deadline.exists(_.isOverdue()))
       return None
     val tokenId = ask.token.tokenId
+    // What the order's continuation has to hold over the order itself, or None when none can be made
+    val topUp = ZcSizing.askRest(ask.box).map(_ - ask.box.value)
     // Fast-path reject: unpriced tokens (bond units, shares, wraps for now) return None in O(1) with zero reads.
     val quick = poolIdx match {
       case Some(idx) => idx.priceDefault(tokenId, ask.token.amount, math.min(2, maxLegs - 1), minLegProceeds).map(_._1)
@@ -525,11 +531,12 @@ object ZcCollateralArb {
     def tryUnits(units: Long): Option[(Long, Vector[ArbSwap], ZcBasketValuation, Long)] = {
       if (units < 1L || units > ask.token.amount) return None
       val full = units == ask.token.amount
-      if (!full && units < ZcRules.minFill(ask)) return None
+      if (!full && (units < ZcRules.minFill(ask) || topUp.isEmpty)) return None
       val priceBig = ZcRules.fixedPrice(ask, units)
       if (priceBig <= 0 || !priceBig.isValidLong) return None
       val rawPrice = priceBig.toLong
-      val recoveredAskErg = if (full) ask.box.value else 0L
+      // The order's own nanoERG when bought whole, else what its continuation takes on top
+      val recoveredAskErg = if (full) ask.box.value else -topUp.get
 
       ask.market.tokenId match {
         case None =>
@@ -576,15 +583,15 @@ object ZcCollateralArb {
       tryUnits(ask.token.amount).map { case (p, acq, v, net) => (ask.token.amount, p, acq, v, net) }
 
     val minF = math.max(1L, ZcRules.minFill(ask))
-    if (ask.token.amount > minF && !deadline.exists(_.isOverdue())) {
+    if (ask.token.amount > minF && topUp.isDefined && !deadline.exists(_.isOverdue())) {
       def affordable(u: Long): Boolean = {
         val pBig = ZcRules.fixedPrice(ask, u)
         if (pBig <= 0 || !pBig.isValidLong) false
         else ask.market.tokenId match {
-          case None => math.max(pBig.toLong, MinBox) <= maxErgIn
+          case None => BigInt(math.max(pBig.toLong, MinBox)) + topUp.get <= maxErgIn
           case Some(currencyId) =>
             maxLegs >= 3 && acquire(currencyId, pBig.toLong).exists { case (acq, _, _) =>
-              acq.head.amountIn <= maxErgIn && Try(Math.addExact(acq.head.amountIn, MinBox)).getOrElse(Long.MaxValue) <= maxErgIn
+              BigInt(acq.head.amountIn) + MinBox + topUp.get <= maxErgIn
             }
         }
       }
@@ -613,12 +620,12 @@ object ZcCollateralArb {
                 val paidErg = math.max(rawPrice, MinBox)
                 val valn = ZcCollateralPricing.evaluateBasket(0L, Seq(NodeAsset(tokenId, u)), pools, pricer,
                   math.min(2, maxLegs - 1), 0L, poolIdx)
-                valn.totalErgOut - paidErg - valn.sweepErgCost
+                valn.totalErgOut - paidErg - topUp.get - valn.sweepErgCost
               case Some(currencyId) =>
                 acquire(currencyId, rawPrice).fold(Long.MinValue) { case (acq, afterAcq, afterIdx) =>
                   val valn = ZcCollateralPricing.evaluateBasket(0L, Seq(NodeAsset(tokenId, u)), afterAcq, pricer,
                     math.min(2, maxLegs - 1 - acq.size), 0L, afterIdx)
-                  valn.totalErgOut - (acq.head.amountIn + MinBox) - valn.sweepErgCost
+                  valn.totalErgOut - (acq.head.amountIn + MinBox) - topUp.get - valn.sweepErgCost
                 }
             }
           }
@@ -740,7 +747,7 @@ object ZcCollateralArb {
       }
       val left = ask.token.amount - units
       val rest = if (left <= 0L) None
-        else Some(UTXO(ask.script.contract, ask.box.value, Seq(token(ask.token.tokenId, left)), in.registers)
+        else Some(UTXO(ask.script.contract, ZcSizing.askRest(ask.box).getOrElse(ask.box.value), Seq(token(ask.token.tokenId, left)), in.registers)
           .withRegNum(6, bytes(ask.boxId)))
       (rest.foldLeft(in.withCtxVar(0.toByte, int(at)))((b, _) => b.withCtxVar(1.toByte, int(at + 1))), payout +: rest.toSeq)
     case t: ZcBondTarget => ZcUserTransactions.collateralPurchase(ctx, t.bond, in, t.sale, t.borrower, at)
@@ -830,6 +837,7 @@ object ZcCollateralArb {
     var usedSlots = 0
     var unbuildable = 0
     var stopped = false
+    val pools = new ZcDoubted
     // Bound ZC arb to half the remaining selection window so a spam wave never starves DEX cycles.
     val zcDeadline = Deadline.now + (selectUntil.timeLeft / 2).max(Duration.Zero)
 
@@ -844,8 +852,8 @@ object ZcCollateralArb {
     while (!stopped && bundles.size < maxBundles && usedSlots < slots && unbuildable < MaxUnbuildablePerBuild &&
       !planDeadline.isOverdue()) {
       var worthless = Vector.empty[String]
-      val found = bestPlan(book, createdZc, states, resolveScript, blockHeight, maxErgIn, minProfit, slots - usedSlots,
-        minLegProceeds, spentZc, pricer, deadline = Some(planDeadline), order = tried.order,
+      val found = bestPlan(book, createdZc, pools.trusted(states), resolveScript, blockHeight, maxErgIn, minProfit, slots - usedSlots,
+        minLegProceeds, spentZc, pricer, deadline = Some(planDeadline), order = tried.order(_),
         priced = (id, useful) => if (!useful) worthless :+= id)
       tried.note(worthless)
       found match {
@@ -858,6 +866,7 @@ object ZcCollateralArb {
               logger.warn(s"Could not build ZC collateral arb for ${plan.target.boxId} at $blockHeight, skipping: ${ex.getMessage}")
               spentZc += plan.target.boxId
               onRefuse(plan.target.boxId)
+              pools.failed(plan)
               unbuildable += 1
             case Success((legs, movedPools, nextCarry, profitOut)) =>
               if (!reserve(nextCarry.id.toString)) {
@@ -889,4 +898,23 @@ object ZcCollateralArb {
 
     (bundles, carry, carryParent, states, places)
   }
+}
+
+/**
+ * The pools a build stops using because purchases through them could not be signed. The collateral may be at fault the first time, but
+ * a second failure gives up the pool that made it look worth buying, the one its dearest token is sold at first. So collateral only its
+ * maker's own pool pays for cannot use up the failures a build allows, nor take with it the other pools its purchase went through.
+ */
+private[batching] final class ZcDoubted {
+  private var once = Set.empty[String]
+  private var given = Set.empty[String]
+
+  def failed(plan: ZcArbPlan): Unit = {
+    val sale = plan.valuation.liquidations.sortBy(-_.ergOut).headOption.flatMap(_.swaps.headOption)
+    sale.orElse(plan.acquireSwaps.headOption).map(_.pool.holder).foreach(pool => if (once(pool)) given += pool else once += pool)
+  }
+
+  /** `pools` without those given up. */
+  def trusted(pools: Map[String, ArbPool]): Map[String, ArbPool] =
+    if (given.isEmpty) pools else pools.filterNot { case (_, p) => given(p.holder) }
 }

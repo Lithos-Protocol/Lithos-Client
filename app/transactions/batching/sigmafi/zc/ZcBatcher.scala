@@ -77,6 +77,8 @@ class ZcBatcher(nodeContext: NodeContext,
   private val arbRefused = new PublicRetryBackoff(batching.maxSkippedOrders, batching.skippedOrderTtlMs)
   /** Boxes earlier passes priced for nothing, which later ones price last. */
   private val tried = new ZcTried
+  /** The same for purchases with the wallet's ERG. */
+  private val triedFunded = new ZcTried
   /** Refills refused for one pool box through one ERG pool box. */
   private val refillRefused = new PublicRetryBackoff(256, ZcInFlight.ResendHoldMs)
 
@@ -333,12 +335,17 @@ class ZcBatcher(nodeContext: NodeContext,
           lithosdex.v2.LD2CandidateContext.parentId(ctx) == snapshot.anchor) {
         val busy = excluded ++ built.txs.flatMap(_._1.spentIds) ++ PublicTxRetry.heldInputs(engine)
         // A refresh still pending has a newer price than the box a refill could read
-        val refilled = if (!oracle.usable || oracle.pending.isDefined) Set.empty[String]
-          else apart("sell ERG to series")(refillPass(ctx, withTips(book, snapshot), observed, busy))
-        apart("buy collateral")(collateralArbPass(ctx, withTips(book, snapshot), observed, busy ++ refilled, tip + 1))
+        tradingPasses(ctx, withTips(book, snapshot), observed, busy, refills = oracle.usable && oracle.pending.isEmpty)
       }
       BroadcastResult(Map.empty)
     }
+  }
+
+  /** The refills, unless they have to wait, and then the purchases of collateral, on `book` and the pools of its own block. */
+  private[zc] def tradingPasses(ctx: BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation, busy: Set[String],
+                                refills: Boolean): Unit = {
+    val refilled = if (!refills) Set.empty[String] else apart("sell ERG to series")(refillPass(ctx, book, observed, busy))
+    apart("buy collateral")(collateralArbPass(ctx, book, observed, busy ++ refilled, book.height + 1))
   }
 
   /** `f`, or nothing when it fails: neither pass may end the other, or what the broadcast sent before them. */
@@ -578,20 +585,32 @@ class ZcBatcher(nodeContext: NodeContext,
   /** Boxes found to record a purchase this wallet did not make, while the wallet is still being searched. */
   @volatile private var forged = Set.empty[String]
 
+  /** Whether a transaction spending the boxes `in` bought `h` for this wallet: it spent the ZC box named and one only this wallet can. */
+  private def boughtByUs(h: ZcFundedPurchase.Held, in: Seq[node.model.NodeBox], ours: Set[String]): Boolean =
+    in.exists(_.boxId == h.source) && in.exists(b => ours(b.ergoTree.toLowerCase))
+
   /**
-   * Looks for collateral an earlier run left: every box that records a purchase, once the transaction that made it is seen to have spent the
-   * ZC box it names and a box of this wallet's, which nobody else can. Done only when each has been told apart, a few at every pass.
+   * Looks for collateral an earlier run left: every box that records a purchase, told apart by what the transaction that made it spent, in
+   * a block or still in the mempool. So no record someone else sends holds this up, and a purchase of this wallet's that is still pending
+   * counts as open. Done once each has been told apart, a few at every pass.
    */
   private def findCollateral(): Unit = {
     val wallet = nodeContext.getNodeWallet
     // Any of its keys may have paid, from a block reward too
     val ours = (wallet.signableTrees ++ wallet.rewardTrees.keySet).map(_.toLowerCase)
+    // None while the node has the transaction in neither place, as when a block has just taken it
+    def made(h: ZcFundedPurchase.Held): Option[Boolean] = nodeApi.indexedTransactionById(h.box.transactionId).get match {
+      case Some(tx) => Some(boughtByUs(h, tx.inputs.map(_.box), ours))
+      case None => nodeApi.unconfirmedTransactionById(h.box.transactionId).get.map { tx =>
+        val in = tx.inputs.map(_.boxId)
+        in.contains(h.source) && in.size <= ZcBatcher.MaxPurchaseInputs && boughtByUs(h, nodeApi.boxesWithPoolByIds(in).get.filter(b => in.contains(b.boxId)), ours)
+      }
+    }
     val open = walletCollateral().filterNot(h => bought.contains(h.box.boxId) || forged(h.box.boxId))
-    val answers = open.take(ZcBatcher.MaxPurchaseReads).map(h => h -> nodeApi.indexedTransactionById(h.box.transactionId).get.map(_.inputs.map(_.box)))
+    val answers = open.take(ZcBatcher.MaxPurchaseReads).map(h => h -> made(h))
     answers.foreach {
-      case (h, Some(in)) if in.exists(_.boxId == h.source) && in.exists(b => ours(b.ergoTree.toLowerCase)) => bought += h.box.boxId -> ((h, None, 0L))
-      case (h, Some(_)) => forged += h.box.boxId
-      // Not in a block yet, or not in the index
+      case (h, Some(true)) => bought += h.box.boxId -> ((h, None, 0L))
+      case (h, Some(false)) => forged += h.box.boxId
       case _ =>
     }
     if (open.size == answers.count(_._2.isDefined)) { looked = true; forged = Set.empty }
@@ -685,7 +704,7 @@ class ZcBatcher(nodeContext: NodeContext,
                         skip: Set[String], deadline: Deadline): Set[String] = {
     val (arb, fee, wallet) = (settings.collateralArb, Parameters.MinFee, nodeContext.getNodeWallet)
     ZcFundedPurchase.best(book, pools.map { case (nft, e) => nft -> e.pool }, all, resolveScript, height, arb, minLegProceeds, fee, skip,
-      Some(deadline)).fold(Set.empty[String]) { plan =>
+      Some(deadline), triedFunded).fold(Set.empty[String]) { plan =>
       val (venue, exit) = (pools(plan.buy.pool.nft).box, pools(plan.sell.pool.nft).box)
       val route = s"funded/${plan.target}/${venue.boxId}/${exit.boxId}"
       var holds = Vector.empty[FundingAllocation]
@@ -864,6 +883,9 @@ object ZcBatcher {
 
   /** Most purchases looked up in one pass to see whether this wallet made them. */
   final val MaxPurchaseReads = 32
+
+  /** Most inputs of an unconfirmed purchase read to see who paid: a pool, the ZC box and as many as the wallet gives. */
+  final val MaxPurchaseInputs: Int = EngineBroadcast.MaxSignedInputs
 
   /** Most pages of the wallet searched for collateral an earlier run left. */
   final val MaxWalletPages = 500

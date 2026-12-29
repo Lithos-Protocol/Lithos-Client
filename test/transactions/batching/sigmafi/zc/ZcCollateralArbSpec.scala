@@ -547,17 +547,19 @@ class ZcCollateralArbSpec extends AnyFlatSpec with Matchers {
   it should "cap unbuildable targets per build in ZcCollateralArb.buildAll so spam cannot starve DEX cycles" in {
     client.execute { ctx =>
       val h = ctx.getHeight + 1
-      val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
-      val states = Map(pA.nft -> pA.pool)
+      // Ten pools, as one is given up at its second failure
+      def token(i: Int): String = f"a${i % 10}%063x"
+      val venues = (0 until 10).map(i => poolEntry(nativePool(ctx, arbId(i + 1), token(i), 1000 * Erg, 1000000L)))
+      val states = venues.map(p => p.nft -> p.pool).toMap
       val places: Map[String, (Either[node.model.NodeBox, InputUTXO], Option[String])] =
-        Map(pA.nft -> (Left(pA.box) -> None))
+        venues.map(p => p.nft -> (Left(p.box) -> None)).toMap
       val stakeBox = arbStakeBox(ctx, wallet, 10 * Erg)
       val stake = SigmaFiBoxes.input(stakeBox, ctx).get
 
       // 20 lots whose book boxIds mismatch their serialized box so sign fails (testing MaxUnbuildablePerBuild cap)
-      val badLots = (1 to 20).map { _ =>
+      val badLots = (1 to 20).map { i =>
         nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.LotAuction, Some(ZcMarket.Erg)).contract, 3000000L,
-          Seq(tok(TokenA, 5000L)),
+          Seq(tok(token(i), 5000L)),
           Seq(bytes(sellerHash), longs(2 * Erg, 2 * Erg, h.toLong - 10, h.toLong + 100, h.toLong + 500, 2000000L)),
           Some(h - 10))))
       }

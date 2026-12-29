@@ -91,23 +91,26 @@ object ZcDirectSale {
              deadline: Option[Deadline] = None, tried: Option[ZcTried] = None, admit: ZcArbPlan => Boolean = _ => true): Search = {
     val usable = venues.filter { case (_, p) => isVenue(p) }
     val (free, fixed) = usable.partition { case (_, p) => anywhere(p) }
-    val beside = if (free.isEmpty) Seq.empty else Seq(free, usable) ++ currencies(book, created, height.toLong).flatMap { id =>
+    // Each with the number `tried` knows it by, which stays the same whatever else is for sale
+    val beside = if (free.isEmpty) Seq.empty else Seq(free -> 1, usable -> 2) ++ currencies(book, created, height.toLong).flatMap { id =>
       val (buys, sells) = fixed.partition { case (_, p) => p.x.isErg && p.y == ArbAsset.token(id) }
-      Seq(free ++ buys, free ++ sells, free ++ sells.filter(_._2.x.isErg))
+      val at = 3 + 3 * ZcMarket.all.indexWhere(_.tokenId.contains(id))
+      Seq((free ++ buys) -> at, (free ++ sells) -> (at + 1), (free ++ sells.filter(_._2.x.isErg)) -> (at + 2))
     }
     // Sets of the same pools are one
-    val sets = ((fixed -> 1) +: beside.map(_ -> MaxSwaps)).foldLeft(Vector.empty[(Map[String, ArbPool], Int)])((all, next) =>
+    val sets = ((fixed, 1, 0) +: beside.map { case (pools, at) => (pools, MaxSwaps, at) }).foldLeft(Vector.empty[(Map[String, ArbPool], Int, Int)])((all, next) =>
       if (next._1.isEmpty || all.exists(s => s._2 == next._2 && s._1.keySet == next._1.keySet)) all else all :+ next)
-    var (cut, useful, priced) = (deadline.exists(_.isOverdue()), Set.empty[String], Set.empty[String])
-    val plans = sets.zipWithIndex.flatMap { case ((pools, swaps), i) =>
+    var cut = deadline.exists(_.isOverdue())
+    val plans = sets.zipWithIndex.flatMap { case ((pools, swaps, set), i) =>
+      var worthless = Vector.empty[String]
       val until = deadline.map(d => Deadline.now + d.timeLeft / math.min(sets.size - i, if (i < FirstSets) 2 * FirstSets else sets.size))
       val plan = ZcCollateralArb.bestPlan(book, created, pools, resolveScript, height, AnyCost, math.max(minGain, ArbStage.MinProfitOutput),
         slots = 1 + swaps, minLegProceeds, excluded, admit = p => swapsOf(p).isDefined && admit(p), deadline = until, direct = true,
-        order = id => tried.fold(0L)(_.order(id)), priced = (id, paid) => { priced += id; if (paid) useful += id })
+        order = id => tried.fold(0L)(_.order(id, set)), priced = (id, paid) => if (!paid) worthless :+= id)
+      tried.foreach(_.note(worthless, set))
       cut ||= until.exists(_.isOverdue())
       plan
     }
-    tried.foreach(_.note(priced -- useful))
     Search(plans.reduceLeftOption((a, b) => if (b._1.netProfit > a._1.netProfit) b else a), cut)
   }
 
@@ -117,7 +120,7 @@ object ZcDirectSale {
   /** Whether `r` can be for sale at `height`, going by its dates and state alone. */
   private def open(r: ZcRecord, height: Long): Boolean = r match {
     case b: ZcBond => height >= b.maturity && height < b.maturity + ZcPricing.AuctionBlocks
-    case s: ZcSeriesSlot => s.auctioning && !ZcSeriesMath.cashLot(s)
+    case s: ZcSeriesSlot => s.auctioning && s.start <= height && !ZcSeriesMath.cashLot(s)
     case v: ZcShareVault => ZcRules.auctionOpen(v)
     case l: ZcLot => height < l.expiry
     case a: ZcAsk => !a.priced && height < a.expiry
