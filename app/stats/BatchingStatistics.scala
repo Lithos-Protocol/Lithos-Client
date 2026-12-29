@@ -4,6 +4,7 @@ import arbitrage.contracts.ArbStakeContract
 import configs.VerifiedRegistry
 import forwards.DFHelpers
 import forwards.contracts.DFContracts
+import lithosdex.v2.{LD2Deployment, LD2Scripts}
 import node.model.{NodeAsset, NodeBox, NodeRegisters}
 import org.bouncycastle.util.encoders.Hex
 import ergodexcl.ErgoDexClContracts
@@ -29,6 +30,15 @@ private[stats] object BatchingStatistics {
     else if (lithosDexPool(input, network) || lithosDexT2TPool(input)) Some("lithosdex")
     else None
   }
+
+  private val v2PoolTrees = TrieMap.empty[NetworkType, Set[String]]
+
+  /** The two trees every LithosDex V2 pool and position of `network`'s deployment sits at. */
+  private def publicPoolTrees(network: NetworkType): Set[String] = v2PoolTrees.getOrElseUpdate(network,
+    LD2Deployment.settlementNft(network).fold(Set.empty[String]) { nft =>
+      val scripts = LD2Scripts(network, LD2Scripts.Protocol.forNetwork(network, nft))
+      Set(scripts.fullRange.guard.ergoTreeHex, scripts.cl.guard.ergoTreeHex)
+    })
 
   /** The pool contract's template as hex, which every LithosDex deployment's pool tree ends with. */
   private val poolTemplates = TrieMap.empty[NetworkType, String]
@@ -665,7 +675,7 @@ private[stats] object BatchingStatistics {
       val chain = Iterator.iterate(Option(start))(_.flatMap(l => byCarryIn.get(l.carryOut.id)))
         .take(legs.size).takeWhile(_.isDefined).map(_.get).toVector
       cycles(chain, minerTree)
-    } ++ block.txs.flatMap(zcBroadcastArb(block, _, network, minerTree))
+    } ++ block.txs.flatMap(tx => zcBroadcastArb(block, tx, network, minerTree).orElse(zcDirectSale(block, tx, network, minerTree)))
   }
 
   /**
@@ -696,6 +706,38 @@ private[stats] object BatchingStatistics {
       if net > 0 && gross.isValidLong
     } yield ArbCycle(BatchingFee(tx.id, rec.boxId, ArbProtocol, gross.toString, fee.value.toString,
       local = wallet == minerTree), Seq(tx.id))
+
+  /**
+   * ZC collateral bought with what it sells for, in this miner's block or broadcast: `[venues, ZC box] -> [venue successor, gain,
+   * other venues' successors, the ZC box's outputs, tokens kept?, miner fee?]`. Every venue is a pool or the SigmaUSD bank, and
+   * nothing else pays in. Gross is the gain and the miner fee it paid. Later sales of tokens kept are not counted.
+   */
+  private def zcDirectSale(block: BlockInfo, tx: BlockTx, network: NetworkType, minerTree: String): Option[ArbCycle] = {
+    val fee = tx.outputs.lastOption.filter(_.ergoTree == Contract.FEE.ergoTreeHex)
+    val outs = if (fee.isDefined) tx.outputs.init else tx.outputs
+    val inputs = tx.inputs.flatMap(in => block.inputBox(in.id))
+    if (inputs.size != tx.inputs.size || inputs.size < 2 || inputs.size > 1 + ZcDirectSale.MaxSwaps || outs.size < inputs.size + 1) None
+    else {
+      val (venues, zcBox) = (inputs.init, inputs.last)
+      val moved = venues.zipWithIndex.forall { case (pool, i) =>
+        val next = outs(ZcDirectSale.successorAt(i))
+        directVenue(pool, network).exists { case (nft, at) => next.ergoTree == pool.ergoTree && next.assets.lift(at).exists(_.id.toString == nft) }
+      }
+      val (gain, rest) = (outs(1), outs.drop(1 + venues.size))
+      for {
+        rec <- ZcBoxes.read(box(zcBox)) if moved && gain.assets.isEmpty && ZcContracts.classify(gain.ergoTree).isEmpty
+        count <- zcArbProtoCount(rec, zcBox, tx.copy(outputs = rest))
+        if rest.drop(count).size <= 2 && rest.drop(count).forall(_.assets.nonEmpty)
+        gross = BigInt(gain.value) + fee.fold(0L)(_.value) if gross.isValidLong
+      } yield ArbCycle(BatchingFee(tx.id, rec.boxId, ArbProtocol, gross.toString, fee.fold(0L)(_.value).toString,
+        local = gain.ergoTree == minerTree), Seq(tx.id))
+    }
+  }
+
+  /** The NFT of a pool a direct purchase may go through, and where its box holds it. A V2 position holds two of its token. */
+  private def directVenue(pool: TxOutput, network: NetworkType): Option[(String, Int)] =
+    if (publicPoolTrees(network)(pool.ergoTree)) pool.assets.headOption.map(_.id.toString -> 0)
+    else arbPoolNft(pool, network).filter(_ => !pool.ergoTree.equalsIgnoreCase(ErgoDexClContracts.PositionErgoTree))
 
   /** `chain` cut after each leg with a profit output, keeping each piece that has the whole shape of a cycle. */
   private def cycles(chain: Vector[ArbLegTx], minerTree: String): Vector[ArbCycle] = {

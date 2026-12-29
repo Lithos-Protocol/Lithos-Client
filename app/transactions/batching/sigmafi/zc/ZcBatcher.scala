@@ -1,26 +1,22 @@
 package transactions.batching.sigmafi.zc
 
 import akka.actor.ActorRef
-import akka.pattern.ask
-import akka.util.Timeout
 import configs.{ArbConfig, BatchingConfig, CandidateConfig, CandidateSourceConfig, LithosDexBatchingConfig, NodeContext,
   SigmaFiBatchingConfig}
 import org.ergoplatform.appkit.{BlockchainContext, Parameters}
 import play.api.Configuration
-import play.api.libs.json.JsObject
 import state.synchronization.CompleteMempool
 import transactions.batching.Batcher.{BroadcastResult, Tracked}
-import transactions.batching.arb.{ArbBasis, ArbDiscovery, ArbIndex}
+import transactions.batching.arb.{ArbBasis, ArbDiscovery, ArbIndex, ArbPool, ArbPoolEntry}
 import transactions.batching.sigmafi.SigmaFiBoxes
-import transactions.batching.lithosdex.LDDeployments
+import transactions.batching.lithosdex.{LD2PublicPools, LDDeployments}
 import transactions.batching.tracking.{PoolDeployment, PoolTracker}
 import transactions.batching.{Batcher, BatchingMempool, PublicRetryBackoff}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, IncludeExisting}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital}
-import transactions.engine.{EngineBroadcast, EngineIntent, PublicTxRetry, TransactionEngine, ZcIntent}
+import transactions.engine.{EngineBroadcast, PublicTxRetry}
 
 import java.util.concurrent.atomic.AtomicReference
-import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 import javax.inject.{Inject, Named}
@@ -47,19 +43,20 @@ class ZcBatcher(nodeContext: NodeContext,
                 pools: Option[PoolTracker] = None,
                 ergoDex: BatchingConfig = BatchingConfig.ErgoDexDefault,
                 deniedPools: Set[String] = Set.empty,
-                minLegProceeds: Long = ArbConfig.Default.zcMinLegProceedsNanoErg)
+                minLegProceeds: Long = ArbConfig.Default.zcMinLegProceedsNanoErg,
+                publicPools: Option[LD2PublicPools] = None)
   extends Batcher(nodeContext, settings.batching, servesCandidates, engine, configs.Contexts.SigmaFiBatchingIo,
     buildBudgetMs) {
 
   @Inject()
   def this(nodeContext: NodeContext, config: Configuration, @Named("transaction-engine") engine: ActorRef,
-           tracker: ZcTracker, resolver: ZcResolver, poolTracker: PoolTracker) =
+           tracker: ZcTracker, resolver: ZcResolver, poolTracker: PoolTracker, publicPools: LD2PublicPools) =
     this(nodeContext, SigmaFiBatchingConfig(config), Batcher.servesCandidates(config, SigmaFiBatchingConfig.Name),
       engine, tracker, resolver, CandidateConfig(config).useTruePropCollection, Batcher.buildBudgetMs(config),
       CandidateConfig(config).limitsFor(SigmaFiBatchingConfig.Name).budget, Some(poolTracker),
       BatchingConfig(config, CandidateSourceConfig.ErgoDex),
       BatchingConfig(config, CandidateSourceConfig.ErgoDex).deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools,
-      ArbConfig(config).zcMinLegProceedsNanoErg)
+      ArbConfig(config).zcMinLegProceedsNanoErg, Some(publicPools))
 
   override protected val label: String = "SigmaFi ZC"
 
@@ -332,7 +329,7 @@ class ZcBatcher(nodeContext: NodeContext,
         val busy = excluded ++ built.txs.flatMap(_._1.spentIds) ++ PublicTxRetry.heldInputs(engine)
         // A refresh still pending has a newer price than the box a refill could read
         val refilled = if (!oracle.usable || oracle.pending.isDefined) Set.empty[String] else refillPass(ctx, withTips(book, snapshot), observed, busy)
-        collateralArbPass(ctx, book, observed, busy ++ refilled, tip + 1)
+        collateralArbPass(ctx, withTips(book, snapshot), observed, busy ++ refilled, tip + 1)
       }
       BroadcastResult(Map.empty)
     }
@@ -357,7 +354,7 @@ class ZcBatcher(nodeContext: NodeContext,
 
   /**
    * Broadcasts sales of ERG to the SigUSD series pools short of it, each paid for by a swap in the same transaction. Every
-   * one goes through an ERG pool of its own, on a confirmed box no mempool transaction spends. Returns the boxes they took.
+   * one goes through an ERG pool of its own, on the newest box the mempool leaves it. Returns the boxes they took.
    */
   private[zc] def refillPass(ctx: BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation,
                              excluded: Set[String]): Set[String] = {
@@ -370,13 +367,13 @@ class ZcBatcher(nodeContext: NodeContext,
     var taken = Set.empty[String]
     for (oracle <- book.oracle if short.nonEmpty; oracleIn <- SigmaFiBoxes.input(oracle.box, ctx);
          index <- poolIndex(ctx, book, observed.snapshot.get)) {
-      val boxes = index.parsed.map { case (nft, e) => nft -> e.box }
       val least = math.max(settings.minActionFeeNanoErg, Parameters.MinFee + ZcBoxes.MinBox)
       def route(pool: ZcSeriesPool, venue: String): String = s"${pool.boxId}/$venue"
       short.foreach { pool =>
-        val venues = ZcMempoolArb.freePools(index.parsed, excluded ++ taken)
-          .filterNot { case (_, v) => refillRefused.blocked(route(pool, v.boxId)) }
-        ZcSeriesRefill.best(pool, oracle, venues.values, tip.toLong, last, least).foreach { refill =>
+        val standing = venues(ctx, index, observed.snapshot.get, excluded ++ taken, tip)
+          .filterNot { case (_, e) => refillRefused.blocked(route(pool, e.box.boxId)) }
+        def boxes(nft: String) = standing(nft).box
+        ZcSeriesRefill.best(pool, oracle, standing.values.map(_.pool), tip.toLong, last, least).foreach { refill =>
           Try {
             def read(box: node.model.NodeBox) = SigmaFiBoxes.input(box, ctx).filter(_.id.toString == box.boxId)
               .getOrElse(throw new IllegalStateException(s"box ${box.boxId} does not read back"))
@@ -406,77 +403,103 @@ class ZcBatcher(nodeContext: NodeContext,
   protected def sendRefill(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = sent(broadcaster(), tx, observed)
 
   /**
-   * Sends up to [[ZcMempoolArb.MaxPerPass]] collateral arbs, each one transaction through the engine, on the pools
-   * the pool tracker holds at the observation's block. A ZC box or pool any mempool transaction spends is skipped,
-   * and so is each box an earlier send in this pass took. A refused arb leaves its pool to the next best. Returns the ZC
-   * boxes whose arb was refused or failed.
+   * The pools a broadcast at `height` may go through, as the mempool leaves them, by NFT: the tracked ones, and with `v2` those
+   * of LithosDex V2 at their public tier. On confirmed boxes alone with `broadcastMempoolOrders` off.
+   */
+  private def venues(ctx: BlockchainContext, index: ArbIndex, snapshot: CompleteMempool.Snapshot, excluded: Set[String],
+                     height: Int, v2: Map[String, ArbPoolEntry] = Map.empty): Map[String, ArbPoolEntry] = {
+    val all = v2.filterNot { case (nft, _) => deniedPools.contains(nft.toLowerCase) } ++ index.parsed
+    ZcDirectSale.tips(ctx, all, snapshot, excluded, height, if (batching.broadcastMempoolOrders) ZcDirectSale.MaxTipDepth else 0)
+  }
+
+  /**
+   * Sends up to [[ZcDirectSale.MaxPerPass]] purchases of collateral, each paid for by what it sells for, then the sales of what
+   * else the collateral held. `book` and the pools are as the mempool leaves them, and a purchase may build on the pools the one
+   * before it moved. A refused one leaves its pools to the next best. Returns the ZC boxes whose purchase was refused or failed.
    */
   private[zc] def collateralArbPass(ctx: BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation,
                                     excluded: Set[String], height: Int): Set[String] = {
     val arb = settings.collateralArb
     val snapshot = observed.snapshot.get
     tracker.ownArbs.prune(snapshot.ids, snapshot.observedAt)
-    val pooled = if (!arb.broadcast || arb.maxErgIn <= 0L) None else poolIndex(ctx, book, snapshot)
+    val pooled = if (!arb.broadcast) None else poolIndex(ctx, book, snapshot)
     if (pooled.isEmpty) Set.empty
     else {
       val index = pooled.get
-      var poolStates = ZcMempoolArb.freePools(index.parsed, snapshot.spent ++ excluded)
-      val poolBoxes = index.parsed.map { case (nft, e) => nft -> e.box }
+      val public = publicPools.filter(_ => ZcDirectSale.forSale(book, index.parsed.valuesIterator.map(_.pool), height.toLong))
+        .fold(Map.empty[String, ArbPoolEntry])(_.at(ctx, height))
+      var pools = venues(ctx, index, snapshot, excluded, height, public)
       var skip = excluded ++ snapshot.spent
       val budget = new ZcBudget(ZcCollateralArb.MaxResolverReads)
       val resolveScript: ZcRecord => Option[work.lithos.mutations.Contract] = r =>
         resolver.script(r, pending = false, budget).flatMap(SigmaFiBoxes.parse).map(work.lithos.mutations.Contract(_))
+      val wallet = nodeContext.getNodeWallet
+      val fee = Parameters.MinFee
       var refused = Set.empty[String]
       var sent = 0
       var attempts = 0
       var held = 0
-      // Pools an arb through was refused once: the target may have been at fault, but a second refusal gives the pool up
+      // Pools a purchase through was refused once: the target may have been at fault, but a second refusal gives the pool up
       var doubted = Set.empty[String]
-      def failed(planned: ZcMempoolPlan): Unit = {
-        val nft = planned.swap.pool.nft
-        if (doubted.contains(nft)) poolStates -= nft else doubted += nft
-      }
+      def read(box: node.model.NodeBox) = SigmaFiBoxes.input(box, ctx).filter(_.id.toString == box.boxId)
+        .getOrElse(throw new IllegalStateException(s"box ${box.boxId} does not read back"))
+      def standing(tx: ZcBatchTx): Unit = { inFlight.note(tx); tracker.ownArbs.note(tx.spentIds.toSeq, tx.txId) }
       val passDeadline = Deadline.now + collateralArbPassBudget
       var going = true
-      while (going && sent < ZcMempoolArb.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
+      while (going && sent < ZcDirectSale.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
         held < ZcBatcher.MaxHeldArbsPerPass && !passDeadline.isOverdue() && observed.fresh && alive.get()) {
-        ZcMempoolArb.best(book, poolStates, poolBoxes, resolveScript, height, arb, minLegProceeds, skip,
-          deadline = Some(passDeadline)) match {
+        val states = pools.map { case (nft, e) => nft -> e.pool }
+        ZcDirectSale.best(book, Seq.empty, states, resolveScript, height, Math.addExact(arb.minProfitNanoErg, fee), minLegProceeds,
+          skip, deadline = Some(passDeadline)) match {
           case None => going = false
-          case Some(planned) =>
-            skip += planned.targetId
-            val route = s"${planned.targetId}/${planned.poolBox.boxId}/${planned.paid}"
+          case Some((plan, _)) =>
+            val target = plan.target.boxId
+            val swaps = ZcDirectSale.swapsOf(plan).get
+            skip += target
+            val route = (target +: swaps.map(w => pools(w.pool.nft).box.boxId)).mkString("/")
+            def failed(): Unit = {
+              arbRefused.failed(route)
+              refused += target
+              swaps.map(_.pool.nft).foreach(nft => if (doubted.contains(nft)) pools -= nft else doubted += nft)
+            }
             val blocked = arbRefused.blocked(route)
             if (blocked) held += 1 else attempts += 1
-            if (!blocked) submitArb(planned) match {
-              case Success(result) if (result \ "outcome").asOpt[String].contains(EngineBroadcast.Accepted) =>
-                val txId = (result \ "txId").as[String]
-                tracker.ownArbs.note(Seq(planned.targetId, planned.poolBox.boxId), txId)
-                poolStates -= planned.swap.pool.nft
-                sent += 1
-                logger.info(s"Broadcast ZC collateral arb $txId for ${planned.targetId} through pool " +
-                  s"${planned.swap.pool.nft}: ${(result \ "netNanoErg").asOpt[String].getOrElse("?")} nanoERG net " +
-                  s"on ${planned.paid} paid out")
-              case Success(result) if (result \ "outcome").asOpt[String].contains(EngineBroadcast.Uncertain) =>
-                (result \ "txId").asOpt[String].foreach(txId =>
-                  tracker.ownArbs.note(Seq(planned.targetId, planned.poolBox.boxId), txId))
-                refused += planned.targetId
-                going = false
-                logger.warn(s"ZC collateral arb for ${planned.targetId} had uncertain broadcast outcome: $result; stopping pass")
-              case Success(result) =>
-                arbRefused.failed(route)
-                failed(planned)
-                refused += planned.targetId
-                logger.warn(s"ZC collateral arb for ${planned.targetId} was not accepted: $result")
-              case Failure(ex: java.util.concurrent.TimeoutException) =>
-                refused += planned.targetId
-                going = false
-                logger.warn(s"ZC collateral arb for ${planned.targetId} timed out waiting on engine: ${ex.getMessage}; stopping pass")
+            // Each later sale pays a miner fee of its own, so it has to be worth a few
+            lazy val sales = ZcDirectSale.resale(plan.valuation.unpriced, swaps.foldLeft(states)((s, w) => ArbPool.moved(s, w.after)),
+              ZcDirectSale.MaxResales, math.max(minLegProceeds, 3L * fee))
+            if (!blocked) Try(ZcDirectSale.sign(ctx, wallet, plan, nft => read(pools(nft).box), read(plan.target.box), wallet.contract, fee,
+              height, arb.minProfitNanoErg, sales.tokens)) match {
               case Failure(ex) =>
-                arbRefused.failed(route)
-                failed(planned)
-                refused += planned.targetId
-                logger.warn(s"ZC collateral arb for ${planned.targetId} was not sent: ${ex.getMessage}")
+                failed()
+                logger.warn(s"Could not buy collateral $target: ${ex.getMessage}")
+              case Success(bought) => sendPurchase(bought.tx, observed) match {
+                case Some(EngineBroadcast.Accepted) =>
+                  standing(bought.tx)
+                  sent += 1
+                  logger.info(s"Bought collateral $target through ${swaps.map(_.pool.kind.label).mkString(", ")}: " +
+                    s"${bought.tx.fees - fee} nanoERG net")
+                  swaps.zipWithIndex.foreach { case (w, i) => pools = ZcDirectSale.moved(ctx, pools, w, bought.tx, ZcDirectSale.successorAt(i)) }
+                  bought.spare.foreach { spare =>
+                    Try(ZcDirectSale.signResale(ctx, wallet, spare, sales.swaps, nft => read(pools(nft).box), wallet.contract, fee, height)) match {
+                      case Failure(ex) => logger.warn(s"Could not sell what the purchase of $target left, keeping it: ${ex.getMessage}")
+                      case Success(txs) => txs.zip(sales.swaps).takeWhile { case (tx, w) =>
+                        val accepted = sendPurchase(tx, observed).contains(EngineBroadcast.Accepted)
+                        if (accepted) { standing(tx); pools = ZcDirectSale.moved(ctx, pools, w, tx, 0) }
+                        else ArbPool.keys(w.after).foreach(pools -= _)
+                        accepted
+                      }
+                    }
+                  }
+                // It may be in the mempool, so nothing else is built until the next walk says
+                case Some(EngineBroadcast.Uncertain) =>
+                  standing(bought.tx)
+                  refused += target
+                  going = false
+                case Some(_) => failed()
+                case None =>
+                  refused += target
+                  going = false
+              }
             }
         }
       }
@@ -486,21 +509,7 @@ class ZcBatcher(nodeContext: NodeContext,
 
   protected def collateralArbPassBudget: FiniteDuration = ZcBatcher.CollateralArbPassBudget
 
-  /** Hands `planned` to the engine, which funds, signs, checks and sends it, and waits for its answer. */
-  protected def submitArb(planned: ZcMempoolPlan): Try[JsObject] = Try {
-    val now = System.currentTimeMillis()
-    val intent = ZcIntent.CollateralArb(planned, settings.collateralArb, tracker, resolver)
-    val scheduled = TransactionEngine.Schedule(EngineIntent.Zc(intent), now, now + ArbSendWindow.toMillis)
-    Await.result(engine.ask(scheduled)(Timeout(ArbAnswerWait)), ArbAnswerWait) match {
-      case result: JsObject => result
-      case TransactionEngine.Deferred(_, reason) => throw new IllegalStateException(s"the engine did not run it: $reason")
-      case akka.actor.Status.Failure(ex) => throw ex
-      case other => throw new IllegalStateException(s"the engine answered ${other.getClass.getSimpleName}")
-    }
-  }
-
-  private final val ArbSendWindow: FiniteDuration = 30.seconds
-  private final val ArbAnswerWait: FiniteDuration = ArbSendWindow + 40.seconds
+  protected def sendPurchase(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = sent(broadcaster(), tx, observed)
 
   /**
    * The oracle one build reads. With no spend of the confirmed oracle box pending, `book` as it is. With exactly one,
@@ -601,7 +610,7 @@ object ZcBatcher {
   final val Raced = "raced"
 
   /** Most collateral arb submissions attempted in one broadcast pass, whether accepted or refused. */
-  final val MaxArbAttemptsPerPass: Int = ZcMempoolArb.MaxPerPass * 2
+  final val MaxArbAttemptsPerPass: Int = ZcDirectSale.MaxPerPass * 2
 
   /** Most collateral arbs one broadcast pass passes over because the same one was refused before. */
   final val MaxHeldArbsPerPass = 64

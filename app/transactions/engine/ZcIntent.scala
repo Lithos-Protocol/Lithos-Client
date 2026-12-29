@@ -1,8 +1,7 @@
 package transactions.engine
 
-import configs.ZcCollateralArbConfig
 import play.api.libs.json.{JsObject, Json}
-import transactions.batching.sigmafi.zc.{ZcMempoolPlan, ZcResolver, ZcTracker}
+import transactions.batching.sigmafi.zc.{ZcResolver, ZcTracker}
 import transactions.engine.execution.{ZcHeld, ZcRefusal, ZcWriteExecution}
 
 /**
@@ -30,13 +29,6 @@ object ZcIntent {
     case CreateOffer(b, _, _) => Json.stringify(b).length <= MaxBodyChars
     case CreateAsk(b, _, _) => Json.stringify(b).length <= MaxBodyChars
     case Write(action, id, b, _, _, _, _) => Write.Actions(action) && id.forall(hex) && Json.stringify(b).length <= MaxBodyChars
-    case CollateralArb(planned, settings, _, _) => planned.paid <= settings.maxErgIn
-  }
-
-  /** A collateral arb the batcher planned, sent from this wallet: never from the API. */
-  final case class CollateralArb(planned: ZcMempoolPlan, settings: ZcCollateralArbConfig, tracker: ZcTracker,
-                                 resolver: ZcResolver) extends ZcIntent {
-    def execute(e: ZcWriteExecution): JsObject = e.collateralArb(planned, settings)
   }
 
   final case class CreateOrder(body: JsObject, tracker: ZcTracker, resolver: ZcResolver,

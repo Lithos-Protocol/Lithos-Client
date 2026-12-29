@@ -98,6 +98,19 @@ sealed trait ArbPool {
    */
   def swapFor(amountOut: Long, xIn: Boolean): Option[ArbSwap]
 
+  /**
+   * The least input that takes at least `amountOut` out. It takes exactly that from a pool that can pay a chosen amount, and
+   * a unit or so more from one that only pays what its input buys.
+   */
+  def swapAtLeast(amountOut: Long, xIn: Boolean): Option[ArbSwap] = swapFor(amountOut, xIn)
+
+  /**
+   * This pool's input and successor for `swap` in a transaction that puts the successor at output `at`, or None where this
+   * kind cannot stand. Only a LithosDex V2 pool may stand anywhere: every other kind is input 0 with its successor at output 0.
+   */
+  def placed(poolBox: InputUTXO, swap: ArbSwap, at: Int): Option[(InputUTXO, UTXO)] =
+    if (at == 0) Some(input(poolBox) -> successor(poolBox, swap.after)) else None
+
   /** The same state, held by the box `boxId`. */
   def withBox(boxId: String): ArbPool
 
@@ -118,6 +131,9 @@ sealed trait ArbPool {
 
   /** Boxes a leg through this pool reads as data inputs, in order. */
   def dataInputs(ctx: BlockchainContext): Seq[InputUTXO] = Seq.empty
+
+  /** The ids of those boxes. */
+  def reads: Seq[String] = Seq.empty
 
   /** Registers the leg's carry output (output 1) must hold for this pool's contract. */
   def carryRegisters(swap: ArbSwap): Seq[ErgoValue[_]] = Seq.empty
@@ -334,6 +350,18 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
   /** A public swap pays what its input buys, never a chosen amount. */
   override def swapFor(amountOut: Long, xIn: Boolean): Option[ArbSwap] = None
 
+  override def swapAtLeast(amountOut: Long, xIn: Boolean): Option[ArbSwap] =
+    if ((if (xIn) reserves.realY else reserves.realX) < amountOut) None
+    else reserves.swapFor(amountOut, xIn, state.publicFeeNum, state.paidOutBps(settle = false))
+      .flatMap(least => Iterator.from(0).take(3).flatMap(more => swap(least.amountIn + more, xIn)).find(_.amountOut >= amountOut))
+
+  override def placed(poolBox: InputUTXO, swap: ArbSwap, at: Int): Option[(InputUTXO, UTXO)] = {
+    val p = plan(poolBox, swap, at)
+    Some(p.input -> p.successor)
+  }
+
+  override def reads: Seq[String] = gate.dataInputs.map(_.id.toString)
+
   override def marginal(xIn: Boolean): Double = {
     val shiftedX = (reserves.virtualX + reserves.realX).toDouble
     val shiftedY = (reserves.virtualY + reserves.realY).toDouble
@@ -360,12 +388,12 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
   private def priced(amountIn: Long, xIn: Boolean): Option[LD2SwapMath.Swap] =
     state.quote(amountIn, xIn, settle = false, from = reserves)
 
-  private def plan(poolBox: InputUTXO, swap: ArbSwap): LD2Swaps.Plan =
+  private def plan(poolBox: InputUTXO, swap: ArbSwap, at: Int = 0): LD2Swaps.Plan =
     state.follow(poolBox).flatMap(_.publicSwap(
       amount = swap.amountIn,
       xIn = swap.xIn,
       minOut = swap.amountOut,
-      successor = 0,
+      successor = at,
       gate = gate
     )).get
 
@@ -601,6 +629,8 @@ final case class SigmaUsdArbPool(bank: SigmaUsdBank, sc: Boolean, boxId: String,
     require(input.id.toString == oracle.boxId, s"oracle box ${oracle.boxId} reads back as ${input.id}")
     Seq(input)
   }
+
+  override def reads: Seq[String] = Seq(oracle.boxId)
 
   override def carryRegisters(swap: ArbSwap): Seq[ErgoValue[_]] = {
     val circDelta = if (swap.xIn) swap.amountOut else -swap.amountIn

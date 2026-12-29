@@ -580,11 +580,9 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
   }
 
   it should "cap collateralArbPass attempts and stop immediately on timeout or uncertain outcome while noting ownArbs" in {
-    import play.api.libs.json.{JsObject, Json}
     import transactions.batching.arb.ArbFixtures
     import transactions.batching.tracking.{PoolTracker, TrackerFixtures}
     import transactions.engine.EngineBroadcast
-    import scala.util.{Failure, Try}
 
     val chain = new ScriptedChain
     val tip = 1900000
@@ -627,13 +625,13 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       collateralArb = configs.ZcCollateralArbConfig.Default.copy(broadcast = true))
     val engine = TestProbe()
 
-    def runWith(answer: ZcMempoolPlan => Try[JsObject]): (Int, Set[String]) = {
+    def runWith(answer: ZcBatchTx => Option[String]): (Int, Set[String]) = {
       val calls = new AtomicInteger(0)
       val ref = akka.testkit.TestActorRef[ZcBatcher](Props(new ZcBatcher(nodeContext, settings,
         servesCandidates = false, engine.ref, zcTracker, resolver, useTrueProp = false, pools = Some(poolTracker)) {
-        override protected def submitArb(planned: ZcMempoolPlan): Try[JsObject] = {
+        override protected def sendPurchase(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = {
           calls.incrementAndGet()
-          answer(planned)
+          answer(tx)
         }
       }))
       try {
@@ -644,24 +642,24 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
     }
 
     // 1. Repeated rejections are bounded by MaxArbAttemptsPerPass
-    val (rejCalls, rejIds) = runWith(_ => Success(Json.obj("outcome" -> EngineBroadcast.Rejected, "reason" -> "busy")))
+    val (rejCalls, rejIds) = runWith(_ => Some(EngineBroadcast.Rejected))
     rejCalls shouldBe ZcBatcher.MaxArbAttemptsPerPass
     rejIds should have size ZcBatcher.MaxArbAttemptsPerPass
 
-    // 2. TimeoutException stops the pass immediately after the first timed-out attempt
-    val (toCalls, toIds) = runWith(_ => Failure(new java.util.concurrent.TimeoutException("engine stalled")))
+    // 2. One that never reached the node stops the pass immediately
+    val (toCalls, toIds) = runWith(_ => None)
     toCalls shouldBe 1
     toIds should have size 1
 
     // 3. Uncertain outcome notes target & pool boxes in tracker.ownArbs and stops the pass immediately
-    var uncertainPlan: ZcMempoolPlan = null
+    var uncertain: ZcBatchTx = null
     val (uncCalls, uncIds) = runWith { p =>
-      uncertainPlan = p
-      Success(Json.obj("txId" -> ("cc" * 32), "outcome" -> EngineBroadcast.Uncertain, "reason" -> "lost reply"))
+      uncertain = p
+      Some(EngineBroadcast.Uncertain)
     }
     uncCalls shouldBe 1
-    uncIds shouldBe Set(uncertainPlan.targetId)
-    zcTracker.ownArbs.boxes should contain allOf(uncertainPlan.targetId, uncertainPlan.poolBox.boxId)
+    uncIds.subsetOf(uncertain.spentIds) shouldBe true
+    uncertain.spentIds.subsetOf(zcTracker.ownArbs.boxes) shouldBe true
   }
 
   it should "pass over an order with more collateral than a policy takes, so the honest offer fills the next order" in {

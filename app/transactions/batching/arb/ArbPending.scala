@@ -22,7 +22,7 @@ import scala.collection.mutable
  * @param revision   the observation's revision, so a build on the same one reuses this
  * @param chains     by pool NFT, each pool whose confirmed box a carried chain moves
  * @param superseded the closed-cycle transactions the chain walks stopped at
- * @param spenders   pool box id to the pending transactions spending it, confirmed boxes and pending pool outputs
+ * @param spenders   box id to the pending transactions spending it, for every box the mempool spends
  * @param boxes      confirmed input boxes read for the closed-cycle test, kept for the next observation
  * @param v2Pools    the LithosDex V2 pool boxes this view followed beside the tracked ones
  */
@@ -244,6 +244,6 @@ object ArbPending {
     }
     val chains = pools.flatMap { case (nft, confirmed) => walk(nft, confirmed).map(nft -> _) }
     ArbPending(snapshot.anchor, revision, chains, superseded,
-      spenders.collect { case (id, claims) if poolInput(id) => id -> claims.map(_.id) }, boxes, avoidBoxes)
+      spenders.map { case (id, claims) => id -> claims.map(_.id) }, boxes, avoidBoxes)
   }
 }

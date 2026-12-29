@@ -34,8 +34,14 @@ object ArbKind {
   /** A SigmaFi ZC collateral arbitrage bundle (lot, Dutch vault auction or sale order + AMM legs). */
   final val ZcArb = "arb-zc"
 
-  /** Multi-leg arb kinds that spend `ArbStake` on leg 1 and return it on the closing leg, requiring bundle atomicity. */
-  final val StakeBearing: Set[String] = Set(ErgoDexCycle, LithosDexCycle, Grid, ZcArb)
+  /** SigmaFi ZC collateral bought with what it sells for, with no stake, and the sales of what else it held. */
+  final val ZcDirect = "arb-zc-direct"
+
+  /**
+   * Multi-leg arb kinds whose bundle lands whole or not at all: those that spend `ArbStake` on leg 1 and return it on the
+   * closing leg, and a direct purchase, whose later sales pay the rollup what the collateral was worth.
+   */
+  final val StakeBearing: Set[String] = Set(ErgoDexCycle, LithosDexCycle, Grid, ZcArb, ZcDirect)
 
   /** A pool cycle's kind, from the pools its legs swap through. */
   def cycle(pools: Seq[ArbPool]): String =

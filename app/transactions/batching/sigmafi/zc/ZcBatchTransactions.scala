@@ -122,7 +122,7 @@ object ZcBatchTransactions {
   final class UnpayableOutput(message: String) extends IllegalArgumentException(message)
 
   /** Refuses `outputs` when the node would not take one of them, which a wallet signs all the same. */
-  private def payable(ctx: BlockchainContext, outputs: Seq[UTXO]): Unit = outputs.zipWithIndex.foreach { case (o, i) =>
+  private[zc] def payable(ctx: BlockchainContext, outputs: Seq[UTXO]): Unit = outputs.zipWithIndex.foreach { case (o, i) =>
     ZcSizing.refusal(ctx, o, floor = 0L).foreach(r => throw new UnpayableOutput(s"output $i would be $r")) }
 
   /**

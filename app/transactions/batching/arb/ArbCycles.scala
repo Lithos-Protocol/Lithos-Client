@@ -7,8 +7,8 @@ import org.ergoplatform.appkit.{BlockchainContext, SignedTransaction}
 import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.ergodex.{MachinaFill, MachinaKind, MachinaOrder}
 import transactions.batching.sigmafi.SigmaFiBoxes
-import transactions.batching.sigmafi.zc.{ZcAssetPricer, ZcBatchTransactions, ZcBook, ZcCollateralArb, ZcResolver, ZcSeriesRefill,
-  ZcSeriesTransactions}
+import transactions.batching.sigmafi.zc.{ZcAssetPricer, ZcBatchTransactions, ZcBatchTx, ZcBook, ZcBoxes, ZcCollateralArb, ZcDirectSale,
+  ZcResolver, ZcSeriesRefill, ZcSeriesTransactions}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage, IncludeExisting, Supersede}
 import transactions.candidate.{CandidateBundle, CapitalEntry, CapitalOrigin}
 import work.lithos.mutations.{Contract, InputUTXO}
@@ -21,7 +21,8 @@ import scala.util.{Failure, Success, Try}
  * bundles leave, or, when they leave it alone, where its pending swaps leave it (carried ahead of the first
  * bundle through it) or at its confirmed box, and never where a batcher spent its box without leaving one. ERG/token Machina orders handed over by the ErgoDEX batcher are filled first, needing no
  * stake, so a cycle through the same pool is priced on what the fills left. SigUSD series pools short of ERG then buy it
- * through an ERG pool, needing no stake either. Token/token grids then run on the stake,
+ * through an ERG pool, needing no stake either, and SigmaFi collateral for sale is bought with what the same pools and the
+ * SigmaUSD bank pay for it. Token/token grids then run on the stake,
  * each a fill and the sale of its gap for ERG, and cycles after them, best first on the same stake: each
  * returns the stake whole to the script it came from, which the next cycle spends, and sends its profit to an
  * output the holding top-up folds into the pool. Every carry between legs sits at that script too, so no wallet
@@ -204,10 +205,81 @@ object ArbCycles {
       }
     }
 
+    // SigmaFi collateral bought with what it sells for, each purchase with the sales of whatever else it held
+    var bought = Set.empty[String]
+    for (z <- zc if z.maxBundles > 0) {
+      val created = basis.created.flatMap(c => ZcBoxes.read(c.box).map(c.txId -> _))
+      val pendingSpends = at.valuesIterator.flatMap(_.carry).flatMap(_.inputIds).toSet
+      val budget = new transactions.batching.sigmafi.zc.ZcBudget(ZcCollateralArb.MaxResolverReads)
+      def script(r: transactions.batching.sigmafi.zc.ZcRecord): Option[Contract] =
+        z.resolver.script(r, pending = false, budget).flatMap(SigmaFiBoxes.parse).map(Contract(_))
+      val until = Seq(Deadline.now + (selectUntil.timeLeft / 2).max(scala.concurrent.duration.Duration.Zero), buildUntil).min
+      var (count, failed, going) = (0, 0, true)
+      while (going && count < z.maxBundles && failed < ZcCollateralArb.MaxUnbuildablePerBuild && !until.isOverdue()) {
+        val free = slots - bundles.map(_.members.size).sum - 1
+        val venues = if (free < 0) Map.empty[String, ArbPool]
+          else states.filter { case (nft, p) => !p.legOnly && at(nft).carry.size <= free }
+        ZcDirectSale.best(z.book, created, venues, script, blockHeight, z.minProfit, z.minLegProceeds,
+          basis.spent ++ z.refused ++ pendingSpends ++ bought, deadline = Some(until)) match {
+          case None => going = false
+          case Some((plan, madeBy)) =>
+            val target = plan.target.boxId
+            bought += target
+            val swaps = ZcDirectSale.swapsOf(plan).get
+            Try {
+              val moved = swaps.foldLeft(states)((s, w) => ArbPool.moved(s, w.after))
+              val used = swaps.flatMap(w => ArbPool.keys(w.after)).toSet
+              // A pool with pending swaps to carry could only be moved after them, so later sales go through the others
+              val sales = ZcDirectSale.resale(plan.valuation.unpriced, moved.filter { case (nft, _) => used(nft) || at(nft).carry.isEmpty },
+                free - swaps.flatMap(w => at(w.pool.nft).carry.map(_.id)).distinct.size, z.minLegProceeds)
+              val box = SigmaFiBoxes.input(plan.target.box, ctx).getOrElse(throw new IllegalStateException(s"box $target does not read back"))
+              val sold = ZcDirectSale.sign(ctx, wallet, plan, nft => input(ctx, at(nft)), box, profitTo, 0L, blockHeight, z.minProfit, sales.tokens)
+              val outs = sold.tx.signed.getOutputsToSpend
+              val successors = swaps.zipWithIndex.flatMap { case (w, i) =>
+                val next = InputUTXO(outs.get(ZcDirectSale.successorAt(i)))
+                ArbPool.keys(w.after).map(_ -> next)
+              }.toMap
+              // The collateral is paid for either way, so a sale that cannot be signed leaves its tokens to the wallet
+              val later = sold.spare.toVector.flatMap(spare => Try(ZcDirectSale.signResale(ctx, wallet, spare, sales.swaps,
+                nft => successors.getOrElse(nft, input(ctx, at(nft))), profitTo, 0L, blockHeight)) match {
+                case Success(txs) => txs.zip(sales.swaps)
+                case Failure(ex) =>
+                  logger.warn(s"Could not sell what the purchase of $target left for block $blockHeight, keeping it: ${ex.getMessage}")
+                  Vector.empty
+              })
+              (sold.tx, successors, later)
+            } match {
+              case Failure(ex) =>
+                failed += 1
+                logger.warn(s"Could not buy collateral $target for block $blockHeight, leaving it out for a while: ${ex.getMessage}")
+                z.onRefuse(target)
+              case Success((tx, successors, later)) =>
+                count += 1
+                val txs: Vector[ZcBatchTx] = tx +: later.map(_._1)
+                val through = (swaps ++ later.map(_._2)).map(w => at(w.pool.nft)).distinct
+                bundles :+= bundleOf(txs.map(t => CandidateTx.signed(t.signed, t.kind)), through, madeBy.toSeq, pending,
+                  txs.flatMap(t => t.feeBox.map(CapitalEntry(CapitalOrigin.Arbitrage, _, t.txId))))
+                swaps.foreach { w =>
+                  val next = successors(w.pool.nft)
+                  states = ArbPool.moved(states, w.after.withBox(next.id.toString))
+                  ArbPool.keys(w.after).foreach(k => at += k -> At(Right(next), Some(tx.txId)))
+                }
+                later.foreach { case (t, w) =>
+                  val next = InputUTXO(t.signed.getOutputsToSpend.get(0))
+                  states = ArbPool.moved(states, w.after.withBox(next.id.toString))
+                  ArbPool.keys(w.after).foreach(k => at += k -> At(Right(next), Some(t.txId)))
+                }
+                logger.info(s"Arb buys collateral $target for block $blockHeight through ${swaps.map(_.pool.kind.label).mkString(", ")} with no " +
+                  s"stake, ${txs.map(_.fees).sum} nanoERG gained")
+            }
+        }
+      }
+    }
+
     bundles ++ stake.toVector.flatMap(box =>
       cycles(ctx, wallet, index, basis, box, grids, states, at, blockHeight, slots - bundles.map(_.members.size).sum,
         maxIn, minProfit,
-        profitTo, selectUntil, buildUntil, reserve, refuse, zc, pending, stakeParent))
+        profitTo, selectUntil, buildUntil, reserve, refuse, zc.map(z => z.copy(refused = z.refused ++ bought)), pending, stakeParent))
   }
 
   /**
@@ -366,8 +438,10 @@ object ArbCycles {
       .filter(c => c.confirmedId == entry.box.boxId &&
         !c.members.exists(tx => !basis.txIds.contains(tx.id) && tx.inputIds.exists(basis.spent.contains)))
       .flatMap(c => entry.read(ctx, c.tip).map(state => state -> At(Left(c.tip), Some(c.tipTx), c.members)))
+    // By the NFT of the box, which the SigmaUSD bank holds third and under which both of its sides are listed
+    val byHolder = pools.values.toVector.groupBy(_.pool.holder)
     val successors = basis.created.flatMap { c =>
-      c.box.assets.headOption.flatMap(a => pools.get(a.tokenId))
+      c.box.assets.map(_.tokenId).distinct.flatMap(byHolder.getOrElse(_, Vector.empty))
         .flatMap(entry => entry.read(ctx, c.box).map(state => entry.nft -> (state, At(Left(c.box), Some(c.txId)))))
     }.groupBy(_._1).collect { case (nft, Seq(only)) => nft -> only._2 }
     val confirmed = pools.collect {

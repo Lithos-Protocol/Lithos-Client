@@ -23,29 +23,24 @@ case class SigmaFiBatchingConfig(batching: BatchingConfig, broadcastAfterBlocks:
                                  maxSeriesTracked: Int = SigmaFiBatchingConfig.ShippedMaxSeriesTracked)
 
 /**
- * The `batching.sigmafi.collateralArb` block: buying a ZC lot, Dutch vault auction, sale order or matured bond and selling its
- * collateral through one ERG pool, in one broadcast transaction funded from the node wallet.
+ * The `batching.sigmafi.collateralArb` block: buying a ZC lot, Dutch vault auction, sale order, matured bond or series lot with
+ * what its collateral sells for, in one broadcast transaction that spends no wallet box.
  *
  * @param broadcast        whether the background tick sends these at all
- * @param minReturnPercent least net ERG profit, as a percentage of the ERG one transaction pays out
  * @param minProfitNanoErg least net ERG profit one transaction must leave, after its miner fee
- * @param maxErgIn         most nanoERG one transaction may take from the wallet
  */
-case class ZcCollateralArbConfig(broadcast: Boolean, minReturnPercent: Int, minProfitNanoErg: Long, maxErgIn: Long)
+case class ZcCollateralArbConfig(broadcast: Boolean, minProfitNanoErg: Long)
 
 object ZcCollateralArbConfig {
 
   /** Mirrors `batching.sigmafi.collateralArb` in application.conf; keep the two in step. */
-  val Default: ZcCollateralArbConfig = ZcCollateralArbConfig(broadcast = true, minReturnPercent = 10,
-    minProfitNanoErg = 10000000L, maxErgIn = 10000000000L)
+  val Default: ZcCollateralArbConfig = ZcCollateralArbConfig(broadcast = true, minProfitNanoErg = 10000000L)
 
   def apply(config: Configuration, path: String): ZcCollateralArbConfig = {
     def key(name: String) = s"$path.collateralArb.$name"
     ZcCollateralArbConfig(
       config.getOptional(key("broadcast"))(ConfigLoader.booleanLoader).getOrElse(Default.broadcast),
-      config.getOptional(key("minReturnPercent"))(ConfigLoader.intLoader).getOrElse(Default.minReturnPercent),
-      config.getOptional(key("minProfitNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.minProfitNanoErg),
-      config.getOptional(key("maxErgIn"))(ConfigLoader.longLoader).getOrElse(Default.maxErgIn))
+      config.getOptional(key("minProfitNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.minProfitNanoErg))
   }
 }
 

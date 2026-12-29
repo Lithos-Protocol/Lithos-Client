@@ -356,7 +356,7 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     override protected def sendRefill(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = answer(tx)
   }
 
-  "The broadcast pass" should "refill a series once its blocks have passed, through a pool nothing pending spends" in world() { w =>
+  "The refill pass" should "refill a series once its blocks have passed, through a pool nothing pending spends" in world() { w =>
     val (p, o, v) = (series(w), w.oracle(H - 4), venue(w))
     val quiet = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L,
       broadcast = false))
@@ -385,5 +385,113 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     val refusing = new Live(w, p -> (H - 90), o -> (H - 4), v.box -> (H - 90))
     pass(refusing, answer = EngineBroadcast.Rejected)._1 should have size 1
     refusing.tracker.ownArbs.boxes shouldBe empty
+  }
+
+  // ─── collateral bought with what it sells for ────────────────────────────
+
+  private val (tokenA, tokenB) = ("aa" * 32, "bb" * 32)
+  /** A share vault auctioning `tokens` for 90 ERG at H, which nobody else has to be found for. */
+  private def forSale(w: ZcSeriesWorld, n: Int, tokens: (String, Long)*): NodeBox = {
+    import ZcFixtures.{byte, bytes, longs}
+    val shares = ZcPricing.ShareCount
+    val in = UTXO(ZcContracts.script(sigmafi.zc.ZcKind.DutchAuctionVault, None).contract, 3000000L,
+      (("5" + f"$n%063x") -> (shares + 1L)) +: tokens map { case (id, amount) => work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(id), amount) },
+      Seq(bytes("66" * 32), longs(shares, shares, 5000000L), byte(1), longs(100 * Erg, 10000L, 9000L, 100L, 5000L, Long.MaxValue, H - 200L), bytes("")),
+      Some(H - 100)).toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create(f"d$n%063x"), 0)
+    ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
+  }
+  /** 1,000 of `token` an ERG. */
+  private def dex(w: ZcSeriesWorld, n: Int, token: String, erg: Long = 100000L): ArbPoolEntry = {
+    val box = nativePool(w.ctx, arbId(n), token, erg * Erg, 100000000L)
+    ArbPoolEntry(ErgoDexArbPool(ErgoDexPool.parse(box).get), box)
+  }
+
+  private def purchases(live: Live, answer: ZcBatchTx => String = _ => EngineBroadcast.Accepted, txs: Seq[MempoolTx] = Nil,
+                        settings: SigmaFiBatchingConfig => SigmaFiBatchingConfig = identity,
+                        v2: Option[transactions.batching.lithosdex.LD2PublicPools] = None): (Vector[ZcBatchTx], Set[String]) = {
+    var out = Vector.empty[ZcBatchTx]
+    val quiet = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L, broadcast = false))
+    val ref = TestActorRef[ZcBatcher](Props(new ZcBatcher(live.node, settings(quiet), servesCandidates = false, TestProbe().ref, live.tracker,
+      live.resolver, useTrueProp = false, pools = Some(live.pools), publicPools = v2) {
+      override protected def sendPurchase(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = { out :+= tx; Some(answer(tx)) }
+    }))
+    val snapshot = CompleteMempool.Snapshot(live.anchor, txs.map(_.id).toSet, txs.flatMap(_.body.inputs.map(_.boxId)).toSet, System.nanoTime(),
+      transactions = txs.toVector)
+    try live.node.getClient.execute { ctx =>
+      val refused = ref.underlyingActor.collateralArbPass(ctx, live.tracker.book.get, CompleteMempool.Observation(1L, Some(snapshot), None), Set.empty, H)
+      out -> refused
+    } finally system.stop(ref)
+  }
+
+  "The broadcast pass" should "buy collateral with no wallet box, then sell what else it held on top" in world() { w =>
+    val (a, b) = (dex(w, 11, tokenA), dex(w, 12, tokenB))
+    val both = forSale(w, 1, tokenA -> 200000L, tokenB -> 50000L)
+    val again = forSale(w, 2, tokenA -> 150000L)
+    def live = new Live(w, Seq(a.box, b.box, both, again).map(_ -> (H - 90)): _*)
+    val on = live
+    val (sent, refused) = purchases(on)
+    refused shouldBe empty
+    sent should have size 3
+    sent.map(_.spentIds.intersect(Set(both.boxId, again.boxId)).size) shouldBe Vector(1, 0, 1)
+    // Each on boxes the ones before it made, or confirmed contracts'
+    sent(1).spentIds should contain(b.box.boxId)
+    sent(2).spentIds should contain(output(sent.head, 0).boxId)
+    sent.flatMap(_.spentIds).toSet.subsetOf(on.tracker.ownArbs.boxes) shouldBe true
+    // A refused purchase sells nothing after it, and the next takes the pool
+    val (tried, bad) = purchases(live, tx => if (tx.spentIds(both.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted)
+    (tried should have size 2, bad) shouldBe ((succeed, Set(both.boxId)))
+    // One whose later sale is refused has still been bought
+    purchases(live, tx => if (tx.spentIds(b.box.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted)._2 shouldBe empty
+    purchases(live, settings = s => s.copy(collateralArb = s.collateralArb.copy(broadcast = false)))._1 shouldBe empty
+  }
+
+  it should "go through a pool's unconfirmed box, unless told to use confirmed ones alone" in world() { w =>
+    val a = dex(w, 11, tokenA)
+    val next = dex(w, 11, tokenA, erg = 100001L).box
+    val sale = forSale(w, 1, tokenA -> 200000L)
+    def live = new Live(w, Seq(a.box, sale).map(_ -> (H - 90)): _*)
+    val swap = pending("a1", Seq(a.box.boxId, "ab" * 32), next)
+    purchases(live, txs = Seq(swap))._1.loneElement.spentIds shouldBe Set(next.boxId, sale.boxId)
+    purchases(live, txs = Seq(swap), settings = s => s.copy(batching = s.batching.copy(broadcastMempoolOrders = false)))._1 shouldBe empty
+    purchases(live, txs = Seq(swap, pending("a2", Seq(a.box.boxId), next)))._1 shouldBe empty
+  }
+
+  it should "read the V2 pools only for collateral that is for sale" in world() { w =>
+    import org.mockito.ArgumentMatchers.any
+    import org.mockito.Mockito.{mock, never, times, verify}
+    val a = dex(w, 11, tokenA)
+    def pools = {
+      val m = mock(classOf[transactions.batching.lithosdex.LD2PublicPools])
+      when(m.at(any(), org.mockito.ArgumentMatchers.anyInt(), any())).thenReturn(Map.empty[String, ArbPoolEntry])
+      m
+    }
+    val (idle, due) = (pools, pools)
+    purchases(new Live(w, a.box -> (H - 90)), v2 = Some(idle))._1 shouldBe empty
+    verify(idle, never()).at(any(), org.mockito.ArgumentMatchers.anyInt(), any())
+    purchases(new Live(w, Seq(a.box, forSale(w, 1, tokenA -> 200000L)).map(_ -> (H - 90)): _*), v2 = Some(due))._1 should have size 1
+    verify(due, times(1)).at(any(), org.mockito.ArgumentMatchers.anyInt(), any())
+  }
+
+  "A stage without a stake" should "buy collateral, but not what a wallet is already buying" in world() { w =>
+    val a = dex(w, 11, tokenA)
+    val sale = forSale(w, 1, tokenA -> 200000L)
+    val live = new Live(w, Seq(a.box, sale).map(_ -> (H - 90)): _*)
+    def offered(txs: MempoolTx*): Seq[CandidateBundle] = {
+      val seen = CompleteMempool.Observation(1L, Some(CompleteMempool.Snapshot(live.anchor, txs.map(_.id).toSet,
+        txs.flatMap(_.body.inputs.map(_.boxId)).toSet, System.nanoTime(), transactions = txs.toVector)), None)
+      val view = system.actorOf(Props(new akka.actor.Actor { def receive: Receive = { case CompleteMempool.Latest => sender() ! seen } }))
+      val stage = system.actorOf(Props(new ArbStage(live.node, ArbConfig.Default.copy(enabled = true), BatchingConfig.Default,
+        Set.empty, live.pools, new ArbStake(() => live.chain.api, ArbFixtures.stakeContract(live.node.getNodeWallet), live.node.getNetwork,
+          10 * Erg), useTrueProp = false, buildBudgetMs = 10000L, zcTracker = Some(live.tracker), zcResolver = Some(live.resolver),
+        mempool = Some(view))))
+      val probe = TestProbe()
+      stage ! PrepareBlockTxs(H, 8, live.anchor)
+      probe.send(stage, RequestArbTxs(H, 8, refresh = false, Seq.empty))
+      try probe.expectMsgType[BlockTxsReady](30.seconds).bundles finally system.stop(stage)
+    }
+    offered().loneElement.members.loneElement.inputIds.toSet shouldBe Set(a.box.boxId, sale.boxId)
+    offered(pending("a1", Seq(sale.boxId, "ab" * 32))) shouldBe empty
+    // Another batcher's gives way
+    offered(pending("a1", Seq(a.box.boxId, sale.boxId))).loneElement.members should not be empty
   }
 }

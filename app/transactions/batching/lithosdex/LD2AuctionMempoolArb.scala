@@ -1,7 +1,6 @@
 package transactions.batching.lithosdex
 
 import akka.actor.ActorRef
-import api.LDPoolIndex
 import configs.{BatchingConfig, CandidateSourceConfig, LD2AuctionBuyerConfig, LithosDexBatchingConfig, NodeContext}
 import lithosdex.v2._
 import mutations.NodeWallet
@@ -45,8 +44,8 @@ final case class LD2AuctionMempoolPlan(auctions: Vector[LD2FeeAuctions.Auction],
  * Broadcast fee-auction buyer in one transaction:
  * `[pool, auction_0, ..., auction_{k-1}, funding...] -> [pool successor, rollupFeeBox payout, wallet, miner fee]`.
  *
- * Modeled on `ZcMempoolArb`, with its own return threshold (`LD2AuctionBuyerConfig.minReturnPercent`),
- * zero-capital execution when `net >= UTXO.MIN_CHANGE`, and support for public resale through
+ * It has its own return threshold (`LD2AuctionBuyerConfig.minReturnPercent`),
+ * and zero-capital execution when `net >= UTXO.MIN_CHANGE`, and support for public resale through
  * ErgoDEX ERG pools, V1 LithosDex ERG pools, and V2 public-tier Op 0 ERG pools (`LD2PublicGate`).
  */
 object LD2AuctionMempoolArb {
@@ -223,8 +222,8 @@ object LD2AuctionMempoolArb {
 @Singleton
 class LD2AuctionBuyer @Inject()(node: NodeContext,
                                 config: Configuration,
-                                index: LDPoolIndex,
                                 poolTracker: PoolTracker,
+                                publicPools: LD2PublicPools,
                                 @Named("transaction-engine") walletRef: ActorRef) {
 
   private val log      = LoggerFactory.getLogger(getClass)
@@ -235,7 +234,6 @@ class LD2AuctionBuyer @Inject()(node: NodeContext,
   private val refused  = new PublicRetryBackoff(512, 120000L)
 
   private val scriptsOpt = Try(LD2ArbSource.configuredScripts(config, node.getNetwork)).toOption.flatten
-  private val hubIdsOpt  = Try(LD2ArbSource.configuredHubIds(config, node.getNetwork)).toOption.flatten
 
   /** Execute one bounded mempool auction-buying pass. Returns number of accepted broadcasts. */
   def runPass()(implicit ec: ExecutionContext): Int = {
@@ -274,32 +272,12 @@ class LD2AuctionBuyer @Inject()(node: NodeContext,
 
       // Also include V2 full-range & CL ERG pools matching the live auction tokens in one batched lookup.
       val wantedTokens = parsed.iterator.map(_.token.id.toString.toLowerCase).toSet
-      Try {
-        val singleton = index.v2Singleton(ctx, scripts).get.getOrElse(throw new IllegalStateException("no singleton"))
-        val emission = api.unspentBoxesByTokenId(scripts.protocol.emissionNft.toString, Paging(0, 2),
-          SortDirection.Desc, MempoolOptions.ConfirmedOnly).get.headOption
-          .getOrElse(throw new IllegalStateException("no emission box")).box.toInputUTXO(ctx)
-        val gate = LD2PublicGate.load(api, ctx, emission, singleton.input, scripts.protocol.gate.ergoTreeHex).get
-        val hub  = hubIdsOpt.flatMap(index.v2Hub(ctx, scripts, _).get).toVector
-        val frs  = index.v2FullRanges(ctx, scripts).get._1
-        val cls  = index.v2Positions(ctx, scripts).get._1
-        val relevant = (hub ++ frs ++ cls).filter(p =>
-          p.xIsErg && wantedTokens(p.tokenY.toString.toLowerCase) && !poolsMap.contains(p.id.toString)
-        )
-        if (relevant.nonEmpty) {
-          val fetched = api.boxesWithPoolByIds(relevant.map(_.input.id.toString).distinct).get
-            .map(b => b.boxId -> b).toMap
-          relevant.foreach { p =>
-            val id = p.id.toString
-            if (!poolsMap.contains(id)) {
-              fetched.get(p.input.id.toString).foreach { nodeBox =>
-                poolsMap.put(id, LithosDexV2ArbPool(p, gate, height))
-                boxesMap.put(id, nodeBox)
-              }
-            }
-          }
+      publicPools.at(ctx, height, p => p.xIsErg && wantedTokens(p.tokenY.toString.toLowerCase)).foreach { case (id, entry) =>
+        if (!poolsMap.contains(id)) {
+          poolsMap.put(id, entry.pool)
+          boxesMap.put(id, entry.box)
         }
-      }.failed.foreach(ex => log.warn(s"V2 public pools unavailable for auction buyer: ${ex.getMessage}"))
+      }
 
       val observed = CompleteMempool.observe(walletRef, api, 40.seconds, "fee auction")
       val snapshot = observed.snapshot.get

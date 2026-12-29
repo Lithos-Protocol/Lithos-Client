@@ -443,33 +443,31 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "attribute a ZC collateral arb broadcast as one transaction under arb, with its miner fee" in {
+  it should "attribute a collateral arb a wallet funded, as clients before 1.1.2 broadcast it, with its miner fee" in {
     client.execute { ctx =>
       val h = ctx.getHeight + 1
+      val fee = org.ergoplatform.appkit.Parameters.MinFee
       val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
       val lotIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LotAuction, Some(ZcMarket.Erg)).contract, 3000000L,
         Seq(tok(TokenA, 5000L)),
         Seq(bytes(sellerHash), longs(2 * Erg, 2 * Erg, h.toLong - 10, h.toLong + 100, h.toLong + 500, 2000000L)),
         Some(h - 10)))
       val book = ZcBook.seeded(h - 1, "00" * 32, Seq(ZcEntry(read[ZcLot](nodeOf(lotIn)), h - 5)), Seq.empty, cut = false)
-      val settings = configs.ZcCollateralArbConfig.Default
-      val planned = ZcMempoolArb.best(book, Map(pA.nft -> pA.pool), Map(pA.nft -> pA.box), _ => Some(seller), h, settings,
-        100000L, Set.empty).get
-      val fundingIn = seeded(ctx, UTXO(wallet.contract, 5 * Erg))
-      val signed = ZcMempoolArb.sign(ctx, wallet, planned, input(ctx, pA.box), input(ctx, nodeOf(lotIn)), Seq(fundingIn),
-        settings)
-      val tx = decoded(signed)
-      val block = blockOf(h, Seq(tx), Seq(nodeOf(lotIn), pA.box, nodeOf(fundingIn)))
-      val net = signed.getOutputsToSpend.get(2).getValue - fundingIn.value
-      val gross = net + ZcMempoolArb.TxFee
+      val (plan, _) = ZcDirectSale.best(book, Seq.empty, Map(pA.nft -> pA.pool), _ => Some(seller), h, MinBox + fee, 100000L, Set.empty).get
+      val direct = decoded(ZcDirectSale.sign(ctx, wallet, plan, _ => input(ctx, pA.box), input(ctx, nodeOf(lotIn)), wallet.contract, fee, h, MinBox).tx.signed)
+      // The same purchase with a wallet box paying in, and what it leaves behind the lot's payout
+      val funding = nodeOf(seeded(ctx, UTXO(wallet.contract, 5 * Erg)))
+      val Seq(pool, gain, payout, minerFee) = direct.outputs
+      val tx = direct.copy(inputs = direct.inputs :+ direct.inputs.head.copy(id = funding.boxId),
+        outputs = Seq(pool, payout, gain.copy(value = gain.value + funding.value), minerFee))
+      val block = blockOf(h, Seq(tx), Seq(nodeOf(lotIn), pA.box, funding))
       BatchingStatistics.arbCycles(block, ctx.getNetworkType, mine) shouldBe Vector(BatchingStatistics.ArbCycle(
-        BatchingFee(tx.id, nodeOf(lotIn).boxId, "arb", gross.toString, ZcMempoolArb.TxFee.toString, local = true), Seq(tx.id)))
+        BatchingFee(tx.id, nodeOf(lotIn).boxId, "arb", (gain.value + fee).toString, fee.toString, local = true), Seq(tx.id)))
       BatchingStatistics.arbCycles(block, ctx.getNetworkType, stranger).map(_.fee.local) shouldBe Vector(false)
       BatchingStatistics.read(block, tx, ctx.getNetworkType, mine) shouldBe empty
       // The wallet output paid elsewhere is no arb of anyone's
       val elsewhere = tx.copy(outputs = tx.outputs.updated(2, tx.outputs(2).copy(ergoTree = stranger)))
-      BatchingStatistics.arbCycles(blockOf(h, Seq(elsewhere), Seq(nodeOf(lotIn), pA.box, nodeOf(fundingIn))),
-        ctx.getNetworkType, mine) shouldBe empty
+      BatchingStatistics.arbCycles(blockOf(h, Seq(elsewhere), Seq(nodeOf(lotIn), pA.box, funding)), ctx.getNetworkType, mine) shouldBe empty
     }
   }
 

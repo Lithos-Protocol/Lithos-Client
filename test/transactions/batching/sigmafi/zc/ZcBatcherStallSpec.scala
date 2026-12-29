@@ -308,7 +308,7 @@ class ZcBatcherStallSpec extends TestKit(ActorSystem("zc-batcher-stall-spec", Zc
     s.sent should have size 1
   }
 
-  // ─── collateral bought with the wallet's ERG ─────────────────────────────
+  // ─── collateral bought with what it sells for ─────────────────────────────
 
   "A lot whose seller's script is too long" should "not take the pool another lot sells through" in {
     val tokenA = "aa" * 32
@@ -335,22 +335,25 @@ class ZcBatcherStallSpec extends TestKit(ActorSystem("zc-batcher-stall-spec", Zc
       transactions = Vector.empty)), None)
     val settings = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L,
       broadcast = false), collateralArb = ZcCollateralArbConfig.Default)
-    def tried(answer: ZcMempoolPlan => Try[JsObject], passes: Int = 1): Seq[String] = {
+    val lots = Set(bad, better, honest).map(_.boxId)
+    def tried(answer: String => String, passes: Int = 1): Seq[String] = {
       val asked = new ConcurrentLinkedQueue[String]()
       val ref = TestActorRef[ZcBatcher](Props(new ZcBatcher(nodeContext, settings, servesCandidates = false, TestProbe().ref, tracker, scripts,
         useTrueProp = false, pools = Some(pools)) {
-        override protected def submitArb(planned: ZcMempoolPlan): Try[JsObject] = { asked.add(planned.targetId); answer(planned) }
+        override protected def sendPurchase(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = {
+          val id = tx.spentIds.intersect(lots).head
+          asked.add(id)
+          Some(answer(id))
+        }
       }))
       try Seq.fill(passes)(()).foreach(_ => nodeContext.getClient.execute { ctx: BlockchainContext =>
         ref.underlyingActor.collateralArbPass(ctx, tracker.book.get, observed, Set.empty, tip + 1) })
       finally system.stop(ref)
       asked.asScala.toSeq
     }
-    val refusal = Json.obj("outcome" -> EngineBroadcast.Rejected, "reason" -> "refused by the test")
-    val accepted = Json.obj("outcome" -> EngineBroadcast.Accepted, "txId" -> "ab" * 32)
     // The box of a seller nobody can pay is never tried, and one refused for another reason leaves the pool to the next,
     // in the pass that hears of it and in those that hold it back
-    tried(p => Success(if (p.targetId == better.boxId) refusal else accepted), passes = 2) shouldBe
+    tried(id => if (id == better.boxId) EngineBroadcast.Rejected else EngineBroadcast.Accepted, passes = 2) shouldBe
       Seq(better.boxId, honest.boxId, honest.boxId)
   }
 }

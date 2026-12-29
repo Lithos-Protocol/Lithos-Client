@@ -164,14 +164,36 @@ final case class ZcPoolIndex(pools: Map[String, ArbPool],
         .orElse(amm)
     }
 
-  /** Cheapest ERG -> `tokenId` exact-out swap (direct ERG pools or bank mint). */
+  /** Whether a pool trades one of the `held` tokens for `tokenId`. */
+  def trades(tokenId: String, held: Seq[NodeAsset]): Boolean = {
+    val target = ArbAsset.token(tokenId)
+    held.take(ZcCollateralPricing.MaxBasketTokens).exists(t => ArbAsset.token(t.tokenId) != target &&
+      t2tByAsset.getOrElse(ArbAsset.token(t.tokenId), Vector.empty).exists(_.trades(target)))
+  }
+
+  /**
+   * The swap giving `amountOut` of `tokenId` for part of one of the `held` tokens, through a pool of the two, and
+   * leaving the largest part of that token.
+   */
+  def acquireWith(tokenId: String, amountOut: Long, held: Seq[NodeAsset]): Option[(ArbSwap, ZcPoolIndex)] = {
+    val target = ArbAsset.token(tokenId)
+    val swaps = for {
+      t <- held.take(ZcCollateralPricing.MaxBasketTokens).toVector if amountOut > 0L && t.amount > 0L
+      asset = ArbAsset.token(t.tokenId)
+      pool <- t2tByAsset.getOrElse(asset, Vector.empty).take(AmmAssetPricer.MaxPoolsPerAsset) if pool.trades(target)
+      swap <- pool.swapAtLeast(amountOut, xIn = pool.x == asset) if swap.amountIn <= t.amount
+    } yield (swap, swap.amountIn.toDouble / t.amount)
+    swaps.sortBy { case (s, part) => (part, s.pool.nft) }.headOption.map { case (s, _) => s -> moved(s.after) }
+  }
+
+  /** Cheapest ERG -> `tokenId` swap for `amountOut` (direct ERG pools or bank mint). A V2 pool may pay a unit or so more. */
   def acquireToken(tokenId: String, amountOut: Long): Option[(ArbSwap, ZcPoolIndex)] =
     if (amountOut <= 0L) None
     else {
       val target = ArbAsset.token(tokenId)
       val candidates = directByAsset.getOrElse(target, Vector.empty).iterator ++
         bankByAsset.getOrElse(target, Vector.empty).iterator
-      candidates.flatMap(_.swapFor(amountOut, xIn = true))
+      candidates.flatMap(_.swapAtLeast(amountOut, xIn = true))
         .foldLeft(Option.empty[ArbSwap]) { (best, s) =>
           if (best.forall(b => s.amountIn < b.amountIn || (s.amountIn == b.amountIn && s.pool.nft < b.pool.nft)))
             Some(s)

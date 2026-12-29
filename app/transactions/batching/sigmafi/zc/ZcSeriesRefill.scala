@@ -47,7 +47,7 @@ object ZcSeriesRefill {
     else {
       // The contract keeps a SigUSD pool's third token, so one raw unit has to stay
       val most = ZcSeries.refillCost(pool, last, oracle.price).min(pool.cash - 1L).toLong
-      venues.iterator.filter(v => ZcMempoolArb.sellsForErg(v) && v.y.tokenId.contains(ZcContracts.SigUsdId)).flatMap { venue =>
+      venues.iterator.filter(v => ZcDirectSale.sellsForErg(v) && v.y.tokenId.contains(ZcContracts.SigUsdId)).flatMap { venue =>
         def gain(paid: Long): BigInt = BigInt(venue.quote(paid, xIn = false)) - leastAdded(pool, paid, oracle.price)
         // What a venue pays bends down as it is sold more, and what the series needs for it grows in a straight line
         var (lo, hi) = (1L, most)

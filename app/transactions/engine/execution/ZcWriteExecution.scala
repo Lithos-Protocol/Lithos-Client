@@ -1033,44 +1033,6 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       transactions.engine.EngineIntent.Zc(intent), notBefore, until)
   }
 
-  // ─── collateral arb ────────────────────────────────────────────────────────
-
-  /**
-   * Sends one collateral arb the batcher planned, funded from this wallet. Refused (409) when the mempool already
-   * spends its ZC box or pool box, or either is gone; nothing is sent unless the signed transaction nets what
-   * `settings` asks. The wallet box funding it is never one holding a token the ZC box or the pool holds.
-   */
-  def collateralArb(planned: ZcMempoolPlan, settings: configs.ZcCollateralArbConfig): JsObject = withCtx { ctx =>
-    val ids = Seq(planned.targetId, planned.poolBox.boxId)
-    require(planned.height == ctx.getHeight + 1, "ZC auction plan is for a different height")
-    val until = planned.plan.target match {
-      case ZcLotTarget(lot, _, _) => lot.expiry
-      case ZcSaleOrderTarget(ask, _, _, _) => ask.expiry
-      case ZcVaultTarget(v, _, _, _) if ZcRules.excessAuction(v) => Math.addExact(v.auction(6), v.auction(3))
-      case t: ZcBondTarget => t.sale.ends
-      case _ => Long.MaxValue
-    }
-    require(planned.height < until, "ZC purchase window closed")
-    if (planned.paid > settings.maxErgIn) refuse(s"the arb pays out ${planned.paid} nanoERG, over maxErgIn ${settings.maxErgIn}")
-    val snapshot = fresh(ids)
-    val Seq(zcBox, poolBox) = readAll(ids)
-    val zc = protocolInput(ctx, zcBox)
-    val pool = protocolInput(ctx, poolBox)
-    stillRunning()
-    val avoid = (zcBox.assets ++ poolBox.assets).map(_.tokenId).toSet
-    val reservation = walletSelector.reserveAvoiding(math.max(planned.paid, ZcBoxes.MinBox), Seq.empty, avoid)
-    val signed = try {
-      stillRunning()
-      ZcMempoolArb.sign(ctx, wallet, planned, pool, zc, reservation.inputs, settings)
-    } catch { case NonFatal(ex) => reservation.release(); throw ex }
-    val sent = broadcast(signed, Seq(reservation), Some(snapshot),
-      Some(PublicTxRetry.Window(planned.height, until)))
-    val outs = signed.getOutputsToSpend
-    val net = outs.get(outs.size - 2).getValue - reservation.inputs.map(_.value).sum
-    Json.obj("txId" -> sent.txId, "outcome" -> sent.outcome, "reason" -> sent.reason, "boxId" -> planned.targetId,
-      "poolBoxId" -> planned.poolBox.boxId, "netNanoErg" -> net.toString)
-  }
-
   // ─── markets without an oracle ─────────────────────────────────────────────
 
   /** What a borrower of a token no oracle prices must be told. */

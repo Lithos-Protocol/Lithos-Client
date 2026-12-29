@@ -464,11 +464,13 @@ class ZcCollateralArbSpec extends AnyFlatSpec with Matchers {
       val h = ctx.getHeight + 1
       val pA1 = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
       val pA2 = poolEntry(nativePool(ctx, arbId(2), TokenA, 1100 * Erg, 1000000L)) // 10% DEX gap too!
-      val index = ArbDiscovery.index(h - 1, Seq(pA1, pA2)).copy(parsed = Map(pA1.nft -> pA1, pA2.nft -> pA2))
+      // TokenB only reaches ERG through TokenA: two pools that both need the first place, so the purchase needs the stake
+      val pBA = poolEntry(tokenPool(ctx, arbId(3), TokenB, TokenA, 1000000L, 1000000L))
+      val index = ArbDiscovery.index(h - 1, Seq(pA1, pA2)).copy(parsed = Seq(pA1, pA2, pBA).map(p => p.nft -> p).toMap)
       val stakeBox = arbStakeBox(ctx, wallet, 12 * Erg)
 
       val lotIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.LotAuction, Some(ZcMarket.Erg)).contract, 3000000L,
-        Seq(tok(TokenA, 5000L)), Seq(bytes(sellerHash), longs(2 * Erg, 2 * Erg, h - 10, h + 100, h + 500, 2000000L)), Some(h - 10)))
+        Seq(tok(TokenB, 5000L)), Seq(bytes(sellerHash), longs(2 * Erg, 2 * Erg, h - 10, h + 100, h + 500, 2000000L)), Some(h - 10)))
       val book = bookOf(h - 1, nodeOf(lotIn))
       val chain = new ScriptedChain
       val tracker = new ZcTracker(() => chain.api, scala.concurrent.ExecutionContext.global, ZcConfig.Default)
