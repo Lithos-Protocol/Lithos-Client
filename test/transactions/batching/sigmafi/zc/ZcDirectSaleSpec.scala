@@ -846,6 +846,32 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     at(h + 1L) shouldBe ((false, false))
   }
 
+  "A share vault" should "be read exactly when its contract could sell what it holds, whatever its shares in circulation" in client.execute { ctx =>
+    val h = ctx.getHeight + 1
+    val (most, pool) = (1000000000L, poolA(ctx))
+    def vaultOf(shares: Long, circulating: Long, currency: String, kind: ZcKind = ZcKind.DutchAuctionVault, state: Byte = 1): NodeBox =
+      boxOf(ctx, UTXO(ZcContracts.script(kind, None).contract, 3 * MinBox, Seq(tok("55" * 32, shares + 1L), tok(TokenA, 9000L)),
+        Seq(bytes("66" * 32), longs(shares, circulating, 5000000L), byte(state)) ++ (if (kind == ZcKind.FractionalVault) Nil
+          else Seq(longs(5 * Erg, 10000L, 9000L, 100L, 500L, Long.MaxValue, h - 100L), bytes(currency))), Some(h - 100)))
+    // As a reader without these checks would have it, signed against the contract
+    def sells(b: NodeBox, shares: Long, circulating: Long, currency: String): Boolean = Try {
+      val v = ZcBoxes.read(vaultOf(ShareCount, ShareCount, "")).get.asInstanceOf[ZcShareVault]
+        .copy(box = b, shares = shares, outstanding = circulating, currency = Some(Hex.decode(currency)))
+      val plan = ZcCollateralArb.evaluateVault(v, states(pool), h, ZcDirectSale.AnyCost, 2, 100000L, ZcAssetPricer.Default).get
+      ZcDirectSale.sign(ctx, wallet, plan, _ => input(ctx, pool.box), input(ctx, b), wallet.contract, 0L, h, MinBox)
+    }.isSuccess
+    Seq[(Long, Long, String, Boolean)]((ShareCount, ShareCount, "", true), (ShareCount, 1L, "", true), (1L, 1L, "", true), (most, most, "", true), (most, 1L, "", true),
+      (ShareCount, 0L, "", false), (ShareCount, -1L, "", false), (ShareCount, ShareCount + 1L, "", false), (most + 1L, 1L, "", false), (0L, 0L, "", false),
+      (ShareCount, ShareCount, "abcdef", false)).foreach { case (shares, circulating, currency, good) => withClue(s"$circulating of $shares in '$currency': ") {
+      val b = vaultOf(shares, circulating, currency)
+      (ZcBoxes.read(b).isDefined, sells(b, shares, circulating, currency)) shouldBe ((good, good))
+      // The plain vault's contract takes the same counts, and names no currency
+      if (currency.isEmpty) ZcBoxes.read(vaultOf(shares, circulating, "", ZcKind.FractionalVault)).isDefined shouldBe good
+    } }
+    // At every stage, in ERG and in a token
+    for (state <- 0 to 4; currency <- Seq("", SigUsd)) ZcBoxes.read(vaultOf(ShareCount, 1L, currency, state = state.toByte)) shouldBe defined
+  }
+
   "A large order" should "be bought in the part a pool with little to pay out takes" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val pools = states(concentrated(ctx, 1, h), dex(ctx, 1, TokenA, 10 * Erg, 40000L))

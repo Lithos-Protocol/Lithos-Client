@@ -459,8 +459,7 @@ class ZcBatcher(nodeContext: NodeContext,
       var refused = Set.empty[String]
       var sent = 0
       var attempts = 0
-      // Pools a purchase through was refused once: the target may have been at fault, but a second refusal gives the pool up
-      var doubted = Set.empty[String]
+      val doubted = new ZcDoubted
       def read(box: node.model.NodeBox) = SigmaFiBoxes.input(box, ctx).filter(_.id.toString == box.boxId)
         .getOrElse(throw new IllegalStateException(s"box ${box.boxId} does not read back"))
       def standing(tx: ZcBatchTx): Unit = { inFlight.note(tx); tracker.ownArbs.note(tx.spentIds.toSeq, tx.txId) }
@@ -475,7 +474,7 @@ class ZcBatcher(nodeContext: NodeContext,
       pools = sellHeld(ctx, observed, pools, height, excluded)
       while (going && sent < ZcDirectSale.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
         !passDeadline.isOverdue() && observed.fresh && alive.get()) {
-        val states = pools.map { case (nft, e) => nft -> e.pool }
+        val states = doubted.trusted(pools.map { case (nft, e) => nft -> e.pool })
         // One refused lately through the same boxes is no answer, nor is it tried again in this pass once another purchase moves its pool.
         // Half of the time left goes to each search, the rest to what follows it
         var held = Set.empty[String]
@@ -495,7 +494,7 @@ class ZcBatcher(nodeContext: NodeContext,
             def failed(): Unit = {
               arbRefused.failed(route)
               refused += target
-              swaps.map(_.pool.nft).foreach(nft => if (doubted.contains(nft)) pools -= nft else doubted += nft)
+              doubted.failed(plan)
             }
             attempts += 1
             // Each later sale pays a miner fee of its own, so it has to be worth a few
@@ -539,7 +538,8 @@ class ZcBatcher(nodeContext: NodeContext,
       }
       if (whole && observed.fresh && alive.get() && arb.maxErgIn > 0L && looked && bought.isEmpty) {
         val all = (public ++ index.parsed ++ pools).map { case (nft, e) => nft -> e.pool }
-        refused ++= buyFunded(ctx, book, observed, pools, all, resolveScript, height, skip, passDeadline)
+        val trusted = doubted.trusted(pools.map { case (nft, e) => nft -> e.pool }).keySet
+        refused ++= buyFunded(ctx, book, observed, pools.filter { case (nft, _) => trusted(nft) }, all, resolveScript, height, skip, passDeadline)
       }
       refused
     }
@@ -598,12 +598,17 @@ class ZcBatcher(nodeContext: NodeContext,
     val wallet = nodeContext.getNodeWallet
     // Any of its keys may have paid, from a block reward too
     val ours = (wallet.signableTrees ++ wallet.rewardTrees.keySet).map(_.toLowerCase)
-    // None while the node has the transaction in neither place, as when a block has just taken it
+    // None while the node has the transaction in neither place or not all it spends, as when a block has just taken it
     def made(h: ZcFundedPurchase.Held): Option[Boolean] = nodeApi.indexedTransactionById(h.box.transactionId).get match {
       case Some(tx) => Some(boughtByUs(h, tx.inputs.map(_.box), ours))
-      case None => nodeApi.unconfirmedTransactionById(h.box.transactionId).get.map { tx =>
+      case None => nodeApi.unconfirmedTransactionById(h.box.transactionId).get.flatMap { tx =>
         val in = tx.inputs.map(_.boxId)
-        in.contains(h.source) && in.size <= ZcBatcher.MaxPurchaseInputs && boughtByUs(h, nodeApi.boxesWithPoolByIds(in).get.filter(b => in.contains(b.boxId)), ours)
+        if (!in.contains(h.source) || in.size > ZcBatcher.MaxPurchaseInputs) Some(false)
+        else {
+          val read = nodeApi.boxesWithPoolByIds(in).get.filter(b => in.contains(b.boxId))
+          // A box missing was spent by a block since, or its spender was dropped, and might have been this wallet's
+          if (boughtByUs(h, read, ours)) Some(true) else if (read.map(_.boxId).toSet == in.toSet) Some(false) else None
+        }
       }
     }
     val open = walletCollateral().filterNot(h => bought.contains(h.box.boxId) || forged(h.box.boxId))

@@ -874,4 +874,58 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     run("purchase")
     steps shouldBe Vector("refill", "without refill", "purchase")
   }
+
+  "Two refused purchases" should "cost a broadcast pass the pool that made them look good, and not one an honest loan needs" in world() { w =>
+    val junk = "de" * 32
+    val usd = dex(w, 13, SigUsd)
+    def mew(n: Int, token: String, erg: Long) = ArbFixtures.entry(w.ctx, ArbFixtures.mewPool(w.ctx, arbId(n), token, erg * Erg, 100000000L))
+    val honest = forSaleIn(w, 1, SigUsd, 3000L, tokenB -> 6000L)
+    // Owed in SigUSD too, and worth more, by the junk's own pool
+    val bad = (1 to 12).map(i => forSaleIn(w, 100 + i, SigUsd, 3000L, junk -> 2000000L))
+    val live = new Live(w, (Seq(usd.box, mew(20001, junk, 2000L).box, mew(20002, tokenB, 100000L).box, honest) ++ bad).map(_ -> (H - 90)): _*)
+    val ids = bad.map(_.boxId).toSet
+    val sent = purchases(live, tx => if (tx.spentIds.exists(ids)) EngineBroadcast.Rejected else EngineBroadcast.Accepted)._1
+    sent.map(_.spentIds.exists(ids)) shouldBe Vector(true, true, false)
+    sent.last.spentIds should contain allOf (honest.boxId, usd.box.boxId)
+  }
+
+  "A purchase mined while it is looked up" should "not be taken for someone else's" in world() { w =>
+    val (a, usd, one, _, live) = twoSwaps(w)
+    val first = new Buyer(live)
+    first.answer = tx => if (tx.spentIds(a.box.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted
+    first.pass()
+    val left = first.collateral
+    val paid = a.box.copy(boxId = "ab" * 32, ergoTree = live.node.getNodeWallet.contract.ergoTreeHex)
+    // The node still had it unconfirmed, and by the next read no longer has the box that paid
+    unconfirmed(live, left, usd.box.boxId, one.boxId, paid.boxId)
+    standing(live, Seq(left), left, usd.box, one)
+    val again = new Buyer(live)
+    again.pass(excluded = Set(one.boxId))
+    (again.bought, again.sold) shouldBe ((Vector.empty, Vector.empty))
+    spending(live, left, one.boxId -> one.ergoTree, paid.boxId -> paid.ergoTree)
+    standing(live, Seq(left), left)
+    again.pass(excluded = Set(one.boxId))
+    again.bought shouldBe empty
+    again.sold.loneElement.spentIds shouldBe Set(a.box.boxId, left.boxId)
+  }
+
+  "Purchases with the wallet's ERG" should "go past worthless boxes from one pass to the next" in world() { w =>
+    import ZcFixtures.{bytes, longs}
+    val junk = "de" * 32
+    val (a, usd, one) = (dex(w, 11, tokenA), dex(w, 13, SigUsd), forSaleIn(w, 1, SigUsd, 3000L, tokenA -> 6000L))
+    // Each sells for 10 ERG against 1, to a seller nobody disclosed
+    val lots = (1 to 250).map { i =>
+      val in = UTXO(ZcContracts.script(sigmafi.zc.ZcKind.LotAuction, Some(ZcMarket.Erg)).contract, 2 * MinBox,
+        Seq(work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(junk), 10000L)),
+        Seq(bytes("ab" * 32), longs(Erg, Erg, H - 10L, H + 100L, H + 500L, 2000000L)), Some(H - 100)).toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create(f"d4$i%062x"), 0)
+      ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
+    }
+    val live = new Live(w, (Seq(a.box, usd.box, dex(w, 14, junk).box, one) ++ lots).map(_ -> (H - 90)): _*)
+    standing(live, Nil)
+    val b = new Buyer(live)
+    b.pass()
+    b.bought shouldBe empty
+    b.pass()
+    b.bought.loneElement.spentIds should contain(one.boxId)
+  }
 }

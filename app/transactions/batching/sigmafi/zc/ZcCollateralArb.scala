@@ -901,9 +901,9 @@ object ZcCollateralArb {
 }
 
 /**
- * The pools a build stops using because purchases through them could not be signed. The collateral may be at fault the first time, but
+ * The pools a build or a broadcast pass stops using because purchases through them could not be signed or were refused. The collateral may be at fault the first time, but
  * a second failure gives up the pool that made it look worth buying, the one its dearest token is sold at first. So collateral only its
- * maker's own pool pays for cannot use up the failures a build allows, nor take with it the other pools its purchase went through.
+ * maker's own pool pays for cannot use up the failures one allows, nor take with it the other pools its purchase went through.
  */
 private[batching] final class ZcDoubted {
   private var once = Set.empty[String]

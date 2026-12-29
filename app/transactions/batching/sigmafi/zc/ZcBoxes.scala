@@ -470,14 +470,20 @@ object ZcBoxes {
       Some(ownerRecord.drop(32)).filter(_.length == 32).map(hex), terms, metadata)
   }
 
+  /** The most shares a bond is split into, by both share mints and both vaults. */
+  private final val MaxShares = 1000000000L
+
   private def shareVault(box: NodeBox, script: ZcScript): Option[ZcShareVault] = {
     val dutch = script.kind == ZcKind.DutchAuctionVault
     for {
       first <- box.assets.headOption
       asset <- bytes(box, 4) if asset.length == 32
-      supply <- longs(box, 5) if supply.length == 3 && supply(0) < Long.MaxValue && first.amount == supply(0) + 1L
+      // Both vaults' contracts refuse any other counts on every path. The last claim leaves no vault, so one always has a share out
+      supply <- longs(box, 5) if supply.length == 3 && supply(0) >= 1L && supply(0) <= MaxShares && first.amount == supply(0) + 1L &&
+        supply(1) >= 1L && supply(1) <= supply(0)
       auction <- if (dutch) longs(box, 7).filter(_.length == 7) else Some(IndexedSeq.empty[Long])
-      currency <- if (dutch) bytes(box, 8).map(Some(_)) else Some(None)
+      // Nobody can pay in a currency that is neither ERG, which is empty, nor a token's id
+      currency <- if (dutch) bytes(box, 8).filter(c => c.isEmpty || c.length == 32).map(Some(_)) else Some(None)
     } yield ZcShareVault(box, script, dutch, hex(asset), supply(0), supply(1), supply(2), byte(box, 6), auction,
       currency)
   }
