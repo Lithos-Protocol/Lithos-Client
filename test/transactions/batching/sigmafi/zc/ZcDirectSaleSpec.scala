@@ -720,6 +720,53 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     e.gain(TokenA, unit, 1L, 60000000L, two = false) should (be >= most and be <= most * 1.05)
   }
 
+  it should "leave out nothing that pricing the box itself would buy, in one transaction or on the stake" in client.execute { ctx =>
+    val h = bankBox.creationHeight + 1
+    val r = new scala.util.Random(11)
+    val pools = states(bank ++ Seq(dex(ctx, 1, TokenA, 1000 * Erg, 1000000L), dex(ctx, 2, SigUsd, 3000 * Erg, 600000L), dex(ctx, 33, Hns, 190 * Erg, 38000L), meow(ctx), hns(ctx),
+      v2(ctx, 1, "", 700 * Erg, TokenA, 700000L, h), entry(ctx, tokenPool(ctx, arbId(42), TokenB, TokenA, 90000L, 400000L)),
+      entry(ctx, tokenPool(ctx, arbId(43), TokenA, SigUsd, 900000L, 180000L))): _*)
+    val idx = Some(ZcPoolIndex.of(pools))
+    // Units of each to an ERG, about what the pools say
+    val rates = Seq(TokenA -> 1000L, TokenB -> 220L, SigUsd -> 200L, Meow -> 100L, Hns -> 200L)
+    val seller: ZcRecord => Option[Contract] = _ => Some(owed)
+    var bought = 0
+    (1 to 1200).foreach { i =>
+      val market = Seq(ZcMarket.Erg, ZcMarket.Erg, ZcMarket.SigUsd, ZcMarket.Meow, ZcMarket.Hns)(r.nextInt(5))
+      val worth = 0.03 + math.pow(r.nextDouble(), 3) * 300
+      val held = r.shuffle(rates.filterNot { case (id, _) => market.tokenId.contains(id) }).take(1 + r.nextInt(3))
+      val tokens = held.map { case (id, rate) => tok(id, math.max(1L, (worth * rate / held.size).toLong)) }
+      // What is asked, from a bargain to a little too much
+      val asked = worth * (0.3 + r.nextDouble() * 0.75)
+      val price = math.max(1L, (asked * market.tokenId.fold(Erg)(rates.toMap)).toLong)
+      val erg = 2 * MinBox + (if (market.tokenId.isDefined && r.nextBoolean()) (worth * Erg / 3).toLong else 0L)
+      val box = r.nextInt(5) match {
+        case 0 if market.hasOracle => lot(ctx, h, market, price, erg, tokens: _*)
+        case 1 => matured(ctx, h, market, math.max(1L, (price / 1.65).toLong), erg, tokens: _*)
+        case 2 if market.hasOracle => auctioned(ctx, h, market, math.max(1L, price / 2), erg, tokens: _*)
+        case 3 => vault(ctx, h, market.tokenId.getOrElse(""), price, erg, tokens: _*)
+        case _ => boxOf(ctx, UTXO(ZcContracts.script(ZcKind.SaleOrder, Some(market)).contract, MinBox, Seq(tokens.head),
+          Seq(bytes(owedHash), longs(price, tokens.head.amount * held.size, 1L + r.nextInt(tokens.head.amount.min(1000L).toInt), h + 500L)), Some(h - 5)))
+      }
+      val rec = ZcBoxes.read(box).get
+      Seq((2, ZcDirectSale.AnyCost, true), (5, ZcDirectSale.AnyCost, true), (8, 1000 * Erg, false)).foreach { case (legs, most, direct) => withClue(s"$i, $legs legs, $rec: ") {
+        val admit: ZcArbPlan => Boolean = p => !direct || ZcDirectSale.swapsOf(p).isDefined
+        val alone = (rec match {
+          case l: ZcLot => ZcCollateralArb.evaluateLot(l, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx)
+          case v: ZcShareVault => ZcCollateralArb.evaluateVault(v, pools, h, most, legs, 100000L, ZcAssetPricer.Default, idx)
+          case a: ZcAsk => ZcCollateralArb.evaluateSaleOrder(a, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx)
+          case b: ZcBond => ZcCollateralArb.evaluateBond(b, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx, direct, admit)
+          case s: ZcSeriesSlot => ZcCollateralArb.evaluateSlot(s, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx, direct, admit)
+          case _ => None
+        }).filter(p => p.netProfit >= MinBox && p.legs <= legs && admit(p))
+        val found = ZcCollateralArb.bestPlan(bookOf(h - 1, box), Seq.empty, pools, seller, h, most, MinBox, legs, 100000L, Set.empty, admit = admit, direct = direct)
+        found.map(_._1.netProfit) shouldBe alone.map(_.netProfit)
+        if (alone.isDefined) bought += 1
+      } }
+    }
+    bought should be > 1000
+  }
+
   // ─── bought with the wallet's ERG ────────────────────────────────────────
 
   private val arb = configs.ZcCollateralArbConfig.Default.copy(maxErgIn = 25 * Erg)
