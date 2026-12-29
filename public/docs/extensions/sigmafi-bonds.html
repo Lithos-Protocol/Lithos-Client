@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">SigmaFi on the Lithos client | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/extensions/sigmafi-bonds"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="SigmaFi on the Lithos client | Lithos Client"><meta data-rh="true" name="description" content="How the Lithos client runs SigmaFi, with the web panel&#x27;s views and flows, the limits on every ZC box, and how your client batches and arbitrages SigmaFi work."><meta data-rh="true" property="og:description" content="How the Lithos client runs SigmaFi, with the web panel&#x27;s views and flows, the limits on every ZC box, and how your client batches and arbitrages SigmaFi work."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/extensions/sigmafi-bonds"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/extensions/sigmafi-bonds" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/extensions/sigmafi-bonds" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.7e73c025.css">
-<script src="/assets/js/runtime~main.747a1962.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.a09e2ab5.js" defer="defer"></script>
 <script src="/assets/js/main.8bbb345b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -151,10 +151,13 @@ settles and sweeps finished loans, fills resting deposits and redemptions, and r
 <a href="/assets/docs/sigmafi/series#what-batchers-do">Series pools</a>.</li>
 </ul>
 </li>
+<li><strong>No confirmations needed:</strong> The client works new orders, offers and requests while they are still in the
+mempool. It checks for them every 10 seconds, and a broadcast can build on what an earlier unconfirmed
+match left. See <a href="/assets/docs/configuration/batching#sigmafi-bond-liquidations">what still waits</a>.</li>
 <li><strong>Block priority &amp; stats:</strong> In your own blocks, transactions run fee-less, supersede competing mempool
-spends, and send rewards into the rollup holding top-up. Past <code>broadcastAfterBlocks</code> (default <code>1</code>),
-uncontested work is also broadcast to the mempool. Statistics attribute all ZC batching revenue under
-<strong>SigmaFi</strong> (<code>sigmafi</code>).</li>
+spends, and send rewards into the rollup holding top-up. An unconfirmed order travels with the transaction
+that placed it. Uncontested work is also broadcast at once, or <code>broadcastAfterBlocks</code> blocks (default <code>0</code>)
+after it becomes eligible. Statistics attribute all ZC batching revenue under <strong>SigmaFi</strong> (<code>sigmafi</code>).</li>
 </ul>
 </li>
 <li>
