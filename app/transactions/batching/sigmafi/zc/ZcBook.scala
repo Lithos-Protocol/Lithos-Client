@@ -107,13 +107,15 @@ final case class ZcApplied(height: Int, headerId: String, parentId: String, remo
  * `oracleBoxes` holds every box carrying the oracle NFT; the oracle is read only when exactly one does. `origins`
  * holds the mints seen for tokens whose state box is in the book. `cut` says any box was evicted or left out;
  * `stateCut` says a state box was evicted or a state-script scan hit the scan limit; `minterCut` says a minter box
- * (`Order`, `PricedOrder`, `ShareRequest`, `WrapRequest`) was evicted or its scan hit the scan limit.
+ * (`Order`, `PricedOrder`, `ShareRequest`, `WrapRequest`) was evicted or its scan hit the scan limit. `unconfirmed` names
+ * the boxes [[withMempool]] laid over the confirmed ones for one build, and is empty in every tracked book.
  */
 final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntry], byToken: Map[String, Set[String]],
                         byParty: Map[String, Set[String]], byValue: Map[String, TreeSet[(Long, String)]],
                         oracleBoxes: Map[String, (NodeBox, Int)], origins: Map[String, ZcOrigin],
                         history: Vector[ZcApplied], cut: Boolean, scannedAt: Int,
-                        stateCut: Boolean = false, minterCut: Boolean = false) extends BlockKept[ZcBook] {
+                        stateCut: Boolean = false, minterCut: Boolean = false,
+                        unconfirmed: Set[String] = Set.empty) extends BlockKept[ZcBook] {
 
   import ZcBook._
 
@@ -126,6 +128,18 @@ final case class ZcBook(height: Int, headerId: String, boxes: Map[String, ZcEntr
    * only: no block is ever applied to it.
    */
   def withOracle(pending: ZcOracle): ZcBook = copy(oracleBoxes = Map(pending.box.boxId -> (pending.box -> height)))
+
+  /**
+   * This book without `spent` and with `pending`, boxes still in the mempool, as if the next block had made them. For
+   * planning a build only: no block is ever applied to it.
+   */
+  def withMempool(spent: Set[String], pending: Seq[ZcRecord]): ZcBook = {
+    val b = new Builder(this)
+    boxes.valuesIterator.filter(e => spent.contains(e.boxId)).foreach(b.remove)
+    val added = pending.filterNot(r => b.boxes.contains(r.boxId))
+    added.foreach(r => b.add(ZcEntry(r, height + 1)))
+    b.result(height, headerId, history).copy(unconfirmed = added.map(_.boxId).toSet)
+  }
 
   def entry(boxId: String): Option[ZcEntry] = boxes.get(boxId)
 

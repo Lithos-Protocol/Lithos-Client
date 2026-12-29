@@ -503,6 +503,29 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     kinds should contain(KindSeriesFill)
   }
 
+  it should "go on from what an unconfirmed one left, the pool with every loan it counts" in world() { w =>
+    import state.synchronization.CompleteMempool.{MempoolTx, Snapshot}
+    val s = scene(w, w.pool(Seq.empty), order(w, money(w, Erg, 2000L)))
+    val lent = clean(s.build(broadcast = true)).txs.loneElement._1
+    val deposit = resting(w, 0L, money(w, Erg, 2000L))
+    val next = order(w, money(w, Erg, 2000L), pct = 25)
+    val body = _root_.node.rest.NodeCodecs.transaction(new com.google.gson.JsonParser().parse(lent.signed.toJson(false)).getAsJsonObject)
+    val placed = Seq(deposit, next).map(b => MempoolTx(b.transactionId, node.model.NodeTransaction(b.transactionId,
+      Seq(node.model.NodeInput(b.transactionId, node.model.NodeSpendingProof.empty)), Seq.empty, Seq(b)), 300))
+    val txs = (MempoolTx(body.id, body, 900) +: placed).toVector
+    val snapshot = Snapshot(s.book.headerId, txs.map(_.id).toSet, txs.flatMap(_.body.inputs.map(_.boxId)).toSet, 0L, transactions = txs)
+    val resolver = s.resolver
+    resolver.learn(Map(w.sellerHash -> w.seller.ergoTreeHex, w.lenderHash -> w.lender.ergoTreeHex))
+    val tips = ZcUnconfirmed.tips(s.book, ZcMempool.over(s.book, snapshot, None).get, snapshot, resolver, ZcUnconfirmed.Limits(64, 4), H - 1)
+    val pool = ZcMarketBook.of(ZcView(tips, None, 0L)).pools(w.units).record
+    pool.loans shouldBe 1L
+    pool.boxId should not be s.pool.boxId
+    val built = ZcBatchPlanner.build(w.ctx, wallet, tips, resolver, SigmaFiBatchingConfig.Default, H - 1, Parameters.MinFee, wallet.contract, 40,
+      CandidateBudget.Unbounded, None, broadcastWait = Some(0), resolverReads = 1000)
+    kinds(built) shouldBe Seq(KindSeriesFill, KindSeriesLend)
+    built.txs.head._1.spentIds shouldBe Set(pool.boxId, deposit.boxId)
+  }
+
   "Work on series" should "stay within its own number of transactions, and serve two pools side by side" in world() { w =>
     val second = w.request(at = H - 4000)
     val slotToken = w.marker

@@ -70,7 +70,7 @@ object SigmaFiBatchingConfig {
   /** Mirrors `batching.sigmafi` in application.conf; keep the two in step. */
   val Default: SigmaFiBatchingConfig = SigmaFiBatchingConfig(
     BatchingConfig.Default.copy(scanIntervalMs = 30000L, maxOrdersPerBlock = 20),
-    broadcastAfterBlocks = 1,
+    broadcastAfterBlocks = 0,
     minBatchingFeeNanoErg = ShippedMinBatchingFee,
     minActionFeeNanoErg = ShippedMinActionFee)
 

@@ -2,7 +2,7 @@ package transactions.batching.sigmafi.zc
 
 import configs.NodeContext
 import node.NodeApi
-import node.model.IndexedBox
+import node.model.{IndexedBox, NodeBox}
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit.BlockchainContext
 import scorex.crypto.hash.Blake2b256
@@ -68,11 +68,11 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
 
   private def tried(key: String): Boolean = Option(missing.get(key)).exists(_ > height)
 
-  private def miss(key: String): Unit = {
+  private def miss(key: String, blocks: Int = RetryBlocks): Unit = {
     val h = height
     val wasTried = Option(missing.get(key)).exists(_ > h)
     bound(missing)
-    missing.put(key, h + RetryBlocks)
+    missing.put(key, h + blocks)
     if (!wasTried && (key.startsWith("s:") || key.startsWith("b:"))) learned.incrementAndGet()
   }
 
@@ -145,12 +145,17 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
               }
               Some(o)
             case None =>
-              miss(key)
+              // Unspent, it may be spent by a mint still in the mempool, which the next block can prove
+              miss(key, if (found.exists(_.spentTransactionId.isEmpty)) 1 else RetryBlocks)
               None
           }
         }
       }
     }
+
+  /** Box `boxId` as the tracker holds it, confirmed or made in the mempool, with no read. */
+  private def tracked(boxId: String): Option[NodeBox] = tracker.view.flatMap(v =>
+    v.book.entry(boxId).map(_.record.box).orElse(v.mempool.flatMap(_.read.get(boxId)).map(_.record.box)))
 
   // ─── scripts ───────────────────────────────────────────────────────────────
 
@@ -268,6 +273,9 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
     }
   }
 
+  /** Keeps `found`, scripts by their own hashes, read from a transaction the caller holds. */
+  def learn(found: Map[String, String]): Unit = remember(found)
+
   /** Keeps `found`, first dropping scripts no tracked box names when it would not fit, then everything if still full. */
   private def remember(found: Map[String, String]): Unit = if (found.nonEmpty) scriptLock.synchronized {
     found.foreach { case (h, t) =>
@@ -296,24 +304,28 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
 
   /**
    * Serialized ErgoBox bytes of `boxId` (an order minting a bond asset or a share mint request), verified so
-   * `blake2b256(bytes) == boxId`. Cached under `maxScriptChars` bytes; a box not found is negative-cached.
+   * `blake2b256(bytes) == boxId`. Cached under `maxScriptChars` bytes; a box not found is negative-cached. One whose
+   * mint is still in the mempool is taken from the tracker, and not cached.
    */
   def boxBytes(boxId: String, ctx: BlockchainContext, budget: ZcBudget): Option[Array[Byte]] =
     knownBoxBytes(boxId).orElse {
       val key = "b:" + boxId
-      if (tried(key)) None
+      if (tracker.view.flatMap(_.origin(boxId)).exists(_.height.isEmpty)) tracked(boxId).flatMap(verifiedBytes(_, ctx))
+      else if (tried(key)) None
       else read(budget)(_.indexedBoxById(boxId)) match {
         case None => None
         case Some(found) =>
-          val verified = found.filter(_.spentTransactionId.isDefined)
-            .flatMap(b => SigmaFiBoxes.input(b.box, ctx).map(_.bytes))
-            .filter(bs => Hex.toHexString(Blake2b256.hash(bs)) == boxId)
+          val verified = found.filter(_.spentTransactionId.isDefined).filter(_.box.boxId == boxId).flatMap(b => verifiedBytes(b.box, ctx))
           verified match {
             case Some(bs) => rememberBytes(boxId, bs); Some(bs)
-            case None => miss(key); None
+            case None => miss(key, if (found.exists(_.spentTransactionId.isEmpty)) 1 else RetryBlocks); None
           }
       }
     }
+
+  /** `box`'s bytes, when they hash to its id. */
+  private def verifiedBytes(box: NodeBox, ctx: BlockchainContext): Option[Array[Byte]] =
+    SigmaFiBoxes.input(box, ctx).map(_.bytes).filter(bs => Hex.toHexString(Blake2b256.hash(bs)) == box.boxId)
 
   /** Repayment and verified serialized bytes of a settled bond box, for Dutch share mints on settled bonds. */
   def settledBond(bondBoxId: String, ctx: BlockchainContext, budget: ZcBudget): Option[(Long, Array[Byte])] =
@@ -327,10 +339,9 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
         case None => None
         case Some(found) =>
           val resolved = for {
-            b <- found
-            repayment <- ZcBoxes.read(b.box).collect { case bond: ZcBond => bond.repayment }
-            bytes <- SigmaFiBoxes.input(b.box, ctx).map(_.bytes)
-            if Hex.toHexString(Blake2b256.hash(bytes)) == bondBoxId
+            box <- found.map(_.box).orElse(tracked(bondBoxId)) if box.boxId == bondBoxId
+            repayment <- ZcBoxes.read(box).collect { case bond: ZcBond => bond.repayment }
+            bytes <- verifiedBytes(box, ctx)
           } yield repayment -> bytes
           resolved match {
             case Some((repayment, bytes)) =>

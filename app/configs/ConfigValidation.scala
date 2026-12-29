@@ -377,6 +377,13 @@ object Configs {
       2000000L, 100000000000L, "least batching fee a bond pays to be liquidated; must cover a broadcast's miner fee")
     v.longRange("batching.sigmafi.minActionFeeNanoErg", v.long("batching.sigmafi.minActionFeeNanoErg"),
       2000000L, 100000000000L, "least fee a ZC match, mint, pull, refund or refresh must pay")
+    v.bool("batching.sigmafi.broadcastMempoolOrders")
+    v.range("batching.sigmafi.maxAncestorTxs", v.int("batching.sigmafi.maxAncestorTxs"), 0, 100,
+      "unconfirmed transactions carried ahead of one box")
+    v.range("batching.sigmafi.maxMempoolOrders", v.int("batching.sigmafi.maxMempoolOrders"), 0, 4096,
+      "unconfirmed boxes worked per build or broadcast pass")
+    v.range("batching.sigmafi.maxMempoolOrdersPerTx", v.int("batching.sigmafi.maxMempoolOrdersPerTx"), 1, 4096,
+      "unconfirmed boxes one transaction may contribute")
     v.bool("batching.sigmafi.seriesEnabled")
     v.range("batching.sigmafi.maxSeriesTxsPerPass", v.int("batching.sigmafi.maxSeriesTxsPerPass"), 0, 100,
       "transactions one build or pass spends on series pools")

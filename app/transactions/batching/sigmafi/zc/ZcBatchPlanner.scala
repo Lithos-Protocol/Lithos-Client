@@ -32,10 +32,11 @@ final case class ZcBatchBuild(txs: Vector[(ZcBatchTx, Seq[String])], failedIds: 
 final case class ZcPrecomputedMatches(headerId: String, height: Int, resolverGen: Long, marketBook: ZcMarketBook,
                                       runs: Map[ZcMarket, ZcBatchRun], ordersById: Map[String, ZcOrder],
                                       asksById: Map[String, ZcAsk], offersById: Map[String, ZcOffer],
-                                      askReads: Map[String, Set[String]] = Map.empty, oracleBoxId: Option[String] = None) {
+                                      askReads: Map[String, Set[String]] = Map.empty, oracleBoxId: Option[String] = None,
+                                      unconfirmed: Set[String] = Set.empty) {
   def matches(book: ZcBook, matcherHeight: Int, gen: Long, claimed: scala.collection.Set[String]): Boolean =
     headerId == book.headerId && height == matcherHeight && resolverGen == gen &&
-      oracleBoxId == book.oracle.map(_.box.boxId) && !uses(claimed)
+      oracleBoxId == book.oracle.map(_.box.boxId) && unconfirmed == book.unconfirmed && !uses(claimed)
 
   /** Whether a match here spends or reads a box in `ids`. */
   def uses(ids: scala.collection.Set[String]): Boolean =
@@ -162,7 +163,7 @@ object ZcBatchPlanner {
     val asksById = marketBook.asks.map(a => a.boxId -> a.record).toMap
     val offersById = marketBook.offers.map(o => o.boxId -> o.record).toMap
     ZcPrecomputedMatches(book.headerId, book.height, gen, marketBook, runs, ordersById, asksById, offersById,
-      readsOf(matcher, runs, asksById), book.oracle.map(_.box.boxId))
+      readsOf(matcher, runs, asksById), book.oracle.map(_.box.boxId), book.unconfirmed)
   }
 
   /** What each ask `runs` took is bought against: the boxes that must still be unspent when its purchase is built. */
@@ -174,7 +175,7 @@ object ZcBatchPlanner {
   /**
    * Builds ZC batching transactions for `signingHeight` from `book`, within `slots`, `budget` and `deadline`.
    *
-   * @param book           confirmed ZC book
+   * @param book           confirmed ZC book, with any unconfirmed boxes to work laid over it
    * @param signingHeight  `blockHeight` for a candidate block, or `tip` for a broadcast pass
    * @param minerFee       0 for a candidate block, `Parameters.MinFee` for a broadcast pass
    * @param feeTo          recipient of collected batching fees
@@ -224,7 +225,7 @@ object ZcBatchPlanner {
       // The rules' height, whose next block is where the work lands, and the book sorted at it: the precomputed one when it is the same
       val matcherHeight = if (minerFee == 0L) signingHeight - 1 else signingHeight
       lazy val marketBook = precomputed.filter(p => p.headerId == book.headerId && p.height == matcherHeight &&
-        p.oracleBoxId == book.oracle.map(_.box.boxId)).map(_.marketBook).getOrElse(
+        p.oracleBoxId == book.oracle.map(_.box.boxId) && p.unconfirmed == book.unconfirmed).map(_.marketBook).getOrElse(
         ZcMarketBook.of(ZcView(if (book.height == matcherHeight) book else book.copy(height = matcherHeight), None, 0L)))
 
       def fits(tx: ZcBatchTx): Boolean =
@@ -724,7 +725,7 @@ object ZcBatchPlanner {
       !deadline.exists(_.isOverdue())) {
       val runsMap = computedRuns.toMap
       onComputed(ZcPrecomputedMatches(book.headerId, book.height, startGen, marketBook, runsMap,
-        ordersById, asksById, offersById, readsOf(matcher, runsMap, asksById), book.oracle.map(_.box.boxId)))
+        ordersById, asksById, offersById, readsOf(matcher, runsMap, asksById), book.oracle.map(_.box.boxId), book.unconfirmed))
     }
   }
 
