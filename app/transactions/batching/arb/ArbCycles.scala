@@ -219,10 +219,14 @@ object ArbCycles {
         val free = slots - bundles.map(_.members.size).sum - 1
         val venues = if (free < 0) Map.empty[String, ArbPool]
           else states.filter { case (nft, p) => !p.legOnly && at(nft).carry.size <= free }
-        ZcDirectSale.best(z.book, created, venues, script, blockHeight, z.minProfit, z.minLegProceeds,
-          basis.spent ++ z.refused ++ pendingSpends ++ bought, deadline = Some(until)) match {
-          case None => going = false
-          case Some((plan, madeBy)) =>
+        Try(ZcDirectSale.best(z.book, created, venues, script, blockHeight, z.minProfit, z.minLegProceeds,
+          basis.spent ++ z.refused ++ pendingSpends ++ bought, deadline = Some(until))) match {
+          // Machina fills, refills and cycles do not depend on it
+          case Failure(ex) =>
+            going = false
+            logger.warn(s"Could not search SigmaFi collateral for block $blockHeight, buying none with no stake: $ex")
+          case Success(None) => going = false
+          case Success(Some((plan, madeBy))) =>
             val target = plan.target.boxId
             bought += target
             val swaps = ZcDirectSale.swapsOf(plan).get

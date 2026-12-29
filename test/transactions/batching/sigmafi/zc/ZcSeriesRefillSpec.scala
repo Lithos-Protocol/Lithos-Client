@@ -672,4 +672,44 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     // Another batcher's gives way
     offered(pending("a1", Seq(a.box.boxId, sale.boxId))).loneElement.members should not be empty
   }
+
+  // ─── boxes nobody honest made ────────────────────────────────────────────
+
+  /** What a stage with no stake offers for `live`'s next block while the mempool holds `txs`. */
+  private def stageOffers(live: Live, txs: MempoolTx*): Seq[CandidateBundle] = {
+    val seen = CompleteMempool.Observation(1L, Some(CompleteMempool.Snapshot(live.anchor, txs.map(_.id).toSet,
+      txs.flatMap(_.body.inputs.map(_.boxId)).toSet, System.nanoTime(), transactions = txs.toVector)), None)
+    val view = system.actorOf(Props(new akka.actor.Actor { def receive: Receive = { case CompleteMempool.Latest => sender() ! seen } }))
+    val stage = system.actorOf(Props(new ArbStage(live.node, ArbConfig.Default.copy(enabled = true), BatchingConfig.Default,
+      Set.empty, live.pools, new ArbStake(() => live.chain.api, ArbFixtures.stakeContract(live.node.getNodeWallet), live.node.getNetwork,
+        10 * Erg), useTrueProp = false, buildBudgetMs = 10000L, zcTracker = Some(live.tracker), zcResolver = Some(live.resolver),
+      mempool = Some(view))))
+    val probe = TestProbe()
+    stage ! PrepareBlockTxs(H, 8, live.anchor)
+    probe.send(stage, RequestArbTxs(H, 8, refresh = false, Seq.empty))
+    try probe.expectMsgType[BlockTxsReady](30.seconds).bundles finally system.stop(stage)
+  }
+
+  /** A box under the slot script that no series made, its auction falling over `fall` blocks. */
+  private def handMade(w: ZcSeriesWorld, fall: Long): NodeBox = {
+    import ZcFixtures.{byte, bytes, longs}
+    val in = UTXO(ZcContracts.script(sigmafi.zc.ZcKind.SeriesSlot, Some(ZcMarket.Erg)).contract, 2 * MinBox + 2000000L,
+      Seq("ad" * 32, "ae" * 32).map(id => work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(id), 1L)),
+      Seq(bytes(""), bytes(""), bytes(""), bytes("be" * 32 + "ab" * 32 + ZcSeries.standardRules(ZcMarket.Erg).settlement),
+        longs(Erg, Erg, 2000000L, 2000000L, 30000L, 9000L, fall, 1080L, 360L, H - 300L, 0L, 50000000L, Erg, 0L), byte(1)), Some(H - 100))
+      .toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create("d6" * 32), 0)
+    ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
+  }
+
+  "A hand-made slot whose auction falls over no blocks" should "stop neither the arb stage nor the broadcast pass" in world() { w =>
+    val a = dex(w, 11, tokenA)
+    val sale = forSale(w, 1, tokenA -> 200000L)
+    Seq(360L -> true, 0L -> false).foreach { case (fall, tracked) => withClue(s"falling over $fall: ") {
+      val slot = handMade(w, fall)
+      val live = new Live(w, Seq(a.box, sale, slot).map(_ -> (H - 90)): _*)
+      live.tracker.book.get.boxes.contains(slot.boxId) shouldBe tracked
+      stageOffers(live).loneElement.members.loneElement.inputIds.toSet shouldBe Set(a.box.boxId, sale.boxId)
+      purchases(live)._1.loneElement.spentIds shouldBe Set(a.box.boxId, sale.boxId)
+    }}
+  }
 }

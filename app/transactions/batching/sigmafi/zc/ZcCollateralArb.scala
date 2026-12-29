@@ -18,6 +18,7 @@ import transactions.candidate.{CandidateBundle, CapitalEntry, CapitalOrigin}
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 import scala.concurrent.duration.{Deadline, Duration}
+import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
 
 /** What ZC box a collateral arb bundle purchases, and its contract-exact purchase terms. */
@@ -115,6 +116,18 @@ object ZcCollateralArb {
   final val MaxUnbuildablePerBuild = 8
 
   private final val MinBox: Long = ZcBoxes.MinBox
+
+  /** Boxes whose pricing threw and was logged, so that one is not logged again at every search. */
+  private val reported = java.util.Collections.synchronizedMap(new java.util.LinkedHashMap[String, java.lang.Boolean] {
+    override def removeEldestEntry(e: java.util.Map.Entry[String, java.lang.Boolean]): Boolean = size > 1024
+  })
+
+  /** `f` for the box `boxId`, or None when it throws: anyone can make a box, and one that cannot be priced may only cost itself. */
+  private[zc] def contained[A](boxId: String)(f: => Option[A]): Option[A] = try f catch {
+    case NonFatal(ex) =>
+      if (reported.put(boxId, true) == null) logger.warn(s"Could not price ZC box $boxId, leaving it out: $ex")
+      None
+  }
 
   /** A lot's payout names the lot in R4. */
   private final val LotTagBytes = 34
@@ -360,10 +373,10 @@ object ZcCollateralArb {
 
       val candidates = Vector.newBuilder[(ZcRecord, Option[String], Double)]
       book.boxes.valuesIterator.filterNot(e => spentBoxes.contains(e.boxId)).foreach { e =>
-        scoreCandidate(e.record).foreach(s => candidates += ((e.record, None, s)))
+        contained(e.boxId)(scoreCandidate(e.record)).foreach(s => candidates += ((e.record, None, s)))
       }
       createdInBasis.foreach { case (txId, r) =>
-        if (!spentBoxes.contains(r.boxId)) scoreCandidate(r).foreach(s => candidates += ((r, Some(txId), s)))
+        if (!spentBoxes.contains(r.boxId)) contained(r.boxId)(scoreCandidate(r)).foreach(s => candidates += ((r, Some(txId), s)))
       }
 
       // Rank highest estimated gross ERG first and evaluate at most MaxEvaluatedTargets boxes.
@@ -382,7 +395,7 @@ object ZcCollateralArb {
         .iterator.take(MaxEvaluatedTargets)
       while (ranked.hasNext && !deadline.exists(_.isOverdue())) {
         val (rec, parentTx, _) = ranked.next()
-        val evaluated = rec match {
+        val evaluated = contained(rec.boxId)(rec match {
           case l: ZcLot => evaluateLot(l, pools, resolveScript, h, maxErgIn, legCap, minLegProceeds, pricer, poolIdx)
           case v: ZcShareVault => evaluateVault(v, pools, h, maxErgIn, legCap, minLegProceeds, pricer, poolIdx)
           case a: ZcAsk => evaluateSaleOrder(a, pools, resolveScript, h, maxErgIn, legCap, minLegProceeds, pricer,
@@ -390,7 +403,7 @@ object ZcCollateralArb {
           case b: ZcBond => evaluateBond(b, pools, resolveScript, h, maxErgIn, legCap, minLegProceeds, pricer, poolIdx, direct, admit)
           case s: ZcSeriesSlot => evaluateSlot(s, pools, resolveScript, h, maxErgIn, legCap, minLegProceeds, pricer, poolIdx, direct, admit)
           case _ => None
-        }
+        })
         evaluated.foreach(consider(_, parentTx))
       }
       best

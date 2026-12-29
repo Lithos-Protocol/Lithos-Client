@@ -331,11 +331,20 @@ class ZcBatcher(nodeContext: NodeContext,
           lithosdex.v2.LD2CandidateContext.parentId(ctx) == snapshot.anchor) {
         val busy = excluded ++ built.txs.flatMap(_._1.spentIds) ++ PublicTxRetry.heldInputs(engine)
         // A refresh still pending has a newer price than the box a refill could read
-        val refilled = if (!oracle.usable || oracle.pending.isDefined) Set.empty[String] else refillPass(ctx, withTips(book, snapshot), observed, busy)
-        collateralArbPass(ctx, withTips(book, snapshot), observed, busy ++ refilled, tip + 1)
+        val refilled = if (!oracle.usable || oracle.pending.isDefined) Set.empty[String]
+          else apart("sell ERG to series")(refillPass(ctx, withTips(book, snapshot), observed, busy))
+        apart("buy collateral")(collateralArbPass(ctx, withTips(book, snapshot), observed, busy ++ refilled, tip + 1))
       }
       BroadcastResult(Map.empty)
     }
+  }
+
+  /** `f`, or nothing when it fails: neither pass may end the other, or what the broadcast sent before them. */
+  private def apart(what: String)(f: => Set[String]): Set[String] = Try(f) match {
+    case Success(boxes) => boxes
+    case Failure(ex) =>
+      logger.warn(s"Could not $what in this pass: $ex")
+      Set.empty
   }
 
   /** The last pool index a pass built, which the next one updates rather than rebuilds. */

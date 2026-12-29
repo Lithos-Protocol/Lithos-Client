@@ -441,6 +441,26 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     ZcPoolIndex.of(Seq(m, n, near).map(p => p.nft -> p.pool).toMap).acquisitions(Hns, 100L, 2) should have size 1
   }
 
+  // ─── one bad box ───────────────────────────────────────────────────────────
+
+  "A box whose pricing throws" should "cost only itself, and only auctions a series could have are read" in client.execute { ctx =>
+    val h = ctx.getHeight + 1
+    val (a, bad, good) = (poolA(ctx), matured(ctx, h, ZcMarket.Erg, 500 * Erg, Erg, tok(TokenA, 900000L)), matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)))
+    def script(r: ZcRecord): Option[Contract] = if (r.boxId == bad.boxId) throw new ArithmeticException("BigInteger divide by zero") else Some(owed)
+    val states = Map(a.nft -> a.pool)
+    ZcDirectSale.best(bookOf(h - 1, bad, good), Seq.empty, states, script, h, MinBox, 100000L, Set.empty).get._1.target.boxId shouldBe good.boxId
+    // While its price is estimated too, before anything of it is evaluated
+    val slot = ZcBoxes.read(auctioned(ctx, h, ZcMarket.Erg, 5 * Erg, 0L, tok(TokenA, 9000L))).get.asInstanceOf[ZcSeriesSlot]
+    val impossible = slot.copy(terms = slot.terms.updated(6, 0L))
+    val book = ZcBook.seeded(h - 1, "00" * 32, Seq(ZcEntry(impossible, h - 5), ZcEntry(ZcBoxes.read(good).get, h - 5)), Seq.empty, cut = false)
+    ZcDirectSale.best(book, Seq.empty, states, _ => Some(owed), h, MinBox, 100000L, Set.empty).get._1.target.boxId shouldBe good.boxId
+    // Opening, floor, fall, expiry and fallback, at the edges the mint takes and one past each
+    def possible(t: Long*) = ZcSeriesMath.auctionPossible(t(0), t(1), t(2), t(3), t(4))
+    Seq(Seq(1000000L, 1000000L, 1L, 1L, 1L), Seq(0L, 0L, 1L, 2159L, 1L), Seq(30000L, 9000L, 360L, 1080L, 360L)).foreach(possible(_: _*) shouldBe true)
+    Seq(Seq(1000001L, 0L, 1L, 1L, 1L), Seq(5L, 6L, 1L, 1L, 1L), Seq(5L, -1L, 1L, 1L, 1L), Seq(5L, 1L, 0L, 1L, 1L), Seq(5L, 1L, 2L, 1L, 1L),
+      Seq(5L, 1L, 1L, 1L, 0L), Seq(5L, 1L, 1L, 2160L, 1L), Seq(5L, 1L, 1L, Long.MaxValue, 1L)).foreach(possible(_: _*) shouldBe false)
+  }
+
   // ─── what the mempool leaves ─────────────────────────────────────────────
 
   private def mempoolTx(n: Int, in: Seq[String], made: NodeBox*): MempoolTx =

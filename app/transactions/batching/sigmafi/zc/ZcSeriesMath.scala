@@ -282,6 +282,14 @@ object ZcSeriesMath {
       else None)
   }
 
+  /**
+   * Whether a series' mint takes an auction opening at `opening` and falling over `fall` blocks to `floor`, both in bps, held until
+   * `expiry` and gone `fallback` blocks later. Every genuine slot carries its series' own, so one with any other was made by hand.
+   */
+  def auctionPossible(opening: Long, floor: Long, fall: Long, expiry: Long, fallback: Long): Boolean =
+    floor >= 0L && floor <= opening && opening <= 1000000L && fall >= 1L && expiry >= fall && fallback >= 1L &&
+      BigInt(expiry) + fallback <= MaxAuction
+
   /** Why the mint refuses terms `t` in market `m` at `height`, or None. */
   def termsRefusal(t: ZcSeriesTerms, m: ZcMarket, height: Long): Option[String] = {
     def within(x: Long, lo: Long, hi: Long): Boolean = x >= lo && x <= hi
@@ -303,8 +311,7 @@ object ZcSeriesMath {
     else if (!within(t.loanCharge, 0L, 1000000000000L) || !within(t.liquidationChargeBps, 0L, 5000L)) Some("a charge is out of bounds")
     else if (!within(t.ergTarget, 0L, if (erg(m)) 0L else 100000000000L) || !within(t.refillPremiumBps, 0L, if (erg(m)) 0L else 1000L))
       Some("the ERG target or the refill premium is out of bounds")
-    else if (t.auctionFloorBps < 0L || t.auctionFloorBps > t.auctionOpeningBps || t.auctionOpeningBps > 1000000L || t.auctionFall < 1L ||
-      t.auctionHold < 0L || t.auctionFallback < 1L || BigInt(t.auctionFall) + t.auctionHold + t.auctionFallback > MaxAuction)
+    else if (!auctionPossible(t.auctionOpeningBps, t.auctionFloorBps, t.auctionFall, t.values(19), t.auctionFallback))
       Some("the auction's prices or times are out of bounds")
     else if (t.windowEnd != 0L) Some("a new series has no withdrawal window open")
     else if (t.cycle == 0L) { if (t.window == 0L) None else Some("a withdrawal window is for a series that renews") }

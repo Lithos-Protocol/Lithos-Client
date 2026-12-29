@@ -527,7 +527,8 @@ object ZcBoxes {
   private def seriesSlot(box: NodeBox, script: ZcScript): Option[ZcSeriesSlot] = for {
     m <- market(script)
     ids <- bytes(box, 7).map(hex) if ids.length == 192
-    terms <- longs(box, 8) if terms.length >= SlotTerms && terms.length <= SlotTerms + ZcSeriesTerms.Most - ZcSeriesTerms.Count
+    terms <- longs(box, 8) if terms.length >= SlotTerms && terms.length <= SlotTerms + ZcSeriesTerms.Most - ZcSeriesTerms.Count &&
+      ZcSeriesMath.auctionPossible(terms(4), terms(5), terms(6), terms(7), terms(8))
     state <- byte(box, 9) if state >= 0 && state <= 2
     if box.assets.size >= (if (state == 0) 2 else 1)
   } yield ZcSeriesSlot(box, script, m, ids.take(64), ids.slice(64, 128), ids.drop(128), terms, state)
