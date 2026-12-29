@@ -811,4 +811,68 @@ class ErgoDexBatcherSpec extends TestKit(ActorSystem("ergodex-batcher-spec", Erg
     verify(f.api, timeout(30000).times(1)).sendTransaction(anyString())
     f.stop()
   }
+
+  // ─── orders beside purchases of SigmaFi collateral ─────────────────────────
+
+  /** A matured ERG loan holding a tenth of the pool's token, repaying half of what that sells for, and who is owed the rest. */
+  private def maturedLoan(ctx: org.ergoplatform.appkit.BlockchainContext, h: Int, owed: work.lithos.mutations.Contract): NodeBox = {
+    import org.ergoplatform.sdk.ErgoId
+    import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket}
+    import transactions.batching.sigmafi.zc.{ZcBatchTransactions, ZcFixtures}
+    import work.lithos.mutations.{Token, UTXO}
+    val pool = ErgoDexPool.native(poolBox).get
+    val (asset, amount, maturity) = ("5a" * 32, pool.reservesY / 10, h - 1400L)
+    val repayment = pool.outputAmount(amount, baseIsX = false) / 2
+    val in = UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract, 51000000L, Seq(Token(ErgoId.create(asset), 2L), Token(ErgoId.create(pool.yId), amount)),
+      Seq(ZcFixtures.bytes(asset), ZcFixtures.bytes(org.bouncycastle.util.encoders.Hex.toHexString(owed.hashedPropBytes)),
+        ZcFixtures.longs(repayment, 0L, repayment, maturity, maturity - 900L, 5000000L, 0L), ZcFixtures.tokens(),
+        ZcFixtures.bytes(ZcFixtures.expr(ZcExpression.AuctionLiquidation)), ZcFixtures.longs(50000000L, maturity - 1000L, maturity)), Some(h - 2000))
+      .toInput(ctx, ErgoId.create("5b" * 32), 0)
+    ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
+  }
+
+  /** What arbitrage builds on the batcher's `basis`: the purchase of the loan, with its box. */
+  private def purchasesOn(f: Fixture, basis: Seq[CandidateBundle]): (Vector[CandidateBundle], NodeBox) = {
+    import transactions.batching.arb._
+    import transactions.batching.sigmafi.zc._
+    val wallet = f.nodeContext.getNodeWallet
+    f.nodeContext.getClient.execute { ctx =>
+      val h = basis.flatMap(b => ArbBasis.of(Seq(b)).created).map(_.box.creationHeight).max
+      val loan = maturedLoan(ctx, h, wallet.contract)
+      val chain = new ScriptedChain
+      when(chain.api.indexedTransactionById(anyString())).thenReturn(Success(Some(IndexedTransaction(loan.transactionId, Nil, Nil,
+        Seq(IndexedBox(loan.copy(ergoTree = wallet.contract.ergoTreeHex), "", h - 10, 1L)), h - 10, 1, "", 0L, 0, 0L, 100))))
+      val tracker = new ZcTracker(() => chain.api, scala.concurrent.ExecutionContext.global, configs.ZcConfig.Default)
+      val book = ZcBook.seeded(h - 1, "00" * 32, Seq(ZcEntry(ZcBoxes.read(loan).get, h - 5)), Seq.empty, cut = false)
+      val entry = ArbPoolEntry(ErgoDexArbPool(ErgoDexPool.native(poolBox).get), poolBox)
+      val pending = ArbPending.of(CompleteMempool.Snapshot(anchor, f.mempool.map(_.id).toSet, f.mempool.flatMap(_.body.inputs.map(_.boxId)).toSet,
+        System.nanoTime(), transactions = f.mempool), 1L, Map(poolNft -> poolBox), _ => Map.empty)
+      ArbCycles.build(ctx, wallet, ArbDiscovery.index(h - 1, Seq(entry)).copy(parsed = Map(entry.nft -> entry)), ArbBasis.of(basis), None, Seq.empty,
+        1000000L, h, 20, 0L, 1000000L, wallet.contract, 30.seconds.fromNow, 30.seconds.fromNow, _ => false, pending = pending,
+        zc = Some(ArbCycles.ZcArbContext(book, new ZcResolver(() => chain.api, tracker), 5, 0L, 1000000L, 100000L))) -> loan
+    }
+  }
+
+  "An order on the pool collateral is sold to" should "be filled first, whether or not another batcher is filling it, and the purchase built on what that leaves" in {
+    val f = new Fixture()
+    val theirs = mempoolTx(id("b"), Seq(poolBox.boxId, orderBox.boxId), Seq(poolBox.copy(boxId = id("d"))))
+    Seq(Vector.empty, Vector(theirs)).foreach { mempool => withClue(s"${mempool.size} pending: ") {
+      f.mempool = mempool
+      val fills = f.offeredOnceTracked()
+      val fill = fills.loneBundle
+      fill.members.loneTx.inputIds should contain(orderBox.boxId)
+      fill.interactions shouldBe (if (mempool.isEmpty) Nil else Seq(Supersede(Set(theirs.id))))
+      val (purchases, loan) = purchasesOn(f, fills)
+      val purchase = purchases.loneBundle
+      // The pool as our fill leaves it, never its confirmed box
+      val left = transactions.batching.arb.ArbBasis.of(fills).created.map(_.box).find(b => ErgoDexPool.native(b).exists(_.nft == poolNft)).get
+      purchase.members.loneTx.inputIds.toSet shouldBe Set(left.boxId, loan.boxId)
+      purchase.packageParents.toSet shouldBe Set(fill.members.loneTx.id)
+      CandidateBundle.select(fills ++ purchases, 20).map(_.id) shouldBe Vector(fill.members.loneTx.id, purchase.members.loneTx.id)
+    } }
+    f.stop()
+  }
+
+  private implicit class Lone(bundles: Seq[CandidateBundle]) { def loneBundle: CandidateBundle = { bundles should have size 1; bundles.head } }
+  private implicit class LoneTx(txs: Seq[CandidateTx]) { def loneTx: CandidateTx = { txs should have size 1; txs.head } }
 }
