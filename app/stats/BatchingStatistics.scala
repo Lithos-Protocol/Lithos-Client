@@ -675,7 +675,8 @@ private[stats] object BatchingStatistics {
       val chain = Iterator.iterate(Option(start))(_.flatMap(l => byCarryIn.get(l.carryOut.id)))
         .take(legs.size).takeWhile(_.isDefined).map(_.get).toVector
       cycles(chain, minerTree)
-    } ++ block.txs.flatMap(tx => zcBroadcastArb(block, tx, network, minerTree).orElse(zcDirectSale(block, tx, network, minerTree)))
+    } ++ block.txs.flatMap(tx => zcBroadcastArb(block, tx, network, minerTree).orElse(zcDirectSale(block, tx, network, minerTree))
+      .orElse(zcFundedSale(block, tx, network, minerTree)))
   }
 
   /**
@@ -733,6 +734,25 @@ private[stats] object BatchingStatistics {
         local = gain.ergoTree == minerTree), Seq(tx.id))
     }
   }
+
+  /**
+   * The sale of ZC collateral a wallet bought in an earlier transaction: `[pool, collateral] -> [pool successor, wallet, miner fee]`. The
+   * collateral's box records what the purchase spent, so gross is what the two transactions made and the miner fees of both.
+   */
+  private def zcFundedSale(block: BlockInfo, tx: BlockTx, network: NetworkType, minerTree: String): Option[ArbCycle] =
+    if (tx.inputs.size != 2 || tx.outputs.size != 3) None
+    else for {
+      pool <- block.inputBox(tx.inputs.head.id)
+      waiting <- block.inputBox(tx.inputs(1).id)
+      held <- ZcFundedPurchase.held(box(waiting))
+      (nft, at) <- directVenue(pool, network)
+      Seq(next, wallet, fee) = tx.outputs
+      if next.ergoTree == pool.ergoTree && next.assets.lift(at).exists(_.id.toString == nft)
+      if wallet.ergoTree == waiting.ergoTree && wallet.assets.isEmpty && fee.ergoTree == Contract.FEE.ergoTreeHex
+      net = BigInt(wallet.value) - held.spent if net > 0
+      fees = BigInt(held.fee) + fee.value if (net + fees).isValidLong
+    } yield ArbCycle(BatchingFee(tx.id, held.source, ArbProtocol, (net + fees).toString, fees.toString,
+      local = wallet.ergoTree == minerTree), Seq(tx.id))
 
   /** The NFT of a pool a direct purchase may go through, and where its box holds it. A V2 position holds two of its token. */
   private def directVenue(pool: TxOutput, network: NetworkType): Option[(String, Int)] =

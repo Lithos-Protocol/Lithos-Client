@@ -391,12 +391,13 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
 
   private val (tokenA, tokenB) = ("aa" * 32, "bb" * 32)
   /** A share vault auctioning `tokens` for 90 ERG at H, which nobody else has to be found for. */
-  private def forSale(w: ZcSeriesWorld, n: Int, tokens: (String, Long)*): NodeBox = {
+  private def forSale(w: ZcSeriesWorld, n: Int, tokens: (String, Long)*): NodeBox = forSaleIn(w, n, "", 100 * Erg, tokens: _*)
+  private def forSaleIn(w: ZcSeriesWorld, n: Int, currency: String, repayment: Long, tokens: (String, Long)*): NodeBox = {
     import ZcFixtures.{byte, bytes, longs}
     val shares = ZcPricing.ShareCount
     val in = UTXO(ZcContracts.script(sigmafi.zc.ZcKind.DutchAuctionVault, None).contract, 3000000L,
       (("5" + f"$n%063x") -> (shares + 1L)) +: tokens map { case (id, amount) => work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(id), amount) },
-      Seq(bytes("66" * 32), longs(shares, shares, 5000000L), byte(1), longs(100 * Erg, 10000L, 9000L, 100L, 5000L, Long.MaxValue, H - 200L), bytes("")),
+      Seq(bytes("66" * 32), longs(shares, shares, 5000000L), byte(1), longs(repayment, 10000L, 9000L, 100L, 5000L, Long.MaxValue, H - 200L), bytes(currency)),
       Some(H - 100)).toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create(f"d$n%063x"), 0)
     ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
   }
@@ -470,6 +471,177 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     verify(idle, never()).at(any(), org.mockito.ArgumentMatchers.anyInt(), any())
     purchases(new Live(w, Seq(a.box, forSale(w, 1, tokenA -> 200000L)).map(_ -> (H - 90)): _*), v2 = Some(due))._1 should have size 1
     verify(due, times(1)).at(any(), org.mockito.ArgumentMatchers.anyInt(), any())
+  }
+
+  /** A batcher over `live` whose passes may be run one after another, its wallet holding one box of `erg` when asked. */
+  private class Buyer(live: Live, erg: Long = 60 * Erg, tweak: configs.ZcCollateralArbConfig => configs.ZcCollateralArbConfig = identity) {
+    import transactions.engine.wallet.EngineWalletMessages._
+    import transactions.engine.wallet.FundingAllocation
+    @volatile var answer: ZcBatchTx => String = (_: ZcBatchTx) => EngineBroadcast.Accepted
+    @volatile var bought = Vector.empty[ZcBatchTx]
+    @volatile var sold = Vector.empty[ZcBatchTx]
+    @volatile var asked = Vector.empty[Any]
+    @volatile var busy = false
+    val ours: Contract = live.node.getNodeWallet.contract
+    private val engine = system.actorOf(Props(new akka.actor.Actor {
+      def receive: Receive = {
+        case m: SelectInputs => asked :+= m
+          val box = live.node.getClient.execute(ctx => UTXO(ours, erg).toInput(ctx, org.ergoplatform.sdk.ErgoId.create("fa" * 32), 0))
+          sender() ! WalletInputs(if (erg >= m.erg) Seq(box) else Seq.empty, m.reservationId)
+        case ReserveKnownInputs(in, id, _) => sender() ! WalletInputs(if (busy) Seq.empty else in, id)
+        case m: ReleaseInputs => asked :+= m
+        case _ =>
+      }
+    }))
+    private val quiet = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L,
+      broadcast = false), collateralArb = tweak(configs.ZcCollateralArbConfig.Default))
+    val ref: TestActorRef[ZcBatcher] = TestActorRef[ZcBatcher](Props(new ZcBatcher(live.node, quiet, servesCandidates = false, engine, live.tracker,
+      live.resolver, useTrueProp = false, pools = Some(live.pools), fundingTimeout = 5.seconds) {
+      override protected def sendPurchase(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = { sold :+= tx; Some(answer(tx)) }
+      override protected def sendFunded(tx: ZcBatchTx, paying: FundingAllocation, observed: CompleteMempool.Observation,
+                                        window: transactions.engine.PublicTxRetry.Window): Option[String] = { bought :+= tx; Some(answer(tx)) }
+    }))
+    def pass(txs: Seq[MempoolTx] = Nil, excluded: Set[String] = Set.empty): Set[String] = {
+      val snapshot = CompleteMempool.Snapshot(live.anchor, txs.map(_.id).toSet, txs.flatMap(_.body.inputs.map(_.boxId)).toSet, System.nanoTime(),
+        transactions = txs.toVector)
+      live.node.getClient.execute { ctx => ref.underlyingActor.collateralArbPass(ctx, live.tracker.book.get,
+        CompleteMempool.Observation(1L, Some(snapshot), None), excluded, H) }
+    }
+    def collateral: NodeBox = bought.last.signed.getOutputsToSpend.toArray.indices.map(output(bought.last, _)).find(ZcFundedPurchase.held(_).isDefined).get
+    def selections: Int = asked.count(_.isInstanceOf[SelectInputs])
+    def releases: Int = asked.count(_.isInstanceOf[ReleaseInputs])
+    /** Whether every wallet box handed out was given back. */
+    def returned: Boolean = asked.collect { case m: SelectInputs => m.reservationId }.toSet.subsetOf(asked.collect { case ReleaseInputs(id) => id }.toSet)
+  }
+  /** Which boxes the node says stand beside the wallet's own, for `live`. */
+  private def standing(live: Live, wallet: Seq[NodeBox], boxes: NodeBox*): Unit = {
+    import org.mockito.ArgumentMatchers.any
+    doReturn(Success(boxes), Nil: _*).when(live.chain.api).boxesWithPoolByIds(any[Seq[String]])
+    doReturn(Success(wallet.map(b => node.model.WalletBox(b, "", None, b.transactionId, b.index, None, None, None, spent = false, onchain = false, Nil))),
+      Nil: _*).when(live.chain.api).walletUnspentBoxes(any[node.model.ConfirmationRange], any[node.model.Paging])
+  }
+  /** Two vaults auctioning 5 ERG of `tokenA` for about 2.7 ERG of SigUSD, and a pool of each at 1,000 an ERG. */
+  private def twoSwaps(w: ZcSeriesWorld): (ArbPoolEntry, ArbPoolEntry, NodeBox, NodeBox, Live) = {
+    val (a, usd) = (dex(w, 11, tokenA), dex(w, 13, SigUsd))
+    val (one, two) = (forSaleIn(w, 1, SigUsd, 3000L, tokenA -> 6000L), forSaleIn(w, 2, SigUsd, 3000L, tokenA -> 5000L))
+    val live = new Live(w, Seq(a.box, usd.box, one, two).map(_ -> (H - 90)): _*)
+    standing(live, Nil)
+    (a, usd, one, two, live)
+  }
+
+  "A purchase from the wallet" should "send its sale behind it, and be the only one open until that lands" in world() { w =>
+    val (a, usd, one, two, live) = twoSwaps(w)
+    val b = new Buyer(live)
+    b.pass() shouldBe empty
+    b.bought.loneElement.spentIds should contain allOf (usd.box.boxId, one.boxId)
+    b.sold.loneElement.spentIds shouldBe Set(a.box.boxId, b.collateral.boxId)
+    // Its sale is pending, though the pool it went through could take another
+    standing(live, Nil, b.collateral)
+    b.pass(Seq(pending("a1", Seq(b.collateral.boxId))), excluded = Set(one.boxId))
+    (b.bought.size, b.sold.size, b.selections) shouldBe ((1, 1, 1))
+  }
+
+  it should "sell what a dropped sale left at the next price that returns what was spent, with no more of the wallet's ERG" in world() { w =>
+    val (a, _, one, two, live) = twoSwaps(w)
+    val b = new Buyer(live)
+    b.answer = tx => if (tx.spentIds(a.box.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted
+    b.pass() shouldBe empty
+    val left = b.collateral
+    standing(live, Nil, left)
+    b.answer = _ => EngineBroadcast.Accepted
+    // The pool fell to a third: kept, and nothing else is bought meanwhile
+    val fell = dex(w, 11, tokenA, erg = 30000L).box
+    b.pass(Seq(pending("a1", Seq(a.box.boxId, "ab" * 32), fell)), excluded = Set(one.boxId))
+    (b.bought.size, b.sold.size) shouldBe ((1, 1))
+    // It came most of the way back
+    val next = dex(w, 11, tokenA, erg = 90000L).box
+    b.pass(Seq(pending("a1", Seq(a.box.boxId, "ab" * 32), next)), excluded = Set(one.boxId))
+    b.sold.last.spentIds shouldBe Set(next.boxId, left.boxId)
+    (b.bought.size, b.sold.size, b.selections) shouldBe ((1, 2, 1))
+  }
+
+  it should "find what an earlier run left, and buy nothing until the wallet has been searched" in world() { w =>
+    val (a, _, one, two, live) = twoSwaps(w)
+    val first = new Buyer(live)
+    first.answer = tx => if (tx.spentIds(a.box.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted
+    first.pass()
+    val left = first.collateral
+    standing(live, Seq(left), left)
+    val again = new Buyer(live)
+    again.pass(excluded = Set(one.boxId))
+    again.sold.loneElement.spentIds shouldBe Set(a.box.boxId, left.boxId)
+    again.bought shouldBe empty
+    val blind = new Buyer(live)
+    doReturn(scala.util.Failure(new RuntimeException("busy")), Nil: _*).when(live.chain.api).walletUnspentBoxes(
+      org.mockito.ArgumentMatchers.any[node.model.ConfirmationRange], org.mockito.ArgumentMatchers.any[node.model.Paging])
+    blind.pass()
+    (blind.bought, blind.selections) shouldBe ((Vector.empty, 0))
+  }
+
+  it should "be over once its collateral is gone, unless the engine may still send it" in world() { w =>
+    val (a, _, one, two, live) = twoSwaps(w)
+    val b = new Buyer(live)
+    b.answer = tx => if (tx.spentIds(a.box.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted
+    b.pass()
+    val left = b.collateral
+    b.pass(Seq(pending("a1", Seq(left.boxId))), excluded = Set(one.boxId))
+    b.bought should have size 1
+    b.pass(excluded = Set(one.boxId))
+    // `excluded` is what holds it open, as the engine's holds do
+    b.bought should have size 1
+    b.answer = _ => EngineBroadcast.Accepted
+    b.pass(Seq(pending("a9", Seq(one.boxId))))
+    b.bought should have size 2
+    b.bought.last.spentIds should contain(two.boxId)
+    // A dropped purchase that came back after all is sold too
+    standing(live, Nil, left)
+    b.pass(Seq(pending("a2", Seq(a.box.boxId), dex(w, 11, tokenA, erg = 100001L).box)), excluded = Set(one.boxId, two.boxId))
+    b.sold.last.spentIds should contain(left.boxId)
+  }
+
+  it should "send nothing it cannot pay for, sell or have accepted, and give the wallet its boxes back" in world() { w =>
+    val (a, usd, one, two, live) = twoSwaps(w)
+    val poor = new Buyer(live, erg = Erg)
+    poor.pass() shouldBe Set(one.boxId)
+    (poor.bought, poor.sold) shouldBe ((Vector.empty, Vector.empty))
+    val off = new Buyer(live, tweak = _.copy(maxErgIn = 0L))
+    off.pass() shouldBe empty
+    (off.bought, off.selections) shouldBe ((Vector.empty, 0))
+    val torn = new Buyer(live)
+    torn.busy = true
+    torn.pass() shouldBe Set(one.boxId)
+    (torn.bought.size, torn.selections) shouldBe ((0, 1))
+    awaitAssert(torn.returned shouldBe true, 3.seconds, 20.millis)
+    val refused = new Buyer(live)
+    refused.answer = _ => EngineBroadcast.Rejected
+    refused.pass() shouldBe Set(one.boxId)
+    (refused.bought.size, refused.sold.size) shouldBe ((1, 0))
+    awaitAssert(refused.releases should be >= 1, 3.seconds, 20.millis)
+    // The next pass leaves that route alone, and a purchase never known to have landed holds the place
+    val unsure = new Buyer(live)
+    unsure.answer = _ => EngineBroadcast.Uncertain
+    unsure.pass() shouldBe Set(one.boxId)
+    unsure.sold shouldBe empty
+    unsure.pass(excluded = Set(one.boxId))
+    unsure.bought should have size 1
+  }
+
+  it should "come after everything one transaction can buy" in world() { w =>
+    val (a, usd) = (dex(w, 11, tokenA), dex(w, 13, SigUsd))
+    val (alone, both) = (forSale(w, 1, tokenA -> 200000L), forSaleIn(w, 2, SigUsd, 3000L, tokenA -> 6000L))
+    val live = new Live(w, Seq(a.box, usd.box, alone, both).map(_ -> (H - 90)): _*)
+    standing(live, Nil)
+    val b = new Buyer(live)
+    b.pass()
+    b.sold.head.spentIds shouldBe Set(a.box.boxId, alone.boxId)
+    b.bought.loneElement.spentIds should contain(both.boxId)
+    // The sale builds on the pool as the first purchase left it
+    b.sold(1).spentIds should contain(output(b.sold.head, 0).boxId)
+    // Nor does it follow one that may or may not have landed
+    val unsure = new Buyer(live)
+    unsure.answer = _ => EngineBroadcast.Uncertain
+    unsure.pass()
+    (unsure.sold.size, unsure.bought.size) shouldBe ((1, 0))
   }
 
   "A stage without a stake" should "buy collateral, but not what a wallet is already buying" in world() { w =>

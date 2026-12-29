@@ -361,6 +361,14 @@ object ZcRules {
 
   // ─── auctions ──────────────────────────────────────────────────────────────
 
+  /**
+   * Why this client makes no shares of a bond of `market` with `auction`, or None. A token loan's collateral was already offered down to
+   * the debt when it matured, so its holders get what did not sell in kind and Dutch shares, which always auction it again, are left out.
+   */
+  def sharesRefusal(market: ZcMarket, auction: Option[ZcMetadata.Auction]): Option[String] =
+    if (market.hasOracle || !auction.exists(!_.selective)) None
+    else Some(s"a bond in ${market.name} cannot be split into dutch shares: use vault selective or plain, which pay in kind")
+
   /** A lot's terms: 1 ≤ floor ≤ opening, a fall of at least one block, ending by the expiry. */
   def lotValid(l: ZcLot): Boolean = {
     val Seq(opening, floor, start, end, expiry, _) = l.terms.take(6)

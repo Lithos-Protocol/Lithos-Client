@@ -440,6 +440,8 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
       lithosdex-v2.settlement.legacyVenues = ["bad-entry"]
       lithosdex-v2.maintenance.interval = 5 seconds
       lithosdex-v2.auctionBuyer.minReturnPercent = -1
+      batching.sigmafi.collateralArb.minReturnPercent = -1
+      batching.sigmafi.collateralArb.maxErgIn = -1
     """)))
     val msg = badHex.getMessage
     Seq(
@@ -449,7 +451,9 @@ class ConfigDefaultsSpec extends AnyFlatSpec with Matchers {
       "lithosdex-v2.settlement.maxBatchesPerBlock",
       "lithosdex-v2.settlement.legacyVenues",
       "lithosdex-v2.maintenance.interval",
-      "lithosdex-v2.auctionBuyer.minReturnPercent"
+      "lithosdex-v2.auctionBuyer.minReturnPercent",
+      "batching.sigmafi.collateralArb.minReturnPercent",
+      "batching.sigmafi.collateralArb.maxErgIn"
     ).foreach(k => msg should include(k))
   }
 }

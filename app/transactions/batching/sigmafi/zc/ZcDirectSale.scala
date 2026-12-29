@@ -7,7 +7,7 @@ import org.ergoplatform.appkit.{BlockchainContext, Parameters}
 import org.ergoplatform.sdk.ErgoId
 import state.synchronization.CompleteMempool
 import transactions.batching.{Batcher, BatchingMempool}
-import transactions.batching.arb.{ArbKind, ArbLeg, ArbPool, ArbPoolEntry, ArbPoolKind, ArbStage, ArbSwap}
+import transactions.batching.arb.{ArbAsset, ArbKind, ArbLeg, ArbPool, ArbPoolEntry, ArbPoolKind, ArbStage, ArbSwap}
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 import scala.concurrent.duration.Deadline
@@ -70,6 +70,8 @@ object ZcDirectSale {
   /**
    * The best purchase on `book` at `height` that `venues` pay for whole in one transaction, leaving at least `minGain`, with
    * the package transaction that made its box when `created` lists one. A purchase through V2 pools has to beat one without.
+   * Buying the token owed and selling the collateral both take the pool that pays most, which may be two that cannot stand together,
+   * so with V2 pools each side is also tried on those alone.
    */
   def best(book: ZcBook, created: Seq[(String, ZcRecord)], venues: Map[String, ArbPool],
            resolveScript: ZcRecord => Option[Contract], height: Int, minGain: Long, minLegProceeds: Long, excluded: Set[String],
@@ -81,9 +83,22 @@ object ZcDirectSale {
       else ZcCollateralArb.bestPlan(book, created, pools, resolveScript, height, AnyCost, math.max(minGain, ArbStage.MinProfitOutput),
         slots = 1 + swaps, minLegProceeds, excluded, admit = swapsOf(_).isDefined, deadline = deadline, direct = true)
     val plans = through(fixed, 1).toVector ++
-      (if (free.isEmpty) None else Seq(through(free, MaxSwaps), through(usable, MaxSwaps)).flatten)
+      (if (free.isEmpty) None else (Seq(free, usable) ++ currencies(book).flatMap { id =>
+        val (buys, sells) = fixed.partition { case (_, p) => p.x.isErg && p.y == ArbAsset.token(id) }
+        Seq(free ++ buys, free ++ sells)
+      }).distinct.flatMap(through(_, MaxSwaps)))
     plans.reduceLeftOption((a, b) => if (b._1.netProfit > a._1.netProfit) b else a)
   }
+
+  /** The tokens that what `book` has for sale is paid in. */
+  private def currencies(book: ZcBook): Vector[String] = book.boxes.valuesIterator.map(_.record).flatMap {
+    case b: ZcBond => b.market.tokenId
+    case s: ZcSeriesSlot if s.auctioning => s.market.tokenId
+    case l: ZcLot => l.market.tokenId
+    case a: ZcAsk if !a.priced => a.market.tokenId
+    case v: ZcShareVault if ZcRules.auctionOpen(v) => ZcRules.vaultCurrency(v)
+    case _ => None
+  }.toSet.toVector.sorted
 
   /** A signed purchase, and the box at this wallet holding what of the collateral is to be sold after it. */
   final case class Bought(tx: ZcBatchTx, spare: Option[InputUTXO])

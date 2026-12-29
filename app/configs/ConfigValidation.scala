@@ -396,6 +396,10 @@ object Configs {
     v.bool("batching.sigmafi.collateralArb.broadcast")
     v.longRange("batching.sigmafi.collateralArb.minProfitNanoErg", v.long("batching.sigmafi.collateralArb.minProfitNanoErg"),
       1000000L, 1000000000000L, "least net profit one collateral arb leaves after its miner fee")
+    v.range("batching.sigmafi.collateralArb.minReturnPercent", v.int("batching.sigmafi.collateralArb.minReturnPercent"),
+      0, 1000, "least net profit of a purchase paid from the wallet, as a percentage of the ERG it spends")
+    v.longRange("batching.sigmafi.collateralArb.maxErgIn", v.long("batching.sigmafi.collateralArb.maxErgIn"),
+      0L, 10000000000000L, "most nanoERG one purchase spends from the wallet; 0 makes none")
     v.longRange("sigmafi.bonds.batchingFeeNanoErg", v.long("sigmafi.bonds.batchingFeeNanoErg"),
       configs.SigmaFiBatchingConfig.ShippedMinBatchingFee, 100000000000L,
       "reserve a fill through the API funds when its request names none; at least the shipped floor, which clients liquidate")

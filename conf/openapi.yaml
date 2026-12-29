@@ -10032,9 +10032,9 @@ components:
           type: string
           enum: [selective, dutch, plain]
           description: >
-            Default selective. Lend offers buy only selective and dutch shares. A dutch vault on a SigUSD bond always
-            auctions the 0.001 ERG its box keeps after a liquidation, so partial claims wait for that auction. A bond
-            holding more than 30 collateral tokens can only be split into a plain vault.
+            Default selective. Lend offers buy only selective and dutch shares. A bond in a token market refuses dutch
+            with a 400, so its unsold collateral is paid in kind. A bond holding more than 30 collateral tokens can only
+            be split into a plain vault.
         openingBps: {type: integer, format: int64, description: "Required for selective and dutch."}
         floorBps: {type: integer, format: int64, description: "Required for selective and dutch."}
         length: {type: integer, format: int64, description: "Default 720."}

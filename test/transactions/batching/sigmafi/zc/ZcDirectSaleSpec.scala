@@ -331,6 +331,8 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
       loan(bought.tx, 3).proceeds shouldBe Seq(NodeAsset(SigUsd, 10500L))
       out(bought.tx, 4).ergoTree shouldBe owed.ergoTreeHex
     }
+    // Nor does it matter that a dearer V2 pool has to stand in for the cheaper of the two
+    Seq(a, usd).foreach(p => ZcDirectSale.swapsOf(buy(ctx, h, target, Seq(poolA(ctx), poolUsd(ctx), p))._1).get.map(_.pool.nft) should contain(p.nft))
     // Nor does a V2 pool of no use here let them
     best(h, target, Seq(poolA(ctx), poolUsd(ctx), v2(ctx, 3, "", 10000 * Erg, TokenB, 10000000L, h))) shouldBe None
     // The bank reads data input 0, which is where V2 pools read theirs
@@ -499,6 +501,126 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val h = ctx.getHeight + 1
     val v = v2(ctx, 1, "", 10000 * Erg, TokenA, 10000000L, h)
     cycles(ctx, h, Seq(matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))), Seq(v)) shouldBe empty
+  }
+
+  // ─── bought with the wallet's ERG ────────────────────────────────────────
+
+  private val arb = configs.ZcCollateralArbConfig.Default
+  private def funded(h: Int, target: NodeBox, pools: Seq[ArbPoolEntry], settings: configs.ZcCollateralArbConfig = arb,
+                     others: Seq[ArbPoolEntry] = Seq.empty): Option[ZcFundedPurchase.Plan] = {
+    def states(ps: Seq[ArbPoolEntry]) = ps.map(p => p.nft -> p.pool).toMap
+    ZcFundedPurchase.best(bookOf(h - 1, target), states(pools), states(pools ++ others), _ => Some(owed), h, settings, 100000L, Fee, Set.empty)
+  }
+  private def walletBox(ctx: BlockchainContext, erg: Long, tokens: Token*): InputUTXO = UTXO(wallet.contract, erg, tokens).toInput(ctx, nextId(), 0)
+
+  /** `target`'s purchase and the sale after it, signed as broadcasts, with what every such pair has to show. */
+  private def pair(ctx: BlockchainContext, h: Int, target: NodeBox, pools: Seq[ArbPoolEntry]): (ZcFundedPurchase.Bought, ZcBatchTx) = {
+    val plan = funded(h, target, pools).getOrElse(fail("nothing to buy"))
+    def pool(nft: String) = pools.find(_.nft == nft).get
+    val paying = Seq(walletBox(ctx, 20 * Erg, tok(TokenB, 5L), tok(plan.buy.assetOut.tokenId.get, 3L)), walletBox(ctx, 10 * Erg))
+    val bought = ZcFundedPurchase.sign(ctx, wallet, plan, input(ctx, pool(plan.buy.pool.nft).box), input(ctx, target), paying, Fee, h)
+    val c = bought.collateral
+    spentBy(bought.tx) shouldBe Vector(pool(plan.buy.pool.nft).box.boxId, target.boxId) ++ paying.map(_.id.toString)
+    val change = out(bought.tx, 1)
+    (change.ergoTree, change.value) shouldBe ((wallet.contract.ergoTreeHex, 30 * Erg - c.spent))
+    change.assets.map(a => a.tokenId -> a.amount).toMap shouldBe Map(TokenB -> 5L, plan.buy.assetOut.tokenId.get -> 3L)
+    c.spent should be <= plan.spent(Fee)
+    (c.source, c.tokenId, c.amount, c.fee) shouldBe ((target.boxId, TokenA, plan.sell.amountIn, Fee))
+    val exit = pool(plan.sell.pool.nft)
+    val sale = ZcFundedPurchase.signSale(ctx, wallet, c, input(ctx, c.box), plan.sell, input(ctx, exit.box), Fee, h)
+    spentBy(sale) shouldBe Vector(exit.box.boxId, c.box.boxId)
+    val back = out(sale, 1)
+    (back.ergoTree, back.assets, back.value) shouldBe ((wallet.contract.ergoTreeHex, Seq.empty, sale.fees))
+    val net = back.value - c.spent
+    ZcFundedPurchase.allowed(net, c.spent, arb) shouldBe true
+    net should be >= plan.arb.netProfit - 2 * Fee
+    // The two together count once, for all they made
+    val known = (Seq(target, c.box) ++ pools.map(_.box) ++ paying.map(p => ZcBatchTransactions.nodeBoxOf(p.input, p.input.getTransactionId, 0)))
+      .map(b => b.boxId -> b).toMap
+    counted(bought.tx, known) shouldBe empty
+    counted(sale, known) shouldBe Vector((target.boxId, net + 2 * Fee, 2 * Fee, true))
+    bought -> sale
+  }
+
+  /** What is for sale in SigUSD against TokenA alone, worth about 12 ERG for 5 to 9. */
+  private def tokenBacked(ctx: BlockchainContext, h: Int): Seq[(String, NodeBox)] = Seq(
+    "a matured bond" -> matured(ctx, h, ZcMarket.SigUsd, 1000L, MinBox, tok(TokenA, 12000L)),
+    "a share vault" -> vault(ctx, h, SigUsd, 1500L, 3000000L, tok(TokenA, 12000L), tok(Unpriced, 4L)),
+    "a lot" -> lot(ctx, h, ZcMarket.SigUsd, 1500L, 3000000L, tok(TokenA, 12000L)),
+    "a pool's lot" -> auctioned(ctx, h, ZcMarket.SigUsd, 800L, 0L, tok(TokenA, 12000L)),
+    "a sale order" -> boxOf(ctx, UTXO(ZcContracts.script(ZcKind.SaleOrder, Some(ZcMarket.SigUsd)).contract, 3000000L, Seq(tok(TokenA, 12000L)),
+      Seq(bytes(owedHash), longs(1L, 8L, 1000L, h + 500L)), Some(h - 5))))
+
+  "Token collateral of a token loan" should "be bought through one pool with the wallet's ERG and sold through another" in client.execute { ctx =>
+    val h = ctx.getHeight + 1
+    val lit = ZcMarket.Lit.tokenId.get
+    tokenBacked(ctx, h).foreach { case (what, target) => withClue(s"$what: ") {
+      best(h, target, Seq(poolA(ctx), poolUsd(ctx))) shouldBe None
+      pair(ctx, h, target, Seq(poolA(ctx), poolUsd(ctx)))
+    }}
+    val inLit = matured(ctx, h, ZcMarket.Lit, 1000L, MinBox, tok(TokenA, 12000L))
+    loan(pair(ctx, h, inLit, Seq(poolA(ctx), dex(ctx, 3, lit, 100000 * Erg, 20000000L)))._1.tx, 2).proceeds shouldBe Seq(NodeAsset(lit, 1050L))
+  }
+
+  it should "be paid for with SigUSD the bank mints, its receipt the change" in client.execute { ctx =>
+    val h = bankBox.creationHeight + 1
+    val rate = bank.head.pool.asInstanceOf[SigmaUsdArbPool].bank.scPrice
+    val target = lot(ctx, h, ZcMarket.SigUsd, 100L, 3000000L, tok(TokenA, rate * 200L / 1000000L))
+    val plan = funded(h, target, bank :+ poolA(ctx))
+    if (plan.isEmpty) bank.find(_.nft.endsWith("sigusd")).get.pool.swapFor(100L, xIn = true) shouldBe None
+    else out(pair(ctx, h, target, bank :+ poolA(ctx))._1.tx, 1).registerValues.map(_.getValue) shouldBe Seq(100L, plan.get.buy.poolErgDelta)
+  }
+
+  it should "be left alone under the least return, past the most ERG, and with purchases from the wallet off" in client.execute { ctx =>
+    val h = ctx.getHeight + 1
+    val pools = Seq(poolA(ctx), poolUsd(ctx))
+    val target = tokenBacked(ctx, h).head._2
+    val plan = funded(h, target, pools).get
+    val (net, spent) = (plan.arb.netProfit - 2 * Fee, plan.spent(Fee))
+    val pct = (BigInt(net) * 100 / spent).toInt
+    funded(h, target, pools, arb.copy(minReturnPercent = pct)) shouldBe defined
+    funded(h, target, pools, arb.copy(minReturnPercent = pct + 1)) shouldBe None
+    funded(h, target, pools, arb.copy(maxErgIn = spent)) shouldBe defined
+    funded(h, target, pools, arb.copy(maxErgIn = spent - 1L)) shouldBe None
+    funded(h, target, pools, arb.copy(minProfitNanoErg = net)) shouldBe defined
+    funded(h, target, pools, arb.copy(minProfitNanoErg = net + 1L)) shouldBe None
+    funded(h, target, pools, arb.copy(maxErgIn = 0L)) shouldBe None
+    // 10% of the ERG spent, to the nanoERG
+    ZcFundedPurchase.allowed(Erg, 10 * Erg, arb) shouldBe true
+    ZcFundedPurchase.allowed(Erg - 1L, 10 * Erg, arb) shouldBe false
+    arb.maxErgIn shouldBe 25 * Erg
+    // A fine return on next to nothing is not worth sending
+    ZcFundedPurchase.allowed(arb.minProfitNanoErg, arb.minProfitNanoErg, arb) shouldBe true
+    ZcFundedPurchase.allowed(arb.minProfitNanoErg - 1L, arb.minProfitNanoErg, arb) shouldBe false
+  }
+
+  it should "wait for the pool one transaction could use, even while that pool is busy" in client.execute { ctx =>
+    val h = ctx.getHeight + 1
+    val pools = Seq(poolA(ctx), poolUsd(ctx))
+    val target = matured(ctx, h, ZcMarket.SigUsd, 1000L, Erg, tok(TokenA, 12000L))
+    funded(h, target, pools) shouldBe defined
+    val direct = entry(ctx, tokenPool(ctx, arbId(7), TokenA, SigUsd, 100000000L, 20000000L))
+    val public = v2(ctx, 2, "", 10000 * Erg, SigUsd, 2000000L, h)
+    Seq(direct, public).foreach { p =>
+      best(h, target, pools :+ p) shouldBe defined
+      funded(h, target, pools :+ p) shouldBe None
+      funded(h, target, pools, others = Seq(p)) shouldBe None
+    }
+    // An ERG loan never needs it
+    funded(h, matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 12000L)), pools) shouldBe None
+  }
+
+  "Collateral waiting to be sold" should "be told from any other box of the wallet's, and priced at the pools' prices now" in client.execute { ctx =>
+    val h = ctx.getHeight + 1
+    val c = pair(ctx, h, tokenBacked(ctx, h).head._2, Seq(poolA(ctx), poolUsd(ctx)))._1.collateral
+    ZcFundedPurchase.held(c.box) shouldBe Some(c)
+    ZcFundedPurchase.held(boxOf(ctx, UTXO(wallet.contract, Erg, Seq(tok(TokenA, 5L))))) shouldBe None
+    // A SigmaUSD receipt carries two numbers of its own
+    ZcFundedPurchase.held(boxOf(ctx, UTXO(wallet.contract, Erg, Seq(tok(SigUsd, 5L)), Seq(ErgoValue.of(5L), ErgoValue.of(7L))))) shouldBe None
+    def resale(perErg: Long) = ZcFundedPurchase.resale(c, Seq(dex(ctx, 1, TokenA, 100000 * Erg, perErg * 100000L)).map(p => p.nft -> p.pool).toMap, Fee)
+    resale(1000L).get._2 should be > 0L
+    resale(3000L).get._2 should be < 0L
+    ZcFundedPurchase.resale(c, Map.empty, Fee) shouldBe None
   }
 
   // ─── refusals ────────────────────────────────────────────────────────────

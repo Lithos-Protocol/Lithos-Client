@@ -247,6 +247,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     if (origin.kind != ZcKind.Order && origin.kind != ZcKind.PricedOrder) refuse(s"$asset is not a bond unit")
     val market = origin.market.getOrElse(refuse("the bond's market is unknown"))
     val req = ZcDrafts.shareRequestOf(body)
+    ZcRules.sharesRefusal(market, req.auction).foreach(r => throw LithosBadRequest(r))
     val live = m.book.bonds.get(asset).map(_.record)
     if (req.auction.isDefined) {
       val held = live.map(_.collateral.size).orElse(m.book.settlements.get(asset).map(_.record.proceeds.size))

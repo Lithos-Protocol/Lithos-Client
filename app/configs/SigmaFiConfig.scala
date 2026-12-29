@@ -24,23 +24,29 @@ case class SigmaFiBatchingConfig(batching: BatchingConfig, broadcastAfterBlocks:
 
 /**
  * The `batching.sigmafi.collateralArb` block: buying a ZC lot, Dutch vault auction, sale order, matured bond or series lot with
- * what its collateral sells for, in one broadcast transaction that spends no wallet box.
+ * what its collateral sells for, in one broadcast transaction that spends no wallet box. Token collateral of a token loan that needs two
+ * swaps is bought with the wallet's ERG and sold by a second transaction, and only that reads the last two settings.
  *
  * @param broadcast        whether the background tick sends these at all
- * @param minProfitNanoErg least net ERG profit one transaction must leave, after its miner fee
+ * @param minProfitNanoErg least net ERG profit one purchase must leave, after its miner fees
+ * @param minReturnPercent least net ERG profit of a purchase paid from the wallet, as a percentage of what it spends
+ * @param maxErgIn         most nanoERG one such purchase spends, its miner fee included; 0 makes none
  */
-case class ZcCollateralArbConfig(broadcast: Boolean, minProfitNanoErg: Long)
+case class ZcCollateralArbConfig(broadcast: Boolean, minProfitNanoErg: Long, minReturnPercent: Int, maxErgIn: Long)
 
 object ZcCollateralArbConfig {
 
   /** Mirrors `batching.sigmafi.collateralArb` in application.conf; keep the two in step. */
-  val Default: ZcCollateralArbConfig = ZcCollateralArbConfig(broadcast = true, minProfitNanoErg = 10000000L)
+  val Default: ZcCollateralArbConfig = ZcCollateralArbConfig(broadcast = true, minProfitNanoErg = 10000000L,
+    minReturnPercent = 10, maxErgIn = 25000000000L)
 
   def apply(config: Configuration, path: String): ZcCollateralArbConfig = {
     def key(name: String) = s"$path.collateralArb.$name"
     ZcCollateralArbConfig(
       config.getOptional(key("broadcast"))(ConfigLoader.booleanLoader).getOrElse(Default.broadcast),
-      config.getOptional(key("minProfitNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.minProfitNanoErg))
+      config.getOptional(key("minProfitNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.minProfitNanoErg),
+      config.getOptional(key("minReturnPercent"))(ConfigLoader.intLoader).getOrElse(Default.minReturnPercent),
+      config.getOptional(key("maxErgIn"))(ConfigLoader.longLoader).getOrElse(Default.maxErgIn))
   }
 }
 

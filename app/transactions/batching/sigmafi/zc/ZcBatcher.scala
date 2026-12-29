@@ -7,14 +7,16 @@ import org.ergoplatform.appkit.{BlockchainContext, Parameters}
 import play.api.Configuration
 import state.synchronization.CompleteMempool
 import transactions.batching.Batcher.{BroadcastResult, Tracked}
-import transactions.batching.arb.{ArbBasis, ArbDiscovery, ArbIndex, ArbPool, ArbPoolEntry}
+import transactions.batching.arb.{ArbBasis, ArbDiscovery, ArbIndex, ArbPool, ArbPoolEntry, ArbSwap}
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.batching.lithosdex.{LD2PublicPools, LDDeployments}
 import transactions.batching.tracking.{PoolDeployment, PoolTracker}
 import transactions.batching.{Batcher, BatchingMempool, PublicRetryBackoff}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, IncludeExisting}
 import transactions.candidate.{CandidateBudget, CandidateBundle, CandidateCapital}
+import transactions.engine.wallet.{EngineFunding, FundingAllocation}
 import transactions.engine.{EngineBroadcast, PublicTxRetry}
+import work.lithos.mutations.{InputUTXO, MainnetEip27Constants}
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration._
@@ -28,7 +30,8 @@ import javax.inject.{Inject, Named}
  * Serves candidate blocks fee-less (offer matches, maturity and early oracle bond liquidations, share/wrap mints,
  * vault pulls, expiry refunds and paid storage-rent refreshes), superseding competing mempool spends and sending
  * every fee to the block's holding top-up. When `broadcast` is enabled, broadcasts eligible work once
- * `broadcastAfterBlocks` have passed without spending any wallet box. Both work boxes that have not confirmed yet
+ * `broadcastAfterBlocks` have passed. Only token collateral that needs two swaps spends wallet boxes
+ * ([[ZcFundedPurchase]]). Both work boxes that have not confirmed yet
  * ([[ZcUnconfirmed]]).
  */
 class ZcBatcher(nodeContext: NodeContext,
@@ -44,7 +47,8 @@ class ZcBatcher(nodeContext: NodeContext,
                 ergoDex: BatchingConfig = BatchingConfig.ErgoDexDefault,
                 deniedPools: Set[String] = Set.empty,
                 minLegProceeds: Long = ArbConfig.Default.zcMinLegProceedsNanoErg,
-                publicPools: Option[LD2PublicPools] = None)
+                publicPools: Option[LD2PublicPools] = None,
+                fundingTimeout: FiniteDuration = EngineFunding.AskTimeout)
   extends Batcher(nodeContext, settings.batching, servesCandidates, engine, configs.Contexts.SigmaFiBatchingIo,
     buildBudgetMs) {
 
@@ -56,7 +60,7 @@ class ZcBatcher(nodeContext: NodeContext,
       CandidateConfig(config).limitsFor(SigmaFiBatchingConfig.Name).budget, Some(poolTracker),
       BatchingConfig(config, CandidateSourceConfig.ErgoDex),
       BatchingConfig(config, CandidateSourceConfig.ErgoDex).deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools,
-      ArbConfig(config).zcMinLegProceedsNanoErg, Some(publicPools))
+      ArbConfig(config).zcMinLegProceedsNanoErg, Some(publicPools), EngineFunding.askTimeout(config))
 
   override protected val label: String = "SigmaFi ZC"
 
@@ -427,7 +431,7 @@ class ZcBatcher(nodeContext: NodeContext,
     else {
       val index = pooled.get
       val public = publicPools.filter(_ => ZcDirectSale.forSale(book, index.parsed.valuesIterator.map(_.pool), height.toLong))
-        .fold(Map.empty[String, ArbPoolEntry])(_.at(ctx, height))
+        .fold(Map.empty[String, ArbPoolEntry])(_.at(ctx, height)).filterNot { case (nft, _) => deniedPools.contains(nft.toLowerCase) }
       var pools = venues(ctx, index, snapshot, excluded, height, public)
       var skip = excluded ++ snapshot.spent
       val budget = new ZcBudget(ZcCollateralArb.MaxResolverReads)
@@ -446,12 +450,17 @@ class ZcBatcher(nodeContext: NodeContext,
       def standing(tx: ZcBatchTx): Unit = { inFlight.note(tx); tracker.ownArbs.note(tx.spentIds.toSeq, tx.txId) }
       val passDeadline = Deadline.now + collateralArbPassBudget
       var going = true
+      // Set once nothing is left that one transaction could buy
+      var whole = false
+      pools = sellHeld(ctx, observed, pools, height, excluded)
       while (going && sent < ZcDirectSale.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
         held < ZcBatcher.MaxHeldArbsPerPass && !passDeadline.isOverdue() && observed.fresh && alive.get()) {
         val states = pools.map { case (nft, e) => nft -> e.pool }
         ZcDirectSale.best(book, Seq.empty, states, resolveScript, height, Math.addExact(arb.minProfitNanoErg, fee), minLegProceeds,
           skip, deadline = Some(passDeadline)) match {
-          case None => going = false
+          case None =>
+            going = false
+            whole = !passDeadline.isOverdue()
           case Some((plan, _)) =>
             val target = plan.target.boxId
             val swaps = ZcDirectSale.swapsOf(plan).get
@@ -503,9 +512,204 @@ class ZcBatcher(nodeContext: NodeContext,
             }
         }
       }
+      if (whole && observed.fresh && alive.get() && arb.maxErgIn > 0L && looked && bought.isEmpty) {
+        val all = (public ++ index.parsed ++ pools).map { case (nft, e) => nft -> e.pool }
+        refused ++= buyFunded(ctx, book, observed, pools, all, resolveScript, height, skip, passDeadline)
+      }
       refused
     }
   }
+
+  /** Collateral [[ZcFundedPurchase]] bought and this wallet still holds, by box, with the wallet's hold on it and when that was taken. */
+  @volatile private var bought = Map.empty[String, (ZcFundedPurchase.Held, Option[FundingAllocation], Long)]
+  /** Boxes of `bought` that left the chain and the mempool, by when, in case a dropped purchase comes back. */
+  @volatile private var gone = Map.empty[String, (ZcFundedPurchase.Held, Long)]
+  /** Whether the wallet was searched for collateral an earlier run left, before which nothing more is bought. */
+  @volatile private var looked = false
+  /** Funded purchases and sales of what they left that failed on one pool box, tried again before long: a pool or the wallet may just be busy. */
+  private val fundedRefused = new PublicRetryBackoff(256, ZcInFlight.ResendHoldMs)
+  /** The last block each unsold box was logged at. */
+  @volatile private var warnedAt = Map.empty[String, Int]
+
+  private def funding: EngineFunding = EngineFunding(engine, fundingTimeout, worker)
+
+  private def readBox(ctx: BlockchainContext, box: node.model.NodeBox): InputUTXO =
+    SigmaFiBoxes.input(box, ctx).filter(_.id.toString == box.boxId)
+      .getOrElse(throw new IllegalStateException(s"box ${box.boxId} does not read back"))
+
+  /** Keeps the rest of the wallet off `box`. A hold lapses by itself, so an old one is taken again. */
+  private def holdBox(box: InputUTXO, old: Option[FundingAllocation], since: Long): (Option[FundingAllocation], Long) =
+    if (old.isDefined && System.nanoTime() - since < ZcBatcher.RenewHoldNanos) (old, since)
+    else {
+      old.foreach(_.release())
+      (Try(funding.reserveKnown(Seq(box))).toOption, System.nanoTime())
+    }
+
+  private def walletCollateral(): Vector[ZcFundedPurchase.Held] = {
+    val ours = nodeContext.getNodeWallet.contract.ergoTreeHex
+    Iterator.iterate(node.model.Paging())(_.next).take(ZcBatcher.MaxWalletPages).map(p =>
+      nodeApi.walletUnspentBoxes(node.model.ConfirmationRange.IncludeMempool, p).get -> p.limit)
+      .foldLeft((Vector.empty[ZcFundedPurchase.Held], false)) {
+        case (done @ (_, true), _) => done
+        case ((all, _), (page, limit)) =>
+          (all ++ page.filter(b => !b.spent && b.box.ergoTree == ours).flatMap(b => ZcFundedPurchase.held(b.box)), page.size < limit)
+      }._1
+  }
+
+  /**
+   * Sells the collateral this wallet still holds from purchases whose sale did not land, each at the best price `start` pays, once
+   * that returns what was spent. Returns the pools as the sales leave them. `excluded` has what the engine may still send again.
+   */
+  private def sellHeld(ctx: BlockchainContext, observed: CompleteMempool.Observation, start: Map[String, ArbPoolEntry], height: Int,
+                       excluded: Set[String]): Map[String, ArbPoolEntry] = {
+    val fee = Parameters.MinFee
+    if (!looked) Try(walletCollateral()) match {
+      case Success(found) =>
+        bought ++= found.filterNot(h => bought.contains(h.box.boxId)).map(h => h.box.boxId -> ((h, None, 0L)))
+        looked = true
+      case Failure(ex) => logger.debug(s"Could not search the wallet for unsold collateral, buying none with its ERG: ${ex.getMessage}")
+    }
+    val now = System.nanoTime()
+    gone = gone.filter { case (_, (_, at)) => now - at < ZcBatcher.GoneNanos }
+    if (bought.isEmpty && gone.isEmpty) return start
+    Try(nodeApi.boxesWithPoolByIds((bought.keys ++ gone.keys).toVector.sorted).get.map(_.boxId).toSet) match {
+      case Failure(ex) =>
+        logger.warn(s"Could not look up unsold collateral, leaving it for the next pass: ${ex.getMessage}")
+        start
+      case Success(standing) =>
+        val back = gone.filter { case (id, _) => standing(id) }
+        gone --= back.keys
+        bought ++= back.map { case (id, (h, _)) => id -> ((h, None, 0L)) }
+        val spent = observed.snapshot.get.spent ++ inFlight.boxes
+        var pools = start
+        bought.toVector.sortBy(_._1).foreach { case (id, (h, hold, since)) =>
+          if (!standing(id) && !spent(id)) {
+            // Its purchase dropped, or its sale was mined. While the engine may send the purchase again it still counts as open
+            if (!excluded(h.source)) {
+              hold.foreach(_.release())
+              bought -= id
+              warnedAt -= id
+              gone += id -> ((h, now))
+            }
+          } else if (!spent(id)) {
+            val box = readBox(ctx, h.box)
+            val (held, at) = holdBox(box, hold, since)
+            bought += id -> ((h, held, at))
+            ZcFundedPurchase.resale(h, pools.map { case (nft, e) => nft -> e.pool }, fee) match {
+              case Some((swap, net)) if net >= 0L =>
+                val route = s"$id/${pools(swap.pool.nft).box.boxId}"
+                if (!fundedRefused.blocked(route)) pools = sellCollateral(ctx, observed, pools, h, swap, net, route, height)
+              case other => if (!warnedAt.get(id).contains(height)) {
+                warnedAt += id -> height
+                logger.warn(s"Keeping ${h.amount} of ${h.tokenId} bought for ${h.spent} nanoERG: " +
+                  other.fold("no pool buys it now")(o => s"selling it now would lose ${-o._2} nanoERG"))
+              }
+            }
+          }
+        }
+        pools
+    }
+  }
+
+  /** Sends the sale of `h` by `swap`, and returns `pools` as it leaves them. */
+  private def sellCollateral(ctx: BlockchainContext, observed: CompleteMempool.Observation, pools: Map[String, ArbPoolEntry],
+                             h: ZcFundedPurchase.Held, swap: ArbSwap, net: Long, route: String, height: Int): Map[String, ArbPoolEntry] =
+    Try(ZcFundedPurchase.signSale(ctx, nodeContext.getNodeWallet, h, readBox(ctx, h.box), swap, readBox(ctx, pools(swap.pool.nft).box),
+      Parameters.MinFee, height)) match {
+      case Failure(ex) =>
+        fundedRefused.failed(route)
+        logger.warn(s"Could not sell collateral ${h.box.boxId}: ${ex.getMessage}")
+        pools
+      case Success(tx) => finishSale(ctx, observed, pools, h, tx, swap, net, route)
+    }
+
+  private def finishSale(ctx: BlockchainContext, observed: CompleteMempool.Observation, pools: Map[String, ArbPoolEntry],
+                         h: ZcFundedPurchase.Held, tx: ZcBatchTx, swap: ArbSwap, net: Long, route: String): Map[String, ArbPoolEntry] =
+    sendPurchase(tx, observed) match {
+      case Some(answer @ (EngineBroadcast.Accepted | EngineBroadcast.Uncertain)) =>
+        inFlight.note(tx)
+        tracker.ownArbs.note(tx.spentIds.toSeq, tx.txId)
+        if (answer == EngineBroadcast.Accepted) {
+          logger.info(s"Sold ${h.amount} of ${h.tokenId} through ${swap.pool.kind.label}: $net nanoERG net on ${h.spent} spent")
+          ZcDirectSale.moved(ctx, pools, swap, tx, 0)
+        } else pools -- ArbPool.keys(swap.after)
+      case Some(_) =>
+        fundedRefused.failed(route)
+        pools
+      case None => pools
+    }
+
+  /**
+   * Buys the best token collateral that needs two swaps, with this wallet's ERG, and sells it by a second transaction. Both are
+   * signed before either is sent, and only for the return `collateralArb` asks. Returns the ZC box when its purchase was refused.
+   */
+  private def buyFunded(ctx: BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation, pools: Map[String, ArbPoolEntry],
+                        all: Map[String, ArbPool], resolveScript: ZcRecord => Option[work.lithos.mutations.Contract], height: Int,
+                        skip: Set[String], deadline: Deadline): Set[String] = {
+    val (arb, fee, wallet) = (settings.collateralArb, Parameters.MinFee, nodeContext.getNodeWallet)
+    ZcFundedPurchase.best(book, pools.map { case (nft, e) => nft -> e.pool }, all, resolveScript, height, arb, minLegProceeds, fee, skip,
+      Some(deadline)).fold(Set.empty[String]) { plan =>
+      val (venue, exit) = (pools(plan.buy.pool.nft).box, pools(plan.sell.pool.nft).box)
+      val route = s"funded/${plan.target}/${venue.boxId}/${exit.boxId}"
+      var holds = Vector.empty[FundingAllocation]
+      if (fundedRefused.blocked(route)) Set.empty
+      else Try {
+        // A box holding a token of the trade would hide what the purchase left in the change
+        val avoid = (plan.arb.target.box.assets ++ venue.assets).map(_.tokenId.toLowerCase).toSet + MainnetEip27Constants.TokenId
+        val paying = funding.reserveAvoiding(Math.addExact(plan.spent(fee), ZcFundedPurchase.Cushion), Seq.empty, avoid)
+        holds :+= paying
+        val buy = ZcFundedPurchase.sign(ctx, wallet, plan, readBox(ctx, venue), readBox(ctx, plan.arb.target.box), paying.inputs, fee, height)
+        val h = buy.collateral
+        val box = readBox(ctx, h.box)
+        val sale = ZcFundedPurchase.signSale(ctx, wallet, h, box, plan.sell, readBox(ctx, exit), fee, height)
+        val net = sale.fees - h.spent
+        require(ZcFundedPurchase.allowed(net, h.spent, arb), s"it would net $net nanoERG on ${h.spent} spent")
+        val waiting = funding.reserveKnown(Seq(box))
+        holds :+= waiting
+        (buy, sale, net, paying, waiting)
+      } match {
+        case Failure(ex) =>
+          holds.foreach(_.release())
+          fundedRefused.failed(route)
+          logger.warn(s"Could not buy collateral ${plan.target} with this wallet's ERG: ${ex.getMessage}")
+          Set(plan.target)
+        case Success((buy, sale, net, paying, waiting)) =>
+          val h = buy.collateral
+          def open(): Unit = {
+            inFlight.note(buy.tx)
+            tracker.ownArbs.note(buy.tx.spentIds.toSeq, buy.tx.txId)
+            bought += h.box.boxId -> ((h, Some(waiting), System.nanoTime()))
+          }
+          sendFunded(buy.tx, paying, observed, PublicTxRetry.Window(height, ZcFundedPurchase.until(plan.arb.target))) match {
+            case Some(EngineBroadcast.Accepted) =>
+              open()
+              logger.info(s"Bought collateral ${plan.target} for ${h.spent} nanoERG through ${plan.buy.pool.kind.label}")
+              finishSale(ctx, observed, pools, h, sale, plan.sell, net, s"${h.box.boxId}/${exit.boxId}")
+              Set.empty
+            case Some(EngineBroadcast.Uncertain) =>
+              open()
+              Set(plan.target)
+            case _ =>
+              waiting.release()
+              fundedRefused.failed(route)
+              Set(plan.target)
+          }
+      }
+    }
+  }
+
+  /** Sends a purchase `paying` funds, which the engine may send again while `window` lasts. None when it never reached the node. */
+  protected def sendFunded(tx: ZcBatchTx, paying: FundingAllocation, observed: CompleteMempool.Observation,
+                           window: PublicTxRetry.Window): Option[String] =
+    Try(broadcaster().send(tx.signed, Seq(paying), tx.kind, () => alive.get(), Some(observed), Some(window))) match {
+      case Success(s) =>
+        if (s.outcome != EngineBroadcast.Accepted) logger.warn(s"${tx.kind} ${s.txId} was ${s.outcome}: ${s.reason.getOrElse("no reason given")}")
+        Some(s.outcome)
+      case Failure(ex) =>
+        paying.release()
+        logger.warn(s"${tx.kind} was not sent: ${ex.getMessage}")
+        None
+    }
 
   protected def collateralArbPassBudget: FiniteDuration = ZcBatcher.CollateralArbPassBudget
 
@@ -614,6 +818,15 @@ object ZcBatcher {
 
   /** Most collateral arbs one broadcast pass passes over because the same one was refused before. */
   final val MaxHeldArbsPerPass = 64
+
+  /** How long a hold on unsold collateral stands before it is taken again: less than the wallet lets one last. */
+  final val RenewHoldNanos: Long = 10L * 60L * 1000000000L
+
+  /** How long collateral whose purchase dropped is looked for, in case another node still had it. */
+  final val GoneNanos: Long = 30L * 60L * 1000000000L
+
+  /** Most pages of the wallet searched for collateral an earlier run left. */
+  final val MaxWalletPages = 500
 
   /** Wall-clock ceiling for one collateral arb broadcast pass so engine slowness cannot stall ZC discovery. */
   final val CollateralArbPassBudget: FiniteDuration = 90.seconds

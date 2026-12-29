@@ -367,6 +367,26 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     notes(w.exec.createOrder(body ++ Json.obj("market" -> "ERG"), send = false), "warnings").mkString should not include "you must hold"
   }
 
+  "Dutch shares" should "be refused for a bond of a token market alone, and other shares not" in {
+    val client = FakeNodeContext.offlineClient()
+    client.execute { ctx: BlockchainContext =>
+      val w = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight - 20)
+      val h = ctx.getHeight.toLong
+      def order(m: ZcMarket) = w.seeded(UTXO(ZcContracts.script(ZcKind.Order, Some(m)).contract, 5000000L + ZcBoxes.MinBox, Seq(w.tok("77" * 32, 9L)),
+        Seq(longs(2000L, 1000L, 2000L, h + 50000L, h + 5000L, 5000000L, 0L), tokens(m.tokenId.map(_ -> 1L).toSeq: _*), bytes("bb" * 32),
+          bytes(expr(ZcExpression.AuctionLiquidation)))))
+      Seq(ZcMarket.Lit, ZcMarket.Erg).foreach { m => withClue(s"$m: ") {
+        val bond = order(m)
+        val exec = world(minted = Map(bond.boxId -> w.spent(bond))).exec
+        def split(vault: String) = exec.fractionalize(bond.boxId, Json.obj("vault" -> vault, "openingBps" -> 10000, "floorBps" -> 9000), send = false)
+        if (m == ZcMarket.Erg) (split("dutch") \ "terms" \ "contract").as[String] shouldBe "DutchAuctionMint"
+        else (the[api.LithosApiErrors.LithosBadRequest] thrownBy split("dutch")).reason should include("cannot be split into dutch shares")
+        (split("selective") \ "terms" \ "contract").as[String] shouldBe "DutchAuctionMint"
+        (split("plain") \ "terms" \ "contract").as[String] shouldBe "FractionalMint"
+      }}
+    }
+  }
+
   "A refused write" should "answer its refusals on the check and 422 on the send" in {
     val w = world()
     val quote = w.exec.liquidate(w.asset, Json.obj(), send = false)
