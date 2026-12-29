@@ -409,14 +409,14 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
 
   private def purchases(live: Live, answer: ZcBatchTx => String = _ => EngineBroadcast.Accepted, txs: Seq[MempoolTx] = Nil,
                         settings: SigmaFiBatchingConfig => SigmaFiBatchingConfig = identity,
-                        v2: Option[transactions.batching.lithosdex.LD2PublicPools] = None): (Vector[ZcBatchTx], Set[String]) = {
+                        v2: Option[transactions.batching.lithosdex.LD2PublicPools] = None, ageNanos: Long = 0L): (Vector[ZcBatchTx], Set[String]) = {
     var out = Vector.empty[ZcBatchTx]
     val quiet = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L, broadcast = false))
     val ref = TestActorRef[ZcBatcher](Props(new ZcBatcher(live.node, settings(quiet), servesCandidates = false, TestProbe().ref, live.tracker,
       live.resolver, useTrueProp = false, pools = Some(live.pools), publicPools = v2) {
       override protected def sendPurchase(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = { out :+= tx; Some(answer(tx)) }
     }))
-    val snapshot = CompleteMempool.Snapshot(live.anchor, txs.map(_.id).toSet, txs.flatMap(_.body.inputs.map(_.boxId)).toSet, System.nanoTime(),
+    val snapshot = CompleteMempool.Snapshot(live.anchor, txs.map(_.id).toSet, txs.flatMap(_.body.inputs.map(_.boxId)).toSet, System.nanoTime() - ageNanos,
       transactions = txs.toVector)
     try live.node.getClient.execute { ctx =>
       val refused = ref.underlyingActor.collateralArbPass(ctx, live.tracker.book.get, CompleteMempool.Observation(1L, Some(snapshot), None), Set.empty, H)
@@ -520,6 +520,11 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     doReturn(Success(wallet.map(b => node.model.WalletBox(b, "", None, b.transactionId, b.index, None, None, None, spent = false, onchain = false, Nil))),
       Nil: _*).when(live.chain.api).walletUnspentBoxes(any[node.model.ConfirmationRange], any[node.model.Paging])
   }
+  /** Has the index say that `made`'s transaction spent the boxes `in`, by id and script; not found when empty. */
+  private def spending(live: Live, made: NodeBox, in: (String, String)*): Unit =
+    doReturn(Success(if (in.isEmpty) None else Some(node.model.IndexedTransaction(made.transactionId, in.map { case (id, tree) =>
+      node.model.IndexedBox(made.copy(boxId = id, ergoTree = tree), "", H - 50, 1L) }, Nil, Nil, H - 40, 1, "", 0L, 0, 0L, 100))), Nil: _*)
+      .when(live.chain.api).indexedTransactionById(made.transactionId)
   /** Two vaults auctioning 5 ERG of `tokenA` for about 2.7 ERG of SigUSD, and a pool of each at 1,000 an ERG. */
   private def twoSwaps(w: ZcSeriesWorld): (ArbPoolEntry, ArbPoolEntry, NodeBox, NodeBox, Live) = {
     val (a, usd) = (dex(w, 11, tokenA), dex(w, 13, SigUsd))
@@ -567,6 +572,7 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     first.pass()
     val left = first.collateral
     standing(live, Seq(left), left)
+    spending(live, left, one.boxId -> one.ergoTree, "ab" * 32 -> live.node.getNodeWallet.signableTrees.last)
     val again = new Buyer(live)
     again.pass(excluded = Set(one.boxId))
     again.sold.loneElement.spentIds shouldBe Set(a.box.boxId, left.boxId)
@@ -576,6 +582,31 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
       org.mockito.ArgumentMatchers.any[node.model.ConfirmationRange], org.mockito.ArgumentMatchers.any[node.model.Paging])
     blind.pass()
     (blind.bought, blind.selections) shouldBe ((Vector.empty, 0))
+  }
+
+  it should "not be held up by a record this wallet never made" in world() { w =>
+    val (a, _, one, _, live) = twoSwaps(w)
+    val first = new Buyer(live)
+    first.pass()
+    // The same record on a box someone else sent, for more than any pool will ever pay
+    val forged = first.collateral.copy(boxId = "f0" * 32, transactionId = "f1" * 32)
+    val ours = live.node.getNodeWallet.contract.ergoTreeHex
+    standing(live, Seq(forged), forged)
+    val b = new Buyer(live)
+    // Until it is known who made it, nothing is bought
+    spending(live, forged)
+    b.pass()
+    (b.bought, b.sold) shouldBe ((Vector.empty, Vector.empty))
+    // One that spent the ZC box and no box of this wallet's, or a box of this wallet's and another ZC box
+    Seq(Seq(one.boxId -> one.ergoTree, "ab" * 32 -> a.box.ergoTree), Seq("ac" * 32 -> one.ergoTree, "ab" * 32 -> ours)).foreach { in =>
+      spending(live, forged, in: _*)
+      val again = new Buyer(live)
+      again.pass()
+      again.bought.loneElement.spentIds should contain(one.boxId)
+      again.sold.flatMap(_.spentIds) should not contain forged.boxId
+    }
+    b.pass()
+    b.bought should have size 1
   }
 
   it should "be over once its collateral is gone, unless the engine may still send it" in world() { w =>
@@ -711,5 +742,45 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
       stageOffers(live).loneElement.members.loneElement.inputIds.toSet shouldBe Set(a.box.boxId, sale.boxId)
       purchases(live)._1.loneElement.spentIds shouldBe Set(a.box.boxId, sale.boxId)
     }}
+  }
+
+  "Purchases the node refuses" should "not stand in the way of collateral that defaults later" in world() { w =>
+    val junk = "de" * 32
+    val honest = forSale(w, 1, tokenA -> 100000L)
+    // Each sells for about 900 ERG of its maker's pool against 90
+    val bad = (1 to 70).map(i => forSale(w, 100 + i, junk -> 90000000L))
+    val live = new Live(w, (Seq(dex(w, 11, tokenA).box, dex(w, 14, junk, erg = 2000L).box, honest) ++ bad).map(_ -> (H - 90)): _*)
+    standing(live, Nil)
+    val b = new Buyer(live, tweak = _.copy(maxErgIn = 0L))
+    val ids = bad.map(_.boxId).toSet
+    b.answer = tx => if (tx.spentIds.exists(ids)) EngineBroadcast.Rejected else EngineBroadcast.Accepted
+    (1 to 40).foreach(_ => b.pass(excluded = Set(honest.boxId)))
+    // Every one is tried once, then left alone for a while
+    b.sold.size shouldBe 70
+    b.pass()
+    b.sold.last.spentIds should contain(honest.boxId)
+  }
+
+  "A purchase pass" should "send what it finds before its view of the mempool is too old, whatever else is for sale" in world() { w =>
+    import ZcFixtures.{bytes, longs}
+    val junk = "de" * 32
+    val honest = forSale(w, 1, tokenA -> 100000L)
+    def mew(n: Int, token: String): NodeBox = ArbFixtures.mewPool(w.ctx, arbId(n), token, Erg / 20, 1000000000L)
+    val pools = (1 to 32).map(i => mew(20000 + i, junk)) ++ (1 to 32).flatMap(i => Seq(mew(20200 + i, f"b$i%063x"),
+      ArbFixtures.mewTokenPool(w.ctx, arbId(20100 + i), junk, f"b$i%063x", 1000000000L, 1000000000L)))
+    val asks = (1 to 200).map { i =>
+      val in = UTXO(ZcContracts.script(sigmafi.zc.ZcKind.SaleOrder, Some(ZcMarket.Erg)).contract, MinBox,
+        Seq(work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(junk), 1000000000L)),
+        Seq(bytes("ab" * 32), longs(Erg / 40, 1000000000L, 1L, H + 5000L)), Some(H - 100)).toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create(f"d5$i%062x"), 0)
+      ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
+    }
+    val invented = (1 to 40).flatMap { i => val id = f"0a$i%062x"
+      Seq(forSaleIn(w, 500 + i, id, 1000L, "dd" * 32 -> 5L), nativePool(w.ctx, arbId(30000 + i), id, 20000000L, 1000L)) }
+    val live = new Live(w, (Seq(dex(w, 11, tokenA).box, honest) ++ pools ++ asks ++ invented).map(_ -> (H - 90)): _*)
+    val start = System.nanoTime()
+    // Seen 7 seconds ago, so 8 are left of it, 4 of them to sign and send
+    val sent = purchases(live, ageNanos = 7000000000L)._1
+    (System.nanoTime() - start).nanos should be < 8.seconds
+    sent.head.spentIds should contain(honest.boxId)
   }
 }

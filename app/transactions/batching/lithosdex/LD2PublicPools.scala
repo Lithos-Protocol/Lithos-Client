@@ -2,13 +2,14 @@ package transactions.batching.lithosdex
 
 import api.LDPoolIndex
 import configs.NodeContext
-import lithosdex.v2.{LD2PublicGate, LD2Swaps}
-import org.ergoplatform.appkit.BlockchainContext
+import lithosdex.v2.{LD2Deployment, LD2PublicGate, LD2Scripts, LD2Swaps}
+import org.ergoplatform.appkit.{BlockchainContext, NetworkType}
 import org.slf4j.LoggerFactory
 import play.api.Configuration
 import transactions.batching.arb.{ArbPoolEntry, LithosDexV2ArbPool}
 
 import javax.inject.{Inject, Singleton}
+import scala.collection.concurrent.TrieMap
 import scala.util.Try
 
 /**
@@ -43,4 +44,15 @@ class LD2PublicPools @Inject()(node: NodeContext, config: Configuration, index: 
         Map.empty[String, ArbPoolEntry]
       }.get
     }
+}
+
+object LD2PublicPools {
+  private val byNetwork = TrieMap.empty[NetworkType, Set[String]]
+
+  /** The two trees every LithosDex V2 pool and position of `network`'s deployment sits at. */
+  def trees(network: NetworkType): Set[String] = byNetwork.getOrElseUpdate(network,
+    LD2Deployment.settlementNft(network).fold(Set.empty[String]) { nft =>
+      val scripts = LD2Scripts(network, LD2Scripts.Protocol.forNetwork(network, nft))
+      Set(scripts.fullRange.guard.ergoTreeHex, scripts.cl.guard.ergoTreeHex)
+    })
 }

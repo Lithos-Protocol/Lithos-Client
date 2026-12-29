@@ -8,7 +8,7 @@ import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.ergodex.{MachinaFill, MachinaKind, MachinaOrder}
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.batching.sigmafi.zc.{ZcAssetPricer, ZcBatchTransactions, ZcBatchTx, ZcBook, ZcBoxes, ZcCollateralArb, ZcDirectSale,
-  ZcResolver, ZcSeriesRefill, ZcSeriesTransactions}
+  ZcResolver, ZcSeriesRefill, ZcSeriesTransactions, ZcTried}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage, IncludeExisting, Supersede}
 import transactions.candidate.{CandidateBundle, CapitalEntry, CapitalOrigin}
 import work.lithos.mutations.{Contract, InputUTXO}
@@ -85,12 +85,14 @@ object ArbCycles {
   /**
    * Optional SigmaFi ZC collateral arbitrage parameters for one build: the confirmed book, resolver, profit and
    * cost bounds, refused box ids, and pluggable asset pricer. `heldSeries` turns on the sale of ERG to SigUSD series pools
-   * short of it, and names the pool boxes left alone for whoever is moving them.
+   * short of it, and names the pool boxes left alone for whoever is moving them. `tried` and `triedOnStake` keep
+   * what earlier builds priced for nothing, with no stake and on it.
    */
   final case class ZcArbContext(book: ZcBook, resolver: ZcResolver, maxBundles: Int, maxCost: Long, minProfit: Long,
                                 minLegProceeds: Long, refused: Set[String] = Set.empty,
                                 onRefuse: String => Unit = _ => (), pricer: ZcAssetPricer = ZcAssetPricer.Default,
-                                heldSeries: Option[Set[String]] = None)
+                                heldSeries: Option[Set[String]] = None, tried: ZcTried = new ZcTried,
+                                triedOnStake: ZcTried = new ZcTried)
 
   /**
    * One bundle per ERG/token Machina fill, then one per sale of ERG to a series pool, then one per token/token grid, ZC collateral arb and pool cycle in the
@@ -220,7 +222,7 @@ object ArbCycles {
         val venues = if (free < 0) Map.empty[String, ArbPool]
           else states.filter { case (nft, p) => !p.legOnly && at(nft).carry.size <= free }
         Try(ZcDirectSale.best(z.book, created, venues, script, blockHeight, z.minProfit, z.minLegProceeds,
-          basis.spent ++ z.refused ++ pendingSpends ++ bought, deadline = Some(until))) match {
+          basis.spent ++ z.refused ++ pendingSpends ++ bought, deadline = Some(until), tried = Some(z.tried))) match {
           // Machina fills, refills and cycles do not depend on it
           case Failure(ex) =>
             going = false
@@ -388,7 +390,7 @@ object ArbCycles {
             ZcCollateralArb.buildAll(ctx, wallet, z.book, z.resolver, basis, states -- carrying, rawPlaces, carry, carryCreatedBy,
               stakeInput, blockHeight, slots - used, z.maxBundles, math.min(maxIn, z.maxCost), z.minProfit,
               z.minLegProceeds, profitTo, selectUntil, buildUntil,
-              id => { val ok = reserve(id); if (!ok) reserveFailed = true; ok }, z.refused, z.onRefuse, z.pricer)
+              id => { val ok = reserve(id); if (!ok) reserveFailed = true; ok }, z.refused, z.onRefuse, z.pricer, z.triedOnStake)
           bundles ++= zcBundles
           carry = nextCarry
           carryCreatedBy = nextCarryParent

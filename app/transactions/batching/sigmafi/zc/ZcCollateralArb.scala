@@ -143,18 +143,7 @@ object ZcCollateralArb {
     }
   }.toOption
 
-  /** Available ERG liquidity on an ERG-paired pool, upper-bounding proceeds from selling its token. */
-  private def poolErgLiquidity(p: ArbPool): Double = p match {
-    case e: ErgoDexArbPool if e.x.isErg => math.max(0L, e.state.reservesX - e.state.minReservesX).toDouble
-    case l: LithosDexArbPool => math.max(0L, l.state.reservesX).toDouble
-    case c: ErgoDexClArbPool if c.x.isErg => math.max(0L, c.position.x).toDouble
-    case b: SigmaUsdArbPool => math.max(0L, b.bank.reserve).toDouble
-    case v: LithosDexV2ArbPool if v.x.isErg => math.max(0L, v.reserves.realX).toDouble
-    case m: MewArbPool if m.x.isErg => m.state.x.toDouble
-    case _ => 0.0
-  }
-
-  /** Raw reserve on side X or Y of `p`, used to cap 2-hop T2T liquidity estimates. */
+  /** What `p` holds of its X side, or of Y: the most a swap could take of it. */
   private[zc] def poolReserve(p: ArbPool, xSide: Boolean): Double = p match {
     case e: ErgoDexArbPool => math.max(0L, if (xSide) e.state.reservesX else e.state.reservesY).toDouble
     case l: LithosDexArbPool => math.max(0L, if (xSide) l.state.reservesX else l.state.reservesY).toDouble
@@ -169,204 +158,95 @@ object ZcCollateralArb {
    * Finds the single most profitable ZC collateral arb opportunity on `book` (excluding `spentBoxes`) given current
    * `pools`, `maxErgIn`, `minProfit` and remaining `slots`, among the plans `admit` takes. Pure apart from bounded
    * script cache reads. `direct` plans for [[ZcDirectSale]], where a token of the collateral may itself be swapped for the currency
-   * owed; the stake path cannot carry that out.
+   * owed; the stake path cannot carry that out. Boxes with a higher `order` are priced after every one with a lower, and `priced` is told
+   * each box priced and whether anything admitted came of it.
    */
   def bestPlan(book: ZcBook, createdInBasis: Seq[(String, ZcRecord)], pools: Map[String, ArbPool],
                resolveScript: ZcRecord => Option[Contract], blockHeight: Int, maxErgIn: Long, minProfit: Long,
                slots: Int, minLegProceeds: Long, spentBoxes: Set[String],
                pricer: ZcAssetPricer = ZcAssetPricer.Default,
                admit: ZcArbPlan => Boolean = _ => true,
-               deadline: Option[Deadline] = None, direct: Boolean = false): Option[(ZcArbPlan, Option[String])] = {
+               deadline: Option[Deadline] = None, direct: Boolean = false, order: String => Long = _ => 0L,
+               priced: (String, Boolean) => Unit = (_, _) => ()): Option[(ZcArbPlan, Option[String])] = {
     if (slots < 1 || maxErgIn < MinBox || minProfit < ArbStage.MinProfitOutput || deadline.exists(_.isOverdue())) None
     else {
       val h = blockHeight.toLong
       val poolIdx: Option[ZcPoolIndex] = if (pricer eq ZcAssetPricer.Default) Some(ZcPoolIndex.of(pools)) else None
-      // O(|pools|) upper-bound sell spot map, liquidity-depth cap, and lower-bound buy cost map for the shipped AMM
-      // pricer: filters unpriced/underwater boxes in O(1) and caps each token's estimated proceeds by actual ERG depth.
-      val spotRates: Option[(Map[String, Double], Map[String, Double], Map[String, Double])] =
-        if (pricer eq ZcAssetPricer.Default) {
-          val direct = scala.collection.mutable.HashMap.empty[String, Double]
-          val directDepth = scala.collection.mutable.HashMap.empty[String, Double].withDefaultValue(0.0)
-          val minAcquire = scala.collection.mutable.HashMap.empty[String, Double]
-          pools.valuesIterator.filter(_.x.isErg).foreach { p =>
-            p.y.tokenId.foreach { id =>
-              val sellRate = p.marginal(xIn = false)
-              if (sellRate > direct.getOrElse(id, 0.0)) direct.update(id, sellRate)
-              val ergLiq = poolErgLiquidity(p)
-              if (ergLiq > 0.0) directDepth.update(id, directDepth(id) + ergLiq)
-              val buySlope = p.marginal(xIn = true)
-              if (buySlope > 0.0) {
-                val ergPerToken = 1.0 / buySlope
-                if (ergPerToken < minAcquire.getOrElse(id, Double.PositiveInfinity)) minAcquire.update(id, ergPerToken)
-              }
-            }
-          }
-          val combined = scala.collection.mutable.HashMap.empty[String, Double] ++= direct
-          val acquire = scala.collection.mutable.HashMap.empty[String, Double] ++= minAcquire
-          def through(id: String, mid: String, midPerToken: Double): Unit =
-            minAcquire.get(mid).map(_ * midPerToken).filter(_ < acquire.getOrElse(id, Double.PositiveInfinity)).foreach(acquire.update(id, _))
-          val twoHopCap = scala.collection.mutable.HashMap.empty[String, scala.collection.mutable.HashMap[String, Double]]
-          def addTwoHopCap(tok: String, mid: String, capErg: Double, midDepth: Double): Unit = if (capErg > 0.0 && midDepth > 0.0) {
-            val byMid = twoHopCap.getOrElseUpdate(tok, scala.collection.mutable.HashMap.empty[String, Double])
-            val prev = byMid.getOrElse(mid, 0.0)
-            byMid.update(mid, math.min(midDepth, prev + capErg))
-          }
-          pools.valuesIterator.filter(!_.x.isErg).foreach { p =>
-            for (xId <- p.x.tokenId; yId <- p.y.tokenId) {
-              val (yPerX, xPerY) = (p.marginal(xIn = true), p.marginal(xIn = false))
-              if (yPerX > 0.0) through(yId, xId, 1.0 / yPerX)
-              if (xPerY > 0.0) through(xId, yId, 1.0 / xPerY)
-              direct.get(yId).foreach { mid =>
-                val r = p.marginal(xIn = true) * mid
-                if (r > combined.getOrElse(xId, 0.0)) combined.update(xId, r)
-                val midDepth = directDepth(yId)
-                addTwoHopCap(xId, yId, math.min(poolReserve(p, xSide = false) * mid, midDepth), midDepth)
-              }
-              direct.get(xId).foreach { mid =>
-                val r = p.marginal(xIn = false) * mid
-                if (r > combined.getOrElse(yId, 0.0)) combined.update(yId, r)
-                val midDepth = directDepth(xId)
-                addTwoHopCap(yId, xId, math.min(poolReserve(p, xSide = true) * mid, midDepth), midDepth)
-              }
-            }
-          }
-          val ergDepth = combined.keysIterator.map { id =>
-            val twoHop = twoHopCap.get(id).map(_.valuesIterator.sum).getOrElse(0.0)
-            id -> (directDepth(id) + twoHop)
-          }.toMap
-          Some((combined.toMap, ergDepth, acquire.toMap))
-        } else None
+      // What the curves say each box is worth, so that only those that may pay are priced, and the best first
+      val estimate: Option[ZcEstimate] = poolIdx.map(new ZcEstimate(_))
+      val legCap = math.min(MaxLegsPerBundle, slots)
 
-      def costLower(market: ZcMarket, priceInMarket: Long, minAcquire: Map[String, Double]): Double =
-        if (priceInMarket <= 0L) 0.0
-        else market.tokenId match {
-          case None => priceInMarket.toDouble
-          case Some(curId) =>
-            minAcquire.get(curId.toLowerCase).filter(_ > 0.0)
-              .map(r => priceInMarket.toDouble * r).getOrElse(Double.PositiveInfinity)
-        }
+      def cost(e: ZcEstimate, market: ZcMarket, amount: BigInt): Double =
+        if (amount <= 0) 0.0 else if (!amount.isValidLong) Double.PositiveInfinity
+        else market.tokenId.fold(amount.toDouble)(e.cost(_, amount.toLong))
 
-      // With `direct`, what is owed may come from a token the box holds, at a cost only the evaluation works out
-      def owedLower(market: ZcMarket, short: Long, held: Seq[NodeAsset], minAcquire: Map[String, Double]): Double =
-        if (direct && short > 0L && market.tokenId.exists(id => poolIdx.exists(_.trades(id, held)))) 0.0
-        else costLower(market, short, minAcquire)
+      // The most `tokens` sell for in the swaps a purchase has left once `owed` of a token was bought
+      def worth(e: ZcEstimate, tokens: Seq[NodeAsset], market: ZcMarket, owed: BigInt): Double = {
+        val left = math.min(ZcCollateralPricing.MaxLiquidationLegs, legCap - 1 - (if (market.tokenId.isDefined && owed > 0) 1 else 0))
+        if (left <= 0) 0.0
+        else tokens.map(t => e.sale(t.tokenId, t.amount, two = left > 1)).filter(_ > 0.0).sorted(Ordering[Double].reverse).take(left).sum
+      }
+
+      // Everything in a box but the currency owed, `erg` of it nanoERG. With `direct` one token may be swapped for what is owed
+      // instead, which leaves the ERG alone as gain
+      def sale(e: ZcEstimate, erg: Double, tokens: Seq[NodeAsset], market: ZcMarket, owed: BigInt, swappable: Boolean): Option[Double] = {
+        val sold = erg + worth(e, tokens, market, owed) - cost(e, market, owed)
+        val swapped = if (swappable && direct && owed > 0 && owed.isValidLong && market.tokenId.exists(id =>
+          tokens.exists(t => e.swaps(t.tokenId, t.amount, id, owed.toLong)))) erg else 0.0
+        Some(math.max(sold, swapped)).filter(_ > 0.0)
+      }
 
       def scoreCandidate(r: ZcRecord): Option[Double] = r match {
+        // The SDK this client signs with takes no box listing a token twice, however well it prices
+        case _ if ZcRules.repeatsToken(r.box.assets) => None
         case l: ZcLot if ZcRules.lotValid(l) && h < l.expiry =>
-          spotRates match {
-            case Some((spot, depth, minAcquire)) =>
-              val p = ZcRules.lotPrice(l, h)
-              if (p <= 0L) None
-              else {
-                val ergVal = if (l.market.tokenId.isDefined) math.max(0L, l.box.value - MinBox).toDouble else 0.0
-                var tokVal = 0.0
-                var hasPriced = false
-                l.box.assets.foreach { t =>
-                  val tid = t.tokenId.toLowerCase
-                  spot.get(tid).foreach { rate =>
-                    val cap = depth.getOrElse(tid, 0.0)
-                    if (t.amount > 0L && rate > 0.0 && cap > 0.0) {
-                      hasPriced = true
-                      tokVal += math.min(t.amount.toDouble * rate, cap)
-                    }
-                  }
-                }
-                val est = (ergVal + tokVal) - costLower(l.market, p, minAcquire)
-                if ((hasPriced || ergVal > 0.0) && est > 0.0) Some(est) else None
-              }
-            case None => Some(l.box.value.toDouble)
+          estimate.fold(Option(l.box.value.toDouble)) { e =>
+            val p = ZcRules.lotPrice(l, h)
+            if (p <= 0L) None
+            else sale(e, if (l.market.tokenId.isDefined) math.max(0L, l.box.value - MinBox).toDouble else 0.0, l.box.assets, l.market, p, swappable = false)
           }
         case v: ZcShareVault if ZcRules.auctionOpen(v) =>
-          spotRates match {
-            case Some((spot, depth, minAcquire)) =>
-              val cur = ZcRules.vaultCurrency(v)
-              ZcMarket.of(cur).flatMap { market =>
-                val excess = ZcRules.excessAuction(v)
-                val priceOpt: Option[Long] = if (excess) {
-                  if (BigInt(h) >= BigInt(v.auction(6)) + BigInt(v.auction(3))) None
-                  else ZcRules.excessPrice(v, h).filter(_ > 0L)
-                } else {
-                  val before = ZcRules.currencyHeld(v)
-                  ZcRules.lotTarget(v, h).map(t => math.max(t, before) - before)
-                }
-                priceOpt.flatMap { price =>
-                  val threshold = ZcRules.threshold(v)
-                  val ergVal = if (cur.isDefined && !ZcRules.saleKeepsErg(v)) math.max(0L, v.box.value - MinBox).toDouble else 0.0
-                  var tokVal = 0.0
-                  var hasPriced = false
-                  v.box.assets.drop(1).foreach { t =>
-                    if (!cur.contains(t.tokenId) && (!excess || t.amount < threshold)) {
-                      val tid = t.tokenId.toLowerCase
-                      spot.get(tid).foreach { rate =>
-                        val cap = depth.getOrElse(tid, 0.0)
-                        if (t.amount > 0L && rate > 0.0 && cap > 0.0) {
-                          hasPriced = true
-                          tokVal += math.min(t.amount.toDouble * rate, cap)
-                        }
-                      }
-                    }
-                  }
-                  val est = (ergVal + tokVal) - costLower(market, price, minAcquire)
-                  if ((hasPriced || ergVal > 0.0) && est > 0.0) Some(est) else None
-                }
-              }
-            case None => Some(v.box.value.toDouble)
+          estimate.fold(Option(v.box.value.toDouble)) { e =>
+            val cur = ZcRules.vaultCurrency(v)
+            val excess = ZcRules.excessAuction(v)
+            for {
+              market <- ZcMarket.of(cur)
+              price <- if (excess) (if (BigInt(h) >= BigInt(v.auction(6)) + BigInt(v.auction(3))) None else ZcRules.excessPrice(v, h).filter(_ > 0L))
+                else { val before = ZcRules.currencyHeld(v); ZcRules.lotTarget(v, h).map(t => math.max(t, before) - before) }
+              threshold = ZcRules.threshold(v)
+              lot = v.box.assets.drop(1).filter(t => !cur.contains(t.tokenId) && (!excess || t.amount < threshold))
+              erg = if (cur.isDefined && !ZcRules.saleKeepsErg(v)) math.max(0L, v.box.value - MinBox).toDouble else 0.0
+              est <- sale(e, erg, lot, market, price, swappable = false)
+            } yield est
           }
         case a: ZcAsk if !a.priced && h < a.expiry && a.token.amount > 0L &&
           a.terms.size >= 2 && a.terms(0) > 0L && a.terms(1) > 0L =>
-          spotRates match {
-            case Some((spot, depth, minAcquire)) =>
-              val tid = a.token.tokenId.toLowerCase
-              spot.get(tid).filter(_ > 0.0).flatMap { rate =>
-                val cap = depth.getOrElse(tid, 0.0)
-                val curUnitCost = a.market.tokenId match {
-                  case None => 1.0
-                  case Some(curId) => minAcquire.getOrElse(curId.toLowerCase, Double.PositiveInfinity)
-                }
-                if (curUnitCost.isInfinite || cap <= 0.0) None
-                else {
-                  val maxProceeds = math.min(a.token.amount.toDouble * rate, cap)
-                  val fullRawPrice = ZcRules.fixedPrice(a, a.token.amount).toDouble
-                  val fullCost = if (a.market.tokenId.isEmpty) math.max(fullRawPrice, MinBox.toDouble)
-                    else fullRawPrice * curUnitCost + MinBox.toDouble
-                  val fullEst = a.box.value.toDouble + maxProceeds - fullCost
-                  val askUnitCost = (a.terms(0).toDouble / a.terms(1).toDouble) * curUnitCost
-                  val partialEst = if (rate > askUnitCost) maxProceeds * (1.0 - askUnitCost / rate)
-                    else Double.NegativeInfinity
-                  val est = math.max(fullEst, partialEst)
-                  if (est > 0.0) Some(est) else None
-                }
-              }
-            case None => Some(a.box.value.toDouble)
+          estimate.fold(Option(a.box.value.toDouble)) { e =>
+            val (id, n, least) = (a.token.tokenId, a.token.amount, math.max(1L, ZcRules.minFill(a)))
+            val token = a.market.tokenId.isDefined
+            // The payout's box minimum comes on top of a token price, and is the least of an ERG one
+            def owed(units: Long): Double = {
+              val price = ZcRules.fixedPrice(a, units)
+              if (token) cost(e, a.market, price) + MinBox else math.max(price.toDouble, MinBox.toDouble)
+            }
+            val all = worth(e, Seq(a.token), a.market, 1)
+            val whole = a.box.value.toDouble + all - owed(n)
+            val part = if (least >= n || all <= 0.0) 0.0 else {
+              val unit = a.terms(0).toDouble / a.terms(1).toDouble * a.market.tokenId.fold(1.0)(e.unit)
+              math.min(e.gain(id, unit, least, n, two = legCap > (if (token) 3 else 2)), all - owed(least))
+            }
+            Some(math.max(whole, part)).filter(_ > 0.0)
           }
         case b: ZcBond if h >= b.maturity && h < b.maturity + ZcPricing.AuctionBlocks =>
-          onSale(b, h).flatMap { sale =>
-            val own = b.collateral.filter(t => b.market.tokenId.contains(t.tokenId)).map(t => BigInt(t.amount)).sum
-            spotRates match {
-              case Some((spot, depth, minAcquire)) =>
-                val tokVal = b.collateral.filterNot(t => b.market.tokenId.contains(t.tokenId)).map { t =>
-                  val tid = t.tokenId.toLowerCase
-                  spot.get(tid).fold(0.0)(rate => math.min(t.amount.toDouble * rate, depth.getOrElse(tid, 0.0)))
-                }.sum
-                val est = b.box.value.toDouble + tokVal - owedLower(b.market, (BigInt(sale.price) - own).toLong, b.collateral, minAcquire)
-                if (est > 0.0) Some(est) else None
-              case None => Some(b.box.value.toDouble)
-            }
+          onSale(b, h).flatMap { sold =>
+            val (own, others) = b.collateral.partition(t => b.market.tokenId.contains(t.tokenId))
+            estimate.fold(Option(b.box.value.toDouble))(
+              sale(_, b.box.value.toDouble, others, b.market, BigInt(sold.price) - own.map(t => BigInt(t.amount)).sum, swappable = true))
           }
         case s: ZcSeriesSlot if s.auctioning && !ZcSeriesMath.cashLot(s) =>
           slotSale(s, h).flatMap { case (kept, surplus) =>
-            spotRates match {
-              case Some((spot, depth, minAcquire)) =>
-                val tokVal = ZcSeriesMath.lot(s).map { t =>
-                  val tid = t.tokenId.toLowerCase
-                  spot.get(tid).fold(0.0)(rate => math.min(t.amount.toDouble * rate, depth.getOrElse(tid, 0.0)))
-                }.sum
-                val spare = if (s.market.tokenId.isEmpty) 0.0 else s.box.value.toDouble
-                val est = spare + tokVal - owedLower(s.market, (BigInt(kept) + surplus - ZcSeriesMath.held(s)).toLong,
-                  ZcSeriesMath.lot(s), minAcquire)
-                if (est > 0.0) Some(est) else None
-              case None => Some(s.box.value.toDouble)
-            }
+            estimate.fold(Option(s.box.value.toDouble))(sale(_, if (s.market.tokenId.isEmpty) 0.0 else s.box.value.toDouble,
+              ZcSeriesMath.lot(s), s.market, BigInt(kept) + surplus - ZcSeriesMath.held(s), swappable = true))
           }
         case _ => None
       }
@@ -379,19 +259,21 @@ object ZcCollateralArb {
         if (!spentBoxes.contains(r.boxId)) contained(r.boxId)(scoreCandidate(r)).foreach(s => candidates += ((r, Some(txId), s)))
       }
 
-      // Rank highest estimated gross ERG first and evaluate at most MaxEvaluatedTargets boxes.
-      val legCap = math.min(MaxLegsPerBundle, slots)
+      // What earlier searches found worthless goes last, then the highest estimate first, for at most MaxEvaluatedTargets boxes
       var best: Option[(ZcArbPlan, Option[String])] = None
-      def consider(plan: ZcArbPlan, parentTx: Option[String]): Unit =
-        if (plan.netProfit >= minProfit && plan.legs <= legCap && admit(plan)) {
+      def consider(plan: ZcArbPlan, parentTx: Option[String]): Boolean = {
+        val useful = plan.netProfit >= minProfit && plan.legs <= legCap && admit(plan)
+        if (useful) {
           val beats = best.forall { case (prev, _) =>
             plan.netProfit > prev.netProfit || (plan.netProfit == prev.netProfit &&
               (plan.legs < prev.legs || (plan.legs == prev.legs && plan.target.boxId < prev.target.boxId)))
           }
           if (beats) best = Some(plan -> parentTx)
         }
+        useful
+      }
 
-      val ranked = candidates.result().sortBy { case (rec, _, score) => (-score, rec.boxId) }
+      val ranked = candidates.result().map { case (rec, by, score) => (rec, by, (order(rec.boxId), -score, rec.boxId)) }.sortBy(_._3)
         .iterator.take(MaxEvaluatedTargets)
       while (ranked.hasNext && !deadline.exists(_.isOverdue())) {
         val (rec, parentTx, _) = ranked.next()
@@ -404,7 +286,9 @@ object ZcCollateralArb {
           case s: ZcSeriesSlot => evaluateSlot(s, pools, resolveScript, h, maxErgIn, legCap, minLegProceeds, pricer, poolIdx, direct, admit)
           case _ => None
         })
-        evaluated.foreach(consider(_, parentTx))
+        val useful = evaluated.exists(consider(_, parentTx))
+        // One cut short was not found worthless
+        if (useful || !deadline.exists(_.isOverdue())) priced(rec.boxId, useful)
       }
       best
     }
@@ -929,7 +813,7 @@ object ZcCollateralArb {
                stake: InputUTXO, blockHeight: Int, slots: Int, maxBundles: Int, maxErgIn: Long, minProfit: Long,
                minLegProceeds: Long, profitTo: Contract, selectUntil: Deadline, buildUntil: Deadline,
                reserve: String => Boolean, refused: Set[String], onRefuse: String => Unit,
-               pricer: ZcAssetPricer = ZcAssetPricer.Default)
+               pricer: ZcAssetPricer = ZcAssetPricer.Default, tried: ZcTried = new ZcTried)
   : (Vector[CandidateBundle], InputUTXO, Option[String], Map[String, ArbPool], Map[String, (Either[NodeBox, InputUTXO], Option[String])]) = {
     val readBudget = new ZcBudget(MaxResolverReads)
     val resolveScript: ZcRecord => Option[Contract] =
@@ -959,8 +843,12 @@ object ZcCollateralArb {
 
     while (!stopped && bundles.size < maxBundles && usedSlots < slots && unbuildable < MaxUnbuildablePerBuild &&
       !planDeadline.isOverdue()) {
-      bestPlan(book, createdZc, states, resolveScript, blockHeight, maxErgIn, minProfit, slots - usedSlots,
-        minLegProceeds, spentZc, pricer, deadline = Some(planDeadline)) match {
+      var worthless = Vector.empty[String]
+      val found = bestPlan(book, createdZc, states, resolveScript, blockHeight, maxErgIn, minProfit, slots - usedSlots,
+        minLegProceeds, spentZc, pricer, deadline = Some(planDeadline), order = tried.order,
+        priced = (id, useful) => if (!useful) worthless :+= id)
+      tried.note(worthless)
+      found match {
         case None => stopped = true
         case Some((plan, zcParent)) =>
           if (buildUntil.isOverdue()) {

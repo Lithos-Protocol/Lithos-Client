@@ -92,16 +92,19 @@ object ZcFundedPurchase {
     val usable = venues.filter { case (_, p) => isVenue(p) }
     val fees = Math.multiplyExact(2L, minerFee)
     def admit(arb: ZcArbPlan): Boolean = planned(arb).exists(p => allowed(arb.netProfit - fees, p.spent(minerFee), settings))
-    def alone(id: String): Boolean = ZcDirectSale.best(book, Seq.empty, all, resolveScript, height, minerFee, minLegProceeds,
-      book.boxes.keySet.toSet - id, deadline).isDefined
+    def alone(id: String): ZcDirectSale.Search = ZcDirectSale.search(book, Seq.empty, all, resolveScript, height, minerFee, minLegProceeds,
+      book.boxes.keySet.toSet - id, deadline)
     def next(skip: Set[String], left: Int): Option[Plan] =
       if (left <= 0) None
       else ZcCollateralArb.bestPlan(book, Seq.empty, usable, resolveScript, height, settings.maxErgIn,
         math.max(Math.addExact(settings.minProfitNanoErg, fees), ArbStage.MinProfitOutput), slots = 3, minLegProceeds, skip,
         admit = admit, deadline = deadline).flatMap(p => planned(p._1)) match {
-        case Some(p) if alone(p.target) => next(skip + p.target, left - 1)
-        // A look cut short proves nothing
-        case found => found.filterNot(_ => deadline.exists(_.isOverdue()))
+        case None => None
+        case Some(p) => alone(p.target) match {
+          case ZcDirectSale.Search(Some(_), _) => next(skip + p.target, left - 1)
+          // A look cut short proves nothing
+          case ZcDirectSale.Search(None, cut) => Some(p).filterNot(_ => cut || deadline.exists(_.isOverdue()))
+        }
       }
     if (settings.maxErgIn <= 0L || usable.size < 2) None else next(excluded, MaxPassedOver)
   }

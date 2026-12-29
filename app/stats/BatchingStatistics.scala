@@ -4,7 +4,6 @@ import arbitrage.contracts.ArbStakeContract
 import configs.VerifiedRegistry
 import forwards.DFHelpers
 import forwards.contracts.DFContracts
-import lithosdex.v2.{LD2Deployment, LD2Scripts}
 import node.model.{NodeAsset, NodeBox, NodeRegisters}
 import org.bouncycastle.util.encoders.Hex
 import ergodexcl.ErgoDexClContracts
@@ -15,7 +14,7 @@ import state.messages.{BlockInfo, BlockTx, TxOutput}
 import sigmafi.zc.{ZcContracts, ZcExpression}
 import transactions.batching.ergodex.{ErgoDexContracts, ErgoDexExecution, ErgoDexOrder, ErgoDexPool, MachinaOrder}
 import transactions.batching.forwards.DFBoxes
-import transactions.batching.lithosdex.{DexContracts, LDDeployments, LDT2TOrder, LithosDexOrder}
+import transactions.batching.lithosdex.{DexContracts, LD2PublicPools, LDDeployments, LDT2TOrder, LithosDexOrder}
 import transactions.batching.mew.MewContracts
 import transactions.batching.sigmafi.zc._
 import work.lithos.mutations.Contract
@@ -32,14 +31,7 @@ private[stats] object BatchingStatistics {
     else None
   }
 
-  private val v2PoolTrees = TrieMap.empty[NetworkType, Set[String]]
-
-  /** The two trees every LithosDex V2 pool and position of `network`'s deployment sits at. */
-  private def publicPoolTrees(network: NetworkType): Set[String] = v2PoolTrees.getOrElseUpdate(network,
-    LD2Deployment.settlementNft(network).fold(Set.empty[String]) { nft =>
-      val scripts = LD2Scripts(network, LD2Scripts.Protocol.forNetwork(network, nft))
-      Set(scripts.fullRange.guard.ergoTreeHex, scripts.cl.guard.ergoTreeHex)
-    })
+  private def publicPoolTrees(network: NetworkType): Set[String] = LD2PublicPools.trees(network)
 
   /** The pool contract's template as hex, which every LithosDex deployment's pool tree ends with. */
   private val poolTemplates = TrieMap.empty[NetworkType, String]

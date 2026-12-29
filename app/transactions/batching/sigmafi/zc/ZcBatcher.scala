@@ -75,6 +75,8 @@ class ZcBatcher(nodeContext: NodeContext,
   /** Boxes refused by broadcast, each with when it may be tried again, even when the book exceeds `maxTrackedOrders`. */
   private val broadcastRefused = new AtomicReference[Map[String, Long]](Map.empty)
   private val arbRefused = new PublicRetryBackoff(batching.maxSkippedOrders, batching.skippedOrderTtlMs)
+  /** Boxes earlier passes priced for nothing, which later ones price last. */
+  private val tried = new ZcTried
   /** Refills refused for one pool box through one ERG pool box. */
   private val refillRefused = new PublicRetryBackoff(256, ZcInFlight.ResendHoldMs)
 
@@ -450,41 +452,49 @@ class ZcBatcher(nodeContext: NodeContext,
       var refused = Set.empty[String]
       var sent = 0
       var attempts = 0
-      var held = 0
       // Pools a purchase through was refused once: the target may have been at fault, but a second refusal gives the pool up
       var doubted = Set.empty[String]
       def read(box: node.model.NodeBox) = SigmaFiBoxes.input(box, ctx).filter(_.id.toString == box.boxId)
         .getOrElse(throw new IllegalStateException(s"box ${box.boxId} does not read back"))
       def standing(tx: ZcBatchTx): Unit = { inFlight.note(tx); tracker.ownArbs.note(tx.spentIds.toSeq, tx.txId) }
-      val passDeadline = Deadline.now + collateralArbPassBudget
+      // Nothing is sent on an observation past its age, so the pass ends while there is time left to sign and send
+      val age = (System.nanoTime() - snapshot.observedAt).nanos
+      val passDeadline = Deadline.now + collateralArbPassBudget.min(CompleteMempool.MaxAgeNanos.nanos - age - ZcBatcher.SendMargin).max(Duration.Zero)
+      def routeOf(plan: ZcArbPlan): String =
+        (plan.target.boxId +: ZcDirectSale.swapsOf(plan).get.map(w => pools(w.pool.nft).box.boxId)).mkString("/")
       var going = true
       // Set once nothing is left that one transaction could buy
       var whole = false
       pools = sellHeld(ctx, observed, pools, height, excluded)
       while (going && sent < ZcDirectSale.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
-        held < ZcBatcher.MaxHeldArbsPerPass && !passDeadline.isOverdue() && observed.fresh && alive.get()) {
+        !passDeadline.isOverdue() && observed.fresh && alive.get()) {
         val states = pools.map { case (nft, e) => nft -> e.pool }
-        ZcDirectSale.best(book, Seq.empty, states, resolveScript, height, Math.addExact(arb.minProfitNanoErg, fee), minLegProceeds,
-          skip, deadline = Some(passDeadline)) match {
+        // One refused lately through the same boxes is no answer, nor is it tried again in this pass once another purchase moves its pool.
+        // Half of the time left goes to each search, the rest to what follows it
+        var held = Set.empty[String]
+        def free(p: ZcArbPlan): Boolean = { val blocked = arbRefused.blocked(routeOf(p)); if (blocked) held += p.target.boxId; !blocked }
+        val found = ZcDirectSale.search(book, Seq.empty, states, resolveScript, height, Math.addExact(arb.minProfitNanoErg, fee), minLegProceeds,
+          skip, deadline = Some(Deadline.now + passDeadline.timeLeft / 2), tried = Some(tried), admit = free)
+        skip ++= held -- found.best.map(_._1.target.boxId)
+        found.best match {
           case None =>
             going = false
-            whole = !passDeadline.isOverdue()
+            whole = !found.cut
           case Some((plan, _)) =>
             val target = plan.target.boxId
             val swaps = ZcDirectSale.swapsOf(plan).get
             skip += target
-            val route = (target +: swaps.map(w => pools(w.pool.nft).box.boxId)).mkString("/")
+            val route = routeOf(plan)
             def failed(): Unit = {
               arbRefused.failed(route)
               refused += target
               swaps.map(_.pool.nft).foreach(nft => if (doubted.contains(nft)) pools -= nft else doubted += nft)
             }
-            val blocked = arbRefused.blocked(route)
-            if (blocked) held += 1 else attempts += 1
+            attempts += 1
             // Each later sale pays a miner fee of its own, so it has to be worth a few
             lazy val sales = ZcDirectSale.resale(plan.valuation.unpriced, swaps.foldLeft(states)((s, w) => ArbPool.moved(s, w.after)),
               ZcDirectSale.MaxResales, math.max(minLegProceeds, 3L * fee))
-            if (!blocked) Try(ZcDirectSale.sign(ctx, wallet, plan, nft => read(pools(nft).box), read(plan.target.box), wallet.contract, fee,
+            Try(ZcDirectSale.sign(ctx, wallet, plan, nft => read(pools(nft).box), read(plan.target.box), wallet.contract, fee,
               height, arb.minProfitNanoErg, sales.tokens)) match {
               case Failure(ex) =>
                 failed()
@@ -553,6 +563,7 @@ class ZcBatcher(nodeContext: NodeContext,
       (Try(funding.reserveKnown(Seq(box))).toOption, System.nanoTime())
     }
 
+  /** What the wallet holds that reads as a purchase's, whoever sent it. */
   private def walletCollateral(): Vector[ZcFundedPurchase.Held] = {
     val ours = nodeContext.getNodeWallet.contract.ergoTreeHex
     Iterator.iterate(node.model.Paging())(_.next).take(ZcBatcher.MaxWalletPages).map(p =>
@@ -564,6 +575,28 @@ class ZcBatcher(nodeContext: NodeContext,
       }._1
   }
 
+  /** Boxes found to record a purchase this wallet did not make, while the wallet is still being searched. */
+  @volatile private var forged = Set.empty[String]
+
+  /**
+   * Looks for collateral an earlier run left: every box that records a purchase, once the transaction that made it is seen to have spent the
+   * ZC box it names and a box of this wallet's, which nobody else can. Done only when each has been told apart, a few at every pass.
+   */
+  private def findCollateral(): Unit = {
+    val wallet = nodeContext.getNodeWallet
+    // Any of its keys may have paid, from a block reward too
+    val ours = (wallet.signableTrees ++ wallet.rewardTrees.keySet).map(_.toLowerCase)
+    val open = walletCollateral().filterNot(h => bought.contains(h.box.boxId) || forged(h.box.boxId))
+    val answers = open.take(ZcBatcher.MaxPurchaseReads).map(h => h -> nodeApi.indexedTransactionById(h.box.transactionId).get.map(_.inputs.map(_.box)))
+    answers.foreach {
+      case (h, Some(in)) if in.exists(_.boxId == h.source) && in.exists(b => ours(b.ergoTree.toLowerCase)) => bought += h.box.boxId -> ((h, None, 0L))
+      case (h, Some(_)) => forged += h.box.boxId
+      // Not in a block yet, or not in the index
+      case _ =>
+    }
+    if (open.size == answers.count(_._2.isDefined)) { looked = true; forged = Set.empty }
+  }
+
   /**
    * Sells the collateral this wallet still holds from purchases whose sale did not land, each at the best price `start` pays, once
    * that returns what was spent. Returns the pools as the sales leave them. `excluded` has what the engine may still send again.
@@ -571,12 +604,8 @@ class ZcBatcher(nodeContext: NodeContext,
   private def sellHeld(ctx: BlockchainContext, observed: CompleteMempool.Observation, start: Map[String, ArbPoolEntry], height: Int,
                        excluded: Set[String]): Map[String, ArbPoolEntry] = {
     val fee = Parameters.MinFee
-    if (!looked && settings.collateralArb.maxErgIn > 0L) Try(walletCollateral()) match {
-      case Success(found) =>
-        bought ++= found.filterNot(h => bought.contains(h.box.boxId)).map(h => h.box.boxId -> ((h, None, 0L)))
-        looked = true
-      case Failure(ex) => logger.debug(s"Could not search the wallet for unsold collateral, buying none with its ERG: ${ex.getMessage}")
-    }
+    if (!looked && settings.collateralArb.maxErgIn > 0L) Try(findCollateral()).failed.foreach(ex =>
+      logger.debug(s"Could not search the wallet for unsold collateral, buying none with its ERG: ${ex.getMessage}"))
     val now = System.nanoTime()
     gone = gone.filter { case (_, (_, at)) => now - at < ZcBatcher.GoneNanos }
     if (bought.isEmpty && gone.isEmpty) return start
@@ -824,8 +853,8 @@ object ZcBatcher {
   /** Most collateral arb submissions attempted in one broadcast pass, whether accepted or refused. */
   final val MaxArbAttemptsPerPass: Int = ZcDirectSale.MaxPerPass * 2
 
-  /** Most collateral arbs one broadcast pass passes over because the same one was refused before. */
-  final val MaxHeldArbsPerPass = 64
+  /** What a purchase pass leaves of its observation's age, to sign and send what it found. */
+  final val SendMargin: FiniteDuration = 4.seconds
 
   /** How long a hold on unsold collateral stands before it is taken again: less than the wallet lets one last. */
   final val RenewHoldNanos: Long = 10L * 60L * 1000000000L
@@ -833,11 +862,14 @@ object ZcBatcher {
   /** How long collateral whose purchase dropped is looked for, in case another node still had it. */
   final val GoneNanos: Long = 30L * 60L * 1000000000L
 
+  /** Most purchases looked up in one pass to see whether this wallet made them. */
+  final val MaxPurchaseReads = 32
+
   /** Most pages of the wallet searched for collateral an earlier run left. */
   final val MaxWalletPages = 500
 
-  /** Wall-clock ceiling for one collateral arb broadcast pass so engine slowness cannot stall ZC discovery. */
-  final val CollateralArbPassBudget: FiniteDuration = 90.seconds
+  /** The most one collateral purchase pass takes, less when its observation is older. Every other broadcast waits for it. */
+  final val CollateralArbPassBudget: FiniteDuration = 10.seconds
 
   /** The book one build plans on, whether oracle-dependent work may run, and the pending refresh it reads, if any. */
   final case class OracleBasis(book: ZcBook, usable: Boolean, pending: Option[ZcRefresh]) {

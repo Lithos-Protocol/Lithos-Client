@@ -5,6 +5,7 @@ import mutations.NodeWallet
 import node.model.{NodeAsset, NodeBox}
 import org.ergoplatform.appkit.{BlockchainContext, Parameters}
 import org.ergoplatform.sdk.ErgoId
+import sigmafi.zc.ZcMarket
 import state.synchronization.CompleteMempool
 import transactions.batching.{Batcher, BatchingMempool}
 import transactions.batching.arb.{ArbAsset, ArbKind, ArbLeg, ArbPool, ArbPoolEntry, ArbPoolKind, ArbStage, ArbSwap}
@@ -73,35 +74,66 @@ object ZcDirectSale {
    * The best purchase on `book` at `height` that `venues` pay for whole in one transaction, leaving at least `minGain`, with
    * the package transaction that made its box when `created` lists one. A purchase through pools that stand anywhere has to beat one
    * without. Buying the token owed and selling the collateral both take the route that pays most, which may need two pools that
-   * cannot stand together, so each side is also tried on the others alone, and the sale in one swap.
+   * cannot stand together, so each side is also tried on the others alone, and the sale in one swap. Only plans `admit` takes count.
+   * With `tried`, what earlier searches priced for nothing is priced last.
    */
   def best(book: ZcBook, created: Seq[(String, ZcRecord)], venues: Map[String, ArbPool],
            resolveScript: ZcRecord => Option[Contract], height: Int, minGain: Long, minLegProceeds: Long, excluded: Set[String],
-           deadline: Option[Deadline] = None): Option[(ZcArbPlan, Option[String])] = {
+           deadline: Option[Deadline] = None, tried: Option[ZcTried] = None, admit: ZcArbPlan => Boolean = _ => true): Option[(ZcArbPlan, Option[String])] =
+    search(book, created, venues, resolveScript, height, minGain, minLegProceeds, excluded, deadline, tried, admit).best
+
+  /** What a search found, and whether time ran out on any part of it, so that there may be more or better. */
+  final case class Search(best: Option[(ZcArbPlan, Option[String])], cut: Boolean)
+
+  /** As [[best]], each set of pools having its share of the time left, so that a slow one leaves the others theirs. */
+  def search(book: ZcBook, created: Seq[(String, ZcRecord)], venues: Map[String, ArbPool],
+             resolveScript: ZcRecord => Option[Contract], height: Int, minGain: Long, minLegProceeds: Long, excluded: Set[String],
+             deadline: Option[Deadline] = None, tried: Option[ZcTried] = None, admit: ZcArbPlan => Boolean = _ => true): Search = {
     val usable = venues.filter { case (_, p) => isVenue(p) }
     val (free, fixed) = usable.partition { case (_, p) => anywhere(p) }
-    def through(pools: Map[String, ArbPool], swaps: Int): Option[(ZcArbPlan, Option[String])] =
-      if (pools.isEmpty) None
-      else ZcCollateralArb.bestPlan(book, created, pools, resolveScript, height, AnyCost, math.max(minGain, ArbStage.MinProfitOutput),
-        slots = 1 + swaps, minLegProceeds, excluded, admit = swapsOf(_).isDefined, deadline = deadline, direct = true)
-    val plans = through(fixed, 1).toVector ++
-      (if (free.isEmpty) None else (Seq(free, usable) ++ currencies(book, created).flatMap { id =>
-        val (buys, sells) = fixed.partition { case (_, p) => p.x.isErg && p.y == ArbAsset.token(id) }
-        Seq(free ++ buys, free ++ sells, free ++ sells.filter(_._2.x.isErg))
-      }).distinct.flatMap(through(_, MaxSwaps)))
-    plans.reduceLeftOption((a, b) => if (b._1.netProfit > a._1.netProfit) b else a)
+    val beside = if (free.isEmpty) Seq.empty else Seq(free, usable) ++ currencies(book, created, height.toLong).flatMap { id =>
+      val (buys, sells) = fixed.partition { case (_, p) => p.x.isErg && p.y == ArbAsset.token(id) }
+      Seq(free ++ buys, free ++ sells, free ++ sells.filter(_._2.x.isErg))
+    }
+    // Sets of the same pools are one
+    val sets = ((fixed -> 1) +: beside.map(_ -> MaxSwaps)).foldLeft(Vector.empty[(Map[String, ArbPool], Int)])((all, next) =>
+      if (next._1.isEmpty || all.exists(s => s._2 == next._2 && s._1.keySet == next._1.keySet)) all else all :+ next)
+    var (cut, useful, priced) = (deadline.exists(_.isOverdue()), Set.empty[String], Set.empty[String])
+    val plans = sets.zipWithIndex.flatMap { case ((pools, swaps), i) =>
+      val until = deadline.map(d => Deadline.now + d.timeLeft / math.min(sets.size - i, if (i < FirstSets) 2 * FirstSets else sets.size))
+      val plan = ZcCollateralArb.bestPlan(book, created, pools, resolveScript, height, AnyCost, math.max(minGain, ArbStage.MinProfitOutput),
+        slots = 1 + swaps, minLegProceeds, excluded, admit = p => swapsOf(p).isDefined && admit(p), deadline = until, direct = true,
+        order = id => tried.fold(0L)(_.order(id)), priced = (id, paid) => { priced += id; if (paid) useful += id })
+      cut ||= until.exists(_.isOverdue())
+      plan
+    }
+    tried.foreach(_.note(priced -- useful))
+    Search(plans.reduceLeftOption((a, b) => if (b._1.netProfit > a._1.netProfit) b else a), cut)
   }
 
-  /** The tokens that what `book` and `created` have for sale is paid in. */
-  private def currencies(book: ZcBook, created: Seq[(String, ZcRecord)]): Vector[String] =
-    (book.boxes.valuesIterator.map(_.record) ++ created.iterator.map(_._2)).flatMap {
-    case b: ZcBond => b.market.tokenId
-    case s: ZcSeriesSlot if s.auctioning => s.market.tokenId
-    case l: ZcLot => l.market.tokenId
-    case a: ZcAsk if !a.priced => a.market.tokenId
-    case v: ZcShareVault if ZcRules.auctionOpen(v) => ZcRules.vaultCurrency(v)
-    case _ => None
-  }.toSet.toVector.sorted
+  /** The sets of pools a search tries first, which get the larger shares of its time: every pool there is, by where it may stand. */
+  private final val FirstSets = 3
+
+  /** Whether `r` can be for sale at `height`, going by its dates and state alone. */
+  private def open(r: ZcRecord, height: Long): Boolean = r match {
+    case b: ZcBond => height >= b.maturity && height < b.maturity + ZcPricing.AuctionBlocks
+    case s: ZcSeriesSlot => s.auctioning && !ZcSeriesMath.cashLot(s)
+    case v: ZcShareVault => ZcRules.auctionOpen(v)
+    case l: ZcLot => height < l.expiry
+    case a: ZcAsk => !a.priced && height < a.expiry
+    case _ => false
+  }
+
+  /** The tokens that what `book` and `created` have for sale at `height` is paid in: those of markets, as nothing else is bought. */
+  private def currencies(book: ZcBook, created: Seq[(String, ZcRecord)], height: Long): Vector[String] =
+    (book.boxes.valuesIterator.map(_.record) ++ created.iterator.map(_._2)).filter(open(_, height)).flatMap {
+      case b: ZcBond => b.market.tokenId
+      case s: ZcSeriesSlot => s.market.tokenId
+      case l: ZcLot => l.market.tokenId
+      case a: ZcAsk => a.market.tokenId
+      case v: ZcShareVault => ZcRules.vaultCurrency(v).filter(id => ZcMarket.of(Some(id)).isDefined)
+      case _ => None
+    }.toSet.toVector.sorted
 
   /** A signed purchase, and the box at this wallet holding what of the collateral is to be sold after it. */
   final case class Bought(tx: ZcBatchTx, spare: Option[InputUTXO])
@@ -216,13 +248,9 @@ object ZcDirectSale {
   /** Whether anything on `book` might be bought at `height`, before any pool is read for it: `tracked` tells an ask that trades. */
   def forSale(book: ZcBook, tracked: => Iterator[ArbPool], height: Long): Boolean = {
     lazy val traded = tracked.flatMap(p => p.x.tokenId.toSeq ++ p.y.tokenId).toSet
-    book.boxes.valuesIterator.map(_.record).exists {
-      case b: ZcBond => height >= b.maturity && height < b.maturity + ZcPricing.AuctionBlocks
-      case s: ZcSeriesSlot => s.auctioning && !ZcSeriesMath.cashLot(s)
-      case v: ZcShareVault => ZcRules.auctionOpen(v)
-      case l: ZcLot => height < l.expiry
-      case a: ZcAsk => !a.priced && height < a.expiry && traded(a.token.tokenId.toLowerCase)
-      case _ => false
+    book.boxes.valuesIterator.map(_.record).filter(open(_, height)).exists {
+      case a: ZcAsk => traded(a.token.tokenId.toLowerCase)
+      case _ => true
     }
   }
 
@@ -263,14 +291,28 @@ object ZcDirectSale {
   /**
    * The ZC boxes `snapshot` already spends that are left to whoever is spending them: all but those only batchers move, whose
    * transactions spend nothing but contracts' boxes. A borrower buying back, or anyone paying from a wallet, keeps their purchase.
+   * `poolTrees` are the scripts of pools, confirmed or not, tracked or not, and `read` finds the confirmed boxes it cannot tell otherwise,
+   * at most [[MaxTakenReads]]. One it does not find counts as a wallet's.
    */
-  def taken(book: ZcBook, snapshot: CompleteMempool.Snapshot, venueBoxes: Set[String]): Set[String] = {
+  def taken(book: ZcBook, snapshot: CompleteMempool.Snapshot, venueBoxes: Set[String], poolTrees: => Set[String] = Set.empty,
+            read: Seq[String] => Map[String, NodeBox] = _ => Map.empty): Set[String] = {
     val creators = BatchingMempool.creators(snapshot)
-    def contracts(id: String): Boolean = book.boxes.contains(id) || venueBoxes(id) ||
-      creators.get(id).flatMap(_.body.outputs.find(_.boxId == id)).exists(b => ZcBoxes.read(b).isDefined)
-    BatchingMempool.spenders(snapshot).collect { case (id, claims) if book.boxes.contains(id) &&
-      !claims.forall(_.body.inputs.forall(in => contracts(in.boxId))) => id }.toSet
+    val buying = BatchingMempool.spenders(snapshot).filter { case (id, _) => book.boxes.contains(id) }
+    if (buying.isEmpty) Set.empty
+    else {
+      lazy val trees = poolTrees
+      def contract(b: NodeBox): Boolean = ZcBoxes.read(b).isDefined || trees(b.ergoTree.toLowerCase)
+      def known(id: String): Option[Boolean] = if (book.boxes.contains(id) || venueBoxes(id)) Some(true)
+        else creators.get(id).flatMap(_.body.outputs.find(_.boxId == id)).map(contract)
+      val unknown = buying.valuesIterator.flatten.flatMap(_.body.inputs.map(_.boxId)).filter(known(_).isEmpty).toVector.distinct.take(MaxTakenReads)
+      val confirmed = if (unknown.isEmpty) Map.empty[String, NodeBox] else read(unknown)
+      def contracts(id: String): Boolean = known(id).getOrElse(confirmed.get(id).exists(contract))
+      buying.collect { case (id, claims) if !claims.forall(_.body.inputs.forall(in => contracts(in.boxId))) => id }.toSet
+    }
   }
+
+  /** Most confirmed boxes read to tell a batcher's purchase from a wallet's. */
+  final val MaxTakenReads = 64
 }
 
 /**

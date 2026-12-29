@@ -4,8 +4,8 @@ import akka.actor.{Actor, ActorRef}
 import configs.{ArbConfig, BatchingConfig, NodeContext}
 import node.model.NodeBox
 import org.slf4j.{Logger, LoggerFactory}
-import transactions.batching.lithosdex.{LD2ArbSource, LDDeployments}
-import transactions.batching.sigmafi.zc.{ZcBook, ZcDirectSale, ZcResolver, ZcSeriesRefill, ZcTracker}
+import transactions.batching.lithosdex.{LD2ArbSource, LD2PublicPools, LDDeployments}
+import transactions.batching.sigmafi.zc.{ZcBook, ZcDirectSale, ZcResolver, ZcSeriesRefill, ZcTracker, ZcTried}
 import akka.pattern.ask
 import akka.util.Timeout
 import state.synchronization.CompleteMempool
@@ -112,6 +112,8 @@ class ArbStage(nodeContext: NodeContext,
   private var logged: (Int, Int, Boolean, Boolean) = (-1, -1, false, false)
   /** ZC boxes that priced for arb but failed to sign, skipped for an hour (bounded to 1,024 entries). */
   private val zcRefused = new java.util.concurrent.atomic.AtomicReference(Map.empty[String, Long])
+  /** ZC boxes earlier builds priced for nothing, with no stake and on it, which later builds price last. */
+  private val (triedZc, triedZcOnStake) = (new ZcTried, new ZcTried)
 
   private def skippedZc(): Set[String] = {
     val cutoff = System.currentTimeMillis() - ZcRefusalTtlMs
@@ -340,7 +342,9 @@ class ArbStage(nodeContext: NodeContext,
           .flatMap(b => latestMempool(selectUntil).filter(_.fresh).flatMap(_.snapshot).flatMap(ZcSeriesRefill.held(b, _, basis)))
         // Collateral someone is already buying from their own wallet, the borrower included, is left to them
         val takenZc: Set[String] = zcBook.flatMap(b => latestMempool(selectUntil).filter(_.fresh).flatMap(_.snapshot)
-          .filter(_.anchor.equalsIgnoreCase(b.headerId)).map(ZcDirectSale.taken(b, _, tracked.pools.map(_.box.boxId).toSet)))
+          .filter(_.anchor.equalsIgnoreCase(b.headerId)).map(ZcDirectSale.taken(b, _, tracked.pools.map(_.box.boxId).toSet,
+            tracked.pools.map(_.box.ergoTree.toLowerCase).toSet ++ LD2PublicPools.trees(nodeContext.getNetwork),
+            ids => Try(nodeApi.boxesWithPoolByIds(ids).get.map(x => x.boxId -> x).toMap).getOrElse(Map.empty))))
           .getOrElse(Set.empty)
         val zcCtx: Option[ArbCycles.ZcArbContext] = for {
           book <- zcBook
@@ -350,7 +354,8 @@ class ArbStage(nodeContext: NodeContext,
           // A box this client's own broadcast already buys is left to that transaction, which the block can carry
           ArbCycles.ZcArbContext(book, res, arb.zcMaxBundlesPerBlock, cap,
             math.max(arb.zcMinProfitNanoErg, MinProfitOutput), arb.zcMinLegProceedsNanoErg,
-            skippedZc() ++ takenZc ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes), refuseZc, heldSeries = heldSeries)
+            skippedZc() ++ takenZc ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes), refuseZc, heldSeries = heldSeries,
+            tried = triedZc, triedOnStake = triedZcOnStake)
         }
         def built(stake: Option[NodeBox], stakeParent: Option[String], maxIn: Long,
                   reserve: String => Boolean): Seq[CandidateBundle] =
