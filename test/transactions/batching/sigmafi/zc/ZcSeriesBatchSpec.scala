@@ -41,8 +41,19 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
   private case class Scene(w: ZcSeriesWorld, boxes: Vector[NodeBox], spent: Map[String, NodeBox], landing: Int = H, price: Long = 500000000L,
                            settings: SigmaFiBatchingConfig = SigmaFiBatchingConfig.Default, unknownScripts: Set[String] = Set.empty) {
 
-    def build(broadcast: Boolean = false, reads: Int = 1000, held: Set[String] = Set.empty): ZcBatchBuild = {
-      val oracle = w.oracle(landing - 3, price)
+    def build(broadcast: Boolean = false, reads: Int = 1000, held: Set[String] = Set.empty,
+              oracleUsable: Boolean = true, room: CandidateBudget = CandidateBudget.Unbounded): ZcBatchBuild = {
+      val built = ZcBatchPlanner.build(w.ctx, wallet, book, resolver, settings,
+        signingHeight = if (broadcast) landing - 1 else landing, minerFee = if (broadcast) Parameters.MinFee else 0L, feeTo = wallet.contract,
+        slots = 40, allowance = room, deadline = None, oracleUsable = oracleUsable,
+        broadcastWait = if (broadcast) Some(0) else None, resolverReads = reads, heldPools = held)
+      (boxes ++ outputs(built)).foreach(b => seen += b.boxId -> b)
+      built
+    }
+
+    lazy val book: ZcBook = w.book(landing - 1, w.oracle(landing - 3, price), boxes: _*)
+    /** A resolver that knows nothing yet, over a node holding these boxes. */
+    def resolver: ZcResolver = {
       val chain = new ScriptedChain
       val trees = Seq(w.seller, w.lender).map(_.ergoTreeHex)
       doAnswer(inv => {
@@ -51,13 +62,7 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
           (if (unknownScripts(b.boxId)) Nil else trees).map(t => IndexedBox(b.copy(ergoTree = t), "", H - 90, 1L)), H - 90, 1, "", 0L, 0, 0L, 100)))
       }).when(chain.api).indexedTransactionById(anyString())
       doAnswer(inv => Success(spent.get(inv.getArgument[String](0)).map(w.spent))).when(chain.api).indexedBoxById(anyString())
-      val resolver = new ZcResolver(() => chain.api, new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default))
-      val built = ZcBatchPlanner.build(w.ctx, wallet, w.book(landing - 1, oracle, boxes: _*), resolver, settings,
-        signingHeight = if (broadcast) landing - 1 else landing, minerFee = if (broadcast) Parameters.MinFee else 0L, feeTo = wallet.contract,
-        slots = 40, allowance = CandidateBudget.Unbounded, deadline = None,
-        broadcastWait = if (broadcast) Some(0) else None, resolverReads = reads, heldPools = held)
-      (boxes ++ outputs(built)).foreach(b => seen += b.boxId -> b)
-      built
+      new ZcResolver(() => chain.api, new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default))
     }
 
     private def outputs(b: ZcBatchBuild): Vector[NodeBox] = b.txs.flatMap { case (tx, _) =>
@@ -312,6 +317,19 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     built.txs.loneElement._1.spentIds should contain(honest.boxId)
   }
 
+  it should "wait while a live loan holds less than it repays, though nothing can liquidate it yet" in world() { w =>
+    val deposit = resting(w, 0L, money(w, 2 * Erg, 4000L))
+    def fills(cover: Long, age: Long = 60L, oracleUsable: Boolean = true): Boolean = {
+      val loan = w.loan("11" * 32, cover = cover, age = age)
+      kinds(clean(scene(w, w.pool(Seq(loan)), loan.slot, loan.bond, deposit).build(oracleUsable = oracleUsable))).contains(KindSeriesFill)
+    }
+    // Refreshes compete, or the oracle is older than the bond allows: neither lets the bond be liquidated
+    fills(cover = 9999L, oracleUsable = false) shouldBe false
+    fills(cover = 9999L, age = 2L) shouldBe false
+    fills(cover = 10000L, oracleUsable = false) shouldBe true
+    fills(cover = 10000L, age = 2L) shouldBe true
+  }
+
   "A pool someone is moving themself" should "be left to them, and one another batcher moves be taken over" in world(markets = Seq(ZcMarket.Erg)) { w =>
     import state.synchronization.CompleteMempool.MempoolTx
     import node.model.{NodeInput, NodeSpendingProof, NodeTransaction}
@@ -403,6 +421,19 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     built.txs.map(_._1.fees).sum shouldBe 2 * Fee + 2000000L
   }
 
+  "Boxes that disclose no script" should "keep no honest mint or refund from its place, whatever they pay" in world(markets = Seq(ZcMarket.Erg)) { w =>
+    def request(owner: String, fee: Long, n: Int): NodeBox = w.seeded(UTXO(w.script(ZcKind.SeriesMint), w.seed + 2 * w.MinBox + fee,
+      Seq(w.tok(f"$n%064x", Long.MaxValue)), metadata.map(bytes) ++ Seq(bytes(owner + w.rules.policy + w.rules.pricing + w.rules.settlement),
+        longs(Seq(fee, 0L) ++ w.terms: _*), bytesList(metadata: _*))))
+    def guarded(owner: String, fee: Long): NodeBox = w.seeded(UTXO(w.script(ZcKind.SeriesProtected), 20000000L, Seq.empty, Seq(
+      bytes(owner), bytes(w.units + w.marker), longs(1L, Fee, fee, H.toLong), bytes(""), longs(0L, 0L, 0L))))
+    val n = 2 * ZcSeriesPlanner.MaxRequests
+    val (mint, refund) = (request(w.sellerHash, Fee, 900), guarded(w.lenderHash, 2000000L))
+    val crowd = (1 to n).flatMap(i => Seq(request("ef" * 32, Fee + 1L, 900 + i), guarded("ef" * 32, 3000000L)))
+    val built = clean(Scene(w, (mint +: refund +: crowd).toVector, Map.empty).build())
+    built.txs.flatMap(_._1.spentIds) should contain theSameElementsAs Seq(mint.boxId, refund.boxId)
+  }
+
   "An old pool and its slots" should "be made again unchanged, and a pool past the storage-rent age left alone" in world() { w =>
     val loan = w.loan("11" * 32)
     val made = H - 525601
@@ -428,6 +459,48 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     val fill = built.txs.map(_._1).find(_.kind == KindSeriesFill).get
     val vars = fill.signed.asInstanceOf[org.ergoplatform.appkit.impl.SignedTransactionImpl].getTx.inputs(0).spendingProof.extension.values
     vars(5.toByte).value shouldBe H - 1 + 8
+  }
+
+  /** An order holding `n` tokens beside its SigUSD, which makes its loan larger, and paying more than [[order]]'s. */
+  private def heavy(w: ZcSeriesWorld, n: Int): NodeBox = {
+    val o = order(w, 2 * Erg, pct = 30)
+    w.seeded(UTXO(w.script(ZcKind.Order), o.value + 20000000L, w.tok(w.SigUsd, 100000L) +: (1 to n).map(i => w.tok(f"${i + 100}%064x", 1L)),
+      (4 to 7).map(r => org.ergoplatform.appkit.ErgoValue.fromHex(o.additionalRegisters.get(r).get))))
+  }
+
+  /** The kinds a plan over `s` signs, in order, when the build has room for those `fits` names alone. */
+  private def signed(s: Scene)(fits: String => Boolean): Seq[String] = {
+    val oracle = s.book.oracle.get
+    val made = Seq.newBuilder[String]
+    new ZcSeriesPlanner(s.w.ctx, wallet, ZcMarketBook.of(ZcView(s.book, None, 0L)), s.resolver, new ZcBudget(1000), ZcSeriesPlanner.Settings(10, 50),
+      ZcSeriesPlanner.Build(H, 0L, wallet.contract, 2000000L, Some(oracle), _root_.transactions.batching.sigmafi.SigmaFiBoxes.input(oracle.box, s.w.ctx),
+        claimed = _ => false, leftAlone = _ => false, waitCleared = _ => true, canContinue = () => true,
+        record = (tx, _) => { made += tx.kind; fits(tx.kind) }, onFailure = () => fail("nothing here fails to sign"), fail = _ => ())).run()
+    made.result()
+  }
+
+  "Loans that do not fit" should "keep no smaller one out, however many pay more" in world(markets = Seq(ZcMarket.Erg)) { w =>
+    val small = order(w, Erg)
+    def bytes(o: NodeBox): Long = scene(w, w.pool(Seq.empty), o).build().txs.loneElement._1.sizeBytes
+    val room = CandidateBudget((bytes(small) + bytes(heavy(w, 25))) / 2, Long.MaxValue)
+    val s = scene(w, Seq(w.pool(Seq.empty), small) ++ Seq.fill(20)(heavy(w, 25)): _*)
+    clean(s.build(room = room)).txs.loneElement._1.spentIds should contain(small.boxId)
+  }
+
+  it should "be signed once for each size, and end the plan after a few sizes" in world(markets = Seq(ZcMarket.Erg)) { w =>
+    signed(scene(w, w.pool(Seq.empty) +: Seq.fill(8)(heavy(w, 5)): _*))(_ => false).size shouldBe 1
+    signed(scene(w, w.pool(Seq.empty) +: (1 to 20).map(heavy(w, _)): _*))(_ => false).size should (be > 1 and be <= ZcSeriesPlanner.MaxUnplaced)
+  }
+
+  it should "not stop the work of another pool" in world(markets = Seq(ZcMarket.Erg)) { w =>
+    val second = w.request(at = H - 4000)
+    val b = w.pool(Seq.empty, cash = 5 * Erg, series = second.boxId)
+    val rests = w.seeded(ZcSeriesTransactions.restingOrder(ZcBoxes.read(b).collect { case p: ZcSeriesPool => p }.get, 0L, Erg, Erg, 0L, Fee, H + 60000L, w.lenderHash))
+    val loans = (1 to 4).map(i => heavy(w, 5 * i))
+    val s = Scene(w, (Seq(w.pool(Seq.empty), b, rests) ++ loans).toVector, Map(w.units -> w.minting, second.boxId -> second))
+    val kinds = signed(s)(_ != KindSeriesLend)
+    kinds.head shouldBe KindSeriesLend
+    kinds should contain(KindSeriesFill)
   }
 
   "Work on series" should "stay within its own number of transactions, and serve two pools side by side" in world() { w =>

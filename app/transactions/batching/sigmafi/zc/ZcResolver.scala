@@ -103,6 +103,9 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
         }
       }
 
+  /** Whether the mint of `token` was looked up lately and not found. */
+  def unproven(token: String): Boolean = tried("o:" + token)
+
   /**
    * The mint of `token`: the box whose id it is, spent under an `Order`, `PricedOrder`, share mint request or
    * `WrapMint`. Anyone can mint a token by another path only with another id, so a spent minter box of that id is the

@@ -41,23 +41,22 @@ final class ZcSeriesJson(matcher: ZcMatcher, known: ZcKnown) {
     if (h + 1L < p.terms.cutoff) "deposits" else if (h + 1L < p.terms.maturity) "lending" else if (!p.empty) "settling" else "withdrawals"
 
   /** The live loans whose collateral the oracle prices under what they repay. */
-  private def short(loans: Seq[(ZcSeriesSlot, ZcLoanState)]): Int = loans.count {
-    case (_, ZcLoanState.Live(b)) => json.coverBps(ZcBondTerms.of(b)).exists(_ < 10000L)
-    case _ => false
-  }
+  private def short(loans: Seq[(ZcSeriesSlot, ZcLoanState)]): Int = ZcLoanState.short(loans, book.currentOracle.map(_.price))
+
+  private def shortNote(n: Int): String = s"$n live loans hold less oracle-priced collateral than they repay, and count in full in the price"
 
   /** What makes units of `p` worth less than its value says, which counts every loan in full. */
   def risks(p: ZcSeriesPool, loans: Seq[(ZcSeriesSlot, ZcLoanState)]): Seq[String] =
     ZcLoanState.depositDoubt(p, loans).toSeq ++ (short(loans) match {
       case 0 => Seq.empty
-      case n => Seq(s"$n live loans hold less oracle-priced collateral than they repay, and count in full in the price")
+      case n => Seq(shortNote(n))
     })
 
   def record(open: ZcOpen[ZcSeriesPool], detail: Boolean): JsObject = {
     val p = open.record
     val loans = ZcLoanState.all(book, p)
     val standard = p.rules == ZcSeries.standardRules(p.market)
-    val doubt = ZcLoanState.depositDoubt(p, loans)
+    val doubt = ZcLoanState.depositDoubt(p, loans).orElse(Some(short(loans)).filter(_ > 0).map(shortNote))
     val taking = standard && h + 1L < p.terms.cutoff
     val orders = book.seriesOrders.filter(o => o.record.unitId == p.unitId && o.record.market == p.market)
     def count(f: PartialFunction[ZcLoanState, Boolean]): Int = loans.count(l => f.applyOrElse(l._2, (_: ZcLoanState) => false))

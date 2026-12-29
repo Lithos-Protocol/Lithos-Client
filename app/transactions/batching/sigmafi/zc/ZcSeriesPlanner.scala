@@ -49,6 +49,12 @@ object ZcLoanState {
     else Some(s"$off of the series' ${pool.loans} loans ended in a liquidation, or cannot be read, and are not swept yet: the price " +
       "still counts them in full, so a deposit now could pay for a loss")
   }
+
+  /** How many live loans hold less collateral than they repay at oracle price `price`, though the pool's price counts them in full. */
+  def short(loans: Seq[(ZcSeriesSlot, ZcLoanState)], price: Option[Long]): Int = price.fold(0)(p => loans.count {
+    case (_, Live(b)) => ZcRules.cover(ZcBondTerms.of(b), p).exists { case (held, debt) => held < debt }
+    case _ => false
+  })
 }
 
 /**
@@ -74,7 +80,11 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
   private val ruleHeight = if (minerFee == 0L) h - 1L else h
 
   private var built = 0
-  private def going: Boolean = built < settings.maxTxs && canContinue()
+  /** Signed transactions the build had no room for. [[MaxUnplaced]] of them end the plan, as each took time to sign. */
+  private var unplaced = 0
+  /** The sizes of the loans among them. Room only shrinks, so no loan at least as large fits later in this plan. */
+  private var tooLarge = List.empty[Bulk]
+  private def going: Boolean = built < settings.maxTxs && unplaced < MaxUnplaced && canContinue()
 
   private def input(r: ZcRecord): Option[InputUTXO] = made.get(r.boxId).map(_._1)
     .orElse(SigmaFiBoxes.input(r.box, ctx).filter(_.id.toString == r.boxId))
@@ -102,7 +112,7 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
       case Success(None) => None
       case Success(Some((s, tx))) =>
         val parents = (s.inputs ++ s.dataInputs).flatMap(i => made.get(i.id.toString)).map(_._2).distinct
-        if (!record(tx, parents)) None
+        if (!record(tx, parents)) { unplaced += 1; None }
         else {
           built += 1
           s.outputs.indices.foreach { i =>
@@ -138,18 +148,20 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
   private def worked(p: ZcSeriesPool): Boolean = free(p) && !leftAlone(p.boxId) &&
     ZcPricing.underRentAge(p.box.creationHeight.toLong, last) && ZcSeries.originRefusal(p, resolver.origin(p.unitId, budget)).isEmpty
 
-  private def mints(): Unit = book.seriesRequests.map(_.record).filter(r => free(r) && r.mintFee >= minAct && waitCleared(since(r.boxId)) &&
-    ZcPricing.underRentAge(r.box.creationHeight.toLong, last) && mintRefusal(r, h).isEmpty && mintRefusal(r, last).isEmpty)
-    .sortBy(r => (-r.mintFee, r.boxId)).take(MaxRequests).foreach { r =>
-      for (creator <- script(r); in <- input(r)) attempt(ZcBatchTransactions.KindSeriesMint, Set(r.boxId))(
-        ZcSeriesTransactions.mint(r, in, creator))
+  /** The first [[MaxRequests]] of `rs` whose party's script is found, so boxes that disclose none keep no place from the rest. */
+  private def disclosed[A <: ZcRecord](rs: Vector[A]): Iterator[(A, Contract)] =
+    rs.iterator.filterNot(resolver.knownDisclosed(_).contains(false)).takeWhile(_ => going).flatMap(r => script(r).map(r -> _)).take(MaxRequests)
+
+  private def mints(): Unit = disclosed(book.seriesRequests.map(_.record).filter(r => free(r) && r.mintFee >= minAct &&
+    waitCleared(since(r.boxId)) && ZcPricing.underRentAge(r.box.creationHeight.toLong, last) && mintRefusal(r, h).isEmpty &&
+    mintRefusal(r, last).isEmpty).sortBy(r => (-r.mintFee, r.boxId))).foreach { case (r, creator) =>
+      input(r).foreach(in => attempt(ZcBatchTransactions.KindSeriesMint, Set(r.boxId))(ZcSeriesTransactions.mint(r, in, creator)))
     }
 
   /** Expired protected deposits. Each refund must sit at its order's own input index, so each goes by itself. */
-  private def refunds(): Unit = book.protectedOrders.map(_.record).filter(o => free(o) && h >= o.expiry && o.refundFee >= minAct &&
-    o.refundFee <= o.box.value - ZcBoxes.MinBox && waitCleared(o.expiry)).sortBy(o => (-o.refundFee, o.boxId)).take(MaxRequests).foreach { o =>
-      for (owner <- script(o); in <- input(o)) attempt(ZcBatchTransactions.KindSeriesRefund, Set(o.boxId))(
-        ZcSeriesTransactions.refundProtected(o, in, owner))
+  private def refunds(): Unit = disclosed(book.protectedOrders.map(_.record).filter(o => free(o) && h >= o.expiry && o.refundFee >= minAct &&
+    o.refundFee <= o.box.value - ZcBoxes.MinBox && waitCleared(o.expiry)).sortBy(o => (-o.refundFee, o.boxId))).foreach { case (o, owner) =>
+      input(o).foreach(in => attempt(ZcBatchTransactions.KindSeriesRefund, Set(o.boxId))(ZcSeriesTransactions.refundProtected(o, in, owner)))
     }
 
   /** One pool and its loans as this plan's work leaves them. */
@@ -236,8 +248,9 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
 
     // ─── resting orders ────────────────────────────────────────────────────
 
-    /** Whether no loan may hide a loss, one whose bond this block takes included. */
-    private def clean: Boolean = ZcLoanState.depositDoubt(pool, loans).isEmpty && loans.forall {
+    /** Whether no loan may hide a loss, one whose bond this block takes or whose collateral is worth less than it repays included. */
+    private def clean: Boolean = ZcLoanState.depositDoubt(pool, loans).isEmpty &&
+      ZcLoanState.short(loans, book.currentOracle.map(_.price)) == 0 && loans.forall {
       case (_, Live(b)) => free(b)
       case _ => true
     }
@@ -319,19 +332,21 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
 
     // ─── lending ───────────────────────────────────────────────────────────
 
-    /** A loan the pool could make now: what it pays over the pool's own minimum, and how it is made. */
-    private case class Loan(gain: BigInt, id: String, build: () => ZcUserTransactions.ZcSpend, at: Int)
+    /** A loan the pool could make now: what it pays over the pool's own minimum, how large it is, and how it is made. */
+    private case class Loan(gain: BigInt, id: String, bulk: Bulk, build: () => ZcUserTransactions.ZcSpend, at: Int)
 
     private def lend(): Unit = for (o <- oracle; oIn <- oracleIn if known && pool.terms.fillFee >= minAct) {
       var more = true
       val tried = mutable.HashSet.empty[String]
       while (more && going && !over && h < pool.terms.maturity) {
         // Every loan moves the rate, so the next is chosen on the pool the last one left
-        (fromOrders(o, oIn) ++ fromAsks(o, oIn)).filterNot(l => tried(l.id)).sortBy(l => (-l.gain, l.id)).headOption match {
+        (fromOrders(o, oIn) ++ fromAsks(o, oIn)).filterNot(l => tried(l.id) || tooLarge.exists(l.bulk.covers)).sortBy(l => (-l.gain, l.id)).headOption match {
           case None => more = false
           case Some(l) =>
             tried += l.id
+            val before = unplaced
             move(ZcBatchTransactions.KindSeriesLend, l.at, blame = Set(l.id))(l.build())
+            if (unplaced > before) tooLarge ::= l.bulk
         }
       }
     }
@@ -354,6 +369,7 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
           borrower <- script(r) if ZcRules.borrowerRefusal(r.market, borrower.propBytes.length).isEmpty
           a <- input(r)
         } yield Loan(gain(order.repayment, principal, primary = true, o.price), r.boxId,
+          Bulk(primary = true, r.box.assets.size, borrower.propBytes.length, a.bytes.length),
           () => ZcSeriesTransactions.lendToOrder(pool, in, order, a, borrower, height, o, oIn), 3)
       }.take(MaxLoansWeighed).toVector
     }
@@ -378,6 +394,8 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
           askIn <- input(a)
           bondIn <- input(bond)
         } yield Loan(gain(bond.repayment, price, primary = false, o.price), a.boxId,
+          Bulk(primary = false, bond.collateral.size, seller.propBytes.length + borrower.propBytes.length,
+            askIn.bytes.length + bondIn.bytes.length + minted.length),
           () => ZcSeriesTransactions.lendToAsk(pool, in, a, askIn, seller, bond, bondIn, price, minted, borrower, height, o, oIn), 2)
       }.take(MaxLoansWeighed).toVector
 
@@ -403,6 +421,15 @@ object ZcSeriesPlanner {
   final val MaxWarmed = 200
   /** Most mempool transactions followed from one pool box. */
   final val MaxFollowed = 64
+  /** Signed transactions that did not fit, after which a plan stops. */
+  final val MaxUnplaced = 16
+
+  /** What the size of a loan's transaction grows with: its collateral tokens, the scripts it pays, and the boxes it is made from. */
+  private final case class Bulk(primary: Boolean, tokens: Int, scripts: Int, boxes: Int) {
+    /** Whether this is at least as large as `o` in every part. */
+    def covers(o: Bulk): Boolean = primary == o.primary && tokens >= o.tokens && scripts >= o.scripts && boxes >= o.boxes
+  }
+
   /** Loans weighed against each other each time a pool lends. */
   final val MaxLoansWeighed = 200
 
@@ -431,7 +458,7 @@ object ZcSeriesPlanner {
    * requests and slots pay.
    */
   def warm(book: ZcMarketBook, resolver: ZcResolver, budget: ZcBudget, settings: Settings): Unit = {
-    book.pools.keysIterator.filter(t => resolver.knownOrigin(t).isEmpty).take(settings.maxTracked).foreach(resolver.origin(_, budget))
+    book.pools.keysIterator.filter(t => resolver.knownOrigin(t).isEmpty && !resolver.unproven(t)).take(settings.maxTracked).foreach(resolver.origin(_, budget))
     val named = book.seriesRequests.iterator.map(_.record) ++ book.seriesOrders.iterator.map(_.record) ++
       book.protectedOrders.iterator.map(_.record) ++ book.slots.valuesIterator.flatten.map(_.record)
     named.filter(r => resolver.knownDisclosed(r).isEmpty).take(MaxWarmed).foreach(resolver.script(_, pending = false, budget))

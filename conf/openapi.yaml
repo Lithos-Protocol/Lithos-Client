@@ -6722,8 +6722,8 @@ paths:
         (`deposits`, `lending`, `settling` or `withdrawals`), units in circulation, cash, value now, the part that
         is lent and its loans by state. `value` and `unitPrice` count every loan in full until it is swept.
         `unitPrice.scaled` divided by `unitPrice.scale` is what one whole unit is worth in raw units of the
-        currency. `deposits.safe` is false while a defaulted loan is unswept, since a deposit could then pay for its
-        loss. `warnings` names what the price leaves out. `unverified` counts pool boxes left out because no
+        currency. `deposits.safe` is false while a defaulted loan is unswept, or a live one holds less than it repays,
+        since a deposit could then pay for the loss. `warnings` names what the price leaves out. `unverified` counts pool boxes left out because no
         standard mint of their units is known.
       operationId: listZcSeries
       tags:
