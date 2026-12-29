@@ -367,7 +367,7 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     notes(w.exec.createOrder(body ++ Json.obj("market" -> "ERG"), send = false), "warnings").mkString should not include "you must hold"
   }
 
-  "Dutch shares" should "be refused for a bond of a token market alone, and other shares not" in {
+  "Shares of a token loan" should "warn when their vault can auction the collateral again, and only there" in {
     val client = FakeNodeContext.offlineClient()
     client.execute { ctx: BlockchainContext =>
       val w = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight - 20)
@@ -378,11 +378,23 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
       Seq(ZcMarket.Lit, ZcMarket.Erg).foreach { m => withClue(s"$m: ") {
         val bond = order(m)
         val exec = world(minted = Map(bond.boxId -> w.spent(bond))).exec
-        def split(vault: String) = exec.fractionalize(bond.boxId, Json.obj("vault" -> vault, "openingBps" -> 10000, "floorBps" -> 9000), send = false)
-        if (m == ZcMarket.Erg) (split("dutch") \ "terms" \ "contract").as[String] shouldBe "DutchAuctionMint"
-        else (the[api.LithosApiErrors.LithosBadRequest] thrownBy split("dutch")).reason should include("cannot be split into dutch shares")
-        (split("selective") \ "terms" \ "contract").as[String] shouldBe "DutchAuctionMint"
-        (split("plain") \ "terms" \ "contract").as[String] shouldBe "FractionalMint"
+        def split(vault: String, contract: String): Seq[String] = {
+          val quote = exec.fractionalize(bond.boxId, Json.obj("vault" -> vault, "openingBps" -> 10000, "floorBps" -> 8550), send = false)
+          (quote \ "terms" \ "contract").as[String] shouldBe contract
+          (quote \ "refusals").as[Seq[String]] shouldBe empty
+          notes(quote, "warnings").filter(_.contains("all of it again"))
+        }
+        val dutch = split("dutch", "DutchAuctionMint")
+        val selective = split("selective", "DutchAuctionMint")
+        split("plain", "FractionalMint") shouldBe empty
+        if (m == ZcMarket.Erg) (dutch ++ selective) shouldBe empty
+        else {
+          dutch should have size 1
+          selective should have size 1
+          (dutch ++ selective).foreach(_ should include("from 100% down to 85.5% of the repayment"))
+          dutch.head should include("auctions all of it again")
+          selective.head should include("under 100 raw units, such as an NFT, it can auction all of it again")
+        }
       }}
     }
   }

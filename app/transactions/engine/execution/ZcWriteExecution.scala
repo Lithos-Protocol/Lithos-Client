@@ -247,7 +247,6 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     if (origin.kind != ZcKind.Order && origin.kind != ZcKind.PricedOrder) refuse(s"$asset is not a bond unit")
     val market = origin.market.getOrElse(refuse("the bond's market is unknown"))
     val req = ZcDrafts.shareRequestOf(body)
-    ZcRules.sharesRefusal(market, req.auction).foreach(r => throw LithosBadRequest(r))
     val live = m.book.bonds.get(asset).map(_.record)
     if (req.auction.isDefined) {
       val held = live.map(_.collateral.size).orElse(m.book.settlements.get(asset).map(_.record.proceeds.size))
@@ -265,7 +264,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
         a.floorBps >= o.record.terms(9) && a.expiry <= o.record.terms(10))
     }
     val warnings = (if (req.auction.isEmpty) Seq("a plain fractional vault pays holders in kind after a liquidation, a token too " +
-      "thin to split going to the last claimant; lend offers do not buy these shares") else Seq.empty) ++
+      "thin to split going to the last claimant; lend offers do not buy these shares") else Seq.empty) ++ ZcRules.sharesWarning(market, req.auction) ++
       (if (req.terms(0) != ShareCount) Seq(s"a nonstandard share count: zcs1 uses $ShareCount") else Seq.empty)
     val terms = Json.obj("contract" -> (if (req.auction.isDefined) "DutchAuctionMint" else "FractionalMint"), "bondId" -> asset, "market" -> market.name, "shares" -> req.terms(0).toString,
       "pullFeeNanoErg" -> req.terms(1).toString, "mintFeeNanoErg" -> req.terms(2).toString,

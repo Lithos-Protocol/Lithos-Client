@@ -362,12 +362,17 @@ object ZcRules {
   // ─── auctions ──────────────────────────────────────────────────────────────
 
   /**
-   * Why this client makes no shares of a bond of `market` with `auction`, or None. A token loan's collateral was already offered down to
-   * the debt when it matured, so its holders get what did not sell in kind and Dutch shares, which always auction it again, are left out.
+   * What to read before splitting a bond of `market` into shares with `auction`, or None. A token loan's collateral was already offered
+   * down to the debt when it matured, so a vault that auctions it again can sell it for less than its holders would get in kind.
    */
-  def sharesRefusal(market: ZcMarket, auction: Option[ZcMetadata.Auction]): Option[String] =
-    if (market.hasOracle || !auction.exists(!_.selective)) None
-    else Some(s"a bond in ${market.name} cannot be split into dutch shares: use vault selective or plain, which pay in kind")
+  def sharesWarning(market: ZcMarket, auction: Option[ZcMetadata.Auction]): Option[String] =
+    auction.filterNot(_ => market.hasOracle).map { a =>
+      val unsold = "if the loan defaults and nobody buys its collateral at maturity, this vault"
+      val again = s"all of it again, from ${ZcMetadata.percent(a.openingBps)}% down to ${ZcMetadata.percent(a.floorBps)}% of the " +
+        "repayment, so shareholders can get less than the collateral is worth"
+      if (a.selective) s"$unsold pays it in kind. But if any item is under ${a.threshold} raw units, such as an NFT, it can auction $again. A plain vault never auctions"
+      else s"$unsold auctions $again. A selective vault pays in kind unless an item is too thin to split"
+    }
 
   /** A lot's terms: 1 ≤ floor ≤ opening, a fall of at least one block, ending by the expiry. */
   def lotValid(l: ZcLot): Boolean = {
