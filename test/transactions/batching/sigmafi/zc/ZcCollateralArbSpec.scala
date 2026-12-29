@@ -156,7 +156,7 @@ class ZcCollateralArbSpec extends AnyFlatSpec with Matchers {
       val vault = read[ZcShareVault](nodeOf(vaultIn))
 
       val plan = ZcCollateralArb.evaluateVault(vault, pools, h.toLong, 8 * Erg, 6, 100000L, ZcAssetPricer.Default).get
-      plan.acquireSwap shouldBe defined
+      plan.acquireSwaps should have size 1
       plan.valuation.liquidations shouldBe empty
       plan.legs shouldBe 2 // ERG->SigUSD swap + vault buy (emits profit directly!)
       plan.netProfit should be > (1500000000L)
@@ -317,7 +317,7 @@ class ZcCollateralArbSpec extends AnyFlatSpec with Matchers {
         val (plan, legs) = bought(ctx, h, b, Seq(pool, pA)).get
         val sale = plan.target.asInstanceOf[ZcBondTarget].sale
         sale.price shouldBe 1646L
-        plan.acquireSwap.get.amountOut shouldBe sale.price - 400L
+        plan.acquireSwaps.last.amountOut shouldBe sale.price - 400L
         legs should have size 3
         val vault = read[ZcSettlement](out(legs(1), 0))
         vault.proceeds shouldBe Seq(NodeAsset(id, 1050L))

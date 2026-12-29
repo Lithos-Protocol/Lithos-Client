@@ -3,7 +3,7 @@ package transactions.engine.execution
 import akka.pattern.ask
 import akka.util.Timeout
 import api.LithosApiErrors._
-import api.zc.{ZcDrafts, ZcJson, ZcKnown, ZcReads, ZcSeriesJson}
+import api.zc.{ZcAuctionCheck, ZcDrafts, ZcJson, ZcKnown, ZcReads, ZcSeriesJson}
 import configs.NodeContext
 import mutations.NodeWallet
 import node.NodeApi
@@ -52,9 +52,11 @@ final class ZcHeld(val reason: String) extends RuntimeException(reason)
  *
  * @param alive      whether the engine still wants this attempt; once false, nothing is signed or sent
  * @param capability which of the given token ids are capability tokens (LithosDex provision NFTs), refused in orders and lots
+ * @param sells      whether pools would buy a loan's collateral at its auction, None when they cannot be read. Asked by checks alone
  */
 class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, tracker: ZcTracker, resolver: ZcResolver,
-                       alive: () => Boolean = () => true, capability: Seq[String] => Set[String] = _ => Set.empty) {
+                       alive: () => Boolean = () => true, capability: Seq[String] => Set[String] = _ => Set.empty,
+                       sells: (BlockchainContext, ZcBondTerms) => Option[Boolean] = (_, _) => Some(true)) {
 
   import ZcWriteExecution._
 
@@ -126,7 +128,8 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
           if (draft.terms(3) - lastFill >= (draft.terms(3) - h) / 2L) Seq.empty
           else Seq(s"a fill at height $lastFill leaves only ${draft.terms(3) - lastFill} blocks to repay")
         case _ => Seq.empty
-      }) ++ borrowingNotes(draft.market)
+      }) ++ borrowingNotes(draft.market) ++ auctionNotes(ctx, prospect.getOrElse(
+        ZcBondTerms.prospect(draft, h.toLong, h + 1000L, draft.principal)).copy(feeReserve = DefaultReserve), send)
     val terms = Json.obj("contract" -> draft.script.kind.name, "treeHash" -> draft.script.treeHash,
       "liquidationHash" -> draft.liqHash, "pricingHash" -> draft.pricingHash, "guardHash" -> draft.guardHash,
       "requestedMaturity" -> (body \ "timing" \ "maturity").asOpt[Long],
@@ -347,6 +350,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
         "difference, and lend offers and series do not buy it") else lendingNotes(order.market) ++
         (if (order.market.hasOracle) Seq.empty else Seq("whoever liquidates the bond keeps your fee reserve, and nothing here can tell " +
           "whether it is worth more than the 5% charge a default adds"))
+    val auction = auctionNotes(ctx, prospect, send)
     val input = protocolInput(ctx, box)
     val spend = ZcUserTransactions.fillOrder(filled, input, borrower, own, h, maturity, reserve,
       oracle.map(o => dataInput(ctx, o.box.boxId)))
@@ -360,7 +364,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       "feeReserveNanoErg" -> reserve.toString)
     val validThrough = if (order.priced) h + QuoteBlocks else math.min(order.expiry - 2L, maturity - 3L)
     execute(ctx, "fillOrder", Some(order.market), spend, Seq("unit", "bond", "principal"), terms,
-      Seq(fee("liquidationReserve", reserve, "locked")), warnings, competing, validThrough, body, send, snapshot,
+      Seq(fee("liquidationReserve", reserve, "locked")), warnings ++ auction, competing, validThrough, body, send, snapshot,
       Seq.empty, Some(id), includeOwn = ownAware, selfOutputIndices = Set(0))
   })
 
@@ -409,7 +413,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val spend = ZcUserTransactions.buyAsk(ask, protocolInput(ctx, box), seller, units, price,
       pricedBond.map(b => dataInput(ctx, b.boxId)), oracle.map(o => dataInput(ctx, o.box.boxId)))
     val warnings = named.fold(claim.swap.toOption.map(r => s"the token is not a proven bond unit or shares ($r): it claims nothing").toSeq)(
-      unitNotes(m, _, units, selling = false)) ++ liveBond.toSeq.flatMap(b => lendingNotes(b.market))
+      unitNotes(m, _, units, selling = false)) ++ liveBond.toSeq.flatMap(b => lendingNotes(b.market) ++ auctionNotes(ctx, ZcBondTerms.of(b), send))
     val terms = Json.obj("tokenId" -> token, "units" -> units.toString, "price" -> price.toString, "market" -> ask.market.name,
       "bondId" -> claim.toOption.map(_._1), "unitsPerBond" -> claim.toOption.map(_._2.toString),
       "yieldBps" -> liveBond.filter(_.market == ask.market).flatMap(b => claim.toOption.flatMap(c => yieldBps(BigInt(b.repayment) * units / c._2,
@@ -1045,6 +1049,14 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   private def lendingNotes(m: ZcMarket): Seq[String] = if (m.hasOracle) Seq.empty else Seq(
     "a fall in the collateral's price never triggers a liquidation: the collateral is your only protection",
     "after a default you may wait about two days past maturity, and get the collateral itself if nobody buys it")
+
+  /** What to say when pools would not buy the collateral of `bond` after a default. A send leaves it to its check. */
+  private def auctionNotes(ctx: BlockchainContext, bond: ZcBondTerms, send: Boolean): Seq[String] =
+    if (send) Seq.empty else sells(ctx, bond) match {
+      case Some(true) => Seq.empty
+      case Some(false) => Seq(ZcAuctionCheck.MayNotSell)
+      case None => Seq(ZcAuctionCheck.Unchecked)
+    }
 
   // ─── one spend: quote, or sign and send ────────────────────────────────────
 

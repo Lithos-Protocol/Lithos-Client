@@ -7,9 +7,10 @@ import api.LDPoolsApi
 import api.LithosApiErrors.{LithosBadRequest, LithosUnavailable}
 import api.models.LDNftLookupRequest
 import configs.NodeContext
+import org.ergoplatform.appkit.BlockchainContext
 import play.api.Configuration
 import play.api.libs.json.{JsObject, JsValue, Json}
-import transactions.batching.sigmafi.zc.{ZcResolver, ZcTracker}
+import transactions.batching.sigmafi.zc.{ZcBondTerms, ZcResolver, ZcTracker}
 import transactions.engine.execution.ZcWriteExecution
 import transactions.engine.wallet.EngineFunding
 import transactions.engine.{EngineIntent, TransactionEngine, ZcIntent}
@@ -23,17 +24,18 @@ import scala.util.{Failure, Success, Try}
 /** The ZC writes: each check runs here and signs nothing; each send is handed to the transaction engine. */
 @Singleton
 class ZcWrites(node: NodeContext, engine: ActorRef, tracker: ZcTracker, resolver: ZcResolver, config: Configuration,
-               system: ActorSystem, capability: Seq[String] => Set[String]) {
+               system: ActorSystem, capability: Seq[String] => Set[String],
+               sells: (BlockchainContext, ZcBondTerms) => Option[Boolean] = (_, _) => Some(true)) {
 
   @Inject def this(node: NodeContext, @Named("transaction-engine") engine: ActorRef, tracker: ZcTracker,
-                   resolver: ZcResolver, config: Configuration, system: ActorSystem, pools: LDPoolsApi) =
-    this(node, engine, tracker, resolver, config, system, ZcWrites.provisionNfts(pools) _)
+                   resolver: ZcResolver, config: Configuration, system: ActorSystem, pools: LDPoolsApi, auctions: ZcAuctionCheck) =
+    this(node, engine, tracker, resolver, config, system, ZcWrites.provisionNfts(pools) _, auctions.sells _)
 
   def this(node: NodeContext, engine: ActorRef, tracker: ZcTracker, resolver: ZcResolver, config: Configuration,
            system: ActorSystem) = this(node, engine, tracker, resolver, config, system, (_: Seq[String]) => Set.empty[String])
 
   private lazy val checks = new ZcWriteExecution(node, EngineFunding(engine, EngineFunding.AskTimeout, system.dispatcher),
-    tracker, resolver, capability = capability)
+    tracker, resolver, capability = capability, sells = sells)
 
   private def body(b: Option[JsValue]): JsObject =
     b.flatMap(_.asOpt[JsObject]).getOrElse(throw LithosBadRequest("the body must be a JSON object"))

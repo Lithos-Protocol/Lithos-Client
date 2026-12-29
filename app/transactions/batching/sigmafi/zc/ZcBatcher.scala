@@ -30,8 +30,7 @@ import javax.inject.{Inject, Named}
  * Serves candidate blocks fee-less (offer matches, maturity and early oracle bond liquidations, share/wrap mints,
  * vault pulls, expiry refunds and paid storage-rent refreshes), superseding competing mempool spends and sending
  * every fee to the block's holding top-up. When `broadcast` is enabled, broadcasts eligible work once
- * `broadcastAfterBlocks` have passed. Only token collateral that needs two swaps spends wallet boxes
- * ([[ZcFundedPurchase]]). Both work boxes that have not confirmed yet
+ * `broadcastAfterBlocks` have passed. Only [[ZcFundedPurchase]] spends wallet boxes, and it ships off. Both work boxes that have not confirmed yet
  * ([[ZcUnconfirmed]]).
  */
 class ZcBatcher(nodeContext: NodeContext,
@@ -563,7 +562,7 @@ class ZcBatcher(nodeContext: NodeContext,
   private def sellHeld(ctx: BlockchainContext, observed: CompleteMempool.Observation, start: Map[String, ArbPoolEntry], height: Int,
                        excluded: Set[String]): Map[String, ArbPoolEntry] = {
     val fee = Parameters.MinFee
-    if (!looked) Try(walletCollateral()) match {
+    if (!looked && settings.collateralArb.maxErgIn > 0L) Try(walletCollateral()) match {
       case Success(found) =>
         bought ++= found.filterNot(h => bought.contains(h.box.boxId)).map(h => h.box.boxId -> ((h, None, 0L)))
         looked = true

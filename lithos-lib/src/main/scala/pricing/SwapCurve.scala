@@ -36,6 +36,9 @@ object SwapCurve {
   /** ErgoDEX's fee denominator, on both pool shapes. */
   final val ErgoDexFeeDenominator: Long = 1000L
 
+  /** MewFinance's fee denominator, on both pool shapes. */
+  final val MewFeeDenominator: Long = 10000L
+
   /** LithosDex's fee denominator, for the dex fee and both side fees. */
   final val LithosDexFeeDenominator: Long = lithosdex.LDHelpers.FEE_DENOM
 
@@ -52,6 +55,21 @@ object SwapCurve {
     override def marginal(reserveIn: Long, reserveOut: Long): Double =
       if (reserveIn <= 0L || reserveOut <= 0L || feeNum <= 0L || feeNum > ErgoDexFeeDenominator) 0.0
       else reserveOut.toDouble * feeNum / (reserveIn.toDouble * ErgoDexFeeDenominator)
+  }
+
+  /** A MewFinance pool, either shape: `feeNum` over 10,000 taken on the curve, no side fee. */
+  final case class Mew(feeNum: Long) extends SwapCurve {
+    override def sideFee(amountIn: Long): Long = 0L
+
+    override def out(reserveIn: Long, reserveOut: Long, amountIn: Long): Long =
+      curveOut(reserveIn, reserveOut, amountIn, feeNum, MewFeeDenominator)
+
+    override def in(reserveIn: Long, reserveOut: Long, amountOut: Long): Option[Long] =
+      curveIn(reserveIn, reserveOut, amountOut, feeNum, MewFeeDenominator)
+
+    override def marginal(reserveIn: Long, reserveOut: Long): Double =
+      if (reserveIn <= 0L || reserveOut <= 0L || feeNum <= 0L || feeNum > MewFeeDenominator) 0.0
+      else reserveOut.toDouble * feeNum / (reserveIn.toDouble * MewFeeDenominator)
   }
 
   /**

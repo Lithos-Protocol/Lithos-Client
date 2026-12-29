@@ -18,9 +18,10 @@ import scala.concurrent.duration.Deadline
  *
  * The venues buy the collateral for the ERG or the token the purchase costs, so no wallet or stake box takes part and nothing but
  * their depth bounds its size. ErgoDEX and LithosDex V1 pools and the SigmaUSD bank all stand at input 0 and output 0, which
- * leaves room for one of them. LithosDex V2 pools name their own place, so any number may stand beside it, but a Lithos block
- * refuses their public swap: only broadcasts use them. The bank reads its receipt at output 1, which the gain is, and its oracle
- * at data input 0, where V2 pools have theirs, so those two never share a transaction.
+ * leaves room for one of them. LithosDex V2 and MewFinance pools name their own place, so any number may stand beside it. A Lithos
+ * block refuses a V2 pool's public swap, so only broadcasts use those; MewFinance pools trade in every block. The bank reads its
+ * receipt at output 1, which the gain is, and its oracle at data input 0, where V2 pools have theirs, so those two never share a
+ * transaction.
  *
  * What the collateral held beside what paid for it is sold by later transactions, each on the one before ([[resale]]).
  * A purchase this cannot pay for whole stays with [[ZcCollateralArb]], on the arb stake.
@@ -48,7 +49,8 @@ object ZcDirectSale {
   /** The output index of the gain. */
   private final val GainAt = 1
 
-  private def anywhere(pool: ArbPool): Boolean = pool.kind == ArbPoolKind.LithosDexV2
+  private def anywhere(pool: ArbPool): Boolean = pool.composable
+  private def isV2(pool: ArbPool): Boolean = pool.kind == ArbPoolKind.LithosDexV2
 
   /** Whether `pool` can pay for a purchase. */
   def isVenue(pool: ArbPool): Boolean = pool.kind != ArbPoolKind.ErgoDexCl
@@ -62,16 +64,16 @@ object ZcDirectSale {
     val (free, fixed) = plan.allSwaps.partition(s => anywhere(s.pool))
     val swaps = fixed ++ free
     val bank = fixed.exists(_.pool.kind == ArbPoolKind.SigmaUsdBank)
-    if (swaps.nonEmpty && swaps.size <= MaxSwaps && fixed.size <= 1 && !(bank && free.nonEmpty) && swaps.forall(s => isVenue(s.pool)) &&
+    if (swaps.nonEmpty && swaps.size <= MaxSwaps && fixed.size <= 1 && !(bank && free.exists(s => isV2(s.pool))) && swaps.forall(s => isVenue(s.pool)) &&
       swaps.map(_.pool.holder).distinct.size == swaps.size && plan.valuation.unpriced.size < MaxSpareTokens) Some(swaps)
     else None
   }
 
   /**
    * The best purchase on `book` at `height` that `venues` pay for whole in one transaction, leaving at least `minGain`, with
-   * the package transaction that made its box when `created` lists one. A purchase through V2 pools has to beat one without.
-   * Buying the token owed and selling the collateral both take the pool that pays most, which may be two that cannot stand together,
-   * so with V2 pools each side is also tried on those alone.
+   * the package transaction that made its box when `created` lists one. A purchase through pools that stand anywhere has to beat one
+   * without. Buying the token owed and selling the collateral both take the route that pays most, which may need two pools that
+   * cannot stand together, so each side is also tried on the others alone, and the sale in one swap.
    */
   def best(book: ZcBook, created: Seq[(String, ZcRecord)], venues: Map[String, ArbPool],
            resolveScript: ZcRecord => Option[Contract], height: Int, minGain: Long, minLegProceeds: Long, excluded: Set[String],
@@ -83,15 +85,16 @@ object ZcDirectSale {
       else ZcCollateralArb.bestPlan(book, created, pools, resolveScript, height, AnyCost, math.max(minGain, ArbStage.MinProfitOutput),
         slots = 1 + swaps, minLegProceeds, excluded, admit = swapsOf(_).isDefined, deadline = deadline, direct = true)
     val plans = through(fixed, 1).toVector ++
-      (if (free.isEmpty) None else (Seq(free, usable) ++ currencies(book).flatMap { id =>
+      (if (free.isEmpty) None else (Seq(free, usable) ++ currencies(book, created).flatMap { id =>
         val (buys, sells) = fixed.partition { case (_, p) => p.x.isErg && p.y == ArbAsset.token(id) }
-        Seq(free ++ buys, free ++ sells)
+        Seq(free ++ buys, free ++ sells, free ++ sells.filter(_._2.x.isErg))
       }).distinct.flatMap(through(_, MaxSwaps)))
     plans.reduceLeftOption((a, b) => if (b._1.netProfit > a._1.netProfit) b else a)
   }
 
-  /** The tokens that what `book` has for sale is paid in. */
-  private def currencies(book: ZcBook): Vector[String] = book.boxes.valuesIterator.map(_.record).flatMap {
+  /** The tokens that what `book` and `created` have for sale is paid in. */
+  private def currencies(book: ZcBook, created: Seq[(String, ZcRecord)]): Vector[String] =
+    (book.boxes.valuesIterator.map(_.record) ++ created.iterator.map(_._2)).flatMap {
     case b: ZcBond => b.market.tokenId
     case s: ZcSeriesSlot if s.auctioning => s.market.tokenId
     case l: ZcLot => l.market.tokenId
@@ -112,7 +115,7 @@ object ZcDirectSale {
            gainTo: Contract, minerFee: Long, height: Int, minGain: Long, resell: Set[String] = Set.empty): Bought = {
     val planned = swapsOf(plan).getOrElse(throw new IllegalArgumentException("one transaction cannot hold the purchase's swaps"))
     require(target.id.toString == plan.target.boxId, s"ZC box ${plan.target.boxId} reads back as ${target.id}")
-    val signing = if (planned.exists(s => anywhere(s.pool))) LD2CandidateContext.admission(ctx) else ctx
+    val signing = if (planned.exists(s => isV2(s.pool))) LD2CandidateContext.admission(ctx) else ctx
     val venues = planned.zipWithIndex.map { case (swap, i) =>
       val box = venueOf(swap.pool.nft)
       require(box.id.toString == swap.pool.boxId, s"swap priced against ${swap.pool.boxId}, not ${box.id}")

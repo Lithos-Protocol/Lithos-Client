@@ -57,7 +57,8 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
                     bondOwnedByMe: Boolean = true,
                     capability: Seq[String] => Set[String] = _ => Set.empty,
                     more: Seq[NodeBox] = Seq.empty, minted: Map[String, IndexedBox] = Map.empty,
-                    units: Option[(String, Long)] = None): World = {
+                    units: Option[(String, Long)] = None,
+                    sells: ZcBondTerms => Option[Boolean] = _ => Some(true)): World = {
     val c = new ScriptedChain
     val (ctx0, _, wallet) = FakeNodeContext(c.api)
     val ownHash = Hex.toHexString(wallet.contract.hashedPropBytes)
@@ -106,7 +107,7 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     eventually(t.view.map(_.book.height) shouldBe Some(h))
     val r = new ZcResolver(() => c.api, t)
     val exec = new ZcWriteExecution(ctx0, EngineFunding(null, 1.second, ExecutionContext.global), t, r,
-      capability = capability) {
+      capability = capability, sells = (_, b) => sells(b)) {
       override protected def mempoolSnapshot(): CompleteMempool.Snapshot = {
         val spentInMempool = (if (orderSpentInMempool) Seq(order.boxId) else Seq.empty[String]) ++
           (if (bondSpentInMempool) Seq(bond.boxId) else Seq.empty[String])
@@ -365,6 +366,24 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     val said = notes(w.exec.createOrder(body, send = false), "warnings").mkString(" ")
     said should (include("you must hold LIT again before maturity") and include("nothing if no buyer comes") and include("able to unlock it"))
     notes(w.exec.createOrder(body ++ Json.obj("market" -> "ERG"), send = false), "warnings").mkString should not include "you must hold"
+  }
+
+  "Collateral its pools would not take" should "be named to whoever pledges it and whoever lends against it" in {
+    def said(sells: Option[Boolean]): Seq[Seq[String]] = {
+      var asked = Vector.empty[ZcBondTerms]
+      val w = world(sells = b => { asked :+= b; sells })
+      val h = w.order.creationHeight
+      val body = Json.obj("market" -> "RSN", "pricing" -> "fixed", "principal" -> "1000", "repayment" -> "1100",
+        "timing" -> Json.obj("mode" -> "fixed", "maturity" -> (h + 50000), "exact" -> true),
+        "collateral" -> Json.obj("nanoErg" -> "3000000000"), "rule" -> Json.obj("kind" -> "maturity"))
+      val quotes = Seq(w.exec.createOrder(body, send = false), w.exec.fillOrder(w.order.boxId, Json.obj(), send = false))
+      quotes.foreach(notes(_, "refusals") shouldBe empty)
+      asked.map(b => (b.market, b.repayment, b.collateralErg)) shouldBe Vector((ZcMarket.Rsn, 1100L, 3 * Erg), (ZcMarket.Erg, 1100000000L, 3 * Erg))
+      quotes.map(notes(_, "warnings").filter(_.contains("sell at auction")))
+    }
+    said(Some(false)) shouldBe Seq.fill(2)(Seq("This collateral may not sell at auction"))
+    said(None) shouldBe Seq.fill(2)(Seq("Could not check whether this collateral would sell at auction"))
+    said(Some(true)) shouldBe Seq.fill(2)(Nil)
   }
 
   "Shares of a token loan" should "warn when their vault can auction the collateral again, and only there" in {

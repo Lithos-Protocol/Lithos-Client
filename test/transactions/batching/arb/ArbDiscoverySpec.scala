@@ -58,6 +58,23 @@ class ArbDiscoverySpec extends AnyFlatSpec with Matchers {
     found.cut shouldBe false
   }
 
+  it should "keep MewFinance pools for collateral alone: no cycle or grid goes through one" in {
+    val (mew, mewT2T) = nodeContext.getClient.execute(ctx => (mewPool(ctx, id(6), id(101), 900 * Erg, 1000000000000L),
+      mewTokenPool(ctx, id(7), id(101), Rsn, 1000000000000L, 10000L)))
+    val found = discover(TrackedPools.seeded(tip, "h", tracked.boxes.values.toSeq ++ Seq(mew, mewT2T).map(shapes.read(_, tip - 5).get), cut = false))
+    Seq(id(6), id(7)).foreach { nft =>
+      found.parsed(nft).pool.kind shouldBe (if (nft == id(6)) ArbPoolKind.MewNative else ArbPoolKind.MewToken)
+      found.pools.keySet should not contain nft
+    }
+    found.routes shouldBe discover(tracked).routes
+    // The next box is told apart by its contract and NFT
+    val next = nodeContext.getClient.execute(mewPool(_, id(6), id(101), 901 * Erg, 1000000000000L))
+    nodeContext.getClient.execute { ctx =>
+      found.parsed(id(6)).read(ctx, next).map(_.boxId) shouldBe Some(next.boxId)
+      found.parsed(id(6)).read(ctx, mewPool(ctx, id(8), id(101), 901 * Erg, 1000000000000L)) shouldBe None
+    }
+  }
+
   it should "leave out a LithosDex pool whose vault does not stand, cache missing vaults for their TTL, and read a standing vault once" in {
     var reads = 0
     val noCanonical: PoolDeployment => Boolean = {

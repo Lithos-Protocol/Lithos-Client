@@ -6929,7 +6929,8 @@ paths:
       summary: Create an order (quote)
       description: >
         What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers
-        200 with its `refusals`.
+        200 with its `refusals`. `warnings` say `This collateral may not sell at auction` when no single
+        transaction through the pools could pay the debt with it after a default. Only the check says so.
       operationId: checkCreateZcOrder
       tags:
         - sigmafi-zc
@@ -7166,7 +7167,8 @@ paths:
       summary: Fill an order (quote)
       description: >
         What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers
-        200 with its `refusals`.
+        200 with its `refusals`. `warnings` say `This collateral may not sell at auction` when no single
+        transaction through the pools could pay the debt with it after a default. Only the check says so.
       operationId: checkFillZcOrder
       tags:
         - sigmafi-zc

@@ -12,6 +12,7 @@ import org.scalatestplus.mockito.MockitoSugar
 import support.{ErgoDexFixtures, ErgoDexTokenFixtures, LDNodeFixtures}
 import transactions.batching.ergodex.ErgoDexPool
 import transactions.batching.lithosdex.LDDeployments
+import transactions.batching.mew.MewPool
 import work.lithos.mutations.{InputUTXO, Token, UTXO}
 
 import scala.collection.JavaConverters._
@@ -59,7 +60,13 @@ class ArbLegSpec extends AnyFlatSpec with Matchers with MockitoSugar {
       box => LithosDexT2TArbPool(lithosdex.LDT2TLiquidityPool(box.toInputUTXO(ctx)), contracts, box.boxId), xIn)
   }
 
-  /** Every recorded swap: two ErgoDEX native, two ErgoDEX token pool, two of each LithosDex kind. */
+  private def mew(name: String, xIn: Boolean): Trade = {
+    val (before, after) = recorded(name)
+    val parse = (box: NodeBox) => MewArbPool(MewPool.parse(box).get): ArbPool
+    Trade(name, before, after, _ => parse(before), parse, xIn)
+  }
+
+  /** Every recorded swap: two ErgoDEX native, two ErgoDEX token pool, two of each LithosDex and MewFinance kind. */
   private def trades(ctx: BlockchainContext): Seq[Trade] = {
     val nativeSell = ergoDex(ErgoDexFixtures.Sell.poolBox, ErgoDexFixtures.Sell.poolBox.copy(
       value = ErgoDexFixtures.Sell.poolErgAfter,
@@ -77,7 +84,9 @@ class ArbLegSpec extends AnyFlatSpec with Matchers with MockitoSugar {
       "ergodex token pool, Y in")
     Seq(nativeSell, nativeBuy, tokenX, tokenY,
       lithosDex(ctx, "ld-n2t-x-in", xIn = true), lithosDex(ctx, "ld-n2t-y-in", xIn = false),
-      lithosDexT2T(ctx, "ld-t2t-x-in", xIn = true), lithosDexT2T(ctx, "ld-t2t-y-in", xIn = false))
+      lithosDexT2T(ctx, "ld-t2t-x-in", xIn = true), lithosDexT2T(ctx, "ld-t2t-y-in", xIn = false),
+      mew("mew-n2t-x-in", xIn = true), mew("mew-n2t-y-in", xIn = false),
+      mew("mew-t2t-x-in", xIn = true), mew("mew-t2t-y-in", xIn = false))
   }
 
   private def registersOf(box: NodeBox): Seq[String] =
@@ -94,7 +103,7 @@ class ArbLegSpec extends AnyFlatSpec with Matchers with MockitoSugar {
 
   "A direct swap" should "price every recorded mainnet trade to the unit, on every pool kind and in both directions" in {
     nodeContext.getClient.execute { ctx =>
-      trades(ctx).map(t => t.parsed(t.before).kind).distinct.size shouldBe 4
+      trades(ctx).map(t => t.parsed(t.before).kind).distinct.size shouldBe 6
       trades(ctx).foreach { t =>
         withClue(t.name) {
           val pool = t.parsed(t.before)
@@ -172,6 +181,8 @@ class ArbLegSpec extends AnyFlatSpec with Matchers with MockitoSugar {
     case ErgoDexArbPool(state) =>
       swap.copy(amountOut = swap.amountOut + 1,
         after = ErgoDexArbPool(state.afterSwap(swap.amountIn, swap.amountOut + 1, swap.xIn)))
+    case MewArbPool(state) =>
+      swap.copy(amountOut = swap.amountOut + 1, after = MewArbPool(state.traded(swap.amountIn, swap.amountOut + 1, swap.xIn).get))
     case p @ LithosDexArbPool(state, _, _) =>
       val q = state.simSwap(swap.amountIn, swap.xIn)
       swap.copy(amountOut = q.amountOut + 1, after = p.copy(state = state.afterSwap(q.copy(amountOut = q.amountOut + 1))))

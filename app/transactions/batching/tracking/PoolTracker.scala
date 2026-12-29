@@ -10,6 +10,7 @@ import org.slf4j.{Logger, LoggerFactory}
 import state.synchronization.CanonicalBlockSource
 import sigmausd.SigmaUsdContracts
 import transactions.batching.ergodex.ErgoDexContracts
+import transactions.batching.mew.MewContracts
 
 import javax.inject.{Inject, Singleton}
 import scala.concurrent.duration._
@@ -240,6 +241,10 @@ object PoolTracker {
       ("ErgoDEX native pool script", false, p => api.unspentBoxesByErgoTree(ErgoDexContracts.NativePoolErgoTree, p,
         SortDirection.Desc, MempoolOptions.ConfirmedOnly)),
       ("ErgoDEX token pool script", false, p => api.unspentBoxesByErgoTree(ErgoDexContracts.TokenPoolErgoTree, p,
+        SortDirection.Desc, MempoolOptions.ConfirmedOnly)),
+      ("MewFinance ERG pool script", false, p => api.unspentBoxesByErgoTree(MewContracts.NativePoolErgoTree, p,
+        SortDirection.Desc, MempoolOptions.ConfirmedOnly)),
+      ("MewFinance token pool script", false, p => api.unspentBoxesByErgoTree(MewContracts.TokenPoolErgoTree, p,
         SortDirection.Desc, MempoolOptions.ConfirmedOnly)),
       ("LithosDex ERG pool template", true, p => api.unspentBoxesByTemplateHash(shapes.n2tTemplateHash, p,
         SortDirection.Desc, MempoolOptions.ConfirmedOnly)),

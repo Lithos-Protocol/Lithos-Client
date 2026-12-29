@@ -16,6 +16,7 @@ import sigmafi.zc.{ZcContracts, ZcExpression}
 import transactions.batching.ergodex.{ErgoDexContracts, ErgoDexExecution, ErgoDexOrder, ErgoDexPool, MachinaOrder}
 import transactions.batching.forwards.DFBoxes
 import transactions.batching.lithosdex.{DexContracts, LDDeployments, LDT2TOrder, LithosDexOrder}
+import transactions.batching.mew.MewContracts
 import transactions.batching.sigmafi.zc._
 import work.lithos.mutations.Contract
 
@@ -563,12 +564,13 @@ private[stats] object BatchingStatistics {
 
   /**
    * The NFT that names a pool an arb leg may swap through, and where the box holds it: the first token at one unit for
-   * ErgoDEX and LithosDex pools and CL positions, the third for the SigmaUSD bank.
+   * ErgoDEX, LithosDex and MewFinance pools and CL positions, the third for the SigmaUSD bank.
    */
   private def arbPoolNft(pool: TxOutput, network: NetworkType): Option[(String, Int)] =
     if (pool.ergoTree.equalsIgnoreCase(SigmaUsdContracts.BankErgoTree))
       pool.assets.lift(2).filter(t => t.id.toString == SigmaUsdContracts.BankNft && t.amount == 1L).map(_ => SigmaUsdContracts.BankNft -> 2)
-    else if (poolProtocol(pool, network).isDefined || pool.ergoTree.equalsIgnoreCase(ErgoDexClContracts.PositionErgoTree))
+    else if (poolProtocol(pool, network).isDefined || pool.ergoTree.equalsIgnoreCase(ErgoDexClContracts.PositionErgoTree) ||
+      pool.ergoTree == MewContracts.NativePoolErgoTree || pool.ergoTree == MewContracts.TokenPoolErgoTree)
       pool.assets.headOption.filter(_.amount == 1L).map(_.id.toString -> 0)
     else None
 

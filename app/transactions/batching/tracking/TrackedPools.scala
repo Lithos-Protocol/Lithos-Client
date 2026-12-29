@@ -9,6 +9,7 @@ import transactions.batching.ergodex.{ErgoDexContracts, ErgoDexPool}
 import ergodexcl.ErgoDexClContracts
 import sigmausd.SigmaUsdContracts
 import transactions.batching.lithosdex.{DexContracts, LDDeployments}
+import transactions.batching.mew.{MewContracts, MewPool}
 
 import scala.util.Try
 
@@ -23,6 +24,8 @@ object PoolDeployment {
   case object ErgoDexToken extends PoolDeployment
   final case class LithosDexNative(contracts: LDContracts) extends PoolDeployment
   final case class LithosDexToken(contracts: LDT2TContracts) extends PoolDeployment
+  /** A MewFinance pool, ERG/token or token/token. */
+  case object Mew extends PoolDeployment
   case object ErgoDexCl extends PoolDeployment
   case object ErgoDexClConfig extends PoolDeployment
   case object SigmaUsdBank extends PoolDeployment
@@ -52,12 +55,12 @@ final case class TrackedBox(box: NodeBox, inclusionHeight: Int, deployment: Pool
 }
 
 /**
- * Says whether a box is a pool this client tracks: at an ErgoDEX pool script and parsing as that shape, or at a
+ * Says whether a box is a pool this client tracks: at an ErgoDEX or MewFinance pool script and parsing as that shape, or at a
  * LithosDex pool template and verified as the deployment its own ids build. On mainnet also ErgoDEX CL positions, at
  * the pinned position script with their NFT first at one unit, and the box holding the CL config token, whatever script
  * it is at; the SigmaUSD bank, at its pinned script holding its NFT, and the box holding its oracle pool's NFT, whatever
- * script it is at. No node reads; a vault's standing is the consumer's to check. ErgoDEX boxes kept share one copy of
- * their script's tree.
+ * script it is at. No node reads; a vault's standing is the consumer's to check. ErgoDEX and MewFinance boxes kept share one
+ * copy of their script's tree.
  */
 final class PoolShapes(val network: NetworkType) {
 
@@ -78,6 +81,9 @@ final class PoolShapes(val network: NetworkType) {
     else if (tree == ErgoDexContracts.TokenPoolErgoTree)
       ErgoDexPool.token(box).map(_ => TrackedBox(box.copy(ergoTree = ErgoDexContracts.TokenPoolErgoTree), height,
         PoolDeployment.ErgoDexToken))
+    else if (tree == MewContracts.NativePoolErgoTree || tree == MewContracts.TokenPoolErgoTree)
+      MewPool.parse(box).map(p => TrackedBox(box.copy(ergoTree = if (p.xId.isEmpty) MewContracts.NativePoolErgoTree
+        else MewContracts.TokenPoolErgoTree), height, PoolDeployment.Mew))
     else if (tree.endsWith(n2tTemplateHex)) {
       val assets = box.assets.map(a => a.tokenId -> a.amount)
       val contracts =

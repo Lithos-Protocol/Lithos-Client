@@ -39,8 +39,8 @@ object ZcFundedPurchase {
   private final val PaidAt = 2
   private final val Tag = "lithos-zc-collateral".getBytes(UTF_8)
 
-  /** Whether a purchase or its sale may go through `pool`. A V2 pool stands beside another, so it is [[ZcDirectSale]]'s. */
-  def isVenue(pool: ArbPool): Boolean = ZcDirectSale.isVenue(pool) && !pool.legOnly
+  /** Whether a purchase or its sale may go through `pool`. One that stands beside another is [[ZcDirectSale]]'s. */
+  def isVenue(pool: ArbPool): Boolean = ZcDirectSale.isVenue(pool) && !pool.composable
 
   /** Collateral bought, in a box of this wallet's: `spent` nanoERG in all, `fee` of it to the miner, for the ZC box `source`. */
   final case class Held(box: NodeBox, tokenId: String, amount: Long, spent: Long, fee: Long, source: String)
@@ -76,7 +76,7 @@ object ZcFundedPurchase {
   }
 
   private def planned(arb: ZcArbPlan): Option[Plan] = for {
-    buy <- arb.acquireSwap if arb.target.market.tokenId.isDefined && buy.assetIn.isErg && isVenue(buy.pool)
+    Vector(buy) <- Some(arb.acquireSwaps) if arb.target.market.tokenId.isDefined && buy.assetIn.isErg && isVenue(buy.pool)
     Vector(sell) <- Some(arb.valuation.liquidations.flatMap(_.swaps))
     if sell.assetOut.isErg && isVenue(sell.pool) && sell.pool.holder != buy.pool.holder &&
       arb.valuation.unpriced.size < ZcDirectSale.MaxSpareTokens

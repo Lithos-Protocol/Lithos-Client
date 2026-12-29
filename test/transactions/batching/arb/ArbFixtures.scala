@@ -11,6 +11,7 @@ import sigma.ast.ErgoTree
 import support.LDNodeFixtures
 import transactions.batching.ergodex.{ErgoDexContracts, ErgoDexPool}
 import transactions.batching.lithosdex.{DexContracts, LDDeployments}
+import transactions.batching.mew.{MewContracts, MewPool}
 import work.lithos.mutations.{Contract, Token, UTXO}
 
 import scala.io.Source
@@ -57,6 +58,17 @@ object ArbFixtures {
         Token(ErgoId.create(y), yAmount)),
       Seq(ErgoValue.of(fee))), 0, nft)
 
+  /** A MewFinance ERG/token pool under `nft`. */
+  def mewPool(ctx: BlockchainContext, nft: String, token: String, erg: Long, tokens: Long, fee: Int = 9900): NodeBox =
+    LDNodeFixtures.nodeBox(ctx, UTXO(Contract(ErgoTree.fromHex(MewContracts.NativePoolErgoTree)), erg,
+      Seq(Token(ErgoId.create(nft), 1L), Token(lpOf(nft), LpHeld), Token(ErgoId.create(token), tokens)), Seq(ErgoValue.of(fee))), 0, nft)
+
+  /** A MewFinance token/token pool under `nft`: X then Y, with storage ERG no swap moves. */
+  def mewTokenPool(ctx: BlockchainContext, nft: String, x: String, y: String, xAmount: Long, yAmount: Long, fee: Int = 9900): NodeBox =
+    LDNodeFixtures.nodeBox(ctx, UTXO(Contract(ErgoTree.fromHex(MewContracts.TokenPoolErgoTree)), 1000000000L,
+      Seq(Token(ErgoId.create(nft), 1L), Token(lpOf(nft), LpHeld), Token(ErgoId.create(x), xAmount), Token(ErgoId.create(y), yAmount)),
+      Seq(ErgoValue.of(fee))), 0, nft)
+
   /** The canonical ERG:LIT pool with these reserves. */
   def canonicalPool(ctx: BlockchainContext, erg: Long, lit: Long): NodeBox =
     LDNodeFixtures.poolBox(ctx, erg, lit, txId = "c1" * 32)
@@ -89,7 +101,8 @@ object ArbFixtures {
   /** `box` as discovery would read it. */
   def entry(ctx: BlockchainContext, box: NodeBox): ArbPoolEntry = {
     val assets = box.assets.map(a => a.tokenId -> a.amount)
-    if (box.ergoTree == ErgoDexContracts.NativePoolErgoTree || box.ergoTree == ErgoDexContracts.TokenPoolErgoTree)
+    if (MewPool.parse(box).isDefined) ArbPoolEntry(MewArbPool(MewPool.parse(box).get), box)
+    else if (box.ergoTree == ErgoDexContracts.NativePoolErgoTree || box.ergoTree == ErgoDexContracts.TokenPoolErgoTree)
       ArbPoolEntry(ErgoDexArbPool(ErgoDexPool.parse(box).get), box)
     else if (box.ergoTree.equalsIgnoreCase(DexContracts(ctx).liquidityPool.ergoTreeHex))
       ArbPoolEntry(LithosDexArbPool(box.toInputUTXO(ctx), DexContracts(ctx)), box)

@@ -5,6 +5,7 @@ import node.MutationConversions._
 import node.model.NodeBox
 import org.ergoplatform.appkit.BlockchainContext
 import transactions.batching.ergodex.ErgoDexPool
+import transactions.batching.mew.MewPool
 import transactions.batching.tracking.{PoolDeployment, TrackedBox, TrackedPools}
 import utils.BoxMinimum
 
@@ -28,6 +29,7 @@ final case class ArbPoolEntry(pool: ArbPool, box: NodeBox) {
         else None
       case _ if !candidate.assets.headOption.exists(_.tokenId == nft) => None
       case _: ErgoDexArbPool => ErgoDexPool.parse(candidate).map(ErgoDexArbPool)
+      case _: MewArbPool => MewPool.parse(candidate).map(MewArbPool)
       case p: LithosDexArbPool => Some(LithosDexArbPool(candidate.toInputUTXO(ctx), p.contracts))
       case p: LithosDexT2TArbPool => Some(LithosDexT2TArbPool(candidate.toInputUTXO(ctx), p.contracts))
       case p: LithosDexV2ArbPool => p.at(candidate.toInputUTXO(ctx))
@@ -49,7 +51,7 @@ final case class ArbIndex(height: Int, pools: Map[String, ArbPoolEntry], routes:
 
 /**
  * Builds arb's pool index from the tracked pools: ErgoDEX native and token pools less denied ones and those
- * whose box is older than `maxPoolAgeBlocks`, LithosDex pools of both kinds whose vault stands, ErgoDEX CL positions
+ * whose box is older than `maxPoolAgeBlocks`, MewFinance pools, which no route passes through, LithosDex pools of both kinds whose vault stands, ErgoDEX CL positions
  * under the tracked config box while it lists the pinned swap script, and both sides of the SigmaUSD bank priced at the
  * tracked oracle box. CL positions and the bank are read again every time, since their config and oracle move without
  * them. LithosDex V2 pools come from the protected source, which authenticates them. Nothing is scanned; the only node
@@ -158,7 +160,7 @@ object ArbDiscovery {
   /** The index of `pools` without the two-leg routes between `rebated` ones. */
   private def routed(height: Int, pools: Seq[ArbPoolEntry], rebated: Set[String]): ArbIndex = {
     val distinct = pools.groupBy(_.nft).collect { case (_, Seq(only)) => only }.toVector.sortBy(e => (e.pool.kind.label, e.nft))
-    val (found, cut) = ArbRoutes.enumerate(distinct.map(_.pool), MaxRoutes)
+    val (found, cut) = ArbRoutes.enumerate(distinct.map(_.pool).filter(_.cycled), MaxRoutes)
     val routes = if (rebated.isEmpty) found else found.filterNot(r => r.hops.size == 2 && r.pools.subsetOf(rebated))
     val used = routes.iterator.flatMap(_.pools).toSet
     ArbIndex(height, distinct.filter(e => used.contains(e.nft)).map(e => e.nft -> e).toMap, routes, cut)
@@ -169,6 +171,7 @@ object ArbDiscovery {
     val box = tracked.box
     val pool: Option[ArbPool] = tracked.deployment match {
       case PoolDeployment.ErgoDexNative | PoolDeployment.ErgoDexToken => ErgoDexPool.parse(box).map(ErgoDexArbPool)
+      case PoolDeployment.Mew => MewPool.parse(box).map(MewArbPool)
       case PoolDeployment.LithosDexNative(c) => Some(LithosDexArbPool(box.toInputUTXO(ctx), c))
       case PoolDeployment.LithosDexToken(c) => Some(LithosDexT2TArbPool(box.toInputUTXO(ctx), c))
       case PoolDeployment.ErgoDexCl | PoolDeployment.ErgoDexClConfig | PoolDeployment.SigmaUsdBank |

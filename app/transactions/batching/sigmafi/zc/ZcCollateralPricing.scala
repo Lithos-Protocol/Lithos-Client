@@ -37,6 +37,13 @@ final case class BankAssetLiquidation(tokenId: String, amount: Long, swap: ArbSw
   override def swaps: Vector[ArbSwap] = Vector(swap)
 }
 
+/** Swaps in order that turn `amountIn` nanoERG into the token a purchase is paid in: one, or two through a token between. */
+final case class ZcAcquisition(swaps: Vector[ArbSwap]) {
+  require(swaps.nonEmpty && swaps.head.assetIn.isErg, "a token is bought with ERG")
+  def amountIn: Long = swaps.head.amountIn
+  def legs: Int = swaps.size
+}
+
 /**
  * Evaluates and plans the conversion of a single collateral token into ERG against live pool states.
  *
@@ -187,19 +194,36 @@ final case class ZcPoolIndex(pools: Map[String, ArbPool],
   }
 
   /** Cheapest ERG -> `tokenId` swap for `amountOut` (direct ERG pools or bank mint). A V2 pool may pay a unit or so more. */
-  def acquireToken(tokenId: String, amountOut: Long): Option[(ArbSwap, ZcPoolIndex)] =
-    if (amountOut <= 0L) None
+  private def bought(asset: ArbAsset, amountOut: Long): Option[ArbSwap] =
+    (directByAsset.getOrElse(asset, Vector.empty).iterator.take(AmmAssetPricer.MaxPoolsPerAsset) ++
+      bankByAsset.getOrElse(asset, Vector.empty).iterator).flatMap(_.swapAtLeast(amountOut, xIn = true))
+      .foldLeft(Option.empty[ArbSwap]) { (best, s) =>
+        if (best.forall(b => s.amountIn < b.amountIn || (s.amountIn == b.amountIn && s.pool.nft < b.pool.nft))) Some(s) else best
+      }
+
+  /**
+   * The ways worth trying to buy `amountOut` of `tokenId` with ERG in at most `maxLegs` swaps, dearest first: the cheapest single
+   * swap, and the cheapest through a token between when that costs less. Which is better depends on the swaps the sale then has left.
+   */
+  def acquisitions(tokenId: String, amountOut: Long, maxLegs: Int): Vector[(ZcAcquisition, ZcPoolIndex)] =
+    if (amountOut <= 0L || maxLegs < 1) Vector.empty
     else {
       val target = ArbAsset.token(tokenId)
-      val candidates = directByAsset.getOrElse(target, Vector.empty).iterator ++
-        bankByAsset.getOrElse(target, Vector.empty).iterator
-      candidates.flatMap(_.swapAtLeast(amountOut, xIn = true))
-        .foldLeft(Option.empty[ArbSwap]) { (best, s) =>
-          if (best.forall(b => s.amountIn < b.amountIn || (s.amountIn == b.amountIn && s.pool.nft < b.pool.nft)))
-            Some(s)
-          else best
-        }.map(s => s -> moved(s.after))
+      val one = bought(target, amountOut).map(s => ZcAcquisition(Vector(s)))
+      val two = if (maxLegs < 2) None
+        else t2tByAsset.getOrElse(target, Vector.empty).iterator.take(AmmAssetPricer.MaxPoolsPerAsset)
+          .flatMap(p => p.swapAtLeast(amountOut, xIn = p.y == target))
+          .flatMap(second => bought(second.assetIn, second.amountIn).map(first => ZcAcquisition(Vector(first, second))))
+          .foldLeft(Option.empty[ZcAcquisition]) { (best, a) =>
+            if (best.forall(b => a.amountIn < b.amountIn || (a.amountIn == b.amountIn &&
+              a.swaps.last.pool.nft < b.swaps.last.pool.nft))) Some(a) else best
+          }.filter(a => one.forall(a.amountIn < _.amountIn))
+      (one.toVector ++ two).map(a => a -> a.swaps.foldLeft(this)((idx, s) => idx.moved(s.after)))
     }
+
+  /** The cheapest of [[acquisitions]]. */
+  def acquireToken(tokenId: String, amountOut: Long, maxLegs: Int = 1): Option[(ZcAcquisition, ZcPoolIndex)] =
+    acquisitions(tokenId, amountOut, maxLegs).lastOption
 }
 
 object ZcPoolIndex {
@@ -215,8 +239,11 @@ object ZcPoolIndex {
       else if (p.x.isErg) add(direct, p.y, p)
       else { add(t2t, p.x, p); add(t2t, p.y, p) }
     }
-    ZcPoolIndex(pools, direct.map { case (k, v) => k -> v.toVector }.toMap,
-      t2t.map { case (k, v) => k -> v.toVector }.toMap,
+    // Only the first few pools of an asset are read, so the deepest go first: anyone may open any number of empty ones
+    def deepest(m: scala.collection.mutable.HashMap[ArbAsset, scala.collection.mutable.ArrayBuffer[ArbPool]]) =
+      m.map { case (k, v) => k -> (if (v.size <= AmmAssetPricer.MaxPoolsPerAsset) v.toVector
+        else v.sortBy(p => (-ZcCollateralArb.poolReserve(p, xSide = p.x == k), p.nft)).toVector) }.toMap
+    ZcPoolIndex(pools, deepest(direct), deepest(t2t),
       bank.map { case (k, v) => k -> v.toVector }.toMap)
   }
 }

@@ -85,7 +85,7 @@ object ArbMachina {
   def gridCycle(order: MachinaOrder, all: Iterable[ArbPool]): Option[GridCycle] =
     order.base.filter(_ => order.kind == MachinaKind.TokenGrid).flatMap { id =>
       val base = ArbAsset.token(id)
-      val pools = all.filterNot(_.legOnly)
+      val pools = all.filter(p => !p.legOnly && p.cycled)
       pools.filter(p => p.x.isErg && p.y == base).toVector.sortBy(p => (-ergDepth(p), p.nft)).headOption.flatMap { erg =>
         pools.filter(p => !p.x.isErg && p.trades(base)).toVector
           .flatMap(pool => MachinaFill.best(order.routedThrough(pool.nft), pool))

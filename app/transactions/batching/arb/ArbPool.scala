@@ -6,6 +6,7 @@ import lithosdex.v2.{LD2CandidateContext, LD2PublicGate, LD2SwapMath, LD2Swaps}
 import lithosdex.{LDHelpers, LDLiquidityPool, LDT2TLiquidityPool}
 import transactions.batching.ergodex.ErgoDexPool
 import transactions.batching.lithosdex.{DexContracts, LDT2TExecution, LithosDexTransactions}
+import transactions.batching.mew.MewPool
 import mutations.NodeWallet
 import node.MutationConversions._
 import node.model.NodeBox
@@ -33,7 +34,7 @@ object ArbAsset {
   def token(id: String): ArbAsset = ArbAsset(Some(id.toLowerCase))
 }
 
-/** The pool kinds a leg can swap through: five AMM kinds, ErgoDEX CL positions and the SigmaUSD bank. */
+/** The pool kinds a leg can swap through: seven AMM kinds, ErgoDEX CL positions and the SigmaUSD bank. */
 sealed abstract class ArbPoolKind(val label: String)
 
 object ArbPoolKind {
@@ -42,6 +43,8 @@ object ArbPoolKind {
   case object LithosDexNative extends ArbPoolKind("lithosdex-n2t")
   case object LithosDexToken extends ArbPoolKind("lithosdex-t2t")
   case object LithosDexV2 extends ArbPoolKind("lithosdex-v2")
+  case object MewNative extends ArbPoolKind("mew-n2t")
+  case object MewToken extends ArbPoolKind("mew-t2t")
   case object ErgoDexCl extends ArbPoolKind("ergodex-cl")
   case object SigmaUsdBank extends ArbPoolKind("sigmausd-bank")
 }
@@ -106,7 +109,7 @@ sealed trait ArbPool {
 
   /**
    * This pool's input and successor for `swap` in a transaction that puts the successor at output `at`, or None where this
-   * kind cannot stand. Only a LithosDex V2 pool may stand anywhere: every other kind is input 0 with its successor at output 0.
+   * kind cannot stand. Only a [[composable]] pool may stand anywhere: every other is input 0 with its successor at output 0.
    */
   def placed(poolBox: InputUTXO, swap: ArbSwap, at: Int): Option[(InputUTXO, UTXO)] =
     if (at == 0) Some(input(poolBox) -> successor(poolBox, swap.after)) else None
@@ -152,6 +155,12 @@ sealed trait ArbPool {
 
   /** Whether only [[ArbLeg]] can spend this pool. Machina fills and ZC sales lay out their own spends and skip it. */
   def legOnly: Boolean = false
+
+  /** Whether the pool may stand at any input and output, so that others fit the same transaction. */
+  def composable: Boolean = false
+
+  /** Whether pool cycles and Machina fills may go through this pool. One left out is only for buying and selling ZC collateral. */
+  def cycled: Boolean = true
 }
 
 object ArbPool {
@@ -325,6 +334,54 @@ object LithosDexT2TArbPool {
     LithosDexT2TArbPool(LDT2TLiquidityPool(box), contracts, box.id.toString)
 }
 
+/** A MewFinance pool of either shape: an ERG/token pool's X is its ERG, and a token/token pool's ERG never moves. */
+final case class MewArbPool(state: MewPool) extends ArbPool {
+
+  override def kind: ArbPoolKind = if (state.xId.isDefined) ArbPoolKind.MewToken else ArbPoolKind.MewNative
+  override def nft: String = state.nft
+  override def boxId: String = state.boxId
+  override val x: ArbAsset = state.xId.fold(ArbAsset.Erg)(ArbAsset.token)
+  override val y: ArbAsset = ArbAsset.token(state.yId)
+  override def composable: Boolean = true
+  override def cycled: Boolean = false
+
+  private def sides(xIn: Boolean): (Long, Long) = if (xIn) (state.x, state.y) else (state.y, state.x)
+
+  private def swapped(amountIn: Long, amountOut: Long, xIn: Boolean): Option[ArbSwap] =
+    state.traded(amountIn, amountOut, xIn).map(next => ArbSwap(this, amountIn, xIn, amountOut, copy(state = next)))
+
+  override def quote(amountIn: Long, xIn: Boolean): Long = swap(amountIn, xIn).fold(0L)(_.amountOut)
+
+  override def marginal(xIn: Boolean): Double = { val (in, out) = sides(xIn); state.curve.marginal(in, out) }
+
+  override def swap(amountIn: Long, xIn: Boolean): Option[ArbSwap] = {
+    val (in, out) = sides(xIn)
+    if (amountIn <= 0L) None else swapped(amountIn, state.curve.out(in, out, amountIn), xIn)
+  }
+
+  override def swapFor(amountOut: Long, xIn: Boolean): Option[ArbSwap] = {
+    val (in, out) = sides(xIn)
+    state.curve.in(in, out, amountOut).flatMap(swapped(_, amountOut, xIn))
+  }
+
+  override def withBox(boxId: String): ArbPool = copy(state = state.copy(boxId = boxId))
+
+  override def placed(poolBox: InputUTXO, swap: ArbSwap, at: Int): Option[(InputUTXO, UTXO)] =
+    Some(poolBox.withCtxVar(0.toByte, ErgoValue.of(at)) -> successor(poolBox, swap.after))
+
+  override def input(poolBox: InputUTXO): InputUTXO = poolBox.withCtxVar(0.toByte, ErgoValue.of(0))
+
+  override def successor(poolBox: InputUTXO, after: ArbPool): UTXO = after match {
+    case MewArbPool(next) =>
+      require(next.nft == state.nft, s"the successor of pool ${state.nft} cannot hold pool ${next.nft}")
+      UTXO(poolBox.contract, if (state.xId.isDefined) poolBox.value else next.x,
+        Seq(Token(ErgoId.create(state.nft), 1L), Token(ErgoId.create(state.lpId), state.lp)) ++
+          state.xId.map(id => Token(ErgoId.create(id), next.x)) :+ Token(ErgoId.create(state.yId), next.y),
+        poolBox.registers)
+    case other => throw new IllegalArgumentException(s"a MewFinance pool cannot be succeeded by a ${other.kind.label} pool")
+  }
+}
+
 /**
  * A LithosDex V2 full-range pool or CL position at its public tier (`OpPublicSwap`), for a
  * non-Lithos block at `height`. `gate` supplies the data inputs Op 0 reads: emission box,
@@ -341,6 +398,7 @@ final case class LithosDexV2ArbPool(state: LD2Swaps.Pool,
 
   override def kind: ArbPoolKind = ArbPoolKind.LithosDexV2
   override def legOnly: Boolean = true
+  override def composable: Boolean = true
 
   override def quote(amountIn: Long, xIn: Boolean): Long = priced(amountIn, xIn).fold(0L)(_.amountOut)
 

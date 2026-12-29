@@ -494,7 +494,7 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
       }
     }))
     private val quiet = SigmaFiBatchingConfig.Default.copy(batching = SigmaFiBatchingConfig.Default.batching.copy(scanIntervalMs = 3600000L,
-      broadcast = false), collateralArb = tweak(configs.ZcCollateralArbConfig.Default))
+      broadcast = false), collateralArb = tweak(configs.ZcCollateralArbConfig.Default.copy(maxErgIn = 25 * Erg)))
     val ref: TestActorRef[ZcBatcher] = TestActorRef[ZcBatcher](Props(new ZcBatcher(live.node, quiet, servesCandidates = false, engine, live.tracker,
       live.resolver, useTrueProp = false, pools = Some(live.pools), fundingTimeout = 5.seconds) {
       override protected def sendPurchase(tx: ZcBatchTx, observed: CompleteMempool.Observation): Option[String] = { sold :+= tx; Some(answer(tx)) }
@@ -607,6 +607,12 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     val off = new Buyer(live, tweak = _.copy(maxErgIn = 0L))
     off.pass() shouldBe empty
     (off.bought, off.selections) shouldBe ((Vector.empty, 0))
+    // Nor is the wallet searched for what an earlier run left
+    val api = org.mockito.Mockito.mockingDetails(live.chain.api)
+    def searches: Int = api.getInvocations.toArray.count(_.toString.contains("walletUnspentBoxes"))
+    val before = searches
+    new Buyer(live, tweak = _ => configs.ZcCollateralArbConfig.Default).pass()
+    searches shouldBe before
     val torn = new Buyer(live)
     torn.busy = true
     torn.pass() shouldBe Set(one.boxId)
