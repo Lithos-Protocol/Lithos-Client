@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Batching and orders | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/configuration/batching"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Batching and orders | Lithos Client"><meta data-rh="true" name="description" content="Filling other people&#x27;s DEX orders for their executor fee, arbitrage in your own blocks, and the fees your own orders carry."><meta data-rh="true" property="og:description" content="Filling other people&#x27;s DEX orders for their executor fee, arbitrage in your own blocks, and the fees your own orders carry."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/configuration/batching"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/configuration/batching" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/configuration/batching" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.7e73c025.css">
-<script src="/assets/js/runtime~main.a09e2ab5.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.209988b6.js" defer="defer"></script>
 <script src="/assets/js/main.8bbb345b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -167,12 +167,11 @@ unconfirmed order its owner is taking back is left alone.</li>
 </ul>
 <p>Every 10 seconds, and again after each candidate rebuild, the client looks for new work to broadcast. It also
 sends again any transaction that a rebuild pushed out of your node&#x27;s mempool.</p>
-<p>Three things still wait for a confirmation:</p>
+<p>Two things still wait for a confirmation:</p>
 <ul>
 <li>A box whose transaction does not disclose its owner&#x27;s script.</li>
 <li>A broadcast that has to read an unconfirmed box without spending it, such as the sale of a bond made moments
 ago. Miners could reach the sale before the bond and drop it.</li>
-<li><a href="#buying-liquidated-collateral-in-any-block">Buying collateral</a> with your wallet&#x27;s ERG.</li>
 </ul>
 <p>To give Lithos blocks the work first, raise <code>broadcastAfterBlocks</code>. The client then broadcasts a box&#x27;s work only
 that many blocks after the box becomes eligible, so orders fill more slowly.</p>
@@ -185,21 +184,29 @@ transaction. In your own blocks this also needs <code>batching.arb.enabled</code
 <p>In your own blocks the work also needs <code>stratum.candidate.sources.sigmafi</code> and <code>sigmafi.zc.enabled = true</code>,
 both of which ship on. <strong>Mining &gt; Payments</strong> lists all ZC batching fees under SigmaFi (<code>sigmafi</code>).</p>
 <h3 class="anchor anchorWithStickyNavbar_LWe7" id="buying-liquidated-collateral-in-any-block">Buying liquidated collateral in any block<a href="#buying-liquidated-collateral-in-any-block" class="hash-link" aria-label="Direct link to Buying liquidated collateral in any block" title="Direct link to Buying liquidated collateral in any block">​</a></h3>
-<p>The <code>batching.sigmafi.collateralArb</code> block buys liquidated ZC collateral in every block, not only yours.
-The client looks for a ZC lot, Dutch vault auction, sale order, matured bond or
-defaulted series loan in the ERG market whose collateral one ErgoDEX or LithosDex ERG pool buys for more than it costs. It then sends one
-transaction that pays for the collateral and sells it to that pool together:</p>
+<p>The <code>batching.sigmafi.collateralArb</code> block buys ZC collateral that is for sale, in every block and not only yours.
+That covers matured bonds, defaulted series loans, Dutch vault auctions, lot auctions and sale orders. Each purchase
+pays for itself in one transaction: a pool buys the collateral, and what it pays goes to the lender and the borrower.</p>
 <ul>
-<li>Your wallet funds the transaction and gets the ERG back, with the profit, in the same transaction.</li>
-<li>The transaction lands whole or not at all, so your wallet never holds the collateral.</li>
-<li>Tokens no pool prices come to your wallet with the profit, valued at nothing.</li>
-<li>The profit is yours, not the pool&#x27;s, because the transaction is not part of a Lithos block.</li>
+<li><strong>It spends none of your boxes.</strong> The pools&#x27; depth is the only limit on the size of a purchase.</li>
+<li><strong>It lands whole or not at all.</strong> Each swap is priced on one exact pool box. If another swap moves that pool
+first, the transaction is dropped and planned again. It never fills at a worse price.</li>
+<li><strong>The profit is yours</strong>, not the pool&#x27;s, because the transaction is not part of a Lithos block.</li>
+<li><strong>It does not wait for confirmations.</strong> A purchase can build on a pool&#x27;s unconfirmed box.</li>
 </ul>
+<p>A purchase goes through at most one ErgoDEX pool, LithosDex V1 pool or the SigmaUSD bank. Any number of LithosDex V2
+pools may stand beside it, up to four swaps in all. V2 pools refuse these swaps in Lithos blocks, so such a purchase
+lands only in other blocks.</p>
+<p><strong>Collateral of several tokens.</strong> One token pays for the purchase, and later transactions sell the others. Each builds on
+the one before, so none can land without the purchase. The purchase can land without them: if a later sale is dropped, its
+tokens stay in your wallet and you carry their price. Tokens no pool prices also come to your wallet.</p>
 <p>The following settings control it:</p>
-<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>batching.sigmafi.collateralArb.broadcast</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Send these transactions at all. Also needs <code>batching.sigmafi.broadcast</code></td></tr><tr><td><code>batching.sigmafi.collateralArb.minReturnPercent</code></td><td>10</td><td>0 to 1000</td><td>Least net profit, after the 0.001 ERG miner fee, as a percentage of the ERG one transaction pays out</td></tr><tr><td><code>batching.sigmafi.collateralArb.minProfitNanoErg</code></td><td>10000000</td><td>1000000 to 1000000000000</td><td>Least net profit one transaction must leave (0.01 ERG)</td></tr><tr><td><code>batching.sigmafi.collateralArb.maxErgIn</code></td><td>10000000000</td><td>0 to 10000000000000</td><td>Most nanoERG one transaction takes from your wallet (10 ERG). <code>0</code> sends none</td></tr></tbody></table>
-<p>SigUSD markets, sales that need two pools, and collateral of several priced tokens stay in your own blocks,
-where <a href="#sigmafi-zc-collateral-arbitrage">SigmaFi ZC collateral arbitrage</a> can land several transactions
-together.</p>
+<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>batching.sigmafi.collateralArb.broadcast</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Send these transactions at all. Also needs <code>batching.sigmafi.broadcast</code></td></tr><tr><td><code>batching.sigmafi.collateralArb.minProfitNanoErg</code></td><td>10000000</td><td>1000000 to 1000000000000</td><td>Least net profit one purchase must leave after its miner fee (0.01 ERG), before any later sale</td></tr></tbody></table>
+<div class="theme-admonition theme-admonition-note admonition_xJq3 alert alert--secondary"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 14 16"><path fill-rule="evenodd" d="M6.3 5.69a.942.942 0 0 1-.28-.7c0-.28.09-.52.28-.7.19-.18.42-.28.7-.28.28 0 .52.09.7.28.18.19.28.42.28.7 0 .28-.09.52-.28.7a1 1 0 0 1-.7.3c-.28 0-.52-.11-.7-.3zM8 7.99c-.02-.25-.11-.48-.31-.69-.2-.19-.42-.3-.69-.31H6c-.27.02-.48.13-.69.31-.2.2-.3.44-.31.69h1v3c.02.27.11.5.31.69.2.2.42.31.69.31h1c.27 0 .48-.11.69-.31.2-.19.3-.42.31-.69H8V7.98v.01zM7 2.3c-3.14 0-5.7 2.54-5.7 5.68 0 3.14 2.56 5.7 5.7 5.7s5.7-2.55 5.7-5.7c0-3.15-2.56-5.69-5.7-5.69v.01zM7 .98c3.86 0 7 3.14 7 7s-3.14 7-7 7-7-3.12-7-7 3.14-7 7-7z"></path></svg></span>note</div><div class="admonitionContent_BuS1"><p>Client 1.1.2 removed <code>collateralArb.maxErgIn</code> and <code>collateralArb.minReturnPercent</code>, since a purchase no longer uses your
+ERG. If you set <code>maxErgIn = 0</code> to turn purchases off, set <code>collateralArb.broadcast = false</code> instead.</p></div></div>
+<p>A purchase that needs two pools which cannot share a transaction is not broadcast. One example is a token sold for ERG on
+one ErgoDEX pool, to buy SigUSD on another. It stays in your own blocks, on
+<a href="#sigmafi-zc-collateral-arbitrage">the arb stake</a>.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="arbitrage-in-your-own-blocks">Arbitrage in your own blocks<a href="#arbitrage-in-your-own-blocks" class="hash-link" aria-label="Direct link to Arbitrage in your own blocks" title="Direct link to Arbitrage in your own blocks">​</a></h2>
 <p>When one token trades at different prices in two pools, a cycle of swaps that starts and ends in ERG
 can return more ERG than it put in. The <code>batching.arb</code> block runs those cycles in your own blocks, and
@@ -227,7 +234,7 @@ explains. ERG you send to the address yourself is used as well, without a restar
 </ul>
 <p>The stake limits how large one cycle can be, not how many cycles a block holds, because each cycle
 hands the stake on to the next. The following settings control arbitrage:</p>
-<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>batching.arb.enabled</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Run arbitrage at all</td></tr><tr><td><code>batching.arb.stakeNanoErg</code></td><td>10000000000</td><td>100000000 to 10000000000000</td><td>ERG <code>autoReserve</code> sends to the arb address, and the most one cycle puts in</td></tr><tr><td><code>batching.arb.minProfitNanoErg</code></td><td>1000000</td><td>0 to 1000000000000</td><td>Least profit, in nanoERG, a cycle must leave to be built. Below 1000000 it acts as 1000000, since the profit needs a box of its own</td></tr><tr><td><code>batching.arb.autoReserve</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Send a stake from your wallet to the arb address when it holds none of full size</td></tr><tr><td><code>batching.arb.zcEnabled</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Evaluate and atomically arbitrage SigmaFi ZC lot auctions, Dutch/Selective share-vault auctions and non-priced sale orders on the arb stake. Requires <code>sigmafi.zc.enabled = true</code></td></tr><tr><td><code>batching.arb.zcMinProfitNanoErg</code></td><td>1000000</td><td>0 to 1000000000000</td><td>Least confirmed ERG profit a ZC collateral arb bundle must leave (floored at 1000000)</td></tr><tr><td><code>batching.arb.zcMaxCostNanoErg</code></td><td>0</td><td>0 to 10000000000000</td><td>Most nanoERG one ZC collateral arb bundle may commit from the stake (<code>0</code> uses <code>stakeNanoErg</code>)</td></tr><tr><td><code>batching.arb.zcMaxBundlesPerBlock</code></td><td>5</td><td>0 to 100</td><td>Most ZC collateral arb bundles built in one block, bounding slots used against DEX cycles</td></tr><tr><td><code>batching.arb.zcMinLegProceedsNanoErg</code></td><td>100000</td><td>0 to 1000000000000</td><td>Least nanoERG a single collateral token&#x27;s AMM liquidation must yield to be worth a swap leg; tokens yielding less are treated as unpriced (<code>0</code> ERG)</td></tr><tr><td><code>batching.arb.pendingSwaps</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Back-run swaps waiting in the mempool. See <a href="#arbitrage-behind-pending-swaps">Arbitrage behind pending swaps</a></td></tr></tbody></table>
+<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>batching.arb.enabled</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Run arbitrage at all</td></tr><tr><td><code>batching.arb.stakeNanoErg</code></td><td>10000000000</td><td>100000000 to 10000000000000</td><td>ERG <code>autoReserve</code> sends to the arb address, and the most one cycle puts in</td></tr><tr><td><code>batching.arb.minProfitNanoErg</code></td><td>1000000</td><td>0 to 1000000000000</td><td>Least profit, in nanoERG, a cycle must leave to be built. Below 1000000 it acts as 1000000, since the profit needs a box of its own</td></tr><tr><td><code>batching.arb.autoReserve</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Send a stake from your wallet to the arb address when it holds none of full size</td></tr><tr><td><code>batching.arb.zcEnabled</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Buy SigmaFi ZC collateral that is for sale in your own blocks. Requires <code>sigmafi.zc.enabled = true</code></td></tr><tr><td><code>batching.arb.zcMinProfitNanoErg</code></td><td>1000000</td><td>0 to 1000000000000</td><td>Least confirmed ERG profit a ZC collateral arb bundle must leave (floored at 1000000)</td></tr><tr><td><code>batching.arb.zcMaxCostNanoErg</code></td><td>0</td><td>0 to 10000000000000</td><td>Most nanoERG one purchase that needs the stake may commit from it (<code>0</code> uses <code>stakeNanoErg</code>). Purchases that pay for themselves have no limit</td></tr><tr><td><code>batching.arb.zcMaxBundlesPerBlock</code></td><td>5</td><td>0 to 100</td><td>Most ZC collateral arb bundles built in one block, bounding slots used against DEX cycles</td></tr><tr><td><code>batching.arb.zcMinLegProceedsNanoErg</code></td><td>100000</td><td>0 to 1000000000000</td><td>Least nanoERG a single collateral token&#x27;s AMM liquidation must yield to be worth a swap leg; tokens yielding less are treated as unpriced (<code>0</code> ERG)</td></tr><tr><td><code>batching.arb.pendingSwaps</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Back-run swaps waiting in the mempool. See <a href="#arbitrage-behind-pending-swaps">Arbitrage behind pending swaps</a></td></tr></tbody></table>
 <p>The client finds the stake by reading the arb address, so arbitrage needs the node&#x27;s extra index,
 <code>ergo.node.extraIndex = true</code>.</p>
 <p>Arbitrage runs only while all four of the following are on. All four ship on:</p>
@@ -310,19 +317,19 @@ is at least <code>batching.arb.minProfitNanoErg</code>. It takes two of the <cod
 needs a stake at the arb address. Statistics count it as an arbitrage cycle. Few such orders exist: an order
 whose ERG cannot cover the box its fill must create is never filled.</p>
 <h3 class="anchor anchorWithStickyNavbar_LWe7" id="sigmafi-zc-collateral-arbitrage">SigmaFi ZC collateral arbitrage<a href="#sigmafi-zc-collateral-arbitrage" class="hash-link" aria-label="Direct link to SigmaFi ZC collateral arbitrage" title="Direct link to SigmaFi ZC collateral arbitrage">​</a></h3>
-<p>With <code>batching.arb.zcEnabled</code> and <code>sigmafi.zc.enabled</code> on, arbitrage also evaluates open SigmaFi ZC <strong>Lot
-Auctions</strong>, <strong>Dutch Auction Vaults</strong> (state 1 floor and state 4 excess), and <strong>non-priced Sale Orders</strong> across
-both ERG and SigUSD markets on the arb stake, candidate-only (never broadcast):</p>
-<ol>
-<li>On SigUSD-denominated targets, the first leg acquires the exact SigUSD needed via the cheapest ERG→SigUSD
-AMM pool.</li>
-<li>The purchase leg buys the ZC lot, vault or sale order on the stake (spending confirmed boxes or newly created
-vault boxes left by <code>ZcBatcher</code> in the same block).</li>
-<li>Each priced fungible collateral token is liquidated into ERG through 1-hop or 2-hop ErgoDEX and LithosDex AMM
-pools in the same block, tracking live pool reserves sequentially so shared pools never double-count liquidity.</li>
-<li>Every bundle re-verifies on its signed outputs that the exact arb stake returns whole with zero tokens and
-that net ERG profit clears <code>batching.arb.zcMinProfitNanoErg</code>.</li>
-</ol>
+<p>With <code>batching.arb.zcEnabled</code> and <code>sigmafi.zc.enabled</code> on, your own blocks also buy ZC collateral that is for sale:
+matured bonds, defaulted series loans, Dutch vault auctions (state 1 floor and state 4 excess), lot auctions and sale
+orders. There are two ways:</p>
+<ul>
+<li><strong>With no stake.</strong> One transaction buys the collateral with what a pool or the SigmaUSD bank pays for it, whatever its
+size. It runs after the DEX batchers and the LithosDex V2 settlement, on the pools and the bank as they leave them. Other
+tokens the collateral held are sold by transactions behind it in the same block.</li>
+<li><strong>On the arb stake.</strong> This is for a purchase that needs two pools which cannot share a transaction. One leg buys the
+currency owed, the next buys the collateral, and the last legs sell it. All of them land in the block together, and the
+stake returns whole. Its size is limited by <code>batching.arb.zcMaxCostNanoErg</code>.</li>
+</ul>
+<p>Both must clear <code>batching.arb.zcMinProfitNanoErg</code> on the signed outputs. Collateral that someone is already buying from
+their own wallet, such as a borrower buying back, is left to them.</p>
 <p><strong>Pricing scope in 1.0.9:</strong> Only fungible tokens an AMM pool trades, and SigUSD and SigRSV at the
 SigmaUSD bank, are priced. Every other token is valued at <strong>0 ERG</strong>: ZC bond tokens, fractional and Dutch
 shares, and wrapped LithosDex position NFTs. Unpriced tokens are swept to your wallet, with the 0.001 ERG box

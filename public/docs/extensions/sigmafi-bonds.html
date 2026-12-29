@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">SigmaFi on the Lithos client | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/extensions/sigmafi-bonds"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="SigmaFi on the Lithos client | Lithos Client"><meta data-rh="true" name="description" content="How the Lithos client runs SigmaFi, with the web panel&#x27;s views and flows, the limits on every ZC box, and how your client batches and arbitrages SigmaFi work."><meta data-rh="true" property="og:description" content="How the Lithos client runs SigmaFi, with the web panel&#x27;s views and flows, the limits on every ZC box, and how your client batches and arbitrages SigmaFi work."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/extensions/sigmafi-bonds"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/extensions/sigmafi-bonds" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/extensions/sigmafi-bonds" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.7e73c025.css">
-<script src="/assets/js/runtime~main.a09e2ab5.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.209988b6.js" defer="defer"></script>
 <script src="/assets/js/main.8bbb345b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -163,16 +163,16 @@ after it becomes eligible. Statistics attribute all ZC batching revenue under <s
 <li>
 <p><strong>ZC collateral arbitrage in your own blocks (<code>batching.arb.zcEnabled</code>):</strong></p>
 <ul>
-<li>Runs inside the arb stage right after the DEX and ZC batchers, on your existing arb stake box. It can
-even arbitrage a <code>DutchAuctionVault</code> auction that <code>ZcBatcher</code> opened in the same block.</li>
-<li>Evaluates <strong>Lot Auctions</strong>, <strong>Dutch Auction Vaults</strong> (state 1 floor and state 4 excess),
-<strong>non-priced Sale Orders</strong> and <strong>series loans in default</strong> across ERG and SigUSD markets, and <strong>matured
-bonds</strong> in those and any token market whose token a pool sells. A bundle acquires SigUSD through a pool
-first when needed, buys the ZC box, and sells the priced collateral tokens through 1-hop or 2-hop ErgoDEX
-and LithosDex pools in the same block.</li>
-<li><strong>Strict profit &amp; stake safety:</strong> Every bundle re-verifies on the signed outputs that the exact arb stake
-returns whole with zero tokens and that net ERG profit clears <code>batching.arb.zcMinProfitNanoErg</code> (default
-0.001 ERG).</li>
+<li>Runs inside the arb stage, right after the DEX and ZC batchers and the LithosDex V2 settlement. It can even
+buy from a <code>DutchAuctionVault</code> auction that <code>ZcBatcher</code> opened in the same block.</li>
+<li>Buys <strong>matured bonds</strong>, <strong>series loans in default</strong>, <strong>Dutch Auction Vaults</strong> (state 1 floor and state 4
+excess), <strong>Lot Auctions</strong> and <strong>non-priced Sale Orders</strong>, in ERG, SigUSD and any token market whose token a
+pool sells.</li>
+<li><strong>No stake for most purchases:</strong> one ErgoDEX or LithosDex V1 pool, or the SigmaUSD bank, pays for the
+collateral in the same transaction, whatever its size. Only a purchase that needs two such pools runs on your
+arb stake, within its size. Its legs land in the block together, and the stake returns whole.</li>
+<li><strong>Strict profit:</strong> Every purchase re-verifies on the signed outputs that net ERG profit clears
+<code>batching.arb.zcMinProfitNanoErg</code> (default 0.001 ERG).</li>
 <li><strong>Collateral pricing scope in 1.0.9:</strong> Pool-traded fungible tokens are priced. SigUSD is priced at what
 the SigmaUSD bank pays on a redeem when the bank can take the amount, and by the pools past that.
 Unpriced tokens (including ZC bond tokens, share tokens, and wrapped NFTs) are valued at <strong>0 ERG</strong>. They
@@ -185,14 +185,12 @@ collateral still leaves a net profit.</li>
 <ul>
 <li>Your client also broadcasts a purchase to the mempool, so it can buy in blocks other miners find. It
 needs <code>batching.sigmafi.broadcast = true</code>.</li>
-<li>Each purchase is one transaction: the ZC box, the sale of its collateral through one ErgoDEX or LithosDex
-ERG pool, and the ERG from your node wallet that pays for it. The transaction lands whole or not at all,
-so your wallet never holds the collateral.</li>
-<li>Only the ERG market qualifies. SigUSD markets, sales that need two pools and baskets of several priced
-tokens stay in your own blocks.</li>
-<li>A purchase is sent only when its net profit is at least <code>minReturnPercent</code> of the ERG it pays out
-(default 10%) and at least <code>minProfitNanoErg</code> (default 0.01 ERG). One transaction takes at most
-<code>maxErgIn</code> from your wallet (default 10 ERG).</li>
+<li>Each purchase is one transaction that pays the lender and the borrower from the sale of the collateral. It
+spends none of your boxes, and lands whole or not at all.</li>
+<li>ERG, SigUSD and token markets all qualify. A broadcast may also go through LithosDex V2 pools.</li>
+<li>When the collateral holds several tokens, one pays for the purchase and later transactions sell the others.
+See <a href="/assets/docs/configuration/batching#buying-liquidated-collateral-in-any-block">Buying liquidated collateral in any block</a>.</li>
+<li>A purchase is sent only when it leaves at least <code>minProfitNanoErg</code> (default 0.01 ERG) after its miner fee.</li>
 </ul>
 </li>
 </ol>
