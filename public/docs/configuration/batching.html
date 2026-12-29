@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Batching and orders | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/configuration/batching"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Batching and orders | Lithos Client"><meta data-rh="true" name="description" content="Filling other people&#x27;s DEX orders for their executor fee, arbitrage in your own blocks, and the fees your own orders carry."><meta data-rh="true" property="og:description" content="Filling other people&#x27;s DEX orders for their executor fee, arbitrage in your own blocks, and the fees your own orders carry."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/configuration/batching"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/configuration/batching" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/configuration/batching" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.7e73c025.css">
-<script src="/assets/js/runtime~main.209988b6.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.62f5bf69.js" defer="defer"></script>
 <script src="/assets/js/main.8bbb345b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -155,7 +155,7 @@ See <a href="/assets/docs/sigmafi/series#what-batchers-do">Series pools</a></li>
 <li><strong>Share and wrap mints</strong>, <strong>settlement pulls</strong> into share vaults, and <strong>paid storage-rent refreshes</strong>
 (aged bond refreshes packed separately per EIP-39)</li>
 </ul>
-<p><strong>Every transaction is self-funded from protocol fees. None of your wallet boxes is spent.</strong> Independent
+<p><strong>Every transaction in this list is self-funded from protocol fees. None of your wallet boxes is spent.</strong> Independent
 liquidations, refunds and non-bond refreshes pack up to 20 pieces into a single transaction.</p>
 <p>The client works a box before it confirms, in two ways:</p>
 <ul>
@@ -186,7 +186,8 @@ both of which ship on. <strong>Mining &gt; Payments</strong> lists all ZC batchi
 <h3 class="anchor anchorWithStickyNavbar_LWe7" id="buying-liquidated-collateral-in-any-block">Buying liquidated collateral in any block<a href="#buying-liquidated-collateral-in-any-block" class="hash-link" aria-label="Direct link to Buying liquidated collateral in any block" title="Direct link to Buying liquidated collateral in any block">​</a></h3>
 <p>The <code>batching.sigmafi.collateralArb</code> block buys ZC collateral that is for sale, in every block and not only yours.
 That covers matured bonds, defaulted series loans, Dutch vault auctions, lot auctions and sale orders. Each purchase
-pays for itself in one transaction: a pool buys the collateral, and what it pays goes to the lender and the borrower.</p>
+pays for itself in one transaction: a pool buys the collateral, and what it pays goes to the lender and the borrower.
+One case needs <a href="#token-collateral-that-needs-your-erg">your own ERG</a>.</p>
 <ul>
 <li><strong>It spends none of your boxes.</strong> The pools&#x27; depth is the only limit on the size of a purchase.</li>
 <li><strong>It lands whole or not at all.</strong> Each swap is priced on one exact pool box. If another swap moves that pool
@@ -201,12 +202,23 @@ lands only in other blocks.</p>
 the one before, so none can land without the purchase. The purchase can land without them: if a later sale is dropped, its
 tokens stay in your wallet and you carry their price. Tokens no pool prices also come to your wallet.</p>
 <p>The following settings control it:</p>
-<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>batching.sigmafi.collateralArb.broadcast</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Send these transactions at all. Also needs <code>batching.sigmafi.broadcast</code></td></tr><tr><td><code>batching.sigmafi.collateralArb.minProfitNanoErg</code></td><td>10000000</td><td>1000000 to 1000000000000</td><td>Least net profit one purchase must leave after its miner fee (0.01 ERG), before any later sale</td></tr></tbody></table>
-<div class="theme-admonition theme-admonition-note admonition_xJq3 alert alert--secondary"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 14 16"><path fill-rule="evenodd" d="M6.3 5.69a.942.942 0 0 1-.28-.7c0-.28.09-.52.28-.7.19-.18.42-.28.7-.28.28 0 .52.09.7.28.18.19.28.42.28.7 0 .28-.09.52-.28.7a1 1 0 0 1-.7.3c-.28 0-.52-.11-.7-.3zM8 7.99c-.02-.25-.11-.48-.31-.69-.2-.19-.42-.3-.69-.31H6c-.27.02-.48.13-.69.31-.2.2-.3.44-.31.69h1v3c.02.27.11.5.31.69.2.2.42.31.69.31h1c.27 0 .48-.11.69-.31.2-.19.3-.42.31-.69H8V7.98v.01zM7 2.3c-3.14 0-5.7 2.54-5.7 5.68 0 3.14 2.56 5.7 5.7 5.7s5.7-2.55 5.7-5.7c0-3.15-2.56-5.69-5.7-5.69v.01zM7 .98c3.86 0 7 3.14 7 7s-3.14 7-7 7-7-3.12-7-7 3.14-7 7-7z"></path></svg></span>note</div><div class="admonitionContent_BuS1"><p>Client 1.1.2 removed <code>collateralArb.maxErgIn</code> and <code>collateralArb.minReturnPercent</code>, since a purchase no longer uses your
-ERG. If you set <code>maxErgIn = 0</code> to turn purchases off, set <code>collateralArb.broadcast = false</code> instead.</p></div></div>
-<p>A purchase that needs two pools which cannot share a transaction is not broadcast. One example is a token sold for ERG on
-one ErgoDEX pool, to buy SigUSD on another. It stays in your own blocks, on
-<a href="#sigmafi-zc-collateral-arbitrage">the arb stake</a>.</p>
+<table><thead><tr><th>Setting</th><th>Default</th><th>Range</th><th>What it does</th></tr></thead><tbody><tr><td><code>batching.sigmafi.collateralArb.broadcast</code></td><td><code>true</code></td><td><code>true</code> or <code>false</code></td><td>Send these transactions at all. Also needs <code>batching.sigmafi.broadcast</code></td></tr><tr><td><code>batching.sigmafi.collateralArb.minProfitNanoErg</code></td><td>10000000</td><td>1000000 to 1000000000000</td><td>Least net profit one purchase must leave after its miner fees (0.01 ERG), before any later sale</td></tr><tr><td><code>batching.sigmafi.collateralArb.minReturnPercent</code></td><td>10</td><td>0 to 1000</td><td>For purchases that use your ERG: least net profit, as a percentage of the ERG spent</td></tr><tr><td><code>batching.sigmafi.collateralArb.maxErgIn</code></td><td>25000000000</td><td>0 to 10000000000000</td><td>For purchases that use your ERG: most nanoERG one of them spends (25 ERG). <code>0</code> turns them off</td></tr></tbody></table>
+<div class="theme-admonition theme-admonition-note admonition_xJq3 alert alert--secondary"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 14 16"><path fill-rule="evenodd" d="M6.3 5.69a.942.942 0 0 1-.28-.7c0-.28.09-.52.28-.7.19-.18.42-.28.7-.28.28 0 .52.09.7.28.18.19.28.42.28.7 0 .28-.09.52-.28.7a1 1 0 0 1-.7.3c-.28 0-.52-.11-.7-.3zM8 7.99c-.02-.25-.11-.48-.31-.69-.2-.19-.42-.3-.69-.31H6c-.27.02-.48.13-.69.31-.2.2-.3.44-.31.69h1v3c.02.27.11.5.31.69.2.2.42.31.69.31h1c.27 0 .48-.11.69-.31.2-.19.3-.42.31-.69H8V7.98v.01zM7 2.3c-3.14 0-5.7 2.54-5.7 5.68 0 3.14 2.56 5.7 5.7 5.7s5.7-2.55 5.7-5.7c0-3.15-2.56-5.69-5.7-5.69v.01zM7 .98c3.86 0 7 3.14 7 7s-3.14 7-7 7-7-3.12-7-7 3.14-7 7-7z"></path></svg></span>note</div><div class="admonitionContent_BuS1"><p>Before client 1.1.2, <code>maxErgIn</code> and <code>minReturnPercent</code> applied to every purchase. They now apply only to the ones that use
+your ERG. To turn all purchases off, set <code>collateralArb.broadcast = false</code>.</p></div></div>
+<h4 class="anchor anchorWithStickyNavbar_LWe7" id="token-collateral-that-needs-your-erg">Token collateral that needs your ERG<a href="#token-collateral-that-needs-your-erg" class="hash-link" aria-label="Direct link to Token collateral that needs your ERG" title="Direct link to Token collateral that needs your ERG">​</a></h4>
+<p>Some loans are paid in a token such as SigUSD or RSN and backed by a different token. If each token trades only on ErgoDEX,
+buying the collateral takes two swaps that cannot share a transaction. The client then uses ERG from your wallet:</p>
+<ol>
+<li>The first transaction buys the loan&#x27;s token with your ERG and pays for the collateral, which comes to your wallet.</li>
+<li>The second transaction sells the collateral for ERG.</li>
+</ol>
+<p>The client signs both before it sends either, and sends them only when they return at least 10% on the ERG spent, after
+both miner fees. A purchase that fits in one transaction never uses your ERG.</p>
+<div class="theme-admonition theme-admonition-warning admonition_xJq3 alert alert--warning"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8.893 1.5c-.183-.31-.52-.5-.887-.5s-.703.19-.886.5L.138 13.499a.98.98 0 0 0 0 1.001c.193.31.53.501.886.501h13.964c.367 0 .704-.19.877-.5a1.03 1.03 0 0 0 .01-1.002L8.893 1.5zm.133 11.497H6.987v-2.003h2.039v2.003zm0-3.004H6.987V5.987h2.039v4.006z"></path></svg></span>warning</div><div class="admonitionContent_BuS1"><p><strong>The 10% is measured at the pool prices when the purchase is sent. It is not guaranteed.</strong> If the second transaction is
+dropped, your wallet holds the collateral. The client keeps checking and sells it once a pool pays back at least what
+you spent. If the price never returns, you keep the token.</p></div></div>
+<p>The client buys nothing else with your ERG until that collateral is sold. It finds unsold collateral again after a restart.
+If you move or sell the collateral yourself, the client carries on with the next purchase.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="arbitrage-in-your-own-blocks">Arbitrage in your own blocks<a href="#arbitrage-in-your-own-blocks" class="hash-link" aria-label="Direct link to Arbitrage in your own blocks" title="Direct link to Arbitrage in your own blocks">​</a></h2>
 <p>When one token trades at different prices in two pools, a cycle of swaps that starts and ends in ERG
 can return more ERG than it put in. The <code>batching.arb</code> block runs those cycles in your own blocks, and
@@ -326,7 +338,8 @@ size. It runs after the DEX batchers and the LithosDex V2 settlement, on the poo
 tokens the collateral held are sold by transactions behind it in the same block.</li>
 <li><strong>On the arb stake.</strong> This is for a purchase that needs two pools which cannot share a transaction. One leg buys the
 currency owed, the next buys the collateral, and the last legs sell it. All of them land in the block together, and the
-stake returns whole. Its size is limited by <code>batching.arb.zcMaxCostNanoErg</code>.</li>
+stake returns whole. Its size is limited by <code>batching.arb.zcMaxCostNanoErg</code>. For blocks other miners find, see
+<a href="#token-collateral-that-needs-your-erg">Token collateral that needs your ERG</a>.</li>
 </ul>
 <p>Both must clear <code>batching.arb.zcMinProfitNanoErg</code> on the signed outputs. Collateral that someone is already buying from
 their own wallet, such as a borrower buying back, is left to them.</p>
