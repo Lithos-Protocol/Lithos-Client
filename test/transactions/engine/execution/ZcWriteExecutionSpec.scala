@@ -379,22 +379,15 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
         val bond = order(m)
         val exec = world(minted = Map(bond.boxId -> w.spent(bond))).exec
         def split(vault: String, contract: String): Seq[String] = {
-          val quote = exec.fractionalize(bond.boxId, Json.obj("vault" -> vault, "openingBps" -> 10000, "floorBps" -> 8550), send = false)
+          val quote = exec.fractionalize(bond.boxId, Json.obj("vault" -> vault, "openingBps" -> 10000, "floorBps" -> 9000), send = false)
           (quote \ "terms" \ "contract").as[String] shouldBe contract
           (quote \ "refusals").as[Seq[String]] shouldBe empty
-          notes(quote, "warnings").filter(_.contains("all of it again"))
+          notes(quote, "warnings").filter(_ == "Auctions on token loans may not clear effectively")
         }
-        val dutch = split("dutch", "DutchAuctionMint")
-        val selective = split("selective", "DutchAuctionMint")
+        val shown = if (m == ZcMarket.Erg) 0 else 1
+        split("dutch", "DutchAuctionMint") should have size shown
+        split("selective", "DutchAuctionMint") should have size shown
         split("plain", "FractionalMint") shouldBe empty
-        if (m == ZcMarket.Erg) (dutch ++ selective) shouldBe empty
-        else {
-          dutch should have size 1
-          selective should have size 1
-          (dutch ++ selective).foreach(_ should include("from 100% down to 85.5% of the repayment"))
-          dutch.head should include("auctions all of it again")
-          selective.head should include("under 100 raw units, such as an NFT, it can auction all of it again")
-        }
       }}
     }
   }

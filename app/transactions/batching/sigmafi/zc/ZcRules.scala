@@ -366,13 +366,7 @@ object ZcRules {
    * down to the debt when it matured, so a vault that auctions it again can sell it for less than its holders would get in kind.
    */
   def sharesWarning(market: ZcMarket, auction: Option[ZcMetadata.Auction]): Option[String] =
-    auction.filterNot(_ => market.hasOracle).map { a =>
-      val unsold = "if the loan defaults and nobody buys its collateral at maturity, this vault"
-      val again = s"all of it again, from ${ZcMetadata.percent(a.openingBps)}% down to ${ZcMetadata.percent(a.floorBps)}% of the " +
-        "repayment, so shareholders can get less than the collateral is worth"
-      if (a.selective) s"$unsold pays it in kind. But if any item is under ${a.threshold} raw units, such as an NFT, it can auction $again. A plain vault never auctions"
-      else s"$unsold auctions $again. A selective vault pays in kind unless an item is too thin to split"
-    }
+    if (market.hasOracle || auction.isEmpty) None else Some("Auctions on token loans may not clear effectively")
 
   /** A lot's terms: 1 ≤ floor ≤ opening, a fall of at least one block, ending by the expiry. */
   def lotValid(l: ZcLot): Boolean = {

@@ -10032,9 +10032,9 @@ components:
           type: string
           enum: [selective, dutch, plain]
           description: >
-            Default selective. Lend offers buy only selective and dutch shares. In a token market, `warnings` say when
-            selective or dutch shares can auction the collateral again, below what it is worth. A bond holding more than
-            30 collateral tokens can only be split into a plain vault.
+            Default selective. Lend offers buy only selective and dutch shares. In a token market, `warnings` say that
+            the auctions of selective and dutch shares may not clear effectively. A bond holding more than 30 collateral
+            tokens can only be split into a plain vault.
         openingBps: {type: integer, format: int64, description: "Required for selective and dutch."}
         floorBps: {type: integer, format: int64, description: "Required for selective and dutch."}
         length: {type: integer, format: int64, description: "Default 720."}
