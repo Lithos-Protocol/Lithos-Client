@@ -9984,7 +9984,7 @@ components:
         allowUnswept: {type: boolean, description: "Deposit even while a defaulted loan is unswept and its loss is not in the price."}
         queue: {type: boolean, description: "Leave a resting order for a batcher instead of depositing now."}
         batcherFeeNanoErg: {type: string, description: "With `queue`: the batcher's fee, at least 2000000. Default 5000000."}
-        expiry: {type: integer, format: int64, description: "With `queue`: at most the deposit cutoff. Default 5,040 blocks on, or the cutoff if sooner."}
+        expiry: {type: integer, format: int64, description: "With `queue`: at most 60 blocks on, and at most the deposit cutoff. Default 30 blocks on, about an hour, or the cutoff if sooner."}
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcSeriesRedeemRequest:
       type: object

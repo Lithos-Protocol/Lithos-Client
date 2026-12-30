@@ -62,8 +62,9 @@ object ZcPanelWorld {
       Seq.empty, outs.zipWithIndex.map { case (b, i) => indexed(b.copy(transactionId = id(54), index = i)) }, height, 10, "ff" * 32, 0L, 0, 1L, 100)
   }
 
-  /** A reader over that market and `more`, whose tokens `also` proves, and whose wallet holds `held` beside. */
-  def reads(more: Seq[NodeBox] = Seq.empty, also: Map[String, IndexedBox] = Map.empty, held: Seq[NodeAsset] = Seq.empty): ZcReads = {
+  /** A reader over that market and `more`, whose tokens `also` proves and `names` names, and whose wallet holds `held` beside. */
+  def reads(more: Seq[NodeBox] = Seq.empty, also: Map[String, IndexedBox] = Map.empty, held: Seq[NodeAsset] = Seq.empty,
+            names: Map[String, String] = Map.empty): ZcReads = {
     val c = new ScriptedChain
     c.extend(H - 40, H)
     c.indexed = H
@@ -74,7 +75,10 @@ object ZcPanelWorld {
       fill.outputs.map(_.box), fill.inclusionHeight, 500, Seq.empty)
     doAnswer(_ => Success(Seq(filled))).when(c.api).walletTransactions(any[Option[Int]], any[Option[Int]], any[Option[Int]],
       any[Option[Int]])
-    doAnswer(_ => Success(None)).when(c.api).tokenById(anyString())
+    doAnswer { inv =>
+      val t = inv.getArgument[String](0)
+      Success(names.get(t).map(TokenInfo(t, t, 1L, _, "", 0)))
+    }.when(c.api).tokenById(anyString())
     val t = new ZcTracker(() => c.api, ExecutionContext.global, ZcConfig(enabled = true, 1000), retryMs = 20L)
     t.poke()
     val until = System.currentTimeMillis() + 10000L

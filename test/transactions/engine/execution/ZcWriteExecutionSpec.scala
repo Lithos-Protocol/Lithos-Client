@@ -307,10 +307,21 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
 
       val queued = exec.depositSeries(w.units, body ++ Json.obj("queue" -> true), send = false)
       (queued \ "terms" \ "minimumUnits").as[String] shouldBe (3 * Erg * 95L / 100L).toString
-      (queued \ "terms" \ "expiry").as[Long] shouldBe w.terms(6)
+      // Any batcher may fill it before a loss is swept, so it rests an hour, and two at most
+      val h = w.ctx.getHeight.toLong
+      def until(expiry: Long): JsObject = exec.depositSeries(w.units, body ++ Json.obj("queue" -> true, "expiry" -> expiry), send = false)
+      (queued \ "terms" \ "expiry").as[Long] shouldBe h + 30L
+      (until(h + 60L) \ "terms" \ "expiry").as[Long] shouldBe h + 60L
+      (the[api.LithosApiErrors.LithosBadRequest] thrownBy until(h + 61L)).reason should include("at most 60 blocks")
       (queued \ "paysNanoErgs").as[String] shouldBe (3 * Erg + 5000000L + ZcBoxes.MinBox + ZcUserTransactions.TxFee).toString
       an[api.LithosApiErrors.LithosBadRequest] should be thrownBy exec.depositSeries(w.units, body ++ Json.obj("queue" -> true, "expiry" -> (w.terms(6) + 1L)), send = false)
       an[api.LithosApiErrors.LithosNotFound] should be thrownBy exec.depositSeries("dd" * 32, body, send = false)
+    }
+    series(left = 20) { (exec, w) =>
+      val near = exec.depositSeries(w.units, body ++ Json.obj("queue" -> true), send = false)
+      (near \ "terms" \ "expiry").as[Long] shouldBe w.terms(6)
+      (the[api.LithosApiErrors.LithosBadRequest] thrownBy exec.depositSeries(w.units, body ++ Json.obj("queue" -> true, "expiry" -> (w.terms(6) + 1L)),
+        send = false)).reason should include("deposit cutoff")
     }
     series(left = 1) { (exec, w) => notes(exec.depositSeries(w.units, body, send = false), "refusals").loneElement should include("stopped taking deposits") }
     series(lost = true) { (exec, w) =>

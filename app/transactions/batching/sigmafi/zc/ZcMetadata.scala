@@ -14,10 +14,24 @@ object ZcMetadata {
   final val BondDecimals = "0"
   final val Verify = "Verify on chain."
 
-  /** Every token of one kind has the same name. What sets two apart is the description and the token id. */
+  /**
+   * Every token of one kind has the same name, but a series' units: theirs ends in the series' code. What sets two others
+   * apart is the description and the token id.
+   */
   final val BondName = "ZC Bond Unit"
   final val ShareName = "ZC Bond Shares"
   final val WrapName = "SigmaFi Wrap Receipt"
+  final val SeriesName = "ZC Pool Series"
+
+  /**
+   * A series' code: the start of its slot token's id, which only its pool and slots hold. The unit's own id is the hash of
+   * the mint request that holds the name, so no name can carry it.
+   */
+  def seriesCode(slotToken: String): String = id6(slotToken).toUpperCase
+  def seriesName(slotToken: String): String = s"$SeriesName: ${seriesCode(slotToken)}"
+
+  /** Units of series minted until 29 December 2026 keep one of these. */
+  private val oldSeriesName = "ZC Pooled Bond Series|ZCS-Series-(ERG|SigUSD)-[0-9]+"
 
   type Field = (String, String)
 
@@ -85,7 +99,7 @@ object ZcMetadata {
 
   /**
    * Whether `name` is one zcs1 gives token `id`, minted by a `minter` box that held `held` (a share's bond asset, a
-   * receipt's wrapped token): the plain name, or the `ZCS-` one that tokens made before it keep. It says nothing of
+   * receipt's wrapped token, a series' slot token): the name it writes now, or one that tokens made before it keep. It says nothing of
    * where a token came from, since anyone can mint one with any name.
    */
   def standardName(minter: ZcKind, id: String, held: Option[String], name: String): Boolean = minter match {
@@ -93,6 +107,7 @@ object ZcMetadata {
     case ZcKind.FractionalMint | ZcKind.DutchAuctionMint => standardShareName(name) ||
       held.exists(bond => name == s"ZCS-Bond-Shares-${id6(bond)}")
     case ZcKind.WrapMint => name == WrapName || held.exists(token => name == s"ZCS-Wrap-${id6(token)}")
+    case ZcKind.SeriesMint => name.matches(oldSeriesName) || held.exists(slot => name == seriesName(slot))
     case _ => false
   }
 

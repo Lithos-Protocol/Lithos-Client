@@ -1194,9 +1194,15 @@ object ZcReads {
   final val AttentionBlocks = 2160L
   final val AttentionCoverBps = 12500L
 
-  /** The fee and the life of an order resting for a series, when the request names none. */
+  /** The fee of an order resting for a series, and how long past maturity a redemption rests, when the request names none. */
   final val SeriesOrderFee = 5000000L
   final val SeriesOrderBlocks = 5040L
+  /**
+   * Blocks a deposit resting for a series lives when the request names no expiry, about an hour, and the most it may. Any batcher
+   * may fill it before a loss is swept, at a price that still counts the loan in full.
+   */
+  final val SeriesDepositBlocks = 30L
+  final val MaxSeriesDepositBlocks = 60L
 
   /** The zcs1 defaults table, so the UI hardcodes none of it. */
   val Defaults: JsObject = Json.obj(
@@ -1206,6 +1212,7 @@ object ZcReads {
     "batcherFeeNanoErg" -> "5000000", "tokenOfferMinFillBps" -> 100, "tokenOfferRewardBudgetNanoErg" -> "200000000",
     "reserveNanoErg" -> "50000000", "mintFeeNanoErg" -> "5000000", "pullFeeNanoErg" -> "5000000",
     "seriesOrderFeeNanoErg" -> SeriesOrderFee.toString, "seriesOrderExpiryBlocks" -> SeriesOrderBlocks,
+    "seriesDepositExpiryBlocks" -> SeriesDepositBlocks, "seriesDepositMaxExpiryBlocks" -> MaxSeriesDepositBlocks,
     "askRefundFeeNanoErg" -> "2000000", "tokenOfferErgFundingNanoErg" -> "500000000", "askMinFill" -> "1",
     "offerMinPrice" -> "1", "fillGuard" -> "on at the order's own ratio", "saleGuardOracleAge" -> 30,
     "shareCount" -> ShareCount.toString, "shareDecimals" -> 6, "shareVault" -> "selective", "selectiveThreshold" -> "100",

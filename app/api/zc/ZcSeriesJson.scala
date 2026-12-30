@@ -60,7 +60,7 @@ final class ZcSeriesJson(matcher: ZcMatcher, known: ZcKnown) {
     val taking = standard && h + 1L < p.terms.cutoff
     val orders = book.seriesOrders.filter(o => o.record.unitId == p.unitId && o.record.market == p.market)
     def count(f: PartialFunction[ZcLoanState, Boolean]): Int = loans.count(l => f.applyOrElse(l._2, (_: ZcLoanState) => false))
-    val base = Json.obj("seriesId" -> p.unitId, "poolBoxId" -> p.boxId, "market" -> p.market.name, "unitDecimals" -> ZcSeriesMath.unitDecimals(p.market),
+    val base = Json.obj("seriesId" -> p.unitId, "code" -> ZcMetadata.seriesCode(p.slotToken), "poolBoxId" -> p.boxId, "market" -> p.market.name, "unitDecimals" -> ZcSeriesMath.unitDecimals(p.market),
       "pending" -> open.pending, "phase" -> phase(p), "terms" -> terms(p.terms), "rules" -> rules(p),
       "circulating" -> str(p.supply), "cash" -> str(p.cash), "ergHeldNanoErg" -> str(p.ergHeld),
       "value" -> str(ZcSeriesMath.value(p, h)),

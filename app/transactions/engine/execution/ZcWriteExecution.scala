@@ -874,9 +874,11 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val common = Json.obj("seriesId" -> pool.unitId, "market" -> pool.market.name, "amount" -> amount.toString, "maturity" -> t.maturity)
     if ((body \ "queue").asOpt[Boolean].contains(true)) {
       val fee0 = restingFee(body)
-      val expiry = restingExpiry(body, h, math.min(h + ZcReads.SeriesOrderBlocks, t.cutoff))
+      val expiry = restingExpiry(body, h, math.min(h + ZcReads.SeriesDepositBlocks, t.cutoff))
       // Left past the cutoff, it could fill in a later cycle its owner did not choose
       if (expiry > t.cutoff) throw LithosBadRequest(s"a resting deposit must expire by the deposit cutoff, height ${t.cutoff}")
+      if (expiry > h + ZcReads.MaxSeriesDepositBlocks) throw LithosBadRequest(s"a resting deposit may live at most ${ZcReads.MaxSeriesDepositBlocks} " +
+        "blocks: any batcher may fill it before a loss is swept, at a price that still counts the loan in full")
       val units = unitsAt(h)
       // The book now at the latest fill, less five percent for loans that pay early
       val minimum = asked.getOrElse(math.max(1L, (BigInt(unitsAt(expiry)) * 95 / 100).toLong))

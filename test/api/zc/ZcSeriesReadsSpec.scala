@@ -35,7 +35,9 @@ class ZcSeriesReadsSpec extends AnyFlatSpec with Matchers with LoneElement {
       5000000L, H + 50L, hashOf(party(1))))
     val forged: NodeBox = w.pool(Nil, series = "ee" * 32, slotToken = "ef" * 32)
     private val boxes = Seq(pool, good.slot, good.bond, order, forged) ++ (if (lost) Seq(onSale) else Nil)
-    val reads: ZcReads = ZcPanelWorld.reads(boxes, Map(w.units -> w.spent(w.minting)), Seq(NodeAsset(w.units, w.supply / 4)))
+    def named(names: Map[String, String]): ZcReads =
+      ZcPanelWorld.reads(boxes, Map(w.units -> w.spent(w.minting)), Seq(NodeAsset(w.units, w.supply / 4)), names)
+    val reads: ZcReads = named(Map.empty)
   }
   private def shown[A](lost: Boolean = false)(f: Shown => A): A = client.execute { ctx: BlockchainContext =>
     f(Shown(new ZcSeriesWorld(ctx, wallet, ZcMarket.Erg, H, _.updated(6, H + 100L)), lost)) }
@@ -92,6 +94,13 @@ class ZcSeriesReadsSpec extends AnyFlatSpec with Matchers with LoneElement {
 
     def asset(id: String, all: Boolean) = (reads.assets(Seq(id), all = all) \ "tokens" \ id).as[JsObject]
     ((asset(w.units, all = true) \ "kind").as[String], (asset(w.units, all = true) \ "series" \ "seriesId").as[String]) shouldBe (("seriesUnit", w.units))
+    (asset(w.units, all = true) \ "series" \ "code").as[String] shouldBe w.marker.take(6).toUpperCase
+    // Its own name passes, and another series' is flagged
+    Seq(s"ZC Pool Series: ${w.marker.take(6).toUpperCase}" -> Seq.empty[String], "ZC Pooled Bond Series" -> Seq.empty[String], "ZC Pool Series: 000000" -> Seq("name"))
+      .foreach { case (name, flags) =>
+        val token = named(Map(w.units -> name)).assets(Seq(w.units), all = true) \ "tokens" \ w.units
+        withClue(name)(((token \ "name").as[String], (token \ "flags").as[Seq[String]]) shouldBe ((name, flags)))
+      }
     ((asset(w.units, all = false) \ "kind").as[String], (asset(w.units, all = false) \ "hidden").as[JsObject]) shouldBe
       (("token", Json.obj("market" -> "ERG", "kind" -> "seriesUnit")))
     // A pool box nobody minted proves nothing of its token
