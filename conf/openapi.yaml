@@ -6718,7 +6718,8 @@ paths:
     get:
       summary: List series pools
       description: >
-        Open series pools whose units a standard mint made, those worth most first. Each has its `terms`, `phase`
+        Open series pools whose units a standard mint made, those worth most first. Each has its `code`, the six characters
+        that end its units' name (such as `ZC Pool Series: 3FA2C1`), its `terms`, `phase`
         (`deposits`, `lending`, `settling` or `withdrawals`), units in circulation, cash, value now, the part that
         is lent and its loans by state. `value` and `unitPrice` count every loan in full until it is swept.
         `unitPrice.scaled` divided by `unitPrice.scale` is what one whole unit is worth in raw units of the
@@ -6810,7 +6811,7 @@ paths:
     get:
       summary: Search by id prefix
       description: >
-        Open boxes, bond assets and share tokens whose id starts with `q` (at least 4 hex characters). Pass the
+        Open boxes, bond assets and share tokens whose id starts with `q` (at least 6 hex characters). Pass the
         `api_key` header to populate `borrowedByMe`.
       operationId: searchZc
       tags:
