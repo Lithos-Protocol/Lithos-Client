@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.7.0">
 <title data-rh="true">Series pools | Lithos Client</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="http://localhost:9000/assets/docs/sigmafi/series"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Series pools | Lithos Client"><meta data-rh="true" name="description" content="Lending through a SigmaFi series pool, with deposits, units, redemptions, renewals, what a default costs, and the work batchers do for every pool."><meta data-rh="true" property="og:description" content="Lending through a SigmaFi series pool, with deposits, units, redemptions, renewals, what a default costs, and the work batchers do for every pool."><link data-rh="true" rel="icon" href="/assets/img/favicon.ico"><link data-rh="true" rel="canonical" href="http://localhost:9000/assets/docs/sigmafi/series"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/series" hreflang="en"><link data-rh="true" rel="alternate" href="http://localhost:9000/assets/docs/sigmafi/series" hreflang="x-default"><link rel="stylesheet" href="/assets/css/styles.7e73c025.css">
-<script src="/assets/js/runtime~main.c55603bf.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.fd5f808c.js" defer="defer"></script>
 <script src="/assets/js/main.8bbb345b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -24,6 +24,8 @@ the series, its collateral clears the pool&#x27;s own floor, and it pays at leas
 with the part of the pool already lent.</p>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="checking-a-pool-before-you-deposit">Checking a pool before you deposit<a href="#checking-a-pool-before-you-deposit" class="hash-link" aria-label="Direct link to Checking a pool before you deposit" title="Direct link to Checking a pool before you deposit">​</a></h2>
 <p>Anyone can create a pool with any terms. The client lists only pools whose units a genuine series mint made.
+Their units are named <code>ZC Pool Series:</code> and the pool&#x27;s six-character <code>code</code>, such as <code>ZC Pool Series: 3FA2C1</code>. Anyone
+can copy a name, so go by the pool&#x27;s id.
 Read the following in <code>GET /sigmafi/zc/series/{id}</code> before you deposit:</p>
 <ul>
 <li><strong><code>rules</code></strong>: each must have <code>known: true</code>. The client refuses to deposit into a pool on other rules.</li>
@@ -34,11 +36,12 @@ Read the following in <code>GET /sigmafi/zc/series/{id}</code> before you deposi
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="depositing">Depositing<a href="#depositing" class="hash-link" aria-label="Direct link to Depositing" title="Direct link to Depositing">​</a></h2>
 <p>Call <code>POST /sigmafi/zc/series/{seriesId}/deposit/check</code> to preview and <code>POST /sigmafi/zc/series/{seriesId}/deposit</code>
 to send. Name the <code>amount</code> in raw units. You can deposit in either of the following ways:</p>
-<table><thead><tr><th>Way</th><th>What happens</th></tr></thead><tbody><tr><td>Now</td><td>You buy units at the pool&#x27;s price in the same transaction</td></tr><tr><td>With <code>queue: true</code></td><td>You leave a resting order. A batcher fills it at the price then, for its fee (0.005 ERG by default), and never for fewer than <code>minimumUnits</code></td></tr></tbody></table>
+<table><thead><tr><th>Way</th><th>What happens</th></tr></thead><tbody><tr><td>Now</td><td>You buy units at the pool&#x27;s price in the same transaction</td></tr><tr><td>With <code>queue: true</code></td><td>You leave a resting order. A batcher fills it at the price then, for its fee (0.005 ERG by default), and never for fewer than <code>minimumUnits</code>. It rests 30 blocks (about an hour) by default and 60 at most, and never past the deposit cutoff</td></tr></tbody></table>
 <p>The price counts every loan on a straight line from what the pool paid to what it repays. On a SigUSD pool you
 also pay ERG for your part of the ERG the pool lends with.</p>
 <div class="theme-admonition theme-admonition-warning admonition_xJq3 alert alert--warning"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8.893 1.5c-.183-.31-.52-.5-.887-.5s-.703.19-.886.5L.138 13.499a.98.98 0 0 0 0 1.001c.193.31.53.501.886.501h13.964c.367 0 .704-.19.877-.5a1.03 1.03 0 0 0 .01-1.002L8.893 1.5zm.133 11.497H6.987v-2.003h2.039v2.003zm0-3.004H6.987V5.987h2.039v4.006z"></path></svg></span>A price can hide a loss</div><div class="admonitionContent_BuS1"><p>A loan in default still counts in full until it is swept. A deposit made then pays for part of the loss, so the
-client refuses it unless you set <code>allowUnswept</code>, and batchers fill no resting deposit until the sweep.</p></div></div>
+client refuses it unless you set <code>allowUnswept</code>, and Lithos batchers fill no resting deposit until the sweep. Another batcher
+might, which is why a resting deposit is short.</p></div></div>
 <h2 class="anchor anchorWithStickyNavbar_LWe7" id="redeeming">Redeeming<a href="#redeeming" class="hash-link" aria-label="Direct link to Redeeming" title="Direct link to Redeeming">​</a></h2>
 <p>Units pay out from the series&#x27; maturity: <code>POST /sigmafi/zc/series/{seriesId}/redeem</code>. You receive your part of
 what the pool holds at that moment.</p>
