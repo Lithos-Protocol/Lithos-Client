@@ -61,8 +61,8 @@ class ZcMetadataSpec extends AnyFlatSpec with Matchers {
     Seq("SigmaFi Wrap Receipt", "ZCS-Wrap-a123d4").foreach(n => standardName(ZcKind.WrapMint, asset, Some(other), n) shouldBe true)
     Seq("ZC Bond Shares", "ZCS-Bond-Shares").foreach(standardShareName(_) shouldBe true)
     // A series' units carry the start of its slot token's id, not of their own
-    seriesName(asset) shouldBe "ZC Pool Series: 3FA2C1"
-    Seq("ZC Pool Series: 3FA2C1", "ZC Pooled Bond Series", "ZCS-Series-ERG-1944900", "ZCS-Series-SigUSD-1944900")
+    seriesName(asset) shouldBe "ZC Pool Series #3FA2C1"
+    Seq("ZC Pool Series #3FA2C1", "ZC Pool Series: 3FA2C1", "ZC Pooled Bond Series", "ZCS-Series-ERG-1944900", "ZCS-Series-SigUSD-1944900")
       .foreach(n => standardName(ZcKind.SeriesMint, other, Some(asset), n) shouldBe true)
   }
 
@@ -74,7 +74,7 @@ class ZcMetadataSpec extends AnyFlatSpec with Matchers {
       .foreach(n => withClue(s"'$n': ")(standardName(k, other, Some(asset), n) shouldBe false)) }
     Seq("ZCS-Wrap-3fa2c1", "ZCS-Wrap", "ZC Wrap Receipt", "ZC Bond Unit")
       .foreach(n => withClue(s"'$n': ")(standardName(ZcKind.WrapMint, asset, Some(other), n) shouldBe false))
-    Seq("ZC Pool Series: A123D4", "ZC Pool Series: 3fa2c1", "ZC Pool Series", "ZC Pool Series: 3FA2C1 ", "ZC Pooled Bond Series Slot", "ZC Bond Series", "ZCS-Series-LIT-1")
+    Seq("ZC Pool Series #A123D4", "ZC Pool Series: A123D4", "ZC Pool Series #3fa2c1", "ZC Pool Series", "ZC Pool Series 3FA2C1", "ZC Pool Series #3FA2C1 ", "ZC Pooled Bond Series Slot", "ZC Bond Series", "ZCS-Series-LIT-1")
       .foreach(n => withClue(s"'$n': ")(standardName(ZcKind.SeriesMint, other, Some(asset), n) shouldBe false))
     // An offer never knows its bond, so no bond's id can stand in its shares' name
     Seq("ZCS-Bond-Shares-3fa2c1", "ZC Bond Unit", "").foreach(standardShareName(_) shouldBe false)

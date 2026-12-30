@@ -96,7 +96,8 @@ class ZcSeriesReadsSpec extends AnyFlatSpec with Matchers with LoneElement {
     ((asset(w.units, all = true) \ "kind").as[String], (asset(w.units, all = true) \ "series" \ "seriesId").as[String]) shouldBe (("seriesUnit", w.units))
     (asset(w.units, all = true) \ "series" \ "code").as[String] shouldBe w.marker.take(6).toUpperCase
     // Its own name passes, and another series' is flagged
-    Seq(s"ZC Pool Series: ${w.marker.take(6).toUpperCase}" -> Seq.empty[String], "ZC Pooled Bond Series" -> Seq.empty[String], "ZC Pool Series: 000000" -> Seq("name"))
+    Seq(s"ZC Pool Series #${w.marker.take(6).toUpperCase}" -> Seq.empty[String], s"ZC Pool Series: ${w.marker.take(6).toUpperCase}" -> Seq.empty[String],
+      "ZC Pooled Bond Series" -> Seq.empty[String], "ZC Pool Series #000000" -> Seq("name"))
       .foreach { case (name, flags) =>
         val token = named(Map(w.units -> name)).assets(Seq(w.units), all = true) \ "tokens" \ w.units
         withClue(name)(((token \ "name").as[String], (token \ "flags").as[Seq[String]]) shouldBe ((name, flags)))

@@ -28,10 +28,11 @@ object ZcMetadata {
    * the mint request that holds the name, so no name can carry it.
    */
   def seriesCode(slotToken: String): String = id6(slotToken).toUpperCase
-  def seriesName(slotToken: String): String = s"$SeriesName: ${seriesCode(slotToken)}"
+  def seriesName(slotToken: String): String = s"$SeriesName #${seriesCode(slotToken)}"
 
-  /** Units of series minted until 29 December 2026 keep one of these. */
+  /** Units of series minted until 30 December 2026 keep one of these. The last carries the code too, after a colon. */
   private val oldSeriesName = "ZC Pooled Bond Series|ZCS-Series-(ERG|SigUSD)-[0-9]+"
+  private def colonSeriesName(slotToken: String): String = s"$SeriesName: ${seriesCode(slotToken)}"
 
   type Field = (String, String)
 
@@ -107,7 +108,7 @@ object ZcMetadata {
     case ZcKind.FractionalMint | ZcKind.DutchAuctionMint => standardShareName(name) ||
       held.exists(bond => name == s"ZCS-Bond-Shares-${id6(bond)}")
     case ZcKind.WrapMint => name == WrapName || held.exists(token => name == s"ZCS-Wrap-${id6(token)}")
-    case ZcKind.SeriesMint => name.matches(oldSeriesName) || held.exists(slot => name == seriesName(slot))
+    case ZcKind.SeriesMint => name.matches(oldSeriesName) || held.exists(slot => name == seriesName(slot) || name == colonSeriesName(slot))
     case _ => false
   }
 
