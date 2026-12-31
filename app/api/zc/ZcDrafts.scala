@@ -310,8 +310,10 @@ object ZcDrafts {
           IndexedSeq(need(timing, "maxDuration"), curve.maxBps) ++ curve.points.flatMap { case (y, b) => Seq(y, b) })
       case other => throw LithosBadRequest(s"pricing must be fixed, yield or window, not $other")
     }
-    check(collateral.size <= ZcSizing.MaxCollateralTokens, s"at most ${ZcSizing.MaxCollateralTokens} collateral tokens: " +
-      "a liquidated bond must still fit a share vault's box")
+    val most = ZcSizing.maxOrderTokens(m, collateral.map(_.tokenId))
+    check(collateral.size <= most, s"at most $most collateral tokens: " + (if (most == ZcSizing.MaxCollateralTokens)
+      "a liquidated bond must still fit a share vault's box"
+      else s"a bond takes ${ZcSizing.MaxCollateralTokens}, and one place stays free so that $m can be added to it later"))
     val value = Try(Math.addExact(colErg, expiryFee)).getOrElse(throw LithosBadRequest("the collateral and expiry fee overflow"))
     ZcOrder(box(kind, m, value, collateral, h),
       ZcContracts.script(kind, Some(m)), m, terms, principalTokens, "", liq, guardHash, pricingHash, pricingTerms,

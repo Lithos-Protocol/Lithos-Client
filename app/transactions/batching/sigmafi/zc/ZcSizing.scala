@@ -25,6 +25,13 @@ object ZcSizing {
    */
   final val MaxCollateralTokens = 30
 
+  /**
+   * The most collateral tokens an order this client writes may list. The borrower of a token loan may add its currency as
+   * collateral later, so an order that does not hold it leaves it a place: over the cap no lend offer takes the bond.
+   */
+  def maxOrderTokens(m: ZcMarket, collateral: Seq[String]): Int =
+    if (m.tokenId.exists(id => !collateral.contains(id))) MaxCollateralTokens - 1 else MaxCollateralTokens
+
   /** An offer continuation's R6: its policy hash, unit rule hash and predecessor id, 32 bytes each, with type and length. */
   private final val OfferRestR6Bytes = 98
 

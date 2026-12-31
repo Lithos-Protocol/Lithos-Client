@@ -911,6 +911,27 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     (authedDisclosed \ "paysNanoErgs").as[String].toLong should be < Erg
   }
 
+  "Adding collateral" should "refuse a 31st token, and take more of what a full bond holds" in {
+    val client = FakeNodeContext.offlineClient()
+    client.execute { ctx: BlockchainContext =>
+      val (h, asset, sigUsd) = (ctx.getHeight, "d7" * 32, ZcMarket.SigUsd.tokenId.get)
+      val held = (1 to 30).map(i => Token(ErgoId.create(f"$i%064x"), 10L))
+      val live = UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.SigUsd)).contract, 3 * Erg, Token(ErgoId.create(asset), 2L) +: held,
+        Seq(bytes(asset), bytes("bb" * 32), longs(700L, 0L, 0L, h + 1000L, h.toLong, 5000000L, 0L), tokens(sigUsd -> 600L),
+          bytes(expr(ZcExpression.AuctionLiquidation)), longs(50000000L, h - 100L, h + 1000L)), Some(h - 100)).toInput(ctx, ErgoId.create("f7" * 32), 0)
+      val b = live.input
+      val box = NodeBox(b.getId.toString, "f7" * 32, b.getValue, 0, b.getCreationHeight, Hex.toHexString(b.getErgoTree.bytes),
+        b.getTokens.asScala.map(t => NodeAsset(t.getId.toString, t.getValue)),
+        NodeRegisters(b.getRegisters.asScala.zipWithIndex.map { case (v, k) => s"R${k + 4}" -> v.toHex }.toMap))
+      val exec = world(more = Seq(box)).exec
+      def adding(id: String) = notes(exec.recollateralize(asset, Json.obj("tokens" -> Seq(Json.obj("tokenId" -> id, "amount" -> "5"))),
+        send = false), "refusals").loneElement
+      adding(sigUsd) should include("already holds 30 collateral tokens")
+      // Not a 31st token: only the borrower's own check is left
+      adding(held.head.id.toString) should include("only the borrower")
+    }
+  }
+
   "A series deposit" should "refuse losing more than 1% to unit rounding (SF-02)" in {
     val client = FakeNodeContext.offlineClient()
     client.execute { ctx: BlockchainContext =>

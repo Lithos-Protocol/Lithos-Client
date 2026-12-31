@@ -511,6 +511,9 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       if (!bond.market.tokenId.contains(t.tokenId))
         throw LithosBadRequest(s"the bond does not hold ${t.tokenId}: it takes only more of its own tokens, or its repayment token")
     }
+    if ((bond.collateral.map(_.tokenId) ++ added.map(_.tokenId)).distinct.size > ZcSizing.MaxCollateralTokens)
+      refuse(s"the bond already holds ${bond.collateral.size} collateral tokens, and no lend offer takes one with over " +
+        s"${ZcSizing.MaxCollateralTokens}: add ERG, or more of a token it holds")
     if (h + 1L >= bond.maturity) refuse(s"the bond matures at height ${bond.maturity}: it can no longer take collateral")
     val from = bond.box.creationHeight.toLong + RecollateralizeWait
     if (h < from) refuse(s"the bond last moved at height ${bond.box.creationHeight}; it takes collateral again from height $from")

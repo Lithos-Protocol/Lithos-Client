@@ -64,6 +64,16 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
       have message "list each token once"
     the[api.LithosApiErrors.LithosBadRequest] thrownBy ZcDrafts.orderOf(withTokens(Seq(many.head._1 -> 0L)), 1900000L) should
       have message "each token amount must be at least 1"
+    // A token loan keeps a place free for its own currency, unless it holds some already
+    def tokenLoan(ts: Seq[(String, Long)]) = withTokens(ts) ++ Json.obj("market" -> "SigUSD", "pricing" -> "fixed",
+      "principal" -> "10000", "repayment" -> "11000")
+    val own = sigmafi.zc.ZcContracts.SigUsdId -> 100L
+    ZcDrafts.orderOf(tokenLoan(many.take(29)), 1900000L).box.assets should have size 29
+    ZcDrafts.orderOf(tokenLoan(own +: many.take(29)), 1900000L).box.assets should have size 30
+    (the[api.LithosApiErrors.LithosBadRequest] thrownBy ZcDrafts.orderOf(tokenLoan(many.take(30)), 1900000L)).getMessage should
+      startWith("at most 29 collateral tokens")
+    (the[api.LithosApiErrors.LithosBadRequest] thrownBy ZcDrafts.orderOf(tokenLoan(own +: many.take(30)), 1900000L)).getMessage should
+      startWith("at most 30 collateral tokens")
   }
 
   "A drafted offer" should "check its share delivery as a share request is checked, and cap an ERG batcher fee" in {
