@@ -1,18 +1,23 @@
 package transactions.batching.arb
 
 import akka.actor.{ActorSystem, Props}
-import akka.testkit.{TestKit, TestProbe}
+import akka.testkit.{TestActorRef, TestKit, TestProbe}
 import com.typesafe.config.ConfigFactory
-import configs.{ArbConfig, BatchingConfig}
+import configs.{ArbConfig, BatchingConfig, ZcConfig}
+import node.model.{IndexedBox, IndexedTransaction}
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.when
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
+import sigmafi.zc.{ZcContracts, ZcKind, ZcMarket}
 import support.{FakeNodeContext, LDNodeFixtures}
+import transactions.batching.sigmafi.zc.{ZcBoxes, ZcFixtures, ZcResolver, ZcSaleWorld, ZcTracker}
 import transactions.batching.tracking.{ScriptedChain, TrackerFixtures}
 import transactions.candidate.BlockTxMessages.{BlockTxsReady, PrepareBlockTxs, RequestArbTxs}
+import work.lithos.mutations.{Contract, UTXO}
 
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration._
 import scala.util.Success
 
@@ -179,6 +184,88 @@ class ArbStageSpec extends TestKit(ActorSystem("arb-stage-spec", ArbStageSpec.co
       probe.expectMsgType[BlockTxsReady].bundles shouldBe empty
     }
   }
+
+  it should "search again at the same height after a build whose time for SigmaFi collateral ran out" in {
+    val chain = new ScriptedChain
+    val api = chain.api
+    val (nodeContext, _, wallet) = FakeNodeContext(api, numAddresses = 2)
+    val (cheap, dear, stakeBox, loan) = nodeContext.getClient.execute { ctx =>
+      (nativePool(ctx, id(1), id(101), 1000 * Erg, 1000000000000L), nativePool(ctx, id(2), id(101), 1100 * Erg, 1000000000000L),
+        arbStakeBox(ctx, wallet, 12 * Erg),
+        new ZcSaleWorld(ctx, wallet, tip + 1).loan(ZcMarket.Erg, 5 * Erg, ZcBoxes.MinBox, Seq(id(101) -> 20000000000L), since = 60L).record.box)
+    }
+    chain.extend(tip - 1, tip)
+    chain.indexed = tip
+    chain.scans(Seq(cheap, dear, stakeBox, loan).map(LDNodeFixtures.indexed(_, tip - 5)): _*)
+    when(api.indexerEnabled).thenReturn(true)
+    when(api.boxById(anyString())).thenAnswer(inv => Success(Some(stakeBox).filter(_.boxId == inv.getArgument[String](0))))
+    Seq(9000L -> true, 1L -> false).foreach { case (budget, reused) => withClue(s"$budget ms for collateral: ") {
+      val zc = new ZcTracker(() => api, ExecutionContext.global, ZcConfig.Default, retryMs = 20L)
+      zc.follow(tip, chain.header(tip).id)
+      awaitAssert(zc.book.map(_.boxes.keySet) shouldBe Some(Set(loan.boxId)), 30.seconds, 50.millis)
+      val stage = system.actorOf(Props(new ArbStage(nodeContext, ArbConfig.Default.copy(zcBuildBudgetMs = budget), BatchingConfig.Default, Set.empty,
+        TrackerFixtures.tracker(chain), new ArbStake(() => api, stakeContract(wallet), nodeContext.getNetwork, 10 * Erg), useTrueProp = false,
+        buildBudgetMs = 40000L, zcTracker = Some(zc), zcResolver = Some(new ZcResolver(() => api, zc)))))
+      val probe = TestProbe()
+      def ask(): BlockTxsReady = {
+        probe.send(stage, RequestArbTxs(tip + 1, 12, refresh = true, Seq.empty))
+        probe.expectMsgType[BlockTxsReady]
+      }
+      stage ! PrepareBlockTxs(tip + 1, 12, chain.header(tip).id)
+      var first = ask()
+      awaitAssert({ first = ask(); first.bundles should not be empty }, 30.seconds, 300.millis)
+      (ask().bundles eq first.bundles) shouldBe reused
+      system.stop(stage)
+    }}
+  }
+
+
+  it should "try defaulted collateral that failed to sign again after 10 minutes, and any other box after an hour" in {
+    import ZcFixtures.{bytes, longs}
+    val chain = new ScriptedChain
+    val api = chain.api
+    val (nodeContext, _, wallet) = FakeNodeContext(api, numAddresses = 2)
+    // Neither hashes to its id, which shows only once it is signed for
+    val (pool, loan, lot) = nodeContext.getClient.execute { ctx =>
+      val w = new ZcSaleWorld(ctx, wallet, tip + 1)
+      (nativePool(ctx, id(1), id(101), 1000 * Erg, 1000000000000L),
+        w.loan(ZcMarket.Erg, 5 * Erg, ZcBoxes.MinBox, Seq(id(101) -> 20000000000L), since = 60L).record.box.copy(boxId = "ee" * 32),
+        w.nodeOf(w.seeded(UTXO(ZcContracts.script(ZcKind.LotAuction, Some(ZcMarket.Erg)).contract, 3000000L, Seq(w.tok(id(101), 20000000000L)),
+          Seq(bytes(w.borrowerHash), longs(2 * Erg, 2 * Erg, tip - 10L, tip + 100L, tip + 500L, 2000000L))))).copy(boxId = "ef" * 32))
+    }
+    chain.extend(tip - 1, tip)
+    chain.indexed = tip
+    chain.scans(Seq(pool, loan, lot).map(LDNodeFixtures.indexed(_, tip - 5)): _*)
+    when(api.boxById(anyString())).thenReturn(Success(None))
+    when(api.indexedTransactionById(anyString())).thenAnswer { inv =>
+      val seller = Contract.fromErgoContract(wallet.addresses(1).toErgoContract).ergoTreeHex
+      Success(Some(IndexedTransaction(inv.getArgument[String](0), Nil, Nil, Seq(IndexedBox(lot.copy(ergoTree = seller), "", tip - 5, 1L)), tip - 5, 1, "", 0L, 0, 0L, 100)))
+    }
+    val zc = new ZcTracker(() => api, ExecutionContext.global, ZcConfig.Default, retryMs = 20L)
+    zc.follow(tip, chain.header(tip).id)
+    awaitAssert(zc.book.map(_.boxes.keySet) shouldBe Some(Set(loan.boxId, lot.boxId)), 30.seconds, 50.millis)
+    @volatile var now = 1000000000000L
+    val stage = TestActorRef[ArbStage](Props(new ArbStage(nodeContext, ArbConfig.Default, BatchingConfig.Default, Set.empty, TrackerFixtures.tracker(chain),
+      new ArbStake(() => api, stakeContract(wallet), nodeContext.getNetwork, 10 * Erg), useTrueProp = false, buildBudgetMs = 20000L,
+      zcTracker = Some(zc), zcResolver = Some(new ZcResolver(() => api, zc))) { override protected def clockMs: Long = now }))
+    val probe = TestProbe()
+    def left(): Set[String] = stage.underlyingActor.zcRefused.boxes
+    stage ! PrepareBlockTxs(tip + 1, 12, chain.header(tip).id)
+    awaitAssert({
+      probe.send(stage, RequestArbTxs(tip + 1, 12, refresh = true, Seq.empty))
+      probe.expectMsgType[BlockTxsReady].bundles shouldBe empty
+      left() shouldBe Set(loan.boxId, lot.boxId)
+    }, 30.seconds, 300.millis)
+    val began = now
+    now = began + 599999L
+    left() shouldBe Set(loan.boxId, lot.boxId)
+    now = began + 600000L
+    left() shouldBe Set(lot.boxId)
+    now = began + 3600000L
+    left() shouldBe empty
+    system.stop(stage)
+  }
+
 
   it should "build again at the same height when a swap enters the mempool, carrying it ahead of the cycle behind it" in {
     import node.model.{NodeInput, NodeSpendingProof, NodeTransaction}

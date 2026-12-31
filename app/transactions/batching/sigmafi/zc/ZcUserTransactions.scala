@@ -130,8 +130,11 @@ object ZcUserTransactions {
       Seq(UTXO(to, erg, kept))
     }
     val dust = if (s.sweep.isEmpty && erg > 0L && erg < MinBox && kept.isEmpty) erg else 0L
+    // No output may be older than an input. A box a pending transaction made for the next block is newer than one stamped now
+    val newest = TxBuilder.newestInput(inputs)
+    val stamped = outputs.map(o => if (o.creationHeight.exists(at => at >= ctx.getHeight && at < newest)) o.setCreationHeight(newest) else o)
     TxBuilder(ctx).setInputs(disclosedAll(inputs, outputs, s.named): _*).setDataInputs(s.dataInputs: _*)
-      .setOutputs(outputs: _*)
+      .setOutputs(stamped: _*)
       .buildTx(TxFee + dust, wallet.p2pk, s.burn)
   }
 

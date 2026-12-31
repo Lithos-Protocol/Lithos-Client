@@ -325,6 +325,69 @@ class ZcPartSaleSpec extends AnyFlatSpec with Matchers {
     w.sign(claim).isFailure shouldBe true
   }
 
+  // ─── boxes made for the next block ─────────────────────────────────────────
+
+  "A purchase" should "build on a box that a pending transaction made for the next block, and be paid for with one" in world { w =>
+    def newer[A <: ZcRecord](r: ZcRecord): A = {
+      val in = w.input(r)
+      w.read[A](w.nodeOf(w.seeded(UTXO(in.contract, in.value, in.tokens, in.registers), w.h + 1)))
+    }
+    markets.foreach { case (m, repayment) => withClue(s"$m: ") {
+      val erg = if (m == ZcMarket.Erg) repayment / 10 else 3 * Erg
+      val loan = newer[ZcSettlement](w.loan(m, repayment, erg, Seq(x -> 1000L), 60L).record)
+      val sale = ZcLoanSale(loan, loan.sale.get)
+      Seq(sale.part(w.h, Whole / 4), sale.last(w.h), sale.all(w.h)).flatten.foreach { p =>
+        val tx = w.buy(p).get
+        // No output is older than the box it came from, which consensus refuses
+        (0 until tx.getOutputsToSpend.size).map(tx.getOutputsToSpend.get(_).getCreationHeight).min shouldBe w.h + 1
+      }
+      val vault = newer[ZcShareVault](w.shares(m, repayment, erg, Seq(x -> 1000L), 60L).record)
+      w.buy(ZcPartSale.of(vault).get.part(w.h, Whole / 4).get).isSuccess shouldBe true
+    }}
+    val p = w.loan(ZcMarket.Erg, 2 * Erg, MinBox, Seq(x -> 1000L), 60L).last(w.h).get
+    val spend = ZcPartTransactions.spend(w.ctx, p, w.input(p.sale.record), Some(w.borrower), w.h)
+    val paid = ZcUserTransactions.plan(w.ctx, wallet, spend).build(Seq(w.seeded(UTXO(wallet.contract, 100 * Erg), w.h + 1)))
+    noException should be thrownBy wallet.sign(paid)
+  }
+
+  "Any purchase this client prices" should "be signed as priced, whatever the lot, the height and what is left of it" in world { w =>
+    val random = new Random(20261230L)
+    var (signed, ended, whole) = (0, 0, 0)
+    (1 to 250).foreach { run =>
+      val (m, base) = markets(random.nextInt(markets.size))
+      val repayment = math.max(1L, (base * math.pow(10, -3 + 4 * random.nextDouble())).toLong)
+      val foreign = Seq(x, y).take(1 + random.nextInt(2)).map(_ -> math.pow(10, 6 * random.nextDouble()).toLong) ++ (if (random.nextInt(3) == 0) Seq(nft -> 1L) else Nil)
+      val own = if (random.nextBoolean()) 0L else (repayment * 0.9 * random.nextDouble()).toLong
+      val lot = random.shuffle(foreign ++ m.tokenId.filter(_ => own > 0L).map(_ -> own))
+      val erg = if (m == ZcMarket.Erg) math.max(MinBox, own) else MinBox + (if (random.nextBoolean()) 0L else (Erg * random.nextDouble()).toLong)
+      val (left, since) = (if (random.nextBoolean()) Whole else 1L + (random.nextDouble() * Whole).toLong, random.nextInt(170).toLong)
+      val held = if (m == ZcMarket.Erg) erg else own
+      val sale: Option[ZcPartSale] = random.nextInt(4) match {
+        case 0 => Some(w.shares(m, repayment, erg, lot, since, left))
+        case 1 if m.hasOracle => Some(w.slot(m, repayment, erg, lot, since, left))
+        case _ => Some(held).filter(BigInt(_) < ZcPricing.debtOf(repayment)).map(_ => w.loan(m, repayment, erg, lot, since, 15600L + random.nextInt(44400), left))
+      }
+      val asked = sale.flatMap(s => random.nextInt(4) match {
+        case 0 => s.last(w.h)
+        case 1 => s.all(w.h)
+        case 2 => s.asked(w.h, ZcTake.Pay(1L + (repayment * 1.3 * random.nextDouble()).toLong)).toOption
+        case _ => s.part(w.h, 1L + (random.nextDouble() * s.left).toLong)
+      })
+      asked.map(_.copy(leave = foreign.map(_._1).filter(_ => random.nextInt(4) == 0).toSet)).foreach { p => withClue(s"run $run, $p at ${w.h}: ") {
+        val next = ZcPartSale.of(w.next(p, w.buy(p).get))
+        signed += 1
+        if (p.ends) ended += 1
+        if (p.after == 0L) whole += 1
+        // What a plan counts on for the outputs is what they take, and the rest stays as dear
+        val outputs = ZcPartTransactions.purchase(w.ctx, p, w.input(p.sale.record), Some(w.borrower), 0, w.h)._2.map(o => BigInt(o.value)).sum
+        (ZcPartTransactions.outputErg(p) - outputs).toLong should (be >= 0L and be <= 100000L)
+        next.map(n => (n.left, n.whole(w.h))) shouldBe (if (p.ends || p.after == 0L) None else Some((p.after, p.sale.whole(w.h))))
+      }}
+    }
+    (signed > 150, ended > 40, whole > 40) shouldBe ((true, true, true))
+  }
+
+
   // ─── how the node reads them ───────────────────────────────────────────────
 
   "Every purchase and claim" should "list its context variables in the order of its JSON, which the node hashes" in world { w =>

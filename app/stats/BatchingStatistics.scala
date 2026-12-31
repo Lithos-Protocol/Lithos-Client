@@ -426,6 +426,7 @@ private[stats] object BatchingStatistics {
     def tokenTotals(boxes: Seq[TxOutput]): Map[String, BigInt] =
       boxes.flatMap(_.assets).groupBy(_.id.toString).map { case (id, ts) => id -> ts.map(t => BigInt(t.amount)).sum }
 
+    var lotBoxes = Set.empty[Int]
     val pieces = inputs.indices.toVector.flatMap { i =>
       if (!notRented(tx, i)) None
       else inputs(i).flatMap(in => ZcBoxes.read(box(in)).flatMap {
@@ -492,6 +493,17 @@ private[stats] object BatchingStatistics {
           if gross > 0 && gross <= ZcRules.lotRefundFee(l)
         } yield (Seq(outIdx), l.boxId, gross)
 
+        // What nobody bought of a series' lot, taken for nothing. The box for its tokens can cost more than the ERG beside them
+        case s: ZcSeriesSlot if s.auctioning && ZcSeriesMath.lot(s).nonEmpty => for {
+          outIdx <- extInt(tx, i, "0").filter(_ >= 0)
+          next <- tx.outputs.lift(outIdx).flatMap(o => ZcBoxes.read(box(o))).collect { case n: ZcSeriesSlot => n }
+          if next.ready && next.marker == s.marker && ZcSeriesMath.held(next) == ZcSeriesMath.held(s)
+          at <- tx.outputs.indices.find(k => !lotBoxes(k) && box(tx.outputs(k)).assets == ZcSeriesMath.lot(s))
+        } yield {
+          lotBoxes += at
+          (Seq(outIdx, at), s.boxId, BigInt(in.value) - next.box.value - tx.outputs(at).value)
+        }
+
         case _ => None
       })
     }
@@ -500,14 +512,19 @@ private[stats] object BatchingStatistics {
     else {
       val totalGross = pieces.map(_._3).sum
       val fee = transactionFee(tx)
-      if (fee > totalGross) Vector.empty
+      if (fee > totalGross || totalGross <= 0) Vector.empty
       else {
+        // What a piece cost comes off those that paid most
+        val (paying, costing) = pieces.partition(_._3 > 0)
+        val (_, paid) = paying.sortBy(-_._3).foldLeft((-costing.map(_._3).sum, Map.empty[String, BigInt])) { case ((left, all), (_, boxId, gross)) =>
+          val off = left.min(gross)
+          (left - off, all + (boxId -> (gross - off))) }
+        val records = paying.map(_._2).filter(id => paid(id) > 0)
         val protoOuts = pieces.flatMap(_._1).toSet
         val local = tx.outputs.zipWithIndex.exists { case (out, i) => !protoOuts(i) && out.ergoTree == minerTree }
-        val (share, remainder) = (fee / pieces.size, fee % pieces.size)
-        pieces.zipWithIndex.map { case ((_, boxId, gross), k) =>
-          val paid = share + (if (k < remainder) 1 else 0)
-          BatchingFee(tx.id, boxId, SigmaFiProtocol, gross.toString, paid.toString, local)
+        val (share, remainder) = (fee / records.size, fee % records.size)
+        records.zipWithIndex.map { case (boxId, k) =>
+          BatchingFee(tx.id, boxId, SigmaFiProtocol, paid(boxId).toString, (share + (if (k < remainder) 1 else 0)).toString, local)
         }
       }
     }

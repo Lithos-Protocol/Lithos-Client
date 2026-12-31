@@ -5,7 +5,7 @@ import configs.{ArbConfig, BatchingConfig, NodeContext}
 import node.model.NodeBox
 import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.lithosdex.{LD2ArbSource, LD2PublicPools, LDDeployments}
-import transactions.batching.sigmafi.zc.{ZcBook, ZcDirectSale, ZcResolver, ZcSeriesRefill, ZcTracker, ZcTried}
+import transactions.batching.sigmafi.zc.{ZcBook, ZcDirectSale, ZcPartSale, ZcResolver, ZcSeriesRefill, ZcTracker, ZcTried}
 import akka.pattern.ask
 import akka.util.Timeout
 import state.synchronization.CompleteMempool
@@ -110,24 +110,11 @@ class ArbStage(nodeContext: NodeContext,
   }
   /** Pool and route counts and the route and position caps last logged, so the index logs only when they change. */
   private var logged: (Int, Int, Boolean, Boolean) = (-1, -1, false, false)
-  /** ZC boxes that priced for arb but failed to sign, skipped for an hour (bounded to 1,024 entries). */
-  private val zcRefused = new java.util.concurrent.atomic.AtomicReference(Map.empty[String, Long])
+  /** ZC boxes that priced for arb but failed to sign, each left out for a while. */
+  private[arb] val zcRefused = new ZcRefused(() => clockMs)
+  protected def clockMs: Long = System.currentTimeMillis()
   /** ZC boxes earlier builds priced for nothing, with no stake and on it, which later builds price last. */
   private val (triedZc, triedZcOnStake) = (new ZcTried, new ZcTried)
-
-  private def skippedZc(): Set[String] = {
-    val cutoff = System.currentTimeMillis() - ZcRefusalTtlMs
-    zcRefused.get.collect { case (id, at) if at > cutoff => id }.toSet
-  }
-
-  private def refuseZc(boxId: String): Unit = {
-    val now = System.currentTimeMillis()
-    zcRefused.updateAndGet { held =>
-      val live = held.filter { case (_, at) => at > now - ZcRefusalTtlMs } + (boxId -> now)
-      if (live.size <= MaxZcRefused) live
-      else live.toVector.sortBy(_._2).drop(live.size - MaxZcRefused).toMap
-    }
-  }
 
   override def preStart(): Unit =
     logger.info(s"ArbStage started: stakeNanoErg=${arb.stakeNanoErg}, minProfitNanoErg=${arb.minProfitNanoErg}, " +
@@ -346,6 +333,7 @@ class ArbStage(nodeContext: NodeContext,
             tracked.pools.map(_.box.ergoTree.toLowerCase).toSet ++ LD2PublicPools.trees(nodeContext.getNetwork),
             ids => Try(nodeApi.boxesWithPoolByIds(ids).get.map(x => x.boxId -> x).toMap).getOrElse(Map.empty))))
           .getOrElse(Set.empty)
+        var zcCut = false
         val zcCtx: Option[ArbCycles.ZcArbContext] = for {
           book <- zcBook
           res <- zcResolver
@@ -353,8 +341,10 @@ class ArbStage(nodeContext: NodeContext,
           // A box this client's own broadcast already buys is left to that transaction, which the block can carry
           ArbCycles.ZcArbContext(book, res, arb.zcMaxTxsPerBlock, arb.zcMaxCostNanoErg,
             math.max(arb.zcMinProfitNanoErg, MinProfitOutput), arb.zcMinLegProceedsNanoErg,
-            skippedZc() ++ takenZc ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes), refuseZc, heldSeries = heldSeries,
-            tried = triedZc, triedOnStake = triedZcOnStake, percent = arb.zcMinProfitPercent, budgetMs = arb.zcBuildBudgetMs)
+            zcRefused.boxes ++ takenZc ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes),
+            id => zcRefused.note(id, onSale = book.entry(id).forall(e => ZcPartSale.of(e.record).isDefined)), heldSeries = heldSeries,
+            tried = triedZc, triedOnStake = triedZcOnStake, percent = arb.zcMinProfitPercent, budgetMs = arb.zcBuildBudgetMs,
+            onCut = () => zcCut = arb.zcBuildBudgetMs > 0L)
         }
         def built(stake: Option[NodeBox], stakeParent: Option[String], maxIn: Long,
                   reserve: String => Boolean): Seq[CandidateBundle] =
@@ -382,7 +372,7 @@ class ArbStage(nodeContext: NodeContext,
                   logger.info(s"Arb offers ${bundles.size} bundle(s) for block $blockHeight, " +
                     s"${bundles.map(_.capital.map(_.value).sum).sum} nanoERG of takings and profit")
                 // A build a deadline cut short is not reused: a later one with time to spare may take more cycles
-                val complete = !selectUntil.isOverdue()
+                val complete = !selectUntil.isOverdue() && !zcCut
                 Outcome(Some(found), if (complete) Some(LastBuild(key, found.routes, reserved, bundles)) else None,
                   bundles)
             }
@@ -457,9 +447,29 @@ object ArbStage {
   /** The least profit a cycle can take, since its profit needs an output of its own. */
   final val MinProfitOutput: Long = UTXO.MIN_CHANGE
 
-  /** How long a ZC box that priced for arb but failed to sign is left out, and the cap on remembered ids. */
+  /**
+   * How long a ZC box that priced for arb but failed to sign is left out. Defaulted collateral comes back sooner: its sale lasts a few hours,
+   * and its price halves every two.
+   */
   private[arb] final val ZcRefusalTtlMs: Long = 3600000L
+  private[arb] final val ZcSaleRefusalTtlMs: Long = 600000L
   private[arb] final val MaxZcRefused: Int = 1024
+
+  /** The ZC boxes left out by `now`, each until its own time, at most [[MaxZcRefused]]: when full, the ones due back first go. */
+  private[arb] final class ZcRefused(now: () => Long) {
+    private val until = new java.util.concurrent.atomic.AtomicReference(Map.empty[String, Long])
+
+    def boxes: Set[String] = { val at = now(); until.get.collect { case (id, end) if end > at => id }.toSet }
+
+    /** Leaves `boxId` out, for the shorter time when it is defaulted collateral `onSale`. */
+    def note(boxId: String, onSale: Boolean): Unit = {
+      val at = now()
+      until.updateAndGet { held =>
+        val live = held.filter { case (_, end) => end > at } + (boxId -> (at + (if (onSale) ZcSaleRefusalTtlMs else ZcRefusalTtlMs)))
+        if (live.size <= MaxZcRefused) live else live.toVector.sortBy(-_._2).take(MaxZcRefused).toMap
+      }
+    }
+  }
 
   /**
    * Everything a build's fills, ZC arbs and cycles follow from besides the pool states, which `headerId` and the

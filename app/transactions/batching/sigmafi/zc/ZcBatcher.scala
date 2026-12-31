@@ -503,7 +503,7 @@ class ZcBatcher(nodeContext: NodeContext,
             lazy val sales = ZcDirectSale.resale(plan.valuation.unpriced, swaps.foldLeft(states)((s, w) => ArbPool.moved(s, w.after)),
               ZcDirectSale.MaxResales, math.max(minLegProceeds, 3L * fee))
             Try(ZcDirectSale.sign(ctx, wallet, plan, nft => read(pools(nft).box), read(plan.target.box), wallet.contract, fee,
-              height, arb.minProfitNanoErg, sales.tokens)) match {
+              height, arb.minProfitNanoErg, sales.tokens, sales.upfront(fee))) match {
               case Failure(ex) =>
                 failed()
                 logger.warn(s"Could not buy collateral $target: ${ex.getMessage}")

@@ -448,6 +448,18 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     purchases(live, settings = s => s.copy(collateralArb = s.collateralArb.copy(broadcast = false)))._1 shouldBe empty
   }
 
+  it should "sell what reaches ERG only through two pools as well, and leave the wallet no token" in world() { w =>
+    val tokenC = "dd" * 32
+    val (a, c) = (dex(w, 11, tokenA), dex(w, 12, tokenC))
+    val between = transactions.batching.arb.ArbFixtures.tokenPool(w.ctx, arbId(13), tokenB, tokenC, 100000000L, 100000000L)
+    val sale = forSale(w, 1, tokenA -> 200000L, tokenB -> 50000L)
+    val (sent, refused) = purchases(new Live(w, Seq(a.box, c.box, between, sale).map(_ -> (H - 90)): _*))
+    refused shouldBe empty
+    sent.map(tx => Seq(sale, between, c.box).map(_.boxId).filter(tx.spentIds)) shouldBe Vector(Seq(sale.boxId), Seq(between.boxId), Seq(c.box.boxId))
+    sent.last.feeBox.map(b => (b.tokens.isEmpty, b.value > 40 * Erg)) shouldBe Some((true, true))
+  }
+
+
   it should "sell one lot in parts through pools that cannot share a transaction, each part on the box the last one left" in world() { w =>
     def pool(n: Int) = { val box = nativePool(w.ctx, arbId(n), tokenA, 1000 * Erg, 1000000L); ArbPoolEntry(ErgoDexArbPool(ErgoDexPool.parse(box).get), box) }
     val pools = Seq(pool(11), pool(12), pool(13))

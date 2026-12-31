@@ -331,6 +331,50 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     clean(scene(w, w.pool(Seq(loan)), free(w.MinBox, since = 179L), expired).build()).txs.head._1.spentIds shouldBe Set(expired.boxId)
   }
 
+
+  /** `loan`'s slot of `w`'s series, or one of no series made by hand, whose lot of `tokens` nobody bought and which is free since 180 blocks. */
+  private def unsold(w: ZcSeriesWorld, loan: SeriesLoan, tokens: Seq[(String, Long)] = Seq(Junk -> 5L), forged: Option[(Int, Long)] = None): NodeBox = {
+    val made = new ZcSaleWorld(w.ctx, wallet, H).slot(w.market, loan.face, w.MinBox, tokens, 180L).record.box
+    val terms = ZcBoxes.read(loan.slot).collect { case x: ZcSeriesSlot => x }.get.terms.updated(9, H - 180L)
+    w.seeded(UTXO(w.script(ZcKind.SeriesSlot), made.value, w.tok(forged.fold(w.marker)(f => f"${f._1}%064x"), 1L) +: tokens.map(t => w.tok(t._1, t._2)),
+      (4 to 9).map(i => org.ergoplatform.appkit.ErgoValue.fromHex(made.additionalRegisters.get(i).get).asInstanceOf[org.ergoplatform.appkit.ErgoValue[_]])
+        .updated(3, bytes(w.units + w.sellerHash + w.rules.settlement)).updated(4, longs(forged.fold(terms)(f => terms.updated(3, f._2)): _*))))
+  }
+
+  it should "clear as many worthless lots as the work beside them carries, and never one of a position made by hand" in world() { w =>
+    val loans = (1 to 6).map(i => w.loan(f"$i%02x" * 32))
+    val expired = resting(w, 0L, money(w, Erg, 2000L), expiry = H.toLong)
+    val lots = loans.map(unsold(w, _))
+    def taken(work: NodeBox, more: NodeBox*): Set[String] = {
+      val built = scene(w, (w.pool(loans) +: work +: (lots ++ more)): _*).build()
+      // The statistics count what the pack brought, less what the lots' boxes cost
+      val pack = built.txs.map(_._1).filter(_.kind == KindPack).loneElement
+      _root_.stats.ZcCounted(pack, seen.get, wallet.contract.ergoTreeHex).map(_._1).sum shouldBe pack.fees
+      built.txs.flatMap(_._1.spentIds).toSet
+    }
+    // An ERG pool keeps the lot's ERG, so each lot costs a box, and the fee of 0.005 ERG has to leave one for itself
+    val honest = lots.map(_.boxId).toSet
+    (taken(expired) & honest) should have size (if (w.erg) 4 else 6)
+    // A default that is divided at once pays more, and makes two boxes ahead of theirs
+    val due = w.seeded(UTXO(sigmafi.zc.ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract, 3 * Erg + 50000000L, Seq(w.tok("ce" * 32, 2L)),
+      Seq(bytes("ce" * 32), bytes(w.sellerHash), longs(2 * Erg, Erg, 2 * Erg, H - 5L, H - 1000L, 5000000L, 0L), tokens(),
+        bytes(expr(ZcExpression.AuctionLiquidation)), longs(50000000L, H - 1000L, H - 5L))))
+    taken(due) & honest shouldBe honest
+    // Anyone can make a slot of these terms, and one whose funding would cost 100 ERG. Neither is taken, nor keeps the others waiting
+    val forged = Seq(unsold(w, loans.head, forged = Some(901 -> 100 * Erg)), unsold(w, loans.head, Seq("ab" * 32 -> 5L), Some(902 -> 2000000L)))
+    (taken(expired, forged: _*) & honest) should have size (if (w.erg) 4 else 6)
+    taken(expired, forged: _*) & forged.map(_.boxId).toSet shouldBe empty
+  }
+
+  it should "find room for a worthless lot when there is work enough to fill every pack" in world(markets = Seq(ZcMarket.Erg)) { w =>
+    val loan = w.loan("11" * 32)
+    val expired = (1 to 20).map(i => resting(w, 0L, 2 * Erg + i, expiry = H.toLong))
+    val lot = unsold(w, loan)
+    val built = clean(scene(w, (w.pool(Seq(loan)) +: lot +: expired): _*).build())
+    built.txs.map(_._1).filter(_.kind == KindPack).flatMap(_.spentIds) should contain allElementsOf (lot +: expired).map(_.boxId)
+  }
+
+
   // ─── resting orders ──────────────────────────────────────────────────────
 
   "Resting deposits" should "all fill at one price, best fee first, and wait while a default is unswept" in world() { w =>

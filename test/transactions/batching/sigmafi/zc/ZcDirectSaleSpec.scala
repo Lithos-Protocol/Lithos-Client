@@ -303,6 +303,27 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     sale(150L).swaps shouldBe empty
   }
 
+  it should "be sold through two pools by broadcasts, each of which pays its own miner fee" in client.execute { ctx =>
+    val h = ctx.getHeight + 1
+    // TokenA pays for the purchase, and TokenB reaches ERG through TokenC alone
+    val TokenC = "dd" * 32
+    val pools = Seq(poolA(ctx), dex(ctx, 6, TokenC, 100000 * Erg, 100000000L), entry(ctx, tokenPool(ctx, arbId(8), TokenB, TokenC, 100000000L, 100000000L)))
+    val target = defaulted(ctx, h, ZcMarket.Erg, 300 * Erg, MinBox, tok(TokenA, 600000L), tok(TokenB, 50000L))
+    val plan = best(h, target, pools.take(1) ++ pools.drop(1), MinBox + Fee).get
+    val moved = plan.allSwaps.foldLeft(pools.map(p => p.nft -> p.pool).toMap)((s, w) => ArbPool.moved(s, w.after))
+    val sales = ZcDirectSale.resale(plan.valuation.unpriced, moved, 6, 3 * Fee)
+    (sales.tokens, sales.swaps.size, sales.upfront(Fee), sales.upfront(0L)) shouldBe ((Set(TokenB), 2, Fee, 0L))
+    val bought = ZcDirectSale.sign(ctx, wallet, plan, nft => input(ctx, pools.find(_.nft == nft).get.box), input(ctx, target), wallet.contract, Fee, h, MinBox,
+      sales.tokens, sales.upfront(Fee))
+    val spare = bought.spare.get
+    spare.value shouldBe MinBox + Fee
+    val later = ZcDirectSale.signResale(ctx, wallet, spare, sales.swaps, nft => input(ctx, pools.find(_.nft == nft).get.box), wallet.contract, Fee, h)
+    // All of it comes to the wallet as ERG, what the first sale was given for its fee included
+    later should have size 2
+    (later.last.feeBox.get.value, later.last.feeBox.get.tokens) shouldBe ((spare.value + sales.swaps.last.amountOut - 2 * Fee, Seq.empty))
+  }
+
+
   it should "be swapped straight for the token owed where a pool trades the two, and what is left sold after" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val direct = entry(ctx, tokenPool(ctx, arbId(7), TokenA, SigUsd, 100000000L, 20000000L))

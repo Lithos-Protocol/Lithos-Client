@@ -243,6 +243,10 @@ object ZcBatchPlanner {
           true
         }
 
+      /** Whether `s` holds a loan of a series its mint proves. Anyone can make a box like one, and its tokens are not worth a box. */
+      def ofProvenSeries(s: ZcSeriesSlot): Boolean = marketBook.pools.get(s.unitId).map(_.record).exists(p =>
+        p.slotToken == s.marker.tokenId && ZcSeries.originRefusal(p, resolver.origin(p.unitId, readBudget)).isEmpty)
+
       // ─── 1. Gather packable items (liquidations, refunds, refreshes) ────────
       val packable = Vector.newBuilder[PackItem]
 
@@ -331,7 +335,8 @@ object ZcBatchPlanner {
           // which the rest of a pack pays for. A lot of ERG alone is left to the series' own chain.
           case s: ZcSeriesSlot if settings.seriesEnabled && s.auctioning && ZcSeriesMath.lot(s).nonEmpty &&
             ZcPricing.underRentAge(s.box.creationHeight.toLong, next) =>
-            ZcPartSale.of(s).flatMap(_.last(h)).filter(p => p.pay == 0L && p.after == 0L && waitCleared(ZcSeriesMath.auctionEnd(s))).foreach { part =>
+            ZcPartSale.of(s).flatMap(_.last(h)).filter(p => p.pay == 0L && p.after == 0L && waitCleared(ZcSeriesMath.auctionEnd(s)) &&
+              ofProvenSeries(s)).foreach { part =>
               packable += PackItem(s.boxId, 0L, ZcSeriesMath.auctionEnd(s), aged = false, c =>
                 for (in <- inputOf(s.box, c)) yield ZcBatchTransactions.unsoldPiece(c, part, in, scriptFor(s), wallet.contract, signingHeight))
             }
@@ -350,7 +355,7 @@ object ZcBatchPlanner {
       def pieceOf(item: PackItem): Option[ZcPiece] =
         if (overdue) None
         else Try(item.build(ctx).map { piece =>
-          piece.outputs.foreach(o => ZcSizing.refusal(ctx, o, floor = 0L).foreach(r =>
+          (piece.outputs ++ piece.loose).foreach(o => ZcSizing.refusal(ctx, o, floor = 0L).foreach(r =>
             throw new IllegalArgumentException(s"an output would be $r")))
           piece
         }) match {
@@ -364,15 +369,22 @@ object ZcBatchPlanner {
       def packed(pieces: Vector[ZcPiece]): Try[ZcBatchTx] =
         Try(ZcBatchTransactions.pack(ctx, wallet, pieces, feeTo, minerFee, signingHeight))
 
+      /**
+       * All of `pieces` that pay, and of those that cost more, the cheapest first, as many as the others can carry beside the miner fee.
+       * The rest wait for another pack.
+       */
+      def carried(pieces: Vector[ZcPiece]): Vector[ZcPiece] = {
+        val (paying, costing) = pieces.partition(_.reward > 0L)
+        var left = paying.map(p => BigInt(p.reward)).sum - minerFee - ZcBoxes.MinBox
+        paying ++ costing.sortBy(p => (-p.reward, p.boxId)).takeWhile { p => left += p.reward; left >= 0 }
+      }
+
       /** Signs a chunk of pieces, bisecting on signing failure or budget overflow so one bad box costs only itself. */
-      def buildPackChunk(pieces: Vector[ZcPiece]): Unit = {
+      def buildPackChunk(chunk: Vector[ZcPiece]): Unit = {
+        val pieces = carried(chunk)
         if (pieces.isEmpty || usedSlots >= slots || overdue || unbuildable >= MaxUnbuildablePerRun) return
         val total = pieces.map(_.reward).sum
-        if (total - minerFee < ZcBoxes.MinBox) {
-          // What costs more than it pays waits for a pack that can carry it
-          if (pieces.exists(_.reward <= 0L)) buildPackChunk(pieces.filter(_.reward > 0L))
-          return
-        }
+        if (total - minerFee < ZcBoxes.MinBox) return
         packed(pieces) match {
           case Success(tx) if fits(tx) =>
             // Only a broadcast hears that the node refused it
@@ -392,8 +404,12 @@ object ZcBatchPlanner {
 
       // Pack regular items (liquidations, refunds, vault refreshes) first — highest revenue per slot
       if (!overdue && regularItems.nonEmpty) {
-        val resolvedPieces = regularItems.flatMap(pieceOf)
-        resolvedPieces.grouped(ZcBatchTransactions.PackLimit).foreach(chunk => buildPackChunk(chunk.toVector))
+        // What costs more than it pays goes with what pays best, which keeps some room for it
+        val (paying, costing) = regularItems.flatMap(pieceOf).toVector.partition(_.reward > 0L)
+        val limit = ZcBatchTransactions.PackLimit
+        val (first, rest) = paying.splitAt(limit - math.min(costing.size, limit / 4))
+        buildPackChunk(first ++ costing.sortBy(p => (-p.reward, p.boxId)).take(limit - first.size))
+        rest.grouped(limit).foreach(buildPackChunk)
       }
 
       // ─── 2. Offer matches (zcs1 matching order, chaining offer continuations) ─

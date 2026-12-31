@@ -87,14 +87,15 @@ object ArbCycles {
    * to spend on it, the most ERG one purchase takes from the stake (0 for all of it), its least profit in nanoERG and in percent of
    * what defaulted collateral costs, refused box ids, and pluggable asset pricer. `heldSeries` turns on the sale of ERG to SigUSD
    * series pools short of it, and names the pool boxes left alone for whoever is moving them. `tried` and `triedOnStake` keep
-   * what earlier builds priced for nothing, with no stake and on it.
+   * what earlier builds priced for nothing, with no stake and on it. `onCut` is told when the time ran out first, so that there may be more
+   * to buy.
    */
   final case class ZcArbContext(book: ZcBook, resolver: ZcResolver, maxTxs: Int, maxCost: Long, minProfit: Long,
                                 minLegProceeds: Long, refused: Set[String] = Set.empty,
                                 onRefuse: String => Unit = _ => (), pricer: ZcAssetPricer = ZcAssetPricer.Default,
                                 heldSeries: Option[Set[String]] = None, tried: ZcTried = new ZcTried,
                                 triedOnStake: ZcTried = new ZcTried, percent: Int = 0,
-                                budgetMs: Long = 60000L)
+                                budgetMs: Long = 60000L, onCut: () => Unit = () => ())
 
   /**
    * One bundle per ERG/token Machina fill, then one per sale of ERG to a series pool, then one per token/token grid, ZC collateral arb and pool cycle in the
@@ -289,6 +290,7 @@ object ArbCycles {
             }
         }
       }
+      if (until.isOverdue()) z.onCut()
     }
 
     bundles ++ stake.toVector.flatMap(box =>
@@ -418,7 +420,9 @@ object ArbCycles {
             .map { case (nft, (box, parent)) => nft -> At(box, parent) } ++
             at.filter { case (nft, _) => carrying.contains(nft) }
           if (reserveFailed) stopped = true
+          if (limits.selectUntil.isOverdue()) z.onCut()
         }
+        if (zcUntil.isOverdue()) z.onCut()
       }
 
       val failedPools = scala.collection.mutable.HashSet.empty[String]

@@ -150,10 +150,10 @@ object ZcDirectSale {
   /**
    * Signs `plan` against its venues' boxes, by NFT, and `target` as they stand, for `height`, `gainTo` taking what is left over
    * `minerFee`. Tokens in `resell` go to a box of their own when the gain can pay for it. Fails when a venue no longer pays as
-   * priced, or less than `minGain` is left.
+   * priced, or less than `minGain` is left. That box also holds `upfront` nanoERG for the fees its sales pay before they bring any.
    */
   def sign(ctx: BlockchainContext, wallet: NodeWallet, plan: ZcArbPlan, venueOf: String => InputUTXO, target: InputUTXO,
-           gainTo: Contract, minerFee: Long, height: Int, minGain: Long, resell: Set[String] = Set.empty): Bought = {
+           gainTo: Contract, minerFee: Long, height: Int, minGain: Long, resell: Set[String] = Set.empty, upfront: Long = 0L): Bought = {
     val planned = swapsOf(plan).getOrElse(throw new IllegalArgumentException("one transaction cannot hold the purchase's swaps"))
     require(target.id.toString == plan.target.boxId, s"ZC box ${plan.target.boxId} reads back as ${target.id}")
     val signing = if (planned.exists(s => isV2(s.pool))) LD2CandidateContext.admission(ctx) else ctx
@@ -184,7 +184,7 @@ object ZcDirectSale {
       (venues.head._2 +: others).map(_.value).foldLeft(0L)(Math.addExact))
     val least = Math.addExact(math.max(minGain, ZcBoxes.MinBox), minerFee)
     val (sold, unpriced) = spare.partition(t => resell(t.id.toString))
-    val apart = Seq(sold, unpriced).filter(_.nonEmpty).map(kept)
+    val apart = Seq(sold).filter(_.nonEmpty).map(kept(_).addValue(upfront)) ++ Seq(unpriced).filter(_.nonEmpty).map(kept)
     val together = if (spare.isEmpty) Seq.empty else Seq(kept(spare))
     val split = sold.nonEmpty && before - apart.map(_.value).sum >= least
     val spares = if (split) apart else together
@@ -216,7 +216,10 @@ object ZcDirectSale {
   }
 
   /** Sales of tokens a purchase leaves: the swaps in order, the last of each token's paying ERG, and the tokens they sell whole. */
-  final case class Resale(swaps: Vector[ArbSwap], tokens: Set[String])
+  final case class Resale(swaps: Vector[ArbSwap], tokens: Set[String]) {
+    /** What the sales before the first that pays ERG take, at `minerFee` each: the box they start from holds no more than its minimum. */
+    def upfront(minerFee: Long): Long = Math.multiplyExact(minerFee, swaps.takeWhile(!_.assetOut.isErg).size.toLong)
+  }
 
   /** How `spare` is best sold on `pools`, in at most `legs` swaps that each token's sale pays `minProceeds` a leg for. */
   def resale(spare: Seq[NodeAsset], pools: Map[String, ArbPool], legs: Int, minProceeds: Long): Resale = {

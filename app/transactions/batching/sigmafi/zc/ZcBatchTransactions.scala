@@ -46,11 +46,13 @@ final case class ZcBatchTx(signed: SignedTransaction, kind: String, spentIds: Se
 
 /**
  * One piece of a packed ZC transaction (liquidation, expiry refund or non-wrap refresh). `aged` marks a bond
- * refresh, whose successor is stamped 60 blocks back (EIP-39) and therefore packs only with other bond refreshes.
+ * refresh, whose successor is stamped 60 blocks back (EIP-39) and therefore packs only with other bond refreshes. `level` marks a
+ * piece whose one output has to stand at its input's own place, as a series' slot asks when others of its script are spent beside it.
+ * `loose` are outputs no contract looks for, which follow those of every piece.
  */
 final case class ZcPiece(boxId: String, input: Int => InputUTXO, outputs: Seq[UTXO], reward: Long,
                          oracle: Option[InputUTXO] = None, disclose: Seq[Contract] = Seq.empty,
-                         aged: Boolean = false)
+                         aged: Boolean = false, level: Boolean = false, loose: Seq[UTXO] = Seq.empty)
 
 /** Result of matching an offer against an order: the signed fill and the offer's live continuation for chaining. */
 final case class ZcOrderMatchBuilt(tx: ZcBatchTx, nextOffer: ZcOffer, nextOfferInput: InputUTXO)
@@ -197,9 +199,8 @@ object ZcBatchTransactions {
     val (_, outputs) = ZcPartTransactions.purchase(ctx, part, input, borrower, 0, height)
     val taken = if (part.takes.isEmpty) Seq.empty
       else Seq(ZcSizing.sized(ctx, UTXO(keeper, MinBox, part.takes.map(t => token(t.tokenId, t.amount)), Seq.empty, Some(height)), MinBox))
-    val all = outputs ++ taken
-    ZcPiece(part.sale.record.boxId, i => ZcPartTransactions.purchase(ctx, part, input, borrower, i, height)._1, all,
-      part.sale.record.box.value - all.map(_.value).sum, disclose = ZcPartTransactions.named(part, borrower))
+    ZcPiece(part.sale.record.boxId, i => ZcPartTransactions.purchase(ctx, part, input, borrower, i, height)._1, outputs,
+      part.sale.record.box.value - (outputs ++ taken).map(_.value).sum, disclose = ZcPartTransactions.named(part, borrower), level = true, loose = taken)
   }
 
   /** Refunding an expired order to `borrower` for its expiry fee. */
@@ -296,17 +297,19 @@ object ZcBatchTransactions {
 
   /**
    * Packs up to [[PackLimit]] independent pieces into one self-funded transaction. Aged bond refreshes must not be
-   * mixed with non-aged pieces (EIP-39).
+   * mixed with non-aged pieces (EIP-39). `level` ones go first, so that each has as many outputs as inputs ahead of it.
    */
-  def pack(ctx: BlockchainContext, wallet: NodeWallet, pieces: Seq[ZcPiece], feeTo: Contract, minerFee: Long,
+  def pack(ctx: BlockchainContext, wallet: NodeWallet, unordered: Seq[ZcPiece], feeTo: Contract, minerFee: Long,
            height: Int): ZcBatchTx = {
+    val pieces = { val (level, others) = unordered.partition(_.level); level ++ others }
     require(pieces.nonEmpty && pieces.size <= PackLimit, s"pack takes 1..$PackLimit pieces, got ${pieces.size}")
     require(pieces.map(_.boxId).distinct.size == pieces.size, "duplicate box in pack")
     val aged = pieces.head.aged
     require(pieces.forall(_.aged == aged), "bond refreshes cannot be packed with non-bond pieces (EIP-39)")
+    require(pieces.forall(p => !p.level || p.outputs.size == 1), "a piece level with its input has one output")
     val starts = pieces.scanLeft(0)(_ + _.outputs.size)
     val inputs = pieces.zip(starts).map { case (p, at) => p.input(at) }
-    val outputs = pieces.flatMap(_.outputs)
+    val outputs = pieces.flatMap(_.outputs) ++ pieces.flatMap(_.loose)
     val totalReward = pieces.map(_.reward).foldLeft(0L)(Math.addExact)
     val oracle = pieces.flatMap(_.oracle).headOption.toSeq
     val named = pieces.flatMap(_.disclose)
