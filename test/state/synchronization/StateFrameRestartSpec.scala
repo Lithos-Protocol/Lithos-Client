@@ -3,7 +3,7 @@ package state.synchronization
 import akka.actor.{ActorSystem, Props}
 import akka.testkit.{TestKit, TestProbe}
 import com.typesafe.config.ConfigFactory
-import org.scalatest.BeforeAndAfterAll
+import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
 import play.api.Configuration
@@ -19,7 +19,18 @@ import scala.concurrent.duration._
  * Restoring a snapshot instead discards everything committed since it was written.
  */
 class StateFrameRestartSpec extends TestKit(ActorSystem("state-frame-restart"))
-  with AnyFlatSpecLike with Matchers with BeforeAndAfterAll {
+  with AnyFlatSpecLike with Matchers with BeforeAndAfterAll with BeforeAndAfterEach {
+
+  // The published view is global. One left ready by another suite makes the producer ask for repairs first.
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    utils.Globals.setSyncView(state.messages.SyncView.initial)
+  }
+
+  override def afterEach(): Unit = {
+    utils.Globals.setSyncView(state.messages.SyncView.initial)
+    super.afterEach()
+  }
 
   override def afterAll(): Unit = TestKit.shutdownActorSystem(system)
 
