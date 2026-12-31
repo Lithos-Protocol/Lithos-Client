@@ -1,6 +1,13 @@
-# SigmaFi V2 integration update
+# SigmaFi V2: the first-generation contracts
 
-The client pins Sigma-Finance-V2 at `6384141` (including the context-output mapping in `c8654db`).
+**This page is about the first-generation contracts only,** as the client took them on in November 2026. Their endpoints are under
+`/sigmafi/old`, and the client no longer liquidates their bonds by itself. New loans use the ZC Standard, under `/sigmafi/zc`:
+
+- The client pins it, and the series pools, at the `Sigma-Finance-V2` commit in `ZcContracts.PinnedCommit`. `GET /sigmafi/zc/info` returns it.
+- [SigmaBonds.MD](https://github.com/Lithos-Protocol/Sigma-Finance-V2/blob/master/SigmaBonds.MD) describes its contracts, and the
+  [SigmaFi docs](https://lithosprotocol.org/docs/sigmafi/overview) how to use them.
+
+The first-generation contracts are pinned at `6384141` (including the context-output mapping in `c8654db`).
 The six contract sources and compiled prototypes match that repository's generated
 `docs/LITHOS_SIGMAFI_V2_REFERENCE.md`. Contract regression tests compile the local copies and compare
 their complete trees, hashes, addresses and constant positions with those exported values.
@@ -25,6 +32,8 @@ their complete trees, hashes, addresses and constant positions with those export
 
 ## Reads and liquidation batching
 
+The automatic batching described here was removed with the move to the ZC Standard. `POST /sigmafi/old/bonds/{boxId}/liquidate` remains.
+
 Asset lookup reads each verified bond directly from its ID instead of scanning every bond tree/template.
 The same indexed read supplies both its live view and settlement state. Assets closed in the same batch
 share one settlement-transaction read per request. A wallet repaying its own bond
@@ -38,8 +47,6 @@ same context indices. Automatic liquidation remains limited to the exact known m
 
 Old bond/order scripts and register schemas are a different protocol version and do not migrate in
 place. This update recognizes the new pinned contracts; it does not settle old boxes with new rules.
-The separately maintained web UI and generated public documentation need to adopt the API changes
-when rebuilt.
 
 ## Validation
 
