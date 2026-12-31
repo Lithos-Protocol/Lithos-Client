@@ -6964,7 +6964,8 @@ paths:
         `Order` or a `PricedOrder`, depending on pricing and timing. An unguarded oracle order already under its own
         ratio is refused unless `allowLiquidatable`. A LithosDex provision NFT is refused as collateral: wrap it and
         use the receipt. A `ratioBps` over 50000 is refused, and so is an ERG loan on SigUSD while the SigmaUSD bank holds
-        less than it owes. For a loan in a token, put at least `tokenCollateralSuggestedNanoErg` (`GET /sigmafi/zc/info`)
+        less than it owes. Collateral may hold at most 30 distinct tokens, or 29 for a token loan whose own currency is
+        not among them. For a loan in a token, put at least `tokenCollateralSuggestedNanoErg` (`GET /sigmafi/zc/info`)
         beside token collateral: `warnings` say so when there is less, and the order can still be posted.
       operationId: createZcOrder
       security:
@@ -7651,7 +7652,8 @@ paths:
       summary: Add collateral
       description: >
         Add ERG, more of a token the bond holds, or a token bond's
-        repayment token. Open 60 blocks after the bond last moved, and only to its borrower.
+        repayment token. Open 60 blocks after the bond last moved, and only to its borrower. Requests that would give the
+        bond a 31st distinct token are refused.
       operationId: recollateralizeZcBond
       security:
         - ApiKeyAuth: []
@@ -8228,8 +8230,9 @@ paths:
       description: >
         Lend through a series pool at its price now, or with `queue` leave a resting order that a batcher fills at
         the price then. Units arrive in this wallet and are redeemed from the series' maturity on. Refused after the
-        deposit cutoff, for a series on rules this client does not know, and while a defaulted loan is unswept
-        unless `allowUnswept` is set. A SigUSD deposit also pays for its units' part of the pool's ERG.
+        deposit cutoff, for a series on rules this client does not know, while a defaulted loan is unswept unless
+        `allowUnswept` is set, and when more than 1% of the deposit would be lost to rounding. A SigUSD deposit also pays
+        for its units' part of the pool's ERG.
       operationId: depositZcSeries
       security:
         - ApiKeyAuth: []
