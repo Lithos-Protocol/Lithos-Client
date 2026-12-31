@@ -40,6 +40,8 @@ object ZcSeriesMath {
   def unitDecimals(m: ZcMarket): Int = if (erg(m)) 9 else 8
   /** The least a series starts with, in raw units. */
   def leastSeed(m: ZcMarket): Long = if (erg(m)) 100000000L else 1000L
+  /** Least circulating units a renewing pool needs to open a window or start its next cycle (matches PoolMint). */
+  def minRenewalUnits(m: ZcMarket): Long = leastSeed(m) * unitsPerRaw(m)
 
   // ─── what a pool is worth ──────────────────────────────────────────────────
 
@@ -62,6 +64,13 @@ object ZcSeriesMath {
   def unitsFor(p: ZcSeriesPool, amount: Long, height: Long): Option[Long] = {
     val v = scaledValue(p, height)
     if (v <= 0) None else long(BigInt(amount) * p.supply * Scale / v)
+  }
+
+  /** Whether a deposit of `amount` at `height` loses more than 1% of its value to unit rounding. */
+  def depositRoundingLoss(p: ZcSeriesPool, amount: Long, height: Long): Boolean = {
+    val v = scaledValue(p, height)
+    if (v <= 0) true
+    else unitsFor(p, amount, height).forall(u => BigInt(u) * v * 100 < BigInt(amount) * p.supply * Scale * 99)
   }
 
   /** The nanoERG buying `units` of a SigUSD pool adds for their part of the pool's ERG, rounded up. */
@@ -242,6 +251,7 @@ object ZcSeriesMath {
     else if (!p.empty) Some(s"${p.loans} loans are not swept yet: the window opens once each is settled and swept")
     else if (height < t.windowEnd) Some(s"the withdrawal window is open until height ${t.windowEnd}")
     else if (p.cash < t.minLoan) Some("the series holds less than its smallest loan, so it does not renew: its holders redeem")
+    else if (p.supply < minRenewalUnits(p.market)) Some("the series has fewer circulating units than the renewal minimum, so it does not renew: its holders redeem")
     else None
   }
 

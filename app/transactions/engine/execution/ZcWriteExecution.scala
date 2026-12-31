@@ -945,6 +945,8 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       if (expiry > h + ZcReads.MaxSeriesDepositBlocks) throw LithosBadRequest(s"a resting deposit may live at most ${ZcReads.MaxSeriesDepositBlocks} " +
         "blocks: any batcher may fill it before a loss is swept, at a price that still counts the loan in full")
       val units = unitsAt(h)
+      if (ZcSeriesMath.depositRoundingLoss(pool, amount, math.min(expiry, t.cutoff)))
+        refuse("this deposit would lose more than 1% to unit rounding because the series has too few units left per unit of value")
       // The book now at the latest fill, less five percent for loans that pay early
       val minimum = asked.getOrElse(math.max(1L, (BigInt(unitsAt(expiry)) * 95 / 100).toLong))
       // A SigUSD deposit also pays for its part of the pool's ERG, known only at the fill: half as much again, and the rest returns
@@ -955,6 +957,8 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     } else {
       val quote = h + ZcSeriesMath.QuoteAhead
       val units = unitsAt(quote)
+      if (ZcSeriesMath.depositRoundingLoss(pool, amount, quote))
+        refuse("this deposit would lose more than 1% to unit rounding because the series has too few units left per unit of value")
       asked.filter(units < _).foreach(least => throw LithosStateChanged(s"the deposit now buys $units units, under the $least the request asks"))
       if (pool.supply > ZcSeries.MaxUnits - units) refuse("the series is full")
       val snapshot = if (send) Some(fresh(Seq(pool.boxId))) else None

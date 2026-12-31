@@ -63,8 +63,12 @@ class ZcBoxesSpec extends AnyFlatSpec with Matchers {
     Seq(policy, policy + rule.dropRight(2), policy + rule + id(50) + "00", "").foreach(read(_) shouldBe None)
   }
 
-  it should "read the oracle pool box, and nothing from a box without its NFT" in {
+  it should "read the oracle pool box, and nothing from a box without its NFT or with a negative epoch" in {
     ZcBoxes.oracle(oracleBox(id(12), 400000000L)).map(o => o.price -> o.epoch) shouldBe Some(400000000L -> 3000)
+    val zeroEpoch = oracleBox(id(12), 400000000L).copy(additionalRegisters = regs(long(400000000L), int(0)))
+    ZcBoxes.oracle(zeroEpoch).map(o => o.price -> o.epoch) shouldBe Some(400000000L -> 0)
+    val negEpoch = oracleBox(id(12), 400000000L).copy(additionalRegisters = regs(long(400000000L), int(-1)))
+    ZcBoxes.oracle(negEpoch) shouldBe None
     ZcBoxes.oracle(wallet(id(13))) shouldBe None
   }
 

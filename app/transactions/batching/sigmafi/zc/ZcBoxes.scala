@@ -387,7 +387,7 @@ object ZcBoxes {
     if (!box.assets.exists(a => a.tokenId == ZcContracts.OracleNft && a.amount == 1L)) None
     else for {
       price <- long(box, 4) if price > 0L
-      epoch <- int(box, 5)
+      epoch <- int(box, 5) if epoch >= 0
     } yield ZcOracle(box, price, epoch)
   }.toOption.flatten
 

@@ -910,4 +910,18 @@ class ZcWriteExecutionSpec extends AnyFlatSpec with Matchers with Eventually wit
     authedRoles should not contain ("principal")
     (authedDisclosed \ "paysNanoErgs").as[String].toLong should be < Erg
   }
+
+  "A series deposit" should "refuse losing more than 1% to unit rounding (SF-02)" in {
+    val client = FakeNodeContext.offlineClient()
+    client.execute { ctx: BlockchainContext =>
+      val sw = new ZcSeriesWorld(ctx, mutations.NodeWallet(FakeNodeContext.proverWith(client, 3)), ZcMarket.Erg, ctx.getHeight + 5000)
+      val base = sw.pool(Seq.empty)
+      // Keep 20 ERG cash in the pool, but drop circulating units to 1 raw unit (as a zero-withdrawal burn would leave).
+      val inflated = base.copy(assets = base.assets.head.copy(amount = ZcSeries.Issued - 1L) +: base.assets.tail)
+      val exec = world(more = Seq(inflated, sw.oracle(ctx.getHeight - 3)), minted = Map(sw.units -> sw.spent(sw.minting))).exec
+      // 30 ERG into a 20 ERG / 1-unit pool buys 1 unit (33% rounding loss > 1%).
+      notes(exec.depositSeries(sw.units, Json.obj("amount" -> (30L * Erg).toString), send = false), "refusals").loneElement should include("unit rounding")
+      notes(exec.depositSeries(sw.units, Json.obj("amount" -> (30L * Erg).toString, "queue" -> true), send = false), "refusals").loneElement should include("unit rounding")
+    }
+  }
 }

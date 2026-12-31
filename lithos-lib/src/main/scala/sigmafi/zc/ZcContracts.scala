@@ -171,7 +171,7 @@ object ZcContracts {
   final val Resource = "sigmafi/zc/contracts.tsv"
   /** Copy of `src/main/resources/zc-series/contracts.tsv`. */
   final val SeriesResource = "sigmafi/zc/series-contracts.tsv"
-  final val PinnedCommit = "66ca678"
+  final val PinnedCommit = "1d42206"
 
   /** The SigUSD token: the SigUSD market's repayment asset. */
   final val SigUsdId = "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04"

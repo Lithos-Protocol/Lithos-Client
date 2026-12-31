@@ -315,6 +315,8 @@ object ZcRules {
       .orElse(if (o.mode == 0L && o.terms(3) <= height + 2L) Some(s"the order matures at ${o.terms(3)}, too close to fill")
         else None)
       .orElse(if (repeatsToken(o.box.assets)) Some("the order's collateral lists a token twice") else None)
+      .orElse(if (o.box.assets.size > ZcSizing.MaxCollateralTokens)
+        Some(s"the order carries ${o.box.assets.size} collateral tokens, over the ${ZcSizing.MaxCollateralTokens} the order contract allows") else None)
       .orElse(oracleRuleIssue)
       .orElse(if (o.guardHash.isDefined && !o.market.hasOracle) Some(s"no oracle prices ${o.market}, so the order's fill guard cannot pass")
         else None)

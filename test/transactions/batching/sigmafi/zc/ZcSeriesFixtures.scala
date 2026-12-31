@@ -97,9 +97,9 @@ final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val ma
   /** The pool counting `ls`, holding `cash` of its currency. */
   def pool(ls: Seq[SeriesLoan], cash: Long = seed, nano: Long = 2 * Erg, series: String = units, terms: Seq[Long] = terms,
            slotToken: String = marker, at: Int = h - 100, tree: Contract = script(ZcKind.SeriesPool), rules: ZcSeriesRules = rules,
-           count: Option[Long] = None): NodeBox =
+           count: Option[Long] = None, circulating: Long = supply): NodeBox =
     seeded(UTXO(tree, if (erg) cash + MinBox else nano,
-      Seq(tok(series, ZcSeries.Issued - supply), tok(slotToken, Long.MaxValue - ls.size)) ++ money(cash),
+      Seq(tok(series, ZcSeries.Issued - circulating), tok(slotToken, Long.MaxValue - ls.size)) ++ money(cash),
       Seq(longs(count.getOrElse(ls.size.toLong), ls.map(_.face).sum, ls.map(_.price).sum, ls.map(_.slope).sum, Reserve * ls.size), longs(terms: _*),
         bytes(rules.policy + ZcContracts.script(ZcKind.SeriesSlot, Some(market)).treeHash +
           ZcContracts.script(ZcKind.SeriesIntent, Some(market)).treeHash + rules.pricing + rules.settlement))), at)

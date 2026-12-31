@@ -58,11 +58,14 @@ class ZcMatcherSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneEle
     refusal(bond.copy(repayment = Erg), price = 900000000L) shouldBe None
     refusal(bond.copy(repayment = Erg - 1L), price = 900000000L).get should include("5% of its repayment")
     refusal(bond.copy(repayment = Erg - 1L), primary = true, price = 900000000L).get should include("5% of its repayment")
-    // Thirty tokens, each once
+    // Thirty tokens, each once (on both the offer policy and the order itself, SF-06)
     val tokens = (1 to 31).map(i => node.model.NodeAsset(id(600 + i), 10L))
     refusal(bond.copy(collateral = tokens.take(30))) shouldBe None
     refusal(bond.copy(collateral = tokens)).get should include("31 collateral tokens")
     refusal(bond.copy(collateral = Seq(tokens.head, tokens(1), tokens.head))).get should include("lists a token twice")
+    val ord = ZcBoxes.read(oracleOrder(id(1))).collect { case o: ZcOrder => o }.get
+    ZcRules.orderRefusal(ord.copy(box = ord.box.copy(assets = tokens.take(30))), H) shouldBe None
+    ZcRules.orderRefusal(ord.copy(box = ord.box.copy(assets = tokens)), H).get should include("31 collateral tokens")
   }
 
   it should "take an order as proof of its bond only under the storage-rent age, for a fill and for a resale" in {

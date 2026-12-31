@@ -504,10 +504,19 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     kinds(s.copy(unknownScripts = Set(leaving.boxId)).build()) shouldBe Seq(KindSeriesRenew)
   }
 
-  it should "not renew with less than its smallest loan" in world(t => renewing(t).updated(7, 400000000L)) { w =>
+  it should "not renew with less than its smallest loan or fewer units than the renewal minimum (SF-02)" in world(t => renewing(t).updated(7, 400000000L)) { w =>
     val (few, enough) = (if (w.erg) 399999999L else 399999999L, if (w.erg) 400000000L + Fee else 400000000L)
     kinds(clean(scene(w, w.pool(Seq.empty, cash = few)).at(w.maturity).build())) shouldBe empty
     kinds(clean(scene(w, w.pool(Seq.empty, cash = enough)).at(w.maturity).build())) shouldBe Seq(KindSeriesRenew)
+    // Supply boundary on both OPEN and NEXT CYCLE
+    def withSupply(units: Long, terms: Seq[Long] = w.terms) =
+      w.pool(Seq.empty, cash = enough, terms = terms, circulating = units)
+    val minUnits = ZcSeriesMath.minRenewalUnits(w.market)
+    kinds(clean(scene(w, withSupply(minUnits - 1L)).at(w.maturity).build())) shouldBe empty
+    kinds(clean(scene(w, withSupply(minUnits)).at(w.maturity).build())) shouldBe Seq(KindSeriesRenew)
+    val openTerms = w.terms.updated(29, w.maturity + Window)
+    kinds(clean(scene(w, withSupply(minUnits - 1L, openTerms)).at((w.maturity + Window).toInt).build())) shouldBe empty
+    kinds(clean(scene(w, withSupply(minUnits, openTerms)).at((w.maturity + Window).toInt).build())) shouldBe Seq(KindSeriesRenew)
   }
 
   // ─── refunds, refreshes, broadcasts ──────────────────────────────────────
