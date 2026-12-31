@@ -106,16 +106,20 @@ object ZcFixtures {
     box(boxId, tree(ZcKind.LotAuction), value, items,
       regs(bytes(hashOf(party(seller))), longs(2 * Erg, Erg, 1700000L, 1700720L, 1702880L, 2000000L)))
 
+  /** What shares auction a default's leftovers at by default: the opening and the floor in bps, the blocks to halve and to the expiry. */
+  val AuctionTerms: Seq[Long] = Seq(11000L, 8000L, 60L, 180L)
+
   /** A Selective `DutchAuctionMint` request holding one unit of `asset`. */
-  def shareRequest(boxId: String, asset: String, owner: Int = 4, value: Long = 20000000L): NodeBox =
+  def shareRequest(boxId: String, asset: String, owner: Int = 4, value: Long = 20000000L, auction: Seq[Long] = AuctionTerms): NodeBox =
     box(boxId, tree(ZcKind.DutchAuctionMint), value, Seq(asset -> 1L),
       regs(bytes(""), bytes(""), byte(0), bytes(hashOf(party(owner))),
-        longs(100000000L, 5000000L, 5000000L, 10000L, 9000L, 720L, 2160L, 100L), bytesList(metadata: _*)))
+        longs((Seq(100000000L, 5000000L, 5000000L) ++ auction :+ 100L): _*), bytesList(metadata: _*)))
 
   /** A `DutchAuctionVault` holding N+1 of `share` and the bond unit `asset`. */
-  def shareVault(boxId: String, share: String, asset: String, n: Long = 100000000L, value: Long = 10000000L): NodeBox =
+  def shareVault(boxId: String, share: String, asset: String, n: Long = 100000000L, value: Long = 10000000L,
+                 auction: Seq[Long] = AuctionTerms): NodeBox =
     box(boxId, tree(ZcKind.DutchAuctionVault), value, Seq(share -> (n + 1L), asset -> 1L),
-      regs(bytes(asset), longs(n, n, 5000000L), byte(0), longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, 0L), bytes("")))
+      regs(bytes(asset), longs(n, n, 5000000L), byte(0), longs(((2 * Erg) +: auction) ++ Seq(100L, 0L): _*), bytes("")))
 
   /** A `WrapMint` request holding `token`. */
   def wrapRequest(boxId: String, token: String, owner: Int = 5, value: Long = 40000000L): NodeBox =

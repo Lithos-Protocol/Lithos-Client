@@ -282,6 +282,38 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
     }
   }
 
+  it should "buy a share vault's lot beside a customer order, whole or the part of it that pays most" in {
+    val (node, _, producer) = FakeNodeContext(numAddresses = 1)
+    val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("72" * 32)))
+    val litId = scripts.protocol.litId
+    node.getClient.execute { ctx =>
+      val height = ctx.getHeight + 1
+      val hubIds = LD2Scripts.FullRangeIds(ErgoId.create("44" * 32), ErgoId.create("45" * 32), ErgoId.create("46" * 32), None, litId)
+      val hub = LD2SettlementBuilder.V2Venue(makeFullRange(ctx, scripts, hubIds, 500L * erg, 1000L * erg, "b1"))
+      val (guard, state, child) = makeGuardAndState(ctx, scripts, producer, Vector(hub), height, "b2")
+      val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
+      val ord = customerOrder(child.context, scripts, lender(ctx), None, Some(litId), 5L * erg, height, Vector(hubIds.poolNft), "b3")
+      val sales = new ZcSaleWorld(child.context, producer, height, Some(producer.contract))
+      // LIT at half an ERG in the hub. The lots ask 80% of the repayment: 4 LIT for 0.8 ERG, and 4,000 LIT for 1,200 ERG
+      Seq((4L * erg, erg, true), (4000L * erg, 1500L * erg, false)).foreach { case (lit, repayment, whole) => withClue(s"$lit for $repayment: ") {
+        val sale = sales.shares(ZcMarket.Erg, repayment, ZcBoxes.MinBox, Seq(litId.toString -> lit), since = 60L)
+        val book = ZcBook.seeded(height - 1, "00" * 32, Seq(ZcEntry(sale.record, height - 20)), Seq.empty, cut = false)
+        val ext = LD2ExternalOrders.best(child.context, scripts, state, pair, Seq(ord), Seq.empty, LD2ExternalOrders.Snapshot(zcBook = Some(book)),
+          Set.empty, height, producer.contract).get
+        ext.source shouldBe "sigmafi-vault"
+        ext.netProfitNanoErg should be > 0L
+        val built = LD2SettlementBuilder.buildBatch(child.context, scripts, state, guard, pair, Seq(ord),
+          Seq(inputAt(UTXO(producer.contract, 5L * erg), child.context, 0, "b5" * 32)), producer.p2pk, height, preHeader = Some(child.preHeader),
+          external = Some(ext.order)).get
+        val signed = producer.sign(built.tx)
+        signed.getSignedInputs.asScala.map(_.getId.toString) should contain allOf (sale.record.boxId, ord.input.id.toString)
+        val next = signed.getOutputsToSpend.asScala.zipWithIndex.flatMap { case (o, i) => ZcBoxes.read(ZcBatchTransactions.nodeBoxOf(o, "00" * 32, i)) }
+          .collect { case v: ZcShareVault => v }.head
+        (next.state, ZcPartSale.of(next).isDefined) shouldBe ((Some((if (whole) 2 else 1).toByte), !whole))
+      }}
+    }
+  }
+
   it should "plan and sign real Machina Limit orders (ask and bid) beside a customer order and V2 pool" in {
     val (node, _, producer) = FakeNodeContext(numAddresses = 1)
     val scripts = LD2Scripts(node.getNetwork, LD2Scripts.Protocol.forNetwork(node.getNetwork, ErgoId.create("73" * 32)))
@@ -1561,7 +1593,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
       val pair = LD2SettlementBuilder.canonicalPair(None, Some(litId))
       val prodIn = inputAt(UTXO(producer.contract, 10L * erg), child.context, 0, "e8" * 32)
 
-      // 1. Real SigmaFi DutchAuctionVault (floor auction): 5,000 LIT (~4.5 ERG value) at 1.8 ERG floor target.
+      // 1. Real SigmaFi DutchAuctionVault (floor auction): 5,000 LIT (~4.5 ERG value) at a floor of 1.6 ERG.
       val shareCount = ZcPricing.ShareCount
       val vaultUtxo = UTXO(
         ZcContracts.script(ZcKind.DutchAuctionVault, None).contract,
@@ -1571,7 +1603,7 @@ class LD2Step2Spec extends TestKit(ActorSystem("LD2Step2Spec"))
           bytes(Hex.decode("66" * 32)),
           longs(shareCount, shareCount, 5000000L),
           ErgoValue.of(1.toByte),
-          longs(2L * erg, 10000L, 9000L, 100L, 500L, 100L, height.toLong - 100L),
+          longs(2L * erg, 11000L, 8000L, 60L, 180L, 100L, height.toLong - 100L, ZcSalePricing.Whole, 3000000L),
           bytes(Array.emptyByteArray)
         ),
         Some(height - 100)

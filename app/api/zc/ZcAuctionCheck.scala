@@ -1,13 +1,12 @@
 package api.zc
 
 import api.LDPoolIndex
-import configs.{ArbConfig, BatchingConfig, CandidateSourceConfig, LithosDexBatchingConfig, NodeContext, SigmaFiBatchingConfig}
-import node.model.{NodeAsset, NodeBox, NodeRegisters}
-import org.ergoplatform.appkit.{BlockchainContext, Parameters}
+import configs.{BatchingConfig, CandidateSourceConfig, LithosDexBatchingConfig, NodeContext}
+import org.ergoplatform.appkit.BlockchainContext
 import org.slf4j.LoggerFactory
 import play.api.Configuration
-import sigmafi.zc.{ZcContracts, ZcKind}
-import transactions.batching.arb.{ArbDiscovery, ArbIndex, ArbPool, ArbPoolEntry}
+import sigmafi.zc.ZcContracts
+import transactions.batching.arb.{ArbAsset, ArbDiscovery, ArbIndex, ArbPool, ArbPoolEntry, SigmaUsdArbPool}
 import transactions.batching.lithosdex.{LD2PublicPools, LDDeployments}
 import transactions.batching.sigmafi.zc._
 import transactions.batching.tracking.{PoolDeployment, TrackedPools}
@@ -17,42 +16,62 @@ import javax.inject.{Inject, Singleton}
 import scala.util.{Failure, Success, Try}
 
 /**
- * Whether batchers could buy a loan's collateral if it defaulted: whether [[ZcDirectSale]] would, in one transaction through the
- * pools as they stand, at the lowest price the loan's maturity auction reaches. False for collateral no pool trades, a trade that needs
- * two pools which cannot share a transaction, and collateral that its pools would not pay the debt for.
+ * What the market says of SigUSD, which every contract counts as $1: the ERG and the cents in its largest ERG pool, and the SigmaUSD
+ * bank's reserve and the cents it owes, when the client tracks it.
+ */
+final case class ZcSigUsd(poolErg: Long, poolCents: Long, bank: Option[(Long, Long)] = None) {
+
+  /** How far the pool prices SigUSD from an oracle's dollar of `rate` nanoERG, in basis points: 700 is 7% above. */
+  def premiumBps(rate: Long): Option[Long] = if (poolCents <= 0L || rate <= 0L) None
+    else Some((BigInt(poolErg) * 100 * 10000 / (BigInt(poolCents) * rate) - 10000).toLong)
+
+  /** What the bank's ERG covers of the SigUSD it owes at `rate`, in basis points. */
+  def bankBps(rate: Long): Option[Long] = bank.filter { case (_, owed) => owed > 0L && rate > 0L }.map { case (reserve, owed) =>
+    (BigInt(reserve) * 100 * 10000 / (BigInt(owed) * rate)).min(BigInt(Long.MaxValue)).toLong }
+}
+
+/**
+ * What the pools this client tracks say about a loan before anyone signs it: whether its collateral would sell if it defaulted
+ * ([[ZcAuctionRule]]), and how SigUSD stands.
  */
 @Singleton
 class ZcAuctionCheck(node: NodeContext, tracked: () => Option[TrackedPools], v2: BlockchainContext => Map[String, ArbPoolEntry],
-                     ergoDex: BatchingConfig, denied: Set[String], minGain: Long, minLegProceeds: Long) {
+                     ergoDex: BatchingConfig, denied: Set[String]) {
 
   @Inject def this(node: NodeContext, pools: LDPoolIndex, publicPools: LD2PublicPools, config: Configuration) =
     this(node, () => pools.trackedPools(), ctx => publicPools.at(ctx, ctx.getHeight + 1), BatchingConfig(config, CandidateSourceConfig.ErgoDex),
-      BatchingConfig(config, CandidateSourceConfig.ErgoDex).deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools,
-      Math.addExact(SigmaFiBatchingConfig(config).collateralArb.minProfitNanoErg, Parameters.MinFee), ArbConfig(config).zcMinLegProceedsNanoErg)
+      BatchingConfig(config, CandidateSourceConfig.ErgoDex).deniedPools ++ LithosDexBatchingConfig(config).batching.deniedPools)
 
   private val logger = LoggerFactory.getLogger("ZcAuctionCheck")
   private val index = new AtomicReference[Option[ArbIndex]](None)
   /** The V2 pools read last, by the block they were read at. */
   private val public = new AtomicReference[(String, Map[String, ArbPool])]("" -> Map.empty)
 
-  /** Whether the collateral of `bond` would sell, true when its rule never puts it up for sale. None when the pools cannot be read. */
+  /** Whether the collateral of `bond` would sell, true when a default puts nothing up for sale. None when the pools cannot be read. */
   def sells(ctx: BlockchainContext, bond: ZcBondTerms): Option[Boolean] =
-    ZcRules.liquidationOf(bond, lastBlock(bond), None) match {
-      case Right(_: ZcOnSale) => Try(pools(ctx).map { case (header, here) =>
-        def bought(venues: Map[String, ArbPool]): Boolean = ZcDirectSale.best(ZcAuctionCheck.NoBook, Seq("" -> ZcAuctionCheck.live(bond)), venues,
-          _ => Some(node.getNodeWallet.contract), lastBlock(bond).toInt, minGain, minLegProceeds, Set.empty).isDefined
-        // V2 pools cost the node several reads, so they are asked only where the others do not settle it
-        bought(here) || { val more = publicAt(ctx, header); more.nonEmpty && bought(here ++ more) }
-      }) match {
-        case Success(answer) => answer
-        case Failure(ex) =>
-          logger.warn(s"Could not check whether collateral would sell: ${ex.getMessage}")
-          None
+    if (!ZcRules.needsBuyer(bond)) Some(true)
+    else read("whether collateral would sell")(pools(ctx).map { case (header, here) =>
+      // V2 pools cost the node several reads, so they are asked only where the others do not settle it
+      new ZcAuctionRule(here.values).sells(bond) || {
+        val more = publicAt(ctx, header)
+        more.nonEmpty && new ZcAuctionRule(here.values ++ more.values).sells(bond)
       }
-      case _ => Some(true)
-    }
+    })
 
-  private def lastBlock(bond: ZcBondTerms): Long = bond.maturity + ZcPricing.AuctionBlocks - 1L
+  /** How SigUSD stands, or None when the pools cannot be read or none trades it for ERG. */
+  def sigUsd(ctx: BlockchainContext): Option[ZcSigUsd] = read("how SigUSD stands")(pools(ctx).flatMap { case (_, here) =>
+    val bank = here.valuesIterator.collectFirst { case b: SigmaUsdArbPool => (b.bank.reserve, b.bank.scCirc) }
+    here.valuesIterator.filter(p => ZcDirectSale.isVenue(p) && p.x.isErg && p.y == ArbAsset.token(ZcContracts.SigUsdId) && !p.isInstanceOf[SigmaUsdArbPool])
+      .map(p => (ZcCollateralArb.poolReserve(p, xSide = true).toLong, ZcCollateralArb.poolReserve(p, xSide = false).toLong))
+      .reduceOption((a, b) => if (BigInt(b._1) * b._2 > BigInt(a._1) * a._2) b else a).map { case (erg, cents) => ZcSigUsd(erg, cents, bank) }
+  })
+
+  private def read[A](what: String)(f: => Option[A]): Option[A] = Try(f) match {
+    case Success(answer) => answer
+    case Failure(ex) =>
+      logger.warn(s"Could not check $what: ${ex.getMessage}")
+      None
+  }
 
   private def publicAt(ctx: BlockchainContext, header: String): Map[String, ArbPool] = {
     val held = public.get
@@ -91,16 +110,4 @@ object ZcAuctionCheck {
   /** What a quote says when the pools would not take the collateral, and when they could not be read. */
   final val MayNotSell = "This collateral may not sell at auction"
   final val Unchecked = "Could not check whether this collateral would sell at auction"
-
-  private val NoBook: ZcBook = ZcBook.seeded(0, "", Seq.empty, Seq.empty, cut = false)
-
-  /** `bond` as the live box a fill would make, for pricing alone: no such box exists. */
-  private def live(bond: ZcBondTerms): ZcBond = {
-    val unit = NodeAsset("00" * 32, 2L)
-    val box = NodeBox("00" * 32, "00" * 32, Math.addExact(bond.collateralErg, bond.feeReserve), 0, bond.start.toInt, "",
-      unit +: bond.collateral, NodeRegisters.empty)
-    ZcBond(box, ZcContracts.script(ZcKind.Bond, Some(bond.market)), bond.market,
-      Vector(bond.repayment, bond.principalErg, 0L, bond.maturity, bond.start, 0L, 0L) ++ bond.payload, Seq.empty, "", bond.liqHash,
-      bond.feeReserve, bond.start, bond.maturity)
-  }
 }

@@ -80,7 +80,7 @@ object ZcBatchTransactions {
   final val KindWrapRefresh = "sigmafi-zc-wrap-refresh"
   final val KindSeriesMint = "sigmafi-zc-series-mint"
   final val KindSeriesPull = "sigmafi-zc-series-pull"
-  final val KindSeriesDivide = "sigmafi-zc-series-divide"
+  final val KindSeriesClear = "sigmafi-zc-series-clear"
   final val KindSeriesSweep = "sigmafi-zc-series-sweep"
   final val KindSeriesFill = "sigmafi-zc-series-fill"
   final val KindSeriesLend = "sigmafi-zc-series-lend"
@@ -175,17 +175,31 @@ object ZcBatchTransactions {
   // ─── packable pieces ───────────────────────────────────────────────────────
 
   /**
-   * Liquidating `bond` as `settle` divides it: its vault, then `borrower`'s part when anything is due. The reward is the
-   * bond's value less both outputs, which is its fee reserve unless an output had to be raised to its size minimum.
+   * Liquidating `bond` at `height`: its vault, which may start a sale, then `borrower`'s part when anything is due at once. The reward
+   * is the bond's value less both outputs, which is its fee reserve unless an output had to be raised to its size minimum.
    */
-  def liquidationPiece(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, settle: ZcSettleNow,
-                       borrower: Option[Contract], oracle: Option[InputUTXO]): ZcPiece = {
+  def liquidationPiece(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, does: ZcLiquidation,
+                       borrower: Option[Contract], oracle: Option[InputUTXO], height: Int): ZcPiece = {
     require(input.id.toString == bond.boxId, "bond input does not match its id")
-    val outputs = ZcUserTransactions.defaultOutputs(ctx, bond, settle.vaultErg, settle.proceeds, settle.back, borrower)
+    val outputs = ZcUserTransactions.defaultOutputs(ctx, bond, does, borrower, height)
     val reward = bond.box.value - outputs.map(_.value).sum
     require(reward > 0L, "the bond's fee reserve does not cover its outputs' box minimums")
-    ZcPiece(bond.boxId, i => ZcUserTransactions.defaultInput(bond, input, i, settle.back.isDefined), outputs, reward,
-      oracle = oracle)
+    ZcPiece(bond.boxId, i => ZcUserTransactions.defaultInput(bond, input, i, outputs.size > 1), outputs, reward,
+      oracle = oracle, disclose = borrower.toSeq)
+  }
+
+  /**
+   * Taking what nobody bought of a series' lot once its price is nothing, so that a sweep can collect the loan. Its tokens go to
+   * `keeper`, in a box the lot's own ERG pays for as far as it goes: the rest is a cost, which the pieces beside it cover.
+   */
+  def unsoldPiece(ctx: BlockchainContext, part: ZcPart, input: InputUTXO, borrower: Option[Contract], keeper: Contract, height: Int): ZcPiece = {
+    require(part.pay == 0L && part.after == 0L, "the lot is not free yet")
+    val (_, outputs) = ZcPartTransactions.purchase(ctx, part, input, borrower, 0, height)
+    val taken = if (part.takes.isEmpty) Seq.empty
+      else Seq(ZcSizing.sized(ctx, UTXO(keeper, MinBox, part.takes.map(t => token(t.tokenId, t.amount)), Seq.empty, Some(height)), MinBox))
+    val all = outputs ++ taken
+    ZcPiece(part.sale.record.boxId, i => ZcPartTransactions.purchase(ctx, part, input, borrower, i, height)._1, all,
+      part.sale.record.box.value - all.map(_.value).sum, disclose = ZcPartTransactions.named(part, borrower))
   }
 
   /** Refunding an expired order to `borrower` for its expiry fee. */
@@ -686,8 +700,8 @@ object ZcBatchTransactions {
            source: ZcSettlement, sourceInput: InputUTXO, feeTo: Contract, minerFee: Long, height: Int): ZcBatchTx = {
     require(vaultInput.id.toString == vault.boxId && sourceInput.id.toString == source.boxId,
       "pull inputs do not match their records")
-    val spend = ZcUserTransactions.pull(vault, vaultInput, source, sourceInput, height.toLong)
-    signSelfFunded(ctx, wallet, spend.inputs, spend.outputs, feeTo, vault.pullFee, minerFee, height, KindPull,
+    val spend = ZcUserTransactions.pull(ctx, vault, vaultInput, source, sourceInput, height.toLong)
+    signSelfFunded(ctx, wallet, spend.inputs, spend.outputs, feeTo, ZcSeriesTransactions.reward(spend), minerFee, height, KindPull,
       Set(vault.boxId, source.boxId), burn = spend.burn)
   }
 

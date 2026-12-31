@@ -49,14 +49,15 @@ object ZcSeries {
   final val Issued: Long = 2L * MaxUnits + 1L
 
   /**
-   * What the unit rule asks of a pool's own auction, whatever the offer: its opening and floor in bps of the repayment, and
-   * the blocks of its fall, of its hold and of its fallback. Also the oldest oracle price, in blocks, the pool may lend on.
+   * What the unit rule asks of a pool's own auction, whatever the offer: exactly this opening and at least this floor, in bps of the
+   * repayment, and the least blocks for its price to halve, before its floor ends and of its fallback. Also the oldest oracle
+   * price, in blocks, the pool may lend on.
    */
-  final val LeastOpeningBps = 10500L
+  final val UnitOpeningBps = 11000L
   final val LeastFloorBps = 8000L
-  final val LeastFall = 360L
-  final val LeastHold = 720L
-  final val LeastFallback = 360L
+  final val LeastHalving = 60L
+  final val LeastExpiry = 90L
+  final val LeastFallback = 90L
   final val MostOracleAge = 720L
 
   /** The most loans one match shows. Each costs about 485 of the block's cost and 64 bytes. */
@@ -105,17 +106,18 @@ object ZcSeries {
 
   /**
    * Why no offer buys units of a series on terms `t`, or None. The pool goes on lending after a purchase, so the unit rule
-   * wants an auction in which a loan's collateral cannot be had for nothing, and loans made on a recent price.
+   * wants an auction in which a loan's collateral cannot be had for nothing, and loans made on a recent price. One that opens too high
+   * keeps every buyer out until the lot is free, so its opening has a most as well.
    */
   def termsRefusal(t: ZcSeriesTerms): Option[String] =
-    if (t.auctionOpeningBps < LeastOpeningBps || t.auctionFloorBps < LeastFloorBps)
+    if (t.auctionOpeningBps != UnitOpeningBps || t.auctionFloorBps < LeastFloorBps)
       Some(s"its auction opens at ${t.auctionOpeningBps} bps and holds at ${t.auctionFloorBps} bps of the repayment, and offers ask " +
-        s"for at least $LeastOpeningBps and $LeastFloorBps")
-    else if (t.auctionFall < LeastFall || t.auctionFallback < LeastFallback)
-      Some(s"its auction falls over ${t.auctionFall} blocks and its fallback over ${t.auctionFallback}, and offers ask for at least " +
-        s"$LeastFall and $LeastFallback")
-    else if (t.auctionHold < LeastHold)
-      Some(s"its auction holds at its floor for ${t.auctionHold} blocks, and offers ask for at least $LeastHold")
+        s"for exactly $UnitOpeningBps and at least $LeastFloorBps")
+    else if (t.auctionHalving < LeastHalving)
+      Some(s"its auction's price halves in ${t.auctionHalving} blocks, and offers ask for at least $LeastHalving")
+    else if (t.auctionExpiry < LeastExpiry || t.auctionFallback < LeastFallback)
+      Some(s"its auction keeps its floor for ${t.auctionExpiry} blocks and its fallback takes ${t.auctionFallback}, and offers ask for " +
+        s"at least $LeastExpiry and $LeastFallback")
     else if (t.oracleAge > MostOracleAge)
       Some(s"it lends on an oracle price up to ${t.oracleAge} blocks old, and offers ask for at most $MostOracleAge")
     else None
@@ -145,8 +147,8 @@ object ZcSeries {
       else if (b.payload(1) < bounds.maxAge) Some("its oracle age is under the offer's")
       else if (b.feeReserve < bounds.reserve) Some("its fee reserve is under the offer's")
       else if (!ZcRules.cover(b, price).exists(ZcPricing.atLeast(_, b.payload(0)))) Some("it is under its own ratio")
-      else if (ZcPricing.reserveOverCharge(b.market, b.feeReserve, b.repayment, price))
-        Some("its fee reserve is worth more than the 5% charge on its repayment")
+      else if (ZcPricing.reserveOverLimit(b.market, b.feeReserve, b.repayment, price))
+        Some("its fee reserve is worth more than 5% of its repayment")
       else None
   }
 

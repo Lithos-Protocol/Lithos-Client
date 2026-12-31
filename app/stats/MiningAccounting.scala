@@ -42,10 +42,11 @@ final case class TokenAmount(tokenId: String, amount: String)
  * `local` means the execution's takings landed at this client's own address rather than another executor's.
  * `tokens` are the verified tokens the executor kept and `otherTokens` how many unverified ones it kept, both
  * fixed when the record is made, so removing a record subtracts what adding it added whatever the list says later.
+ * `part` marks a purchase of collateral that left its sale going on: the one that ends a sale counts as the order.
  */
 final case class BatchingFee(transactionId: String, orderId: String, protocol: String,
                                grossNanoErg: String, transactionFeeNanoErg: String, local: Boolean = false,
-                               tokens: Seq[TokenAmount] = Seq.empty, otherTokens: Int = 0)
+                               tokens: Seq[TokenAmount] = Seq.empty, otherTokens: Int = 0, part: Boolean = false)
 final case class MinerRegistrationActivity(transactionId: String, kind: String, minerHash: String, local: Boolean)
 final case class MiningActivity(networkPayments: Vector[MiningPaymentRecord] = Vector.empty,
                                   rollups: Vector[RollupActivity] = Vector.empty,
@@ -203,7 +204,7 @@ object MiningAccounting {
       val prefix = s"$scope.${fee.protocol}"
       val gross = BigInt(fee.grossNanoErg)
       val paid = BigInt(fee.transactionFeeNanoErg)
-      add(s"$prefix.orders", 1)
+      add(s"$prefix.${if (fee.part) "parts" else "orders"}", 1)
       add(s"$prefix.grossNanoErg", gross)
       add(s"$prefix.transactionFeeNanoErg", paid)
       add(s"$prefix.afterTransactionFeesNanoErg", (gross - paid).max(0))
@@ -224,7 +225,7 @@ object MiningAccounting {
       // A fee-less execution in a Lithos block is its miner's candidate execution, whose takings top
       // up the rollup. Anything else this client executed paid its own fee and kept the takings.
       if (record.blocks.nonEmpty && BigInt(fee.transactionFeeNanoErg) == 0) {
-        add(s"pool.batching.${fee.protocol}.orders", 1)
+        add(s"pool.batching.${fee.protocol}.${if (fee.part) "parts" else "orders"}", 1)
         add(s"pool.batching.${fee.protocol}.grossNanoErg", BigInt(fee.grossNanoErg))
       } else if (fee.local) batching(fee, "local.batching")
       if (fee.local) tokens(fee, s"local.received.${fee.protocol}")

@@ -214,8 +214,16 @@ object ZcDrafts {
 
   // ─── order ─────────────────────────────────────────────────────────────────
 
-  /** The order box a create-order body posts, as the matcher reads one. */
-  def orderOf(d: JsObject, h: Long): ZcOrder = {
+  /**
+   * Where a sale at maturity starts, in bps of the repayment, when the borrower does not say: at twice what the collateral is worth at
+   * oracle price `price`, up to 600%, since one buyer may take everything at the start price. None leaves the rule its 300%.
+   */
+  private def defaultOpening(loan: ZcBondTerms, price: Option[Long]): Option[Long] =
+    price.filter(_ => needsBuyer(loan)).flatMap(cover(loan, _)).map(c => (BigInt(ratioBps(c)) * 2).min(BigInt(ZcSalePricing.MaxStart)).toLong)
+      .filter(_ > ZcSalePricing.MinStart)
+
+  /** The order box a create-order body posts, as the matcher reads one. `price` is the oracle's, for the start price of a sale. */
+  def orderOf(d: JsObject, h: Long, price: Option[Long] = None): ZcOrder = {
     val m = marketOf(d)
     val pricing = (d \ "pricing").asOpt[String].getOrElse("fixed")
     val principal = need(d, "principal")
@@ -246,9 +254,14 @@ object ZcDrafts {
     check(expiry > h + 1L, "the expiry must be above the current height")
     check(expiryFee >= MinBatchingFee, "the expiry fee must be at least 0.002 ERG")
     val rule = obj(d, "rule").getOrElse(throw LithosBadRequest("rule is required: oracle with ratioBps, or maturity"))
-    val opening = long(d, "auctionOpeningBps")
-    opening.foreach(o => check(o >= MinAuctionOpening && o <= MaxAuctionOpening,
-      s"auctionOpeningBps must be $MinAuctionOpening to $MaxAuctionOpening"))
+    val col = obj(d, "collateral").getOrElse(throw LithosBadRequest("collateral is required"))
+    val colErg = long(col, "nanoErg").getOrElse(0L)
+    check(colErg >= ZcBoxes.MinBox, "the collateral must hold at least 0.001 ERG")
+    val collateral = tokens((col \ "tokens").getOrElse(JsArray()))
+    val asked = long(d, "auctionOpeningBps")
+    asked.foreach(o => check(o >= ZcSalePricing.MinStart && o <= ZcSalePricing.MaxStart,
+      s"auctionOpeningBps must be ${ZcSalePricing.MinStart} to ${ZcSalePricing.MaxStart}"))
+    val opening = asked.orElse(defaultOpening(ZcBondTerms(m, repayment, 0L, IndexedSeq.empty, "", colErg, collateral, h, h), price))
     // What the liquidation rule reads after R4's seven terms. The oracle rule's opening sits after the fill guard's
     // ratio, written as 0 when the order has no guard.
     val (liq, payload, guard) = (rule \ "kind").asOpt[String] match {
@@ -259,6 +272,8 @@ object ZcDrafts {
         val ratio = need(rule, "ratioBps")
         val age = long(rule, "oracleAge").getOrElse(60L)
         check(ratio > 0L && age >= 1L && age <= MaxOracleAge, "the oracle rule needs a positive ratio and an age of 1 to 100000")
+        check(ratio <= MaxRatioBps, s"ratioBps must be at most $MaxRatioBps: a sale under the ratio starts at 1.2 times it, and never " +
+          s"above ${ZcSalePricing.MaxStart}, so a higher one would sell the collateral for less than it is worth")
         val guard: Option[Long] = (d \ "fillGuard").toOption match {
           case None => Some(ratio)
           case Some(JsNull) => None
@@ -271,9 +286,6 @@ object ZcDrafts {
     }
     check(m.hasOracle || !(d \ "fillGuard").toOption.exists(_ != JsNull), s"no oracle prices $m, so its orders take no fill guard")
     check(m.hasOracle || pricing == "fixed", s"no oracle prices $m, so its orders have a fixed repayment: no yield or window")
-    val col = obj(d, "collateral").getOrElse(throw LithosBadRequest("collateral is required"))
-    val colErg = long(col, "nanoErg").getOrElse(0L)
-    check(colErg >= ZcBoxes.MinBox, "the collateral must hold at least 0.001 ERG")
     val (principalErg, floorErg, principalTokens) = m.tokenId match {
       case None => (principal, repayment, Seq.empty[NodeAsset])
       case Some(id) => (0L, ZcBoxes.MinBox, Seq(NodeAsset(id, principal)))
@@ -298,7 +310,6 @@ object ZcDrafts {
           IndexedSeq(need(timing, "maxDuration"), curve.maxBps) ++ curve.points.flatMap { case (y, b) => Seq(y, b) })
       case other => throw LithosBadRequest(s"pricing must be fixed, yield or window, not $other")
     }
-    val collateral = tokens((col \ "tokens").getOrElse(JsArray()))
     check(collateral.size <= ZcSizing.MaxCollateralTokens, s"at most ${ZcSizing.MaxCollateralTokens} collateral tokens: " +
       "a liquidated bond must still fit a share vault's box")
     val value = Try(Math.addExact(colErg, expiryFee)).getOrElse(throw LithosBadRequest("the collateral and expiry fee overflow"))
@@ -308,7 +319,7 @@ object ZcDrafts {
   }
 
   private def order(d: JsObject, matcher: ZcMatcher): JsObject = {
-    val o = orderOf(d, matcher.height)
+    val o = orderOf(d, matcher.height, matcher.book.currentOracle.map(_.price))
     val h = matcher.height
     val source = ZcOrderSource(ZcOpen(o, pending = true))
     val run = matcher.batch(o.market, extraSources = Seq(source))
@@ -432,9 +443,28 @@ object ZcDrafts {
   final val DefaultShareFee = 5000000L
   final val DefaultWrapFee = 5000000L
   final val DefaultRefreshReserve: Long = 3L * RefreshBounty
-  final val DefaultAuctionLength = 720L
-  final val DefaultAuctionExpiry = 2160L
+  /** What a share vault auctions a default's leftovers at: from 110% down to 80% of the repayment, halving every 60 blocks, for 6 hours. */
+  final val DefaultAuctionOpening = 11000L
+  final val DefaultAuctionFloor = 8000L
+  final val DefaultAuctionLength = 60L
+  final val DefaultAuctionExpiry = 180L
   final val SelectiveThreshold = 100L
+
+  /** How much of a sale a purchase's body asks for: `shareBps` of what is left, what `pay` buys, or `all`. None of them asks for what ends it. */
+  def takeOf(d: JsObject): ZcTake = {
+    val all = (d \ "all").toOption.filterNot(_ == JsNull).fold(false)(_.asOpt[Boolean].getOrElse(throw LithosBadRequest("all must be true or false")))
+    (long(d, "shareBps"), long(d, "pay"), all) match {
+      case (None, None, false) => ZcTake.Needed
+      case (None, None, true) => ZcTake.All
+      case (Some(bps), None, false) =>
+        check(bps >= 1L && bps <= 10000L, "shareBps must be 1 to 10000 of what is left")
+        ZcTake.Share(bps)
+      case (None, Some(amount), false) =>
+        check(amount >= 1L, "pay must be at least 1 raw unit")
+        ZcTake.Pay(amount)
+      case _ => throw LithosBadRequest("give one of shareBps, pay and all")
+    }
+  }
 
   def tokensOf(j: JsLookupResult): Seq[NodeAsset] = j.toOption.fold(Seq.empty[NodeAsset])(tokens)
 
@@ -462,8 +492,8 @@ object ZcDrafts {
   }
 
   /**
-   * The fractionalize body: `vault` selective (default), dutch or plain; `openingBps` and `floorBps` (zcs1 never
-   * defaults a price), `length`, `expiry`, `mintFeeNanoErg`, `pullFeeNanoErg`, `shareCount`.
+   * The fractionalize body: `vault` selective (default), dutch or plain; `openingBps`, `floorBps`, `length` (the blocks its auction's
+   * price takes to halve), `expiry`, `mintFeeNanoErg`, `pullFeeNanoErg`, `shareCount`.
    */
   def shareRequestOf(d: JsObject): ShareDraft = {
     val n = long(d, "shareCount").getOrElse(ShareCount)
@@ -475,7 +505,8 @@ object ZcDrafts {
       case "plain" => None
       case k @ ("selective" | "dutch") =>
         val length = long(d, "length").getOrElse(DefaultAuctionLength)
-        val a = ZcMetadata.Auction(need(d, "openingBps"), need(d, "floorBps"), length,
+        val opening = long(d, "openingBps").getOrElse(DefaultAuctionOpening)
+        val a = ZcMetadata.Auction(opening, long(d, "floorBps").getOrElse(math.min(DefaultAuctionFloor, opening)), length,
           long(d, "expiry").getOrElse(math.max(DefaultAuctionExpiry, length)),
           if (k == "dutch") Long.MaxValue else SelectiveThreshold)
         check(a.floorBps >= 0L && a.floorBps <= a.openingBps && a.openingBps <= 1000000L, "the auction needs 0 <= floorBps <= openingBps <= 1000000")

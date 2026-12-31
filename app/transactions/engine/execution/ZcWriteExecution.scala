@@ -3,7 +3,7 @@ package transactions.engine.execution
 import akka.pattern.ask
 import akka.util.Timeout
 import api.LithosApiErrors._
-import api.zc.{ZcAuctionCheck, ZcDrafts, ZcJson, ZcKnown, ZcReads, ZcSeriesJson}
+import api.zc.{ZcAuctionCheck, ZcDrafts, ZcJson, ZcKnown, ZcReads, ZcSeriesJson, ZcSigUsd}
 import configs.NodeContext
 import mutations.NodeWallet
 import node.NodeApi
@@ -53,10 +53,12 @@ final class ZcHeld(val reason: String) extends RuntimeException(reason)
  * @param alive      whether the engine still wants this attempt; once false, nothing is signed or sent
  * @param capability which of the given token ids are capability tokens (LithosDex provision NFTs), refused in orders and lots
  * @param sells      whether pools would buy a loan's collateral at its auction, None when they cannot be read. Asked by checks alone
+ * @param sigUsd     how SigUSD stands in its pools and bank, None when that cannot be read. Asked by checks alone
  */
 class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, tracker: ZcTracker, resolver: ZcResolver,
                        alive: () => Boolean = () => true, capability: Seq[String] => Set[String] = _ => Set.empty,
-                       sells: (BlockchainContext, ZcBondTerms) => Option[Boolean] = (_, _) => Some(true)) {
+                       sells: (BlockchainContext, ZcBondTerms) => Option[Boolean] = (_, _) => Some(true),
+                       sigUsd: BlockchainContext => Option[ZcSigUsd] = _ => None) {
 
   import ZcWriteExecution._
 
@@ -98,11 +100,11 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   /** POST /sigmafi/zc/orders[/check]: an `Order` or a `PricedOrder` from the create-order body. */
   def createOrder(body: JsObject, send: Boolean): JsObject = checked("createOrder", send)(withCtx { ctx =>
     val h = ctx.getHeight
-    val draft = ZcDrafts.orderOf(body, h.toLong)
+    val v = view
+    val draft = ZcDrafts.orderOf(body, h.toLong, v.oracle.map(_.price))
     capability(draft.box.assets.filter(_.amount == 1L).map(_.tokenId)).headOption.foreach(id =>
       refuse(s"$id is a capability token (a LithosDex provision NFT): whoever spends a box holding it acts for its " +
         "position, and an order or bond can be spent beside it. Wrap it (POST /sigmafi/zc/wraps) and use the receipt"))
-    val v = view
     val m = matcher(v)
     ZcRules.orderRefusal(draft, h.toLong).filterNot(_.contains("expired")).foreach(r => throw LithosBadRequest(r))
     val rule = ZcRules.rule(draft.liqHash)
@@ -110,14 +112,15 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val guardRatio = ZcRules.fillRatio(draft)
     val prospect = ZcRules.orderMaturity(draft, h.toLong).flatMap(mat =>
       ZcRules.resolvePrincipal(draft, h.toLong, mat).map(p => ZcBondTerms.prospect(draft, h.toLong, mat, p))).toOption
+    val loan = prospect.getOrElse(ZcBondTerms.prospect(draft, h.toLong, h + 1000L, draft.principal))
     val coverNow = for (o <- v.oracle; b <- prospect; c <- ZcRules.cover(b, o.price)) yield c
     val under = ratio.exists(r => coverNow.exists(c => !atLeast(c, r)))
     val allow = (body \ "allowLiquidatable").asOpt[Boolean].contains(true)
     if (under && guardRatio.isEmpty && !allow)
       refuse("at the confirmed oracle price the collateral is already under the order's own ratio: a fill " +
-        "would start a bond anyone could liquidate at once: the lender is paid the repayment and 5%, and only the rest of the " +
-        "collateral comes back. Add collateral, keep the fill guard, " +
-        "or set allowLiquidatable")
+        "would start a bond anyone could liquidate at once: the collateral is sold for the repayment and 10%, and only the rest " +
+        "comes back. Add collateral, keep the fill guard, or set allowLiquidatable")
+    if (!send) unbacked(ctx, loan, v.oracle).foreach(why => refuse(why))
     val box = ZcUserTransactions.orderBox(draft, ownHash, h)
     ZcSizing.refusal(ctx, box).foreach(r => throw LithosBadRequest(s"the order box would be $r"))
     val warnings = (if (guardRatio.exists(g => coverNow.exists(c => !atLeast(c, g))))
@@ -128,13 +131,15 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
           if (draft.terms(3) - lastFill >= (draft.terms(3) - h) / 2L) Seq.empty
           else Seq(s"a fill at height $lastFill leaves only ${draft.terms(3) - lastFill} blocks to repay")
         case _ => Seq.empty
-      }) ++ borrowingNotes(draft.market) ++ auctionNotes(ctx, prospect.getOrElse(
-        ZcBondTerms.prospect(draft, h.toLong, h + 1000L, draft.principal)).copy(feeReserve = DefaultReserve), send)
+      }) ++ borrowingNotes(draft.market) ++ startNotes(loan, coverNow.map(ratioBps), (body \ "auctionOpeningBps").toOption.exists(_ != JsNull)) ++
+      collateralNotes(loan, ratio) ++ sigUsdNotes(ctx, loan, v.oracle, send) ++ auctionNotes(ctx, loan, send)
     val terms = Json.obj("contract" -> draft.script.kind.name, "treeHash" -> draft.script.treeHash,
       "liquidationHash" -> draft.liqHash, "pricingHash" -> draft.pricingHash, "guardHash" -> draft.guardHash,
       "requestedMaturity" -> (body \ "timing" \ "maturity").asOpt[Long],
       "maturity" -> (if (draft.mode == 0L) Some(draft.terms(3)) else None),
       "expiry" -> draft.expiry, "principal" -> draft.principal.toString, "repayment" -> draft.repayment.toString,
+      "debt" -> debtOf(draft.repayment).toString, "saleStartBps" -> (if (ZcRules.needsBuyer(loan)) Some(ZcRules.saleStart(loan)) else None),
+      "earlySaleStartBps" -> ratio.filter(_ => ZcRules.needsBuyer(loan)).map(ZcSalePricing.earlyStart(_, ZcRules.unpriced(loan.market, loan.collateral))),
       "coverBps" -> coverNow.map(ratioBps),
       "liquidatesAtUsdPerErg" -> ratio.flatMap(r => prospect.flatMap(b =>
         crossingPrice(b.market, b.collateralErg, b.collateral, b.repayment, r))).map(p => usdPerErg(p._1)),
@@ -176,7 +181,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     lost ++ (if (h + 1L >= t.maturity) Seq("the series has matured: its units are redeemed from the pool")
       else if (selling && ZcSeries.termsRefusal(t).isDefined) Seq(s"no lend offer buys units of this series, only a person can: ${ZcSeries.termsRefusal(t).get}")
       else if (selling && h + 1L < t.cutoff) Seq(s"lend offers buy units only from the deposit cutoff, height ${t.cutoff}; until then a person can")
-      else if (!selling) Seq(s"units are redeemed from the pool from height ${t.maturity}, once its loans are settled; a default can delay that by up to five days") ++
+      else if (!selling) Seq(s"units are redeemed from the pool from height ${t.maturity}, once its loans are settled; a default can delay that by about half a day") ++
         (if (t.renews) Seq("the series renews: units not redeemed in its withdrawal window stay in for another cycle") else Seq.empty)
       else Seq.empty) ++
       (if (selling && units < ZcSeries.lot(pool)) Seq("these units claim less than one raw unit of the currency, which rounds to nothing") else Seq.empty)
@@ -192,7 +197,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val claim = m.claimOf(draft.token.tokenId).toOption
     val bond = claim.flatMap(c => m.book.bonds.get(c._1)).map(b => ZcBondTerms.of(b.record))
     if (bond.exists(b => v.oracle.exists(o => ZcRules.belowOwnRatio(b, o.price))))
-      refuse("the bond is under its own ratio: liquidate it, which pays its holder the repayment and 5%, rather than sell it")
+      refuse("the bond is under its own ratio: liquidate it, which puts its collateral on sale for its holder, rather than sell it")
     val box = ZcUserTransactions.askBox(draft, ownHash)
     val pool = m.unitPool(draft.token.tokenId)
     val terms = Json.obj("contract" -> draft.script.kind.name, "tokenId" -> draft.token.tokenId,
@@ -345,11 +350,12 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val snapshot = if (send) Some(fresh(Seq(id) ++ oracle.map(_.box.boxId))) else None
     val borrower = scriptOf(order, pending(v, id), "borrower", ownAware)
     ZcRules.borrowerRefusal(order.market, borrower.propBytes.length).foreach(r => refuse(r))
-    val warnings = if (v.oracle.exists(o => reserveOverCharge(order.market, reserve, order.repayment, o.price)))
-      Seq("the fee reserve is worth more than the 5% charge a default adds, so liquidating this bond would cost its holder the " +
-        "difference, and lend offers and series do not buy it") else lendingNotes(order.market) ++
-        (if (order.market.hasOracle) Seq.empty else Seq("whoever liquidates the bond keeps your fee reserve, and nothing here can tell " +
-          "whether it is worth more than the 5% charge a default adds"))
+    val warnings = (if (v.oracle.exists(o => reserveOverLimit(order.market, reserve, order.repayment, o.price)))
+      Seq("the fee reserve is worth more than 5% of the repayment. Whoever liquidates the bond keeps it, so it comes off the 10% charge " +
+        "a default brings you, and lend offers and series do not buy such a bond") else Seq.empty) ++
+      (if (order.market.hasOracle) Seq.empty else Seq("whoever liquidates the bond keeps your fee reserve, and nothing here can tell " +
+        "whether it is worth much less than the 10% charge a default brings you")) ++ lendingNotes(prospect) ++
+      sigUsdNotes(ctx, prospect, v.oracle, send)
     val auction = auctionNotes(ctx, prospect, send)
     val input = protocolInput(ctx, box)
     val spend = ZcUserTransactions.fillOrder(filled, input, borrower, own, h, maturity, reserve,
@@ -404,7 +410,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
         .getOrElse(refuse("the bond a yield ask prices is not live: it sells only while its bond is")))
     val price = ZcRules.askPrice(ask, units, pricedBond.map(ZcBondTerms.of), h).fold(r => refuse(r), identity)
     liveBond.foreach(b => coverCheck(v, ZcBondTerms.of(b), body, s"bond ${b.boxId} is",
-      s"Liquidate it instead: its holder, the seller, then claims the repayment and 5% from the collateral"))
+      s"Liquidate it instead: that puts the collateral on sale for its holder, the seller"))
     val oracle = if (ZcRules.saleGuard(ask).isEmpty) None else Some(oracleOf(v))
     pricedBond.flatMap(b => ZcRules.saleGuardRefusal(ask, ZcBondTerms.of(b), oracle, h))
       .foreach(r => refuse(s"the ask's sale guard refuses this sale: $r"))
@@ -413,7 +419,9 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val spend = ZcUserTransactions.buyAsk(ask, protocolInput(ctx, box), seller, units, price,
       pricedBond.map(b => dataInput(ctx, b.boxId)), oracle.map(o => dataInput(ctx, o.box.boxId)))
     val warnings = named.fold(claim.swap.toOption.map(r => s"the token is not a proven bond unit or shares ($r): it claims nothing").toSeq)(
-      unitNotes(m, _, units, selling = false)) ++ liveBond.toSeq.flatMap(b => lendingNotes(b.market) ++ auctionNotes(ctx, ZcBondTerms.of(b), send))
+      unitNotes(m, _, units, selling = false)) ++ claim.toOption.flatMap(c => m.book.settlements.get(c._1)).map(_.record).filter(_.liquidated)
+        .map(s => settledNote(s, h)).toSeq ++ liveBond.map(ZcBondTerms.of).toSeq.flatMap(b => lendingNotes(b) ++ sigUsdNotes(ctx, b, v.oracle, send) ++
+        auctionNotes(ctx, b, send))
     val terms = Json.obj("tokenId" -> token, "units" -> units.toString, "price" -> price.toString, "market" -> ask.market.name,
       "bondId" -> claim.toOption.map(_._1), "unitsPerBond" -> claim.toOption.map(_._2.toString),
       "yieldBps" -> liveBond.filter(_.market == ask.market).flatMap(b => claim.toOption.flatMap(c => yieldBps(BigInt(b.repayment) * units / c._2,
@@ -526,8 +534,9 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   })
 
   /**
-   * POST /sigmafi/zc/bonds/:assetId/liquidate[/check]: anyone, on any bond, from maturity on, or before it while the
-   * bond's cover is under its own oracle ratio at a fresh enough oracle. This wallet keeps the fee reserve.
+   * POST /sigmafi/zc/bonds/:assetId/liquidate[/check]: anyone, on any bond, from maturity on, or before it while the bond's cover is
+   * under its own oracle ratio at a fresh enough oracle. This wallet keeps the fee reserve. The collateral goes on sale from the
+   * lender's vault, or is divided at once when it needs no buyer.
    */
   def liquidate(assetId: String, body: JsObject, send: Boolean): JsObject = checked("liquidate", send)(withCtx { ctx =>
     val h = ctx.getHeight.toLong
@@ -537,57 +546,76 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val rule = ZcRules.rule(bond.liqHash)
     val facts = ZcBondTerms.of(bond)
     val early = !matured && ZcRules.earlyTerms(facts).isDefined
-    val (settle, oracle) = ZcRules.liquidationFor(facts, h, h + 1L, if (early) Some(oracleOf(v)) else None) match {
-      case Left(why) => refuse(why)
-      case Right((sale: ZcOnSale, _)) => refuse(s"the collateral is for sale at ${sale.price} raw ${bond.market}: buy it with " +
-        s"POST /sigmafi/zc/bonds/${bond.asset}/collateral/buy. Unsold, it goes to the lender from height ${sale.ends}",
-        Seq("collateralSale"))
-      case Right((s: ZcSettleNow, reads)) => (s, reads)
-    }
+    val (does, oracle) = ZcRules.liquidationFor(facts, h, h + 1L, if (early) Some(oracleOf(v)) else None).fold(why => refuse(why), identity)
     val snapshot = if (send) Some(fresh(Seq(bond.boxId) ++ oracle.map(_.box.boxId))) else None
-    val borrower = settle.back.map(_ => scriptOf(bond, pending(v, bond.boxId), "borrower"))
-    val spend = ZcUserTransactions.liquidate(ctx, bond, protocolInput(ctx, box), settle, borrower,
-      oracle.map(o => dataInput(ctx, o.box.boxId)))
+    // Only a part due at once has to be paid. A sale names the script, which whoever ends it finds in the bond's fill if not here
+    val borrower = does match {
+      case s: ZcSettleNow => s.back.map(_ => scriptOf(bond, pending(v, bond.boxId), "borrower"))
+      case _: ZcStartSale => knownScript(bond, pending(v, bond.boxId))
+    }
+    val spend = ZcUserTransactions.liquidate(ctx, bond, protocolInput(ctx, box), does, borrower,
+      oracle.map(o => dataInput(ctx, o.box.boxId)), h.toInt)
     val kept = bond.box.value - spend.outputs.map(_.value).sum
+    val started = does match { case s: ZcStartSale => Some(s); case _ => None }
     val terms = Json.obj("assetId" -> bond.asset, "bondBoxId" -> bond.boxId, "rule" -> rule.name, "matured" -> matured,
       "feeReserveNanoErg" -> bond.feeReserve.toString,
       "coverBps" -> v.oracle.flatMap(o => ZcRules.cover(facts, o.price)).map(ratioBps),
-      "whole" -> settle.whole, "debt" -> debtOf(bond.repayment).toString,
+      "whole" -> (does match { case s: ZcSettleNow => s.whole; case _ => false }), "debt" -> debtOf(bond.repayment).toString,
+      "startsSale" -> started.isDefined, "saleStartBps" -> started.map(_.start),
+      "saleDownAt" -> started.map(s => h + ZcSalePricing.blocksToDebt(bond.repayment, s.start)),
       "toLender" -> boxJson(spend.outputs.head, drop = 1), "toBorrower" -> spend.outputs.lift(1).map(boxJson(_, drop = 0)))
+    // A sale has to land within 8 blocks of its start, and anything else within 15 of its stamp
+    val validThrough = if (oracle.isDefined) h + 1L else h + (if (started.isDefined) SaleStartBlocks else ZcSalePricing.StampAge) - 1L
     execute(ctx, "liquidate", None, spend, Seq("vault", "borrower"), terms, Seq.empty,
       if (kept <= ZcUserTransactions.TxFee) Seq("the fee reserve does not cover the miner fee: this wallet pays the rest")
-      else Seq.empty, Seq.empty, if (oracle.isDefined) h + 1L else Long.MaxValue, body, send, snapshot, Seq.empty, None)
+      else Seq.empty, Seq.empty, validThrough, body, send, snapshot, Seq.empty, None)
   })
 
   /**
-   * POST /sigmafi/zc/bonds/:assetId/collateral/buy[/check]: buys matured collateral whole at its price now, with the bond's fee
-   * reserve. The lender's vault gets the debt and the borrower the rest of the price. Anyone may buy, the borrower too.
+   * POST /sigmafi/zc/bonds/:assetId/collateral/buy[/check]: buys part of a defaulted loan's collateral on sale, at its price now. The
+   * body names a part, and by default it is what ends the sale: the lender's vault then holds the debt, and the borrower gets the rest
+   * of the collateral. Anyone may buy, the borrower too.
    */
-  def buyCollateral(assetId: String, body: JsObject, send: Boolean): JsObject = checked("buyCollateral", send)(withCtx { ctx =>
+  def buyCollateral(assetId: String, body: JsObject, send: Boolean, includeOwn: Boolean = true): JsObject = checked("buyCollateral", send)(withCtx { ctx =>
+    val ownAware = send || includeOwn
     val h = ctx.getHeight.toLong
     val v = view
-    val (bond, box) = liveBond(v, assetId)
-    if (h < bond.maturity) refuse(s"the bond matures at height ${bond.maturity}: its collateral is for sale from then on, if it is not repaid")
-    val sale = ZcRules.liquidationOf(ZcBondTerms.of(bond), h, None).fold(why => refuse(why), identity) match {
-      case s: ZcOnSale if h + 1L < s.ends => s
-      case s: ZcOnSale => refuse(s"the sale ends at height ${s.ends}, before this could land: all the collateral goes to the lender then")
-      case _: ZcSettleNow => refuse("the collateral is not for sale: the bond can be settled now, with " +
-        s"POST /sigmafi/zc/bonds/${bond.asset}/liquidate", Seq("liquidate"))
+    val (vault, box) = settledBond(v, assetId)
+    val sale = vault.state match {
+      case ZcVaultState.Selling(terms) => ZcLoanSale(vault, terms)
+      case ZcVaultState.Unknown => refuse("the collateral is on sale by a rule this client does not know, so it cannot say what it costs")
+      case ZcVaultState.Plain => refuse("nothing is for sale: " + (if (vault.liquidated) "the sale is over, or the collateral needed none" else "the loan was repaid"))
     }
-    val snapshot = if (send) Some(fresh(Seq(bond.boxId))) else None
-    val hasBack = ZcUserTransactions.saleBack(bond.market, sale)
-    val borrower = if (hasBack) Some(scriptOf(bond, pending(v, bond.boxId), "borrower")) else None
-    val spend = ZcUserTransactions.buyCollateral(ctx, bond, protocolInput(ctx, box), sale, borrower)
-    val terms = Json.obj("assetId" -> bond.asset, "bondBoxId" -> bond.boxId, "market" -> bond.market.name,
-      "price" -> sale.price.toString, "debt" -> sale.debt.toString, "saleEnds" -> (sale.ends - 1L),
-      "gets" -> Json.obj("nanoErg" -> bond.box.value.toString, "tokens" -> bond.collateral.map(t => tokenJson(t.tokenId, t.amount))),
-      "feeReserveNanoErg" -> bond.feeReserve.toString,
-      "toLender" -> boxJson(spend.outputs.head, drop = 1), "toBorrower" -> spend.outputs.lift(1).map(boxJson(_, drop = 0)))
-    val warnings = Seq(s"the price falls every block until height ${sale.ends - 1L}, and anyone may buy first") ++
-      (if (walletHashes.contains(bond.borrowerHash) && send) Seq("this wallet borrowed this loan: what the sale leaves over the debt comes back to it") else Seq.empty)
-    execute(ctx, "buyCollateral", Some(bond.market), spend, Seq("vault", "borrower"), terms,
-      Seq(fee("liquidationReserve", bond.feeReserve, "earned")), warnings, Seq.empty, sale.ends - 2L, body, send, snapshot, Seq.empty, None)
+    val part = sale.asked(h, ZcDrafts.takeOf(body)).fold(why => refuse(why), identity)
+    // What the sale leaves comes back to a borrower who buys, so a purchase that takes nothing still pays for them
+    val mine = ownAware && walletHashes.contains(sale.terms.borrowerHash)
+    if (!mine && part.takes.isEmpty && part.takesErg <= 0L)
+      refuse("nothing in the lot can be divided, so a purchase this small takes nothing. Set all to buy everything left")
+    val snapshot = if (send) Some(fresh(Seq(vault.boxId))) else None
+    val borrower = if (ZcPartTransactions.back(part).isDefined) Some(scriptOf(vault, pending(v, vault.boxId), "borrower", ownAware))
+      else knownScript(vault, pending(v, vault.boxId), ownAware)
+    val spend = ZcPartTransactions.spend(ctx, part, protocolInput(ctx, box), borrower, h.toInt)
+    val terms = Json.obj("assetId" -> vault.asset, "vaultBoxId" -> vault.boxId) ++ partJson(part) ++ Json.obj("debt" -> sale.terms.debt.toString,
+      "toLender" -> (if (part.ends) Some(boxJson(spend.outputs.head, drop = 1)) else None),
+      "toBorrower" -> spend.outputs.lift(1).map(boxJson(_, drop = 0)))
+    val warnings = Seq((if (h < sale.terms.downAt) s"the price falls until height ${sale.terms.downAt}, and " else "") + "anyone may buy first") ++ undivided(part) ++
+      (if (mine) Seq("this wallet borrowed this loan: what the sale leaves over the debt comes back to it") else Seq.empty)
+    execute(ctx, "buyCollateral", Some(sale.market), spend, Seq("vault", "borrower"), terms,
+      Seq.empty, warnings, Seq.empty, sale.lastLanding(h) - 1L, body, send, snapshot, Seq.empty, None, includeOwn = ownAware)
   })
+
+  /** What a purchase of `p` pays and takes, and what it leaves on sale. `left` counts the original lot in billionths. */
+  private def partJson(p: ZcPart): JsObject = Json.obj("market" -> p.market.name, "price" -> p.pay.toString, "left" -> p.sale.left,
+    "leftAfter" -> p.after, "ends" -> p.ends, "raisedAfter" -> p.raised.toString,
+    "gets" -> Json.obj("nanoErg" -> p.takesErg.toString, "tokens" -> p.takes.map(t => tokenJson(t.tokenId, t.amount))))
+
+  /** What to say of the things a purchase of `p` is too small to take any of. */
+  private def undivided(p: ZcPart): Seq[String] = {
+    val got = p.takes.map(_.tokenId).toSet
+    val none = if (p.after == 0L) Seq.empty else p.sale.lot.map(_.tokenId).filterNot(got)
+    if (none.isEmpty) Seq.empty
+    else Seq(s"this purchase takes none of ${none.mkString(", ")}: it is too small to divide them. An NFT comes only with everything left, with all")
+  }
 
   /**
    * POST /sigmafi/zc/bonds/:assetId/extinguish[/check]: closes a live bond directly by burning all three bond units
@@ -644,21 +672,32 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     val h = ctx.getHeight.toLong
     val v = view
     val m = matcher(v)
-    val origin = resolver.origin(token, newBudget()).getOrElse(refuse(s"$token is not a proven bond unit or shares"))
-    origin.kind match {
+    def settlements = v.book.holding(token).flatMap(e => v.record(e.boxId)).collect { case (s: ZcSettlement, false) => s }
+    // The orders of clients up to 1.1.1 are not pinned here, so nothing proves their bonds. Their vault gives all it holds to
+    // whoever burns the unit, so claiming from it costs the unit alone
+    val origin = resolver.origin(token, newBudget())
+    val kind = origin.map(_.kind).getOrElse(if (settlements.exists(_.script.earlier)) ZcKind.Order
+      else refuse(s"$token is not a proven bond unit or shares"))
+    val market = origin.flatMap(_.market)
+    kind match {
       case ZcKind.Order | ZcKind.PricedOrder =>
         if (m.book.bonds.contains(token)) refuse("the bond is live: it has not been repaid or liquidated yet")
-        val settled = v.book.holding(token).flatMap(e => v.record(e.boxId)).collect { case (s: ZcSettlement, false) => s }
+        val settled = settlements
         if (settled.isEmpty) refuse("no confirmed settlement holds this bond's reserve yet")
+        settled.find(!_.collectable(h)).foreach(s => refuse(onSaleText(s), Seq("collateralSale")))
         if (walletHeld(token) < 1L) refuse(s"this wallet does not hold bond unit $token")
         val snapshot = if (send) Some(fresh(settled.map(_.boxId))) else None
         val boxes = readAll(settled.map(_.boxId))
-        val spend = ZcUserTransactions.claimUnit(token, boxes.map(b => protocolInput(ctx, b)), own)
+        val spend = ZcUserTransactions.claimUnit(token, settled.zip(boxes.map(b => protocolInput(ctx, b))), own, h)
+        val sale = settled.flatMap(_.sale).headOption
         val terms = Json.obj("tokenId" -> token, "kind" -> "bondUnit", "final" -> true,
           "liquidated" -> settled.exists(_.liquidated), "settlements" -> settled.map(_.boxId),
+          "endsSale" -> sale.isDefined,
           "payout" -> Json.obj("nanoErg" -> (settled.map(_.box.value).sum - ZcUserTransactions.TxFee).toString,
             "tokens" -> settled.flatMap(_.proceeds).map(a => tokenJson(a.tokenId, a.amount))))
-        execute(ctx, "claim", origin.market, spend, Seq.empty, terms, Seq.empty, Seq.empty, Seq.empty, Long.MaxValue, body, send,
+        val warnings = sale.toSeq.map(t => s"nobody has bought all of the collateral yet: this ends its sale, and takes what it raised and what is left. " +
+          s"A buyer would still pay up to ${amountText(debtOf(t.repayment), t.market)} in all")
+        execute(ctx, "claim", market, spend, Seq.empty, terms, Seq.empty, warnings, Seq.empty, Long.MaxValue, body, send,
           snapshot, Seq.empty, None)
       case ZcKind.FractionalMint | ZcKind.DutchAuctionMint =>
         val vault = m.book.shareVaults.get(token).map(_.record).getOrElse(refuse(s"no share vault holds the reserve of $token"))
@@ -685,7 +724,7 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
           "outstanding" -> vault.outstanding.toString, "vaultBoxId" -> vault.boxId,
           "payout" -> Json.obj("nanoErg" -> spend.outputs.head.value.toString,
             "tokens" -> spend.outputs.head.tokens.map(t => tokenJson(t.id.toString, t.amount))))
-        val shareMarket = origin.market
+        val shareMarket = market
           .orElse(if (vault.dutch) ZcMarket.of(ZcRules.vaultCurrency(vault)) else None)
           .orElse(resolver.origin(vault.bondAsset, newBudget()).flatMap(_.market))
         execute(ctx, "claim", shareMarket, spend, Seq("payout", "vault"), terms, Seq.empty, rounded, Seq.empty, Long.MaxValue, body,
@@ -759,41 +798,67 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     if (vault.pullFee < 0L || vault.pullFee > box.value) refuse("the vault's pull fee is out of bounds")
     val source = v.book.stateOf(vault.bondAsset).map(_.record).collect { case s: ZcSettlement => s }
       .getOrElse(refuse(s"bond ${vault.bondAsset} has not been repaid or liquidated yet"))
+    if (source.script.earlier) refuse("the bond settled into the vault of clients up to 1.1.1, which this share vault cannot collect from")
+    if (!source.collectable(h)) refuse(onSaleText(source), Seq("collateralSale"))
     val snapshot = if (send) Some(fresh(Seq(id, source.boxId))) else None
-    val spend = ZcUserTransactions.pull(vault, protocolInput(ctx, box), source, protocolInput(ctx, read(source.boxId)), h)
+    val spend = ZcUserTransactions.pull(ctx, vault, protocolInput(ctx, box), source, protocolInput(ctx, read(source.boxId)), h)
     val state = spend.outputs.head.registers.lift(2).map(_.getValue).collect { case b: java.lang.Byte => b.intValue }
     val terms = Json.obj("vaultBoxId" -> id, "bondId" -> vault.bondAsset, "settlementBoxId" -> source.boxId,
-      "liquidated" -> source.liquidated, "state" -> (if (vault.dutch) state else None), "pullFeeNanoErg" -> vault.pullFee.toString)
+      "liquidated" -> source.liquidated, "state" -> (if (vault.dutch) state else None), "pullFeeNanoErg" -> vault.pullFee.toString,
+      "endsSale" -> source.sale.isDefined)
+    // An auction the pull opens has to land within 8 blocks of its start
     execute(ctx, "pull", None, spend, Seq("vault"), terms, Seq(fee("pull", vault.pullFee, "earned")), Seq.empty, Seq.empty,
-      Long.MaxValue, body, send, snapshot, Seq.empty, None)
+      if (vault.dutch && source.liquidated) h + SaleStartBlocks - 1L else Long.MaxValue, body, send, snapshot, Seq.empty, None)
   })
 
   /**
-   * POST /sigmafi/zc/vaults/:boxId/buy[/check]: buy an open vault auction. State 1 tops the vault up to its target;
-   * state 4 pays the falling price for the thin items only.
+   * POST /sigmafi/zc/vaults/:boxId/buy[/check]: buy from an open vault auction, by default all that is left. State 1 sells its lot in
+   * parts. State 4 sells the items too thin to split alone, together.
    */
   def buyVault(boxId: String, body: JsObject, send: Boolean): JsObject = checked("buyVault", send)(withCtx { ctx =>
-    val id = hexId(boxId)
     val h = ctx.getHeight.toLong
-    val box = read(id)
-    val vault = ZcBoxes.read(box).collect { case s: ZcShareVault => s }.getOrElse(throw LithosNotFound(s"$id is not a share vault"))
+    val v = view
+    val box = vaultNow(v, hexId(boxId))
+    val vault = ZcBoxes.read(box).collect { case s: ZcShareVault => s }.getOrElse(throw LithosNotFound(s"${hexId(boxId)} is not a share vault"))
     if (!ZcRules.auctionOpen(vault)) refuse("the vault has no open auction")
-    if (vault.auction(3) < 1L) refuse("the auction has no length")
     val excess = ZcRules.excessAuction(vault)
-    val end = vault.auction(6) + vault.auction(3)
-    if (excess && (ZcRules.excessPrice(vault, h).isEmpty || h + 1L >= end))
-      refuse(s"the excess auction's price reaches zero at height $end: holders claim the lot in kind")
+    if (excess && h + 1L >= ZcRules.claimableFrom(vault))
+      refuse(s"the auction ends at height ${ZcRules.claimableFrom(vault)}: holders claim the lot in kind from then on")
     val market = ZcMarket.of(ZcRules.vaultCurrency(vault))
       .getOrElse(refuse("the vault's currency is not a market this client knows"))
-    val snapshot = if (send) Some(fresh(Seq(id))) else None
-    val spend = ZcUserTransactions.buyFromVault(ctx, vault, protocolInput(ctx, box), h)
-    val before = ZcRules.currencyHeld(vault)
-    val after = market.tokenId.fold(spend.outputs.head.value)(c => spend.outputs.head.tokens.filter(_.id.toString == c).map(_.amount).sum)
-    val terms = Json.obj("vaultBoxId" -> id, "kind" -> (if (excess) "excess" else "floor"), "market" -> market.name,
-      "pays" -> (after - before).toString, "vaultHoldsAfter" -> after.toString)
-    execute(ctx, "buyVault", Some(market), spend, Seq("vault"), terms, Seq.empty, Seq.empty, Seq.empty,
-      if (excess) end - 2L else vault.auction(6) + vault.auction(4), body, send, snapshot, Seq.empty, None)
+    val sale = ZcVaultAuction(vault, market)
+    val part = sale.asked(h, ZcDrafts.takeOf(body)).fold(why => refuse(why), identity)
+    if (part.takes.isEmpty && part.takesErg <= 0L)
+      refuse("nothing in the lot can be divided, so a purchase this small takes nothing. Set all to buy everything left")
+    val snapshot = if (send) Some(fresh(Seq(vault.boxId))) else None
+    val spend = ZcPartTransactions.spend(ctx, part, protocolInput(ctx, box), None, h.toInt)
+    val terms = Json.obj("vaultBoxId" -> vault.boxId, "kind" -> (if (excess) "excess" else "floor"),
+      "pays" -> part.pay.toString, "vaultHoldsAfter" -> part.raised.toString) ++ partJson(part)
+    execute(ctx, "buyVault", Some(market), spend, Seq("vault"), terms, Seq.empty, undivided(part), Seq.empty,
+      through(sale.lastLanding(h)), body, send, snapshot, Seq.empty, None)
   })
+
+  /** Which `validThrough` a purchase that may land up to height `last` has. */
+  private def through(last: Long): Long = if (last == Long.MaxValue) last else last - 1L
+
+  /**
+   * The share vault `id` names, by its box or its share token. Every purchase makes a new box, so one that is gone is followed by the
+   * shares it held.
+   */
+  private def vaultNow(v: ZcView, id: String): NodeBox = {
+    val book = ZcMarketBook.of(v)
+    def current(share: String): Option[NodeBox] = book.shareVaults.get(share).map(o => read(o.boxId))
+    current(id).getOrElse(executionNode.boxesWithPoolByIds(Seq(id)) match {
+      case Success(found) if found.nonEmpty => found.head
+      case Success(_) => spentRecord(id).collect { case s: ZcShareVault => s.shareId }.flatMap(current)
+        .getOrElse(throw LithosNotFound(s"no unspent box has id $id"))
+      case Failure(ex) => throw LithosUnavailable(s"could not read box $id from the node: ${ex.getMessage}", ex)
+    })
+  }
+
+  /** The ZC box `id` was, by the node's index, when it is spent. */
+  private def spentRecord(id: String): Option[ZcRecord] =
+    Try(executionNode.indexedBoxById(id)).toOption.flatMap(r => Option(r)).flatMap(_.toOption).flatten.flatMap(b => ZcBoxes.read(b.box))
 
   /** POST /sigmafi/zc/wraps/:receiptId/unwrap[/check]: burn all three receipts and take the wrapped token back. */
   def unwrap(receiptId: String, body: JsObject, send: Boolean): JsObject = checked("unwrap", send)(withCtx { ctx =>
@@ -869,8 +934,8 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     if (asked.exists(_ < 1L)) throw LithosBadRequest("minimumUnits must be at least 1")
     def unitsAt(height: Long): Long = ZcSeriesMath.unitsFor(pool, amount, height).filter(_ >= 1L)
       .getOrElse(refuse("the deposit is too small to buy a unit, or the series has no value left to buy into"))
-    val notes = riskNotes(m, pool, loans) ++ stayNotes(t) ++ Seq(s"units are redeemed from height ${t.maturity}: there is no earlier way out except " +
-      "selling them")
+    val notes = riskNotes(m, pool, loans) ++ depthNotes(ctx, pool, send) ++ stayNotes(t) ++
+      Seq(s"units are redeemed from height ${t.maturity}: there is no earlier way out except selling them")
     val common = Json.obj("seriesId" -> pool.unitId, "market" -> pool.market.name, "amount" -> amount.toString, "maturity" -> t.maturity)
     if ((body \ "queue").asOpt[Boolean].contains(true)) {
       val fee0 = restingFee(body)
@@ -948,31 +1013,38 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
   })
 
   /**
-   * POST /sigmafi/zc/series/positions/:boxId/buy[/check]: buys the collateral of a series' defaulted loan at its price now, or
-   * divides a payout that is all currency already, for which nobody pays.
+   * POST /sigmafi/zc/series/positions/:boxId/buy[/check]: buys from the collateral a series' defaulted loan left it, by default all of
+   * it. Its price falls to nothing in the end.
    */
   def buyPosition(boxId: String, body: JsObject, send: Boolean): JsObject = checked("buyPosition", send)(withCtx { ctx =>
-    val id = hexId(boxId)
     val h = ctx.getHeight.toLong
     val v = view
-    val box = read(id)
-    val slot = ZcBoxes.read(box).collect { case s: ZcSeriesSlot => s }.getOrElse(throw LithosNotFound(s"$id is not a series position"))
+    val box = positionNow(v, hexId(boxId))
+    val slot = ZcBoxes.read(box).collect { case s: ZcSeriesSlot => s }.getOrElse(throw LithosNotFound(s"${hexId(boxId)} is not a series position"))
     val pool = ZcMarketBook.of(v).pools.get(slot.unitId).map(_.record).filter(p => p.slotToken == slot.marker.tokenId &&
       ZcSeries.originRefusal(p, resolver.origin(p.unitId, newBudget())).isEmpty)
-    if (pool.isEmpty) refuse(s"$id does not carry the slot token of an open standard series")
-    val (kept, surplus) = ZcSeriesMath.sale(slot, h).fold(why => refuse(why), identity)
-    val snapshot = if (send) Some(fresh(Seq(id))) else None
-    val borrower = if (surplus > 0L) Some(scriptOf(slot, pending(v, id), "borrower")) else None
-    val spend = ZcSeriesTransactions.settleLot(ctx, slot, protocolInput(ctx, box), kept, surplus, borrower)
-    val price = (BigInt(kept) + surplus - ZcSeriesMath.held(slot)).max(0)
-    val cash = ZcSeriesMath.cashLot(slot)
-    val terms = Json.obj("positionBoxId" -> id, "seriesId" -> slot.unitId, "market" -> slot.market.name, "price" -> price.toString,
-      "items" -> ZcSeriesMath.lot(slot).map(a => tokenJson(a.tokenId, a.amount)), "toSeries" -> kept.toString, "toBorrower" -> surplus.toString)
-    val warnings = if (cash) Seq("nothing is for sale here: this divides the payout between the series and the borrower, so that it can be swept")
-      else Seq("the price falls every block, and anyone may buy first")
-    execute(ctx, "buyPosition", Some(slot.market), spend, Seq("position", "borrower"), terms, Seq.empty, warnings, Seq.empty, Long.MaxValue, body, send,
+    if (pool.isEmpty) refuse(s"${slot.boxId} does not carry the slot token of an open standard series")
+    ZcSeriesMath.saleRefusal(slot, h).foreach(why => refuse(why))
+    val sale = ZcSlotAuction(slot)
+    val part = sale.asked(h, ZcDrafts.takeOf(body)).fold(why => refuse(why), identity)
+    if (part.after > 0L && part.takes.isEmpty && part.takesErg <= 0L)
+      refuse("nothing in the lot can be divided, so a purchase this small takes nothing. Set all to buy everything left")
+    val snapshot = if (send) Some(fresh(Seq(slot.boxId))) else None
+    val spend = ZcPartTransactions.spend(ctx, part, protocolInput(ctx, box), knownScript(slot, pending(v, slot.boxId)), h.toInt)
+    val terms = Json.obj("positionBoxId" -> slot.boxId, "seriesId" -> slot.unitId) ++ partJson(part)
+    val warnings = (if (part.pay == 0L) Seq("nobody bought this in time, so it is free now") else Seq("the price falls every block, and anyone may buy first")) ++
+      undivided(part)
+    execute(ctx, "buyPosition", Some(slot.market), spend, Seq("position"), terms, Seq.empty, warnings, Seq.empty, through(sale.lastLanding(h)), body, send,
       snapshot, Seq.empty, None)
   })
+
+  /** The series position `id` names. One that is gone is followed to the only loan of its series on the same terms, if there is one. */
+  private def positionNow(v: ZcView, id: String): NodeBox = executionNode.boxesWithPoolByIds(Seq(id)) match {
+    case Success(found) if found.nonEmpty => found.head
+    case Success(_) => spentRecord(id).collect { case s: ZcSeriesSlot => s }.flatMap(ZcMarketBook.of(v).positionAfter)
+      .map(o => read(o.boxId)).getOrElse(throw LithosNotFound(s"no unspent box has id $id"))
+    case Failure(ex) => throw LithosUnavailable(s"could not read box $id from the node: ${ex.getMessage}", ex)
+  }
 
   // ─── cancelling ────────────────────────────────────────────────────────────
 
@@ -1039,18 +1111,105 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
       transactions.engine.EngineIntent.Zc(intent), notBefore, until)
   }
 
-  // ─── markets without an oracle ─────────────────────────────────────────────
+  // ─── what a loan's parties are told ────────────────────────────────────────
+
+  private def amountText(raw: BigInt, m: ZcMarket): String = if (raw.isValidLong) s"${ZcMetadata.number(raw.toLong, m)} $m" else s"$raw raw $m"
+  private def percentText(bps: Long): String = s"${ZcMetadata.percent(bps)}%"
 
   /** What a borrower of a token no oracle prices must be told. */
   private def borrowingNotes(m: ZcMarket): Seq[String] = if (m.hasOracle) Seq.empty else Seq(
     s"you must hold $m again before maturity to repay, and it may be costly or impossible to find",
-    "if you do not repay, you get back only what a buyer pays above the debt, and nothing if no buyer comes",
+    "if you do not repay, you get back only what the sale of your collateral leaves, and nothing if no buyer comes",
     s"if you lock the $m, for a permit for example, you must be able to unlock it before maturity")
 
-  /** What whoever lends a token no oracle prices, or buys a claim on such a loan, must be told. */
-  private def lendingNotes(m: ZcMarket): Seq[String] = if (m.hasOracle) Seq.empty else Seq(
-    "a fall in the collateral's price never triggers a liquidation: the collateral is your only protection",
-    "after a default you may wait about two days past maturity, and get the collateral itself if nobody buys it")
+  /**
+   * What a borrower must know of the price their collateral's sale starts at, since one buyer may take everything at it. `worth` is the
+   * collateral's at the oracle price, in bps of the repayment, and `chosen` whether they named a start price.
+   */
+  private def startNotes(loan: ZcBondTerms, worth: Option[Long], chosen: Boolean): Seq[String] = if (!ZcRules.needsBuyer(loan)) Seq.empty else {
+    val start = ZcRules.saleStart(loan)
+    worth match {
+      case Some(w) if w > start => Seq(s"your collateral is worth ${percentText(w / 10L * 10L)} of the repayment, and a sale at maturity starts at " +
+        s"${percentText(start)}: one buyer may take all of it at that price")
+      case None if !chosen => Seq(s"if your collateral is worth over 150% of the repayment, raise auctionOpeningBps, now $start: one buyer may take " +
+        "all of it at that price")
+      case _ => Seq.empty
+    }
+  }
+
+  /** What the tokens in a borrower's collateral mean for them if they do not repay. `ratio` is the loan's own, under the oracle rule. */
+  private def collateralNotes(loan: ZcBondTerms, ratio: Option[Long]): Seq[String] = {
+    val foreign = loan.collateral.filterNot(t => loan.market.tokenId.contains(t.tokenId))
+    (if (loan.market.hasOracle && ZcRules.unpriced(loan.market, loan.collateral)) Seq("unpriced tokens don't count toward your ratio or sale price")
+      else Seq.empty) ++
+      (if (foreign.exists(_.amount == 1L)) Seq("an NFT sells only as a whole. You may get much less than it is worth") else Seq.empty) ++
+      (if (loan.market.tokenId.isDefined && foreign.nonEmpty && loan.collateralErg < SuggestedErg && ZcRules.needsBuyer(loan))
+        Seq(s"add at least ${ZcMetadata.number(SuggestedErg, ZcMarket.Erg)} ERG beside token collateral: with less, some buyers may pass it over " +
+          "if you do not repay. It comes back when you do") else Seq.empty) ++
+      (if (loan.market == ZcMarket.SigUsd && ratio.exists(_ < SigUsdComfortBps))
+        Seq(s"SigUSD often trades above $$1, so a loan in it is better with a ratio of at least ${percentText(SigUsdComfortBps)}") else Seq.empty)
+  }
+
+  /** What whoever lends, or buys a claim on a loan, gets when it is not repaid. */
+  private def lendingNotes(b: ZcBondTerms): Seq[String] =
+    (if (!ZcRules.needsBuyer(b)) Seq.empty else Seq(s"if unpaid: ${amountText(debtOf(b.repayment), b.market)} from the sale of the collateral, or " +
+      "what it raised and the collateral that is left")) ++
+      (if (b.market.hasOracle) Seq.empty else Seq(
+        "a fall in the collateral's price never triggers a liquidation: the collateral is your only protection",
+        s"if nobody buys the collateral after a default, you get it instead of ${b.market}"))
+
+  /** What a buyer of a claim on a defaulted loan gets. */
+  private def settledNote(s: ZcSettlement, h: Long): String = "the loan was not repaid" + (s.state match {
+    case ZcVaultState.Plain => ": the claim collects what is in the lender's vault"
+    case _ if s.collectable(h) => ", and its collateral is on sale: the claim collects what it raised and what is left"
+    case _ => ", and its collateral is on sale: the claim collects once that is over"
+  })
+
+  /** Why the collateral `s` sells cannot be collected yet. */
+  private def onSaleText(s: ZcSettlement): String = s.sale.fold(
+    s"the collateral is on sale by a rule this client does not know. It can be collected without it from height ${s.lastResort}")(t =>
+    s"the collateral is on sale: ${amountText(ZcLoanSale(s, t).held.min(t.debt), t.market)} of the ${amountText(t.debt, t.market)} owed is raised. " +
+      s"It can be collected once all is, or from height ${s.collectableFrom.getOrElse(0L)}, when the price is down to that")
+
+  /** What SigUSD, which every contract counts as $1, means for a loan in it or on it. A send leaves it to its check. */
+  private def sigUsdNotes(ctx: BlockchainContext, loan: ZcBondTerms, oracle: Option[ZcOracle], send: Boolean): Seq[String] =
+    if (send || !(loan.market == ZcMarket.SigUsd || onSigUsd(loan))) Seq.empty
+    else (for (s <- sigUsd(ctx); o <- oracle) yield {
+      s.premiumBps(o.price).filter(p => math.abs(p) > PremiumShownBps).map(p => s"SigUSD is ${percentText(math.abs(p) / 10L * 10L)} " +
+        s"${if (p > 0L) "above" else "below"} $$1 in its largest pool. The contracts count it as $$1").toSeq ++
+        s.bankBps(o.price).filter(b => b < BankComfortBps && loan.market == ZcMarket.Erg).map(b => s"the SigmaUSD bank holds only " +
+          s"${percentText(b / 10L * 10L)} of what its SigUSD claims. Under 100% SigUSD is worth less than the $$1 it counts as")
+    }).getOrElse(Seq.empty)
+
+  private def onSigUsd(loan: ZcBondTerms): Boolean = loan.collateral.exists(_.tokenId == ZcContracts.SigUsdId)
+
+  /** Why no ERG loan is offered on SigUSD now: a bank that holds less than it owes cannot pay the $1 every contract counts it as. */
+  private def unbacked(ctx: BlockchainContext, loan: ZcBondTerms, oracle: Option[ZcOracle]): Option[String] =
+    if (loan.market != ZcMarket.Erg || !onSigUsd(loan)) None
+    else for (s <- sigUsd(ctx); o <- oracle; b <- s.bankBps(o.price) if b < 10000L) yield s"the SigmaUSD bank holds ${percentText(b / 10L * 10L)} of what " +
+      "its SigUSD claims, so SigUSD is worth less than the $1 every contract counts it as: no loan is offered against it now"
+
+  /** Refuses the order of `body` for the reason [[unbacked]] gives. Asked before a send is queued, as the engine reads no pools. */
+  def refuseUnbacked(body: JsObject): Unit = withCtx { ctx =>
+    val oracle = view.oracle
+    val h = ctx.getHeight.toLong
+    val draft = ZcDrafts.orderOf(body, h, oracle.map(_.price))
+    unbacked(ctx, ZcBondTerms.prospect(draft, h, h + 1000L, draft.principal), oracle).foreach(why => refuse(why))
+  }
+
+  /**
+   * Whether a SigUSD series is owed more than its market can bring in: it is only ever paid in SigUSD, and in a large default much of
+   * what is for sale is the borrower's own.
+   */
+  private def depthNotes(ctx: BlockchainContext, p: ZcSeriesPool, send: Boolean): Seq[String] =
+    if (send || p.market.tokenId.isEmpty || p.face <= 0L) Seq.empty
+    else sigUsd(ctx).fold(Seq("Could not check whether the market holds enough SigUSD for this series' loans")) { s =>
+      val share = if (p.terms.floorBps >= SigUsdComfortBps) WideDepthBps else NarrowDepthBps
+      val most = BigInt(s.poolCents) * share / 10000
+      if (p.face <= most) Seq.empty
+      else Seq(s"the series is owed ${amountText(p.face, p.market)}, over the ${amountText(most, p.market)} that today's market can bring in " +
+        s"(${percentText(share)} of the SigUSD in its largest pool). If much of that defaults at once, the series may recover far less")
+    }
 
   /** What to say when pools would not buy the collateral of `bond` after a default. A send leaves it to its check. */
   private def auctionNotes(ctx: BlockchainContext, bond: ZcBondTerms, send: Boolean): Seq[String] =
@@ -1171,6 +1330,28 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     }
   }
 
+  /** The bond vault that holds the reserve of `id`, a bond's asset or a box its collateral was in, as the node holds it now. */
+  private def settledBond(v: ZcView, id: String): (ZcSettlement, NodeBox) = {
+    val given = hexId(id)
+    val book = ZcMarketBook.of(v)
+    def state(asset: String): Option[ZcRecord] = book.settlements.get(asset).orElse(book.bonds.get(asset)).map(_.record)
+    // A purchase makes a new vault, so an old one is followed by the bond's asset
+    def named: Option[String] = v.record(given).map(_._1).orElse(spentRecord(given)).collect { case s: ZcSettlement => s.asset; case b: ZcBond => b.asset }
+    state(given).orElse(named.flatMap(state)) match {
+      case Some(s: ZcSettlement) =>
+        val box = read(s.boxId)
+        ZcBoxes.read(box).collect { case x: ZcSettlement => x }.getOrElse(throw LithosNotFound(s"${s.boxId} is not a bond vault")) -> box
+      case Some(b: ZcBond) =>
+        val facts = ZcBondTerms.of(b)
+        ZcRules.liquidationFor(facts, v.book.height.toLong, v.book.height + 1L, v.oracle) match {
+          case Left(why) => refuse(s"nothing is for sale: $why")
+          case Right((_: ZcStartSale, _)) => refuse(s"the collateral is not on sale yet: POST /sigmafi/zc/bonds/${b.asset}/liquidate starts the sale", Seq("liquidate"))
+          case Right(_) => refuse(s"the collateral needs no buyer: POST /sigmafi/zc/bonds/${b.asset}/liquidate settles the bond", Seq("liquidate"))
+        }
+      case _ => throw LithosNotFound(s"nothing on sale is named by $given")
+    }
+  }
+
   /**
    * The oracle a trade reads: a single pending refresh's new box, priced at its rate, else the confirmed box. Refused
    * while competing refreshes spend the confirmed box, since only one of them can confirm.
@@ -1217,16 +1398,18 @@ class ZcWriteExecution(nodeContext: NodeContext, walletSelector: EngineFunding, 
     v.oracle.foreach { o =>
       if (ZcRules.belowOwnRatio(bond, o.price) && !(body \ "allowLiquidatable").asOpt[Boolean].contains(true))
         refuse(s"$why at ${ZcRules.cover(bond, o.price).map(ratioBps).getOrElse(0L)} bps of its repayment, under its own ratio " +
-          s"at the oracle price: anyone could liquidate it at once, which pays its holder the repayment and 5% and the " +
-          s"borrower the rest. $instead, or set allowLiquidatable")
+          s"at the oracle price: anyone could liquidate it at once, which sells the collateral for the repayment and 10%. $instead, or set allowLiquidatable")
     }
 
   /** The script `record` names, from this wallet (only when `includeOwn` is true) or as the box discloses it. */
   private def scriptOf(record: ZcRecord, pending: Boolean, who: String, includeOwn: Boolean = true): Contract =
-    record.scriptHash.flatMap(h => (if (includeOwn) walletHashes.get(h) else None)
-      .orElse(resolver.script(record, pending, newBudget()).flatMap(SigmaFiBoxes.parse).map(Contract(_))))
+    knownScript(record, pending, includeOwn)
       .getOrElse(refuse(s"box ${record.boxId} does not disclose its $who's script (zcs1 script disclosure), so only the " +
         s"$who can act on it"))
+
+  private def knownScript(record: ZcRecord, pending: Boolean, includeOwn: Boolean = true): Option[Contract] =
+    record.scriptHash.flatMap(h => (if (includeOwn) walletHashes.get(h) else None)
+      .orElse(resolver.script(record, pending, newBudget()).flatMap(SigmaFiBoxes.parse).map(Contract(_))))
 
   /** How much of `tokenId` this wallet holds, confirmed or pending. */
   private def walletHeld(tokenId: String): Long =
@@ -1364,6 +1547,16 @@ object ZcWriteExecution {
 
   /** zcs1's least and default liquidation fee reserve a wallet fill funds: 0.05 ERG. */
   final val DefaultReserve = 50000000L
+  /** The least ERG worth putting beside token collateral of a token loan, so that whoever buys it is paid for their transaction. */
+  final val SuggestedErg = 20000000L
+  /** How far from $1 SigUSD has to be, and what the bank has to hold of what it owes, for a word on it. */
+  private final val PremiumShownBps = 500L
+  private final val BankComfortBps = 12000L
+  /** The part of the largest pool's SigUSD a series can be owed without a warning: under 150% collateral, and from there on. */
+  private final val NarrowDepthBps = 3000L
+  private final val WideDepthBps = 4500L
+  /** Blocks after its start a sale or an auction can still land. */
+  private final val SaleStartBlocks = 8L
   /** The least a fill may set. A series sets no less, and this client liquidates bonds down to it by default. */
   final val MinReserve = 5000000L
   /** Blocks an authorizing box must stay under the storage-rent age for, so a send mined late still counts. */

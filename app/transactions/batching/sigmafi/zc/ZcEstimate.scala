@@ -17,6 +17,14 @@ private[zc] final case class ZcRoute(a: Double, k: Double, cap: Double) {
   /** This way, then `next` with all it pays. */
   def then(next: ZcRoute): ZcRoute = ZcRoute(a * next.a, next.a * k + next.k, if (cap.isInfinite) next.cap else next.out(cap))
 
+  /** How much of `amount` to sell this way, and the rest by `other`, so that the last unit of each fetches the same. */
+  def share(other: ZcRoute, amount: Double): Double = {
+    val (mine, theirs) = (math.sqrt(a), math.sqrt(other.a))
+    val slope = theirs * k + mine * other.k
+    val even = if (slope <= 0.0) (if (a <= other.a) amount else 0.0) else (mine * other.a + mine * amount * other.k - theirs * a) / slope
+    math.max(0.0, math.min(amount, even))
+  }
+
   /** The most that selling between `lo` and `hi` leaves over `unit` for each one sold. */
   def gain(unit: Double, lo: Double, hi: Double): Double = {
     val best = if (k <= 0.0) hi else if (unit <= 0.0) hi else (math.sqrt(a / unit) - a) / k
@@ -69,6 +77,15 @@ private[zc] final class ZcEstimate(index: ZcPoolIndex) {
     (direct(a) ++ bank(a)).flatMap(through(_, xIn = true)) ++ (for {
       p <- between(a).iterator; last <- through(p, xIn = p.y == a).iterator; entry <- direct(other(p, a)) ++ bank(other(p, a)); first <- through(entry, xIn = true)
     } yield first.then(last)).toVector))
+
+  /** Every way `token` sells for ERG in one swap or two, with the pools each goes through. None is left out for another that beats it. */
+  def exits(token: String): Vector[(ZcRoute, Set[String])] = {
+    val a = ArbAsset.token(token)
+    (direct(a) ++ bank(a)).flatMap(p => through(p, xIn = false).map(_ -> Set(p.holder))) ++ (for {
+      p <- between(a); first <- through(p, xIn = p.x == a).toVector; exit <- direct(other(p, a)) if exit.holder != p.holder
+      last <- through(exit, xIn = false)
+    } yield first.then(last) -> Set(p.holder, exit.holder))
+  }
 
   /** The most nanoERG `amount` of `token` sells for in one swap, or in `two`. */
   def sale(token: String, amount: Long, two: Boolean): Double =

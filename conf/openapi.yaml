@@ -6692,8 +6692,11 @@ paths:
       description: >
         Lot auctions with their price now, phase, and (when authenticated with the `api_key` header) `mine` and
         `borrowedByMe` / `borrowedBondIds` when a lot carries a bond unit or shares from a live loan this wallet
-        borrowed, share vaults whose floor or excess auction is open, with what a buyer pays now, and `bonds`, matured
-        collateral for sale. With `markets=all`, `positions` lists the defaulted loans series pools are auctioning.
+        borrowed, share vaults whose auction is open, and `bonds`, defaulted loans whose collateral is on sale.
+        `due` lists loans whose collateral nobody has put on sale yet: whoever liquidates one starts its sale and keeps its
+        `reserveNanoErg`. With `markets=all`, `positions` lists what defaults left series pools to auction. Everything
+        sold in parts has a `sale`: `lot` is what is unsold, `left` that as billionths of the original lot, `priceNow`
+        what all of it costs, and `needed` what one purchase pays when its body names no amount.
       operationId: listZcAuctions
       tags:
         - sigmafi-zc
@@ -6870,7 +6873,8 @@ paths:
       description: >
         Every bond unit and share token this wallet holds, with its status, `borrowedByMe` flag, cost from the
         wallet's history, mark and the actions open now (including `extinguish` when this wallet holds its own
-        borrowed bond unit); the bonds it borrows on (with `holdsUnit` and `extinguish` availability); its open
+        borrowed bond unit); the bonds it borrows on (with `holdsUnit` and `extinguish` availability), and in
+        `borrowedOnSale` those not repaid whose collateral is on sale; its open
         orders, asks, offers, lots and requests; its wraps; unrealized and realized P&L per market. `history` is
         the wallet history's status: `off`, `not-configured`, `loading`, `ready` or `unavailable`. Units with no
         recorded acquisition have `cost` null. With `markets=all`, `series` lists the series units held, each with its
@@ -6959,7 +6963,9 @@ paths:
         Lock collateral in an
         `Order` or a `PricedOrder`, depending on pricing and timing. An unguarded oracle order already under its own
         ratio is refused unless `allowLiquidatable`. A LithosDex provision NFT is refused as collateral: wrap it and
-        use the receipt.
+        use the receipt. A `ratioBps` over 50000 is refused, and so is an ERG loan on SigUSD while the SigmaUSD bank holds
+        less than it owes. For a loan in a token, put at least `tokenCollateralSuggestedNanoErg` (`GET /sigmafi/zc/info`)
+        beside token collateral: `warnings` say so when there is less, and the order can still be posted.
       operationId: createZcOrder
       security:
         - ApiKeyAuth: []
@@ -7367,7 +7373,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ZcLimitsOnly'
+              $ref: '#/components/schemas/ZcPartRequest'
       responses:
         '200':
           $ref: '#/components/responses/ZcQuoted'
@@ -7383,8 +7389,11 @@ paths:
     post:
       summary: Buy a vault auction
       description: >
-        Buy an open share-vault auction. A floor auction (state 1): pay the vault up to its target and take the whole
-        lot. An excess auction (state 4): pay its falling price and take the thin items.
+        Buy collateral a default left a share vault, at its price now: by default all that is left, or the part the body
+        names. The price starts at what the vault's cash is short of its opening, 110% of the repayment by default, and
+        halves every `length` blocks down to its floor. Holders claim what is unsold from the auction's expiry on. An
+        excess auction (state 4) sells only the items too thin to split, together. `boxId` may be the share token, or a
+        vault box an earlier purchase spent.
       operationId: buyZcVault
       security:
         - ApiKeyAuth: []
@@ -7397,7 +7406,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ZcLimitsOnly'
+              $ref: '#/components/schemas/ZcPartRequest'
       responses:
         '200':
           $ref: '#/components/responses/ZcSent'
@@ -7446,7 +7455,8 @@ paths:
       summary: Pull a settled bond
       description: >
         Move a settled bond's proceeds into the share vault holding its unit, burning the bond's three units. Anyone may
-        run it; this wallet keeps the pull fee less the miner fee. Share claims other than a final one wait for it.
+        run it; this wallet keeps the pull fee less the miner fee. Share claims other than a final one wait for it. A
+        bond whose collateral is on sale can be pulled once the price is down to the debt.
       operationId: pullZcVault
       security:
         - ApiKeyAuth: []
@@ -7702,8 +7712,11 @@ paths:
     post:
       summary: Liquidate a bond
       description: >
-        Settle any bond into the vault from maturity on, or before it while its cover is under its
-        own oracle ratio at a fresh enough oracle. This wallet keeps the fee reserve less the miner fee.
+        Settle any bond from maturity on, or before it while its cover is under its own oracle ratio at a fresh
+        enough oracle. This wallet keeps the fee reserve less the miner fee. The collateral goes on sale from the
+        lender's vault (`terms.startsSale`), starting at `terms.saleStartBps` of the repayment and down to the debt, 110%
+        of it, at height `terms.saleDownAt`. Collateral that already holds the debt in the loan's currency is divided at
+        once, and collateral that holds nothing but too little of it goes to the lender.
       operationId: liquidateZcBond
       security:
         - ApiKeyAuth: []
@@ -7734,7 +7747,7 @@ paths:
           $ref: '#/components/responses/ZcUnavailable'
   /sigmafi/zc/bonds/{assetId}/collateral/buy/check:
     post:
-      summary: Buy matured collateral (quote)
+      summary: Buy defaulted collateral (quote)
       description: >
         What the send would do, at the snapshot `at`. Signs nothing. A write that cannot run now answers 200 with
         its `refusals`.
@@ -7748,7 +7761,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ZcLimitsOnly'
+              $ref: '#/components/schemas/ZcPartRequest'
       responses:
         '200':
           $ref: '#/components/responses/ZcQuoted'
@@ -7762,13 +7775,15 @@ paths:
           $ref: '#/components/responses/ZcUnavailable'
   /sigmafi/zc/bonds/{assetId}/collateral/buy:
     post:
-      summary: Buy matured collateral
+      summary: Buy defaulted collateral
       description: >
-        Buy a matured bond's collateral whole at its price now, in the loan's currency, with the bond's fee reserve.
-        The price falls every block from the bond's opening to its debt, the repayment plus 5%, over 1,440 blocks.
-        The lender's vault gets the debt and the borrower the rest. Any of the loan's currency among the collateral
-        pays part of the price. `terms.saleEnds` is the last height of the sale; unsold, all the collateral goes to
-        the lender.
+        Buy part of a defaulted loan's collateral on sale, in the loan's currency, at its price now. With no amount in the
+        body this pays what is missing to the debt, 110% of the repayment, which ends the sale: the lender's vault then
+        holds the debt and the borrower gets the rest of the collateral. The price halves every 60 blocks until it is
+        down to the debt. Each token is divided by the part bought, rounded in the vault's favour, so an NFT comes only
+        with `all`. A purchase that would take nothing is refused, except to the borrower. The loan's own currency in the
+        collateral is never sold and counts as raised. Anyone may buy, the borrower too. `assetId` may also be a vault
+        box an earlier purchase spent.
       operationId: buyZcCollateral
       security:
         - ApiKeyAuth: []
@@ -7781,7 +7796,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ZcLimitsOnly'
+              $ref: '#/components/schemas/ZcPartRequest'
       responses:
         '200':
           $ref: '#/components/responses/ZcSent'
@@ -7902,7 +7917,9 @@ paths:
       description: >
         Claim with the bond unit, burning all three units, or with shares. Burning every outstanding share is a final
         claim and takes the vault. A partial claim waits for the pull (`requires: ["pull"]`) and an open auction
-        (`requires: ["auction"]`), and pays each asset's share rounded down.
+        (`requires: ["auction"]`), and pays each asset's share rounded down. While a defaulted loan's collateral is on
+        sale, its unit claims nothing (`requires: ["collateralSale"]`) until the price is down to the debt. From then on a
+        claim ends the sale, and takes what it raised with the collateral that is left.
       operationId: claimZc
       security:
         - ApiKeyAuth: []
@@ -8379,7 +8396,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ZcLimitsOnly'
+              $ref: '#/components/schemas/ZcPartRequest'
       responses:
         '200':
           $ref: '#/components/responses/ZcQuoted'
@@ -8395,10 +8412,10 @@ paths:
     post:
       summary: Buy a series' defaulted collateral
       description: >
-        Buy the collateral a series pool is auctioning after a default, whole, at its price now. The price falls
-        every block. The pool keeps what it is owed and the borrower gets the rest. A position whose payout is
-        already in the pool's currency has nothing for sale: this then divides it, for the miner fee alone, so that
-        the pool can collect it.
+        Buy the collateral a defaulted loan's own sale left a series pool, at its price now: by default all that is left,
+        or the part the body names. The price starts at what the cash raised is short of 110% of the repayment, holds at
+        the pool's floor, and then falls to nothing. The pool keeps all of it. `boxId` may be a position box an earlier
+        purchase spent.
       operationId: buyZcSeriesPosition
       security:
         - ApiKeyAuth: []
@@ -8411,7 +8428,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ZcLimitsOnly'
+              $ref: '#/components/schemas/ZcPartRequest'
       responses:
         '200':
           $ref: '#/components/responses/ZcSent'
@@ -9769,8 +9786,8 @@ components:
                 type: string
                 description: >
                   lent, borrowed, bought, sold, lotBought, lotSold, repaid, liquidated, extinguished, recollateralized,
-                  claimed, pulled, sharesMinted, wrapped, unwrapped, collateralBought, seriesDeposited, seriesRedeemed,
-                  positionBought, surplusReturned, posted, returned; pending events are posted or spending.
+                  claimed, pulled, sharesMinted, wrapped, unwrapped, collateralBought, collateralReturned, seriesDeposited,
+                  seriesRedeemed, positionBought, posted, returned; pending events are posted or spending.
               status: {type: string, enum: [pending, confirmed]}
               market: {type: string, nullable: true}
               refs: {type: object, additionalProperties: {type: string}}
@@ -9810,6 +9827,14 @@ components:
     ZcLimitsOnly:
       type: object
       properties:
+        limits: {$ref: '#/components/schemas/ZcLimits'}
+    ZcPartRequest:
+      type: object
+      description: How much of a sale to buy. Give at most one of `shareBps`, `pay` and `all`.
+      properties:
+        shareBps: {type: integer, format: int64, minimum: 1, maximum: 10000, description: "This part of what is left."}
+        pay: {type: string, description: "What this many raw units of the sale's currency buy."}
+        all: {type: boolean, description: "Everything left, NFTs included."}
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcToken:
       type: object
@@ -9882,8 +9907,11 @@ components:
           type: integer
           format: int64
           minimum: 30000
-          maximum: 100000
-          description: "The price unpaid collateral goes up for sale at, in bps of the repayment. Default 30000."
+          maximum: 60000
+          description: >
+            Where the sale of unpaid collateral starts at maturity, in bps of the repayment. One buyer may take all of the
+            collateral at this price. Default twice what the collateral is worth at the oracle price, from 30000 to 60000,
+            and 30000 where no oracle prices it.
         allowLiquidatable: {type: boolean}
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcOfferRequest:
@@ -9933,9 +9961,9 @@ components:
             and cover terms. They arrive in this wallet, which redeems them from the pool from maturity on. A series that
             renews keeps the units of a holder who misses its withdrawal window for one more cycle, so an offer buys them
             only when that cycle also ends within `maxBlocks`. It passes over a pool whose own collateral floor, oracle age
-            or liquidation reserve is under the offer's, or whose auction could give a loan's collateral away: one that opens
-            under 105% of the repayment, holds under 80% or for under 720 blocks, or falls or falls back in under 360. It
-            also passes over one that lends on oracle prices over 720 blocks old. false buys none.
+            or liquidation reserve is under the offer's, or whose own auction could give a loan's collateral away: one that
+            does not open at exactly 110% of the repayment, holds under 80% or until under 90 blocks, halves in under 60 or
+            falls back in under 90. It also passes over one that lends on oracle prices over 720 blocks old. false buys none.
         limits: {$ref: '#/components/schemas/ZcLimits'}
     ZcAskRequest:
       type: object
@@ -10038,10 +10066,10 @@ components:
             Default selective. Lend offers buy only selective and dutch shares. In a token market, `warnings` say that
             the auctions of selective and dutch shares may not clear effectively. A bond holding more than 30 collateral
             tokens can only be split into a plain vault.
-        openingBps: {type: integer, format: int64, description: "Required for selective and dutch."}
-        floorBps: {type: integer, format: int64, description: "Required for selective and dutch."}
-        length: {type: integer, format: int64, description: "Default 720."}
-        expiry: {type: integer, format: int64, description: "Default the greater of 2160 and `length`."}
+        openingBps: {type: integer, format: int64, description: "Where the vault's auction of a default's leftovers opens, in bps of the repayment. Default 11000."}
+        floorBps: {type: integer, format: int64, description: "The least the vault asks, in bps of the repayment. Default 8000, or `openingBps` when that is less."}
+        length: {type: integer, format: int64, description: "The blocks the auction's price takes to halve. Default 60."}
+        expiry: {type: integer, format: int64, description: "The blocks after which holders claim what is unsold. Default the greater of 180 and `length`."}
         mintFeeNanoErg: {type: string, description: "Default 5000000."}
         pullFeeNanoErg: {type: string, description: "Default 5000000."}
         shareCount: {type: string, description: "Default 100000000."}
@@ -10142,7 +10170,7 @@ components:
         | `lithos.priorityFeeNanoErg` | Priority fees carried by the collateral boxes those blocks spent. |
         | `lithos.blocksWithPriorityFee` | How many of those blocks carried a fee at all. |
         | `collateral.<path>.*` | Lender cost and return by how the spent box was taken, `bid` or `clearance`: `boxes`, `priorityFeeNanoErg`, `costNanoErg`, `receivedNanoErg`, `waitBlocks`, and `capitalNanoErgBlocks`, the queue box's value times the blocks it stayed locked. `/stats/collateral` turns these into rates. |
-        | `batching.<protocol>.*` | Executor fees earned filling `ergodex` or `lithosdex` orders, builder takings from `forwards` recordings and settlements, and `arb` cycle profit. |
+        | `batching.<protocol>.*` | Executor fees earned filling `ergodex` or `lithosdex` orders, builder takings from `forwards` recordings and settlements, and `arb` cycle profit. For `arb`, `parts` counts purchases of defaulted collateral that left its sale going, and `orders` everything else, the purchase that ends a sale included. |
         | `batching.<protocol>.tokens.<tokenId>`, `.otherTokens` | Tokens executors kept, by verified token id; `otherTokens` counts the times an unlisted token was kept, never its amount. |
         | `lithos.batching.<protocol>.*` | The same, counting only blocks that carried a Lithos genesis. |
         | `pool.batching.<protocol>.orders`, `.grossNanoErg` | Fee-less executions inside Lithos blocks. Their takings top up the rollup, so they reach miners through payouts. |

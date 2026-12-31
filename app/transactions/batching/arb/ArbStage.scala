@@ -332,7 +332,7 @@ class ArbStage(nodeContext: NodeContext,
         val minFill = math.max(ergoDex.minRevenueNanoErg, MinProfitOutput)
         val minProfit = math.max(arb.minProfitNanoErg, MinProfitOutput)
         val zcBook: Option[ZcBook] =
-          if (!arb.zcEnabled || arb.zcMaxBundlesPerBlock <= 0) None
+          if (!arb.zcEnabled || arb.zcMaxTxsPerBlock <= 0) None
           else zcTracker.filter(_.enabled).flatMap { zt =>
             val wait = (buildBudgetMs / 8).milliseconds.min(selectUntil.timeLeft).max(Duration.Zero)
             zt.at(blockHeight - 1, wait).orElse(zt.book.filter(_.height == blockHeight - 1))
@@ -350,12 +350,11 @@ class ArbStage(nodeContext: NodeContext,
           book <- zcBook
           res <- zcResolver
         } yield {
-          val cap = if (arb.zcMaxCostNanoErg > 0L) arb.zcMaxCostNanoErg else arb.stakeNanoErg
           // A box this client's own broadcast already buys is left to that transaction, which the block can carry
-          ArbCycles.ZcArbContext(book, res, arb.zcMaxBundlesPerBlock, cap,
+          ArbCycles.ZcArbContext(book, res, arb.zcMaxTxsPerBlock, arb.zcMaxCostNanoErg,
             math.max(arb.zcMinProfitNanoErg, MinProfitOutput), arb.zcMinLegProceedsNanoErg,
             skippedZc() ++ takenZc ++ zcTracker.fold(Set.empty[String])(_.ownArbs.boxes), refuseZc, heldSeries = heldSeries,
-            tried = triedZc, triedOnStake = triedZcOnStake)
+            tried = triedZc, triedOnStake = triedZcOnStake, percent = arb.zcMinProfitPercent, budgetMs = arb.zcBuildBudgetMs)
         }
         def built(stake: Option[NodeBox], stakeParent: Option[String], maxIn: Long,
                   reserve: String => Boolean): Seq[CandidateBundle] =

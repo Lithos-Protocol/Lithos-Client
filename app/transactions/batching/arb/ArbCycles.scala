@@ -8,12 +8,12 @@ import org.slf4j.{Logger, LoggerFactory}
 import transactions.batching.ergodex.{MachinaFill, MachinaKind, MachinaOrder}
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.batching.sigmafi.zc.{ZcAssetPricer, ZcBatchTransactions, ZcBatchTx, ZcBook, ZcBoxes, ZcCollateralArb, ZcDirectSale, ZcDoubted,
-  ZcResolver, ZcSeriesRefill, ZcSeriesTransactions, ZcTried}
+  ZcRecord, ZcResolver, ZcSeriesRefill, ZcSeriesTransactions, ZcTried}
 import transactions.candidate.BlockTxMessages.{CandidateTx, ChainFromMempool, ChainFromPackage, IncludeExisting, Supersede}
 import transactions.candidate.{CandidateBundle, CapitalEntry, CapitalOrigin}
 import work.lithos.mutations.{Contract, InputUTXO}
 
-import scala.concurrent.duration.Deadline
+import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 
 /**
@@ -83,16 +83,18 @@ object ArbCycles {
   }
 
   /**
-   * Optional SigmaFi ZC collateral arbitrage parameters for one build: the confirmed book, resolver, profit and
-   * cost bounds, refused box ids, and pluggable asset pricer. `heldSeries` turns on the sale of ERG to SigUSD series pools
-   * short of it, and names the pool boxes left alone for whoever is moving them. `tried` and `triedOnStake` keep
+   * Optional SigmaFi ZC collateral arbitrage parameters for one build: the confirmed book, resolver, the most transactions and ms
+   * to spend on it, the most ERG one purchase takes from the stake (0 for all of it), its least profit in nanoERG and in percent of
+   * what defaulted collateral costs, refused box ids, and pluggable asset pricer. `heldSeries` turns on the sale of ERG to SigUSD
+   * series pools short of it, and names the pool boxes left alone for whoever is moving them. `tried` and `triedOnStake` keep
    * what earlier builds priced for nothing, with no stake and on it.
    */
-  final case class ZcArbContext(book: ZcBook, resolver: ZcResolver, maxBundles: Int, maxCost: Long, minProfit: Long,
+  final case class ZcArbContext(book: ZcBook, resolver: ZcResolver, maxTxs: Int, maxCost: Long, minProfit: Long,
                                 minLegProceeds: Long, refused: Set[String] = Set.empty,
                                 onRefuse: String => Unit = _ => (), pricer: ZcAssetPricer = ZcAssetPricer.Default,
                                 heldSeries: Option[Set[String]] = None, tried: ZcTried = new ZcTried,
-                                triedOnStake: ZcTried = new ZcTried)
+                                triedOnStake: ZcTried = new ZcTried, percent: Int = 0,
+                                budgetMs: Long = 60000L)
 
   /**
    * One bundle per ERG/token Machina fill, then one per sale of ERG to a series pool, then one per token/token grid, ZC collateral arb and pool cycle in the
@@ -207,23 +209,26 @@ object ArbCycles {
       }
     }
 
-    // SigmaFi collateral bought with what it sells for, each purchase with the sales of whatever else it held
+    // SigmaFi collateral bought with what it sells for, each purchase with the sales of whatever else it held. One that took a part of a lot
+    // leaves the rest in a box of its own, which the next may buy from
     var bought = Set.empty[String]
-    for (z <- zc if z.maxBundles > 0) {
-      val created = basis.created.flatMap(c => ZcBoxes.read(c.box).map(c.txId -> _))
+    var created = if (zc.isEmpty) Vector.empty else basis.created.flatMap(c => ZcBoxes.read(c.box).map(c.txId -> _))
+    var spentOnZc = 0
+    val zcUntil = zc.fold(buildUntil)(z => Seq(Deadline.now + z.budgetMs.milliseconds, buildUntil).min)
+    for (z <- zc if z.maxTxs > 0) {
       val pendingSpends = at.valuesIterator.flatMap(_.carry).flatMap(_.inputIds).toSet
       val budget = new transactions.batching.sigmafi.zc.ZcBudget(ZcCollateralArb.MaxResolverReads)
-      def script(r: transactions.batching.sigmafi.zc.ZcRecord): Option[Contract] =
+      def script(r: ZcRecord): Option[Contract] =
         z.resolver.script(r, pending = false, budget).flatMap(SigmaFiBoxes.parse).map(Contract(_))
-      val until = Seq(Deadline.now + (selectUntil.timeLeft / 2).max(scala.concurrent.duration.Duration.Zero), buildUntil).min
-      var (count, failed, going) = (0, 0, true)
+      val until = Seq(Deadline.now + (selectUntil.timeLeft / 2).max(Duration.Zero), zcUntil).min
+      var (failed, going) = (0, true)
       val doubted = new ZcDoubted
-      while (going && count < z.maxBundles && failed < ZcCollateralArb.MaxUnbuildablePerBuild && !until.isOverdue()) {
-        val free = slots - bundles.map(_.members.size).sum - 1
+      while (going && spentOnZc < z.maxTxs && failed < ZcCollateralArb.MaxUnbuildablePerBuild && !until.isOverdue()) {
+        val free = math.min(slots - bundles.map(_.members.size).sum, z.maxTxs - spentOnZc) - 1
         val venues = if (free < 0) Map.empty[String, ArbPool]
           else doubted.trusted(states).filter { case (nft, p) => !p.legOnly && at(nft).carry.size <= free }
         Try(ZcDirectSale.best(z.book, created, venues, script, blockHeight, z.minProfit, z.minLegProceeds,
-          basis.spent ++ z.refused ++ pendingSpends ++ bought, deadline = Some(until), tried = Some(z.tried))) match {
+          basis.spent ++ z.refused ++ pendingSpends ++ bought, deadline = Some(until), tried = Some(z.tried), percent = z.percent)) match {
           // Machina fills, refills and cycles do not depend on it
           case Failure(ex) =>
             going = false
@@ -254,16 +259,18 @@ object ArbCycles {
                   logger.warn(s"Could not sell what the purchase of $target left for block $blockHeight, keeping it: ${ex.getMessage}")
                   Vector.empty
               })
-              (sold.tx, successors, later)
+              (sold, successors, later)
             } match {
               case Failure(ex) =>
                 failed += 1
                 doubted.failed(plan)
                 logger.warn(s"Could not buy collateral $target for block $blockHeight, leaving it out for a while: ${ex.getMessage}")
                 z.onRefuse(target)
-              case Success((tx, successors, later)) =>
-                count += 1
+              case Success((sold, successors, later)) =>
+                val tx = sold.tx
+                created ++= sold.left.map(tx.txId -> _)
                 val txs: Vector[ZcBatchTx] = tx +: later.map(_._1)
+                spentOnZc += txs.size
                 val through = (swaps ++ later.map(_._2)).map(w => at(w.pool.nft)).distinct
                 bundles :+= bundleOf(txs.map(t => CandidateTx.signed(t.signed, t.kind)), through, madeBy.toSeq, pending,
                   txs.flatMap(t => t.feeBox.map(CapitalEntry(CapitalOrigin.Arbitrage, _, t.txId))))
@@ -277,8 +284,8 @@ object ArbCycles {
                   states = ArbPool.moved(states, w.after.withBox(next.id.toString))
                   ArbPool.keys(w.after).foreach(k => at += k -> At(Right(next), Some(t.txId)))
                 }
-                logger.info(s"Arb buys collateral $target for block $blockHeight through ${swaps.map(_.pool.kind.label).mkString(", ")} with no " +
-                  s"stake, ${txs.map(_.fees).sum} nanoERG gained")
+                logger.info(s"Arb buys ${if (sold.left.isDefined) "part of the " else ""}collateral $target for block $blockHeight through " +
+                  s"${swaps.map(_.pool.kind.label).mkString(", ")} with no stake, ${txs.map(_.fees).sum} nanoERG gained")
             }
         }
       }
@@ -287,7 +294,8 @@ object ArbCycles {
     bundles ++ stake.toVector.flatMap(box =>
       cycles(ctx, wallet, index, basis, box, grids, states, at, blockHeight, slots - bundles.map(_.members.size).sum,
         maxIn, minProfit,
-        profitTo, selectUntil, buildUntil, reserve, refuse, zc.map(z => z.copy(refused = z.refused ++ bought)), pending, stakeParent))
+        profitTo, selectUntil, buildUntil, reserve, refuse,
+        zc.map(z => z.copy(refused = z.refused ++ bought, maxTxs = z.maxTxs - spentOnZc)), created, zcUntil, pending, stakeParent))
   }
 
   /**
@@ -307,14 +315,15 @@ object ArbCycles {
 
   /**
    * Cycles on `stake`, from the pool states and boxes `states` and `places` hold, in the order they spend it: the
-   * token/token `grids` first, then ZC collateral arbitrage when enabled, then the pool cycles priced on what they left.
+   * token/token `grids` first, then ZC collateral arbitrage when enabled, until `zcUntil` and on what `created` names beside the book,
+   * then the pool cycles priced on what they left.
    */
   private def cycles(ctx: BlockchainContext, wallet: NodeWallet, index: ArbIndex, basis: ArbBasis, stake: NodeBox,
                      grids: Seq[MachinaOrder], initial: Map[String, ArbPool], places: Map[String, At],
                      blockHeight: Int, slots: Int, maxIn: Long, minProfit: Long, profitTo: Contract,
                      selectUntil: Deadline, buildUntil: Deadline, reserve: String => Boolean,
-                     refuse: String => Unit, zc: Option[ZcArbContext], pending: ArbPending,
-                     stakeParent: Option[String]): Vector[CandidateBundle] = {
+                     refuse: String => Unit, zc: Option[ZcArbContext], created: Vector[(String, ZcRecord)], zcUntil: Deadline,
+                     pending: ArbPending, stakeParent: Option[String]): Vector[CandidateBundle] = {
     val stakeInput = stake.toInputUTXO(ctx)
     if (basis.spent.contains(stake.boxId) || stakeInput.id.toString != stake.boxId) {
       logger.warn(s"The arb stake ${stake.boxId} is spent by a batcher's bundle or does not read back; no arb " +
@@ -381,29 +390,31 @@ object ArbCycles {
 
       // SigmaFi ZC collateral arbitrage on the same stake and live pool states
       zc.foreach { z =>
-        if (!stopped && z.maxBundles > 0 && used < slots && !selectUntil.isOverdue() && !buildUntil.isOverdue()) {
+        if (!stopped && z.maxTxs > 0 && used < slots && !selectUntil.isOverdue() && !zcUntil.isOverdue()) {
           // Left out: a pool with a chain to carry, since ZC bundles name only package parents, and pools whose
           // spends the ZC builders do not write
           val carrying = at.collect { case (nft, p) if p.carry.nonEmpty => nft }.toSet ++
             states.collect { case (nft, p) if p.legOnly => nft }
           val rawPlaces = at.collect { case (nft, p) if p.carry.isEmpty => nft -> (p.box -> p.createdBy) }
           var reserveFailed = false
-          val (zcBundles, nextCarry, nextCarryParent, nextStates, nextPlaces) =
-            Try(ZcCollateralArb.buildAll(ctx, wallet, z.book, z.resolver, basis, states -- carrying, rawPlaces, carry, carryCreatedBy,
-              stakeInput, blockHeight, slots - used, z.maxBundles, math.min(maxIn, z.maxCost), z.minProfit,
-              z.minLegProceeds, profitTo, selectUntil, buildUntil,
-              id => { val ok = reserve(id); if (!ok) reserveFailed = true; ok }, z.refused, z.onRefuse, z.pricer, z.triedOnStake)) match {
-              case Success(built) => built
+          // Half of what selection has left, so that however much is for sale the cycles get their turn
+          val limits = ZcCollateralArb.StakeLimits(math.min(slots - used, z.maxTxs), maxIn, math.min(maxIn, z.maxCost), z.minProfit, z.percent,
+            z.minLegProceeds, Deadline.now + (selectUntil.timeLeft / 2).max(Duration.Zero), zcUntil)
+          val built =
+            Try(ZcCollateralArb.buildAll(ctx, wallet, z.book, z.resolver, basis, created, states -- carrying, rawPlaces, carry, carryCreatedBy,
+              blockHeight, limits, profitTo, id => { val ok = reserve(id); if (!ok) reserveFailed = true; ok }, z.refused, z.onRefuse,
+              z.pricer, z.triedOnStake)) match {
+              case Success(done) => done
               // The cycles do not depend on it. What it reserved is noted against the same stake, so the next output takes its place
               case Failure(ex) =>
                 logger.warn(s"Could not search SigmaFi collateral on the stake for block $blockHeight, buying none: $ex")
-                (Vector.empty[CandidateBundle], carry, carryCreatedBy, states -- carrying, rawPlaces)
+                ZcCollateralArb.OnStake(Vector.empty, carry, carryCreatedBy, states -- carrying, rawPlaces)
             }
-          bundles ++= zcBundles
-          carry = nextCarry
-          carryCreatedBy = nextCarryParent
-          states = (nextStates -- carrying) ++ states.filter { case (nft, _) => carrying.contains(nft) }
-          at = nextPlaces.filterNot { case (nft, _) => carrying.contains(nft) }
+          bundles ++= built.bundles
+          carry = built.carry
+          carryCreatedBy = built.carryParent
+          states = (built.states -- carrying) ++ states.filter { case (nft, _) => carrying.contains(nft) }
+          at = built.places.filterNot { case (nft, _) => carrying.contains(nft) }
             .map { case (nft, (box, parent)) => nft -> At(box, parent) } ++
             at.filter { case (nft, _) => carrying.contains(nft) }
           if (reserveFailed) stopped = true

@@ -40,7 +40,7 @@ object ZcMetadata {
   final case class BondFacts(market: ZcMarket, asset: String, principal: Long, repayment: Long, start: Long,
                              maturity: Long, rule: Seq[Field])
 
-  /** A share auction's terms: opening and floor bps, length and expiry blocks, and the in-kind threshold. */
+  /** A share auction's terms: opening and floor bps, the blocks its price takes to halve and its expiry, and the in-kind threshold. */
   final case class Auction(openingBps: Long, floorBps: Long, length: Long, expiry: Long, threshold: Long) {
     def selective: Boolean = threshold != Long.MaxValue
   }

@@ -27,7 +27,7 @@ import javax.inject.{Inject, Named}
  * SigmaFi V2 ZC Standard batcher: replaces the legacy first-generation bond batcher, reading every ZC box from
  * [[ZcTracker]] and [[ZcResolver]] rather than paging the node per tick.
  *
- * Serves candidate blocks fee-less (offer matches, maturity and early oracle bond liquidations, share/wrap mints,
+ * Serves candidate blocks fee-less (offer matches, maturity and early oracle bond liquidations, which start sales, share/wrap mints,
  * vault pulls, expiry refunds and paid storage-rent refreshes), superseding competing mempool spends and sending
  * every fee to the block's holding top-up. When `broadcast` is enabled, broadcasts eligible work once
  * `broadcastAfterBlocks` have passed. Only [[ZcFundedPurchase]] spends wallet boxes, and it ships off. Both work boxes that have not confirmed yet
@@ -436,7 +436,7 @@ class ZcBatcher(nodeContext: NodeContext,
   /**
    * Sends up to [[ZcDirectSale.MaxPerPass]] purchases of collateral, each paid for by what it sells for, then the sales of what
    * else the collateral held. `book` and the pools are as the mempool leaves them, and a purchase may build on the pools the one
-   * before it moved. A refused one leaves its pools to the next best. Returns the ZC boxes whose purchase was refused or failed.
+   * before it moved, and on what a part it bought left for sale. A refused one leaves its pools to the next best. Returns the ZC boxes whose purchase was refused or failed.
    */
   private[zc] def collateralArbPass(ctx: BlockchainContext, book: ZcBook, observed: CompleteMempool.Observation,
                                     excluded: Set[String], height: Int): Set[String] = {
@@ -471,6 +471,8 @@ class ZcBatcher(nodeContext: NodeContext,
       var going = true
       // Set once nothing is left that one transaction could buy
       var whole = false
+      // What parts bought in this pass left for sale, with the transactions that made it
+      var open = Vector.empty[(String, ZcRecord)]
       pools = sellHeld(ctx, observed, pools, height, excluded)
       while (going && sent < ZcDirectSale.MaxPerPass && attempts < ZcBatcher.MaxArbAttemptsPerPass &&
         !passDeadline.isOverdue() && observed.fresh && alive.get()) {
@@ -479,8 +481,8 @@ class ZcBatcher(nodeContext: NodeContext,
         // Half of the time left goes to each search, the rest to what follows it
         var held = Set.empty[String]
         def free(p: ZcArbPlan): Boolean = { val blocked = arbRefused.blocked(routeOf(p)); if (blocked) held += p.target.boxId; !blocked }
-        val found = ZcDirectSale.search(book, Seq.empty, states, resolveScript, height, Math.addExact(arb.minProfitNanoErg, fee), minLegProceeds,
-          skip, deadline = Some(Deadline.now + passDeadline.timeLeft / 2), tried = Some(tried), admit = free)
+        val found = ZcDirectSale.search(book, open, states, resolveScript, height, Math.addExact(arb.minProfitNanoErg, fee), minLegProceeds,
+          skip, deadline = Some(Deadline.now + passDeadline.timeLeft / 2), tried = Some(tried), admit = free, percent = arb.minProfitPercent)
         skip ++= held -- found.best.map(_._1.target.boxId)
         found.best match {
           case None =>
@@ -509,7 +511,8 @@ class ZcBatcher(nodeContext: NodeContext,
                 case Some(EngineBroadcast.Accepted) =>
                   standing(bought.tx)
                   sent += 1
-                  logger.info(s"Bought collateral $target through ${swaps.map(_.pool.kind.label).mkString(", ")}: " +
+                  open ++= bought.left.map(bought.tx.txId -> _)
+                  logger.info(s"Bought ${if (bought.left.isDefined) "part of the " else ""}collateral $target through ${swaps.map(_.pool.kind.label).mkString(", ")}: " +
                     s"${bought.tx.fees - fee} nanoERG net")
                   swaps.zipWithIndex.foreach { case (w, i) => pools = ZcDirectSale.moved(ctx, pools, w, bought.tx, ZcDirectSale.successorAt(i)) }
                   bought.spare.foreach { spare =>
@@ -741,7 +744,7 @@ class ZcBatcher(nodeContext: NodeContext,
             tracker.ownArbs.note(buy.tx.spentIds.toSeq, buy.tx.txId)
             bought += h.box.boxId -> ((h, Some(waiting), System.nanoTime()))
           }
-          sendFunded(buy.tx, paying, observed, PublicTxRetry.Window(height, ZcFundedPurchase.until(plan.arb.target))) match {
+          sendFunded(buy.tx, paying, observed, PublicTxRetry.Window(height, ZcFundedPurchase.until(plan.arb.target, height))) match {
             case Some(EngineBroadcast.Accepted) =>
               open()
               logger.info(s"Bought collateral ${plan.target} for ${h.spent} nanoERG through ${plan.buy.pool.kind.label}")

@@ -77,8 +77,8 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       if (buysShares) 8000L else 0L, if (buysShares) 5000L else 0L)
     val (frac, meta, mint) = if (!delivers) (Seq.empty[Long], Seq.empty[Array[Byte]], Array.empty[Byte])
     else {
-      val a = ZcMetadata.Auction(10000L, 9000L, 720L, 2160L, 100L)
-      (Seq(ShareCount, Fee, Fee, 10000L, 9000L, 720L, 2160L, 100L),
+      val a = ZcMetadata.Auction(11000L, 8000L, 60L, 180L, 100L)
+      (Seq(ShareCount, Fee, Fee, 11000L, 8000L, 60L, 180L, 100L),
         ZcMetadata.shares(ZcMarket.Erg, Some(a), None).map(_.getBytes("UTF-8")),
         Hex.decode(ZcContracts.script(ZcKind.DutchAuctionMint, Some(ZcMarket.Erg)).treeHash))
     }
@@ -270,8 +270,8 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val oldVault = read[ZcSettlement](nodeOf(oldVaultIn))
 
       val pieces = Seq(
-        ZcBatchTransactions.liquidationPiece(ctx, matured, maturedIn, settling(matured, h), None, None),
-        ZcBatchTransactions.liquidationPiece(ctx, early, earlyIn, settling(early, h, Some(500000000L)), None, Some(oracle)),
+        ZcBatchTransactions.liquidationPiece(ctx, matured, maturedIn, settling(matured, h), None, None, h),
+        ZcBatchTransactions.liquidationPiece(ctx, early, earlyIn, settling(early, h, Some(500000000L)), None, Some(oracle), h),
         ZcBatchTransactions.orderRefundPiece(expOrder, expOrderIn, borrower),
         ZcBatchTransactions.offerRefundPiece(expOffer, expOfferIn, lender),
         ZcBatchTransactions.askRefundPiece(expAsk, expAskIn, seller),
@@ -330,7 +330,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val dutchIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, MinBox + RefreshBounty,
         Seq(tok("56" * 32, ShareCount + 1L), tok("57" * 32, 10L)),
         Seq(bytes("58" * 32), longs(ShareCount, ShareCount, Fee), byte(2),
-          longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, h.toLong - 5000L), bytes(""), spam), Some(old)))
+          longs(2 * Erg, 11000L, 8000L, 60L, 180L, 100L, h.toLong - 5000L), bytes(""), spam), Some(old)))
       val pieces = Seq(
         ZcBatchTransactions.settlementRefreshPiece(ctx, read[ZcSettlement](nodeOf(settlementIn)), settlementIn, h),
         ZcBatchTransactions.shareVaultRefreshPiece(ctx, read[ZcShareVault](nodeOf(plainIn)), plainIn, h),
@@ -349,7 +349,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val vaultIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, MinBox + RefreshBounty,
         tok("59" * 32, ShareCount + 1L) +: held,
         Seq(bytes("5a" * 32), longs(ShareCount, ShareCount, Fee), byte(2),
-          longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, h.toLong - 5000L), bytes("")), Some(old)))
+          longs(2 * Erg, 11000L, 8000L, 60L, 180L, 100L, h.toLong - 5000L), bytes("")), Some(old)))
       val piece = ZcBatchTransactions.shareVaultRefreshPiece(ctx, read[ZcShareVault](nodeOf(vaultIn)), vaultIn, h)
       val next = piece.outputs.head
       val size = ZcSizing.bytes(ctx, next)
@@ -368,7 +368,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val vaultIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, 10 * Erg,
         tok("5b" * 32, ShareCount + 1L) +: held,
         Seq(bytes("5c" * 32), longs(ShareCount, ShareCount, Fee), byte(2),
-          longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, h.toLong - 5000L), bytes("")), Some(old)))
+          longs(2 * Erg, 11000L, 8000L, 60L, 180L, 100L, h.toLong - 5000L), bytes("")), Some(old)))
       val refused = the[IllegalArgumentException] thrownBy
         ZcBatchTransactions.shareVaultRefreshPiece(ctx, read[ZcShareVault](nodeOf(vaultIn)), vaultIn, h)
       refused.getMessage should include("-byte box is over the node's 4096-byte limit")
@@ -399,7 +399,7 @@ class ZcBatchTransactionsSpec extends AnyFlatSpec with Matchers {
       val vaultIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, MinBox + Fee,
         Seq(tok(share, ShareCount + 1L), tok(asset, 1L)),
         Seq(bytes(asset), longs(ShareCount, ShareCount, Fee), byte(0),
-          longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, 0L), bytes("")), Some(h - 10)))
+          longs(2 * Erg, 11000L, 8000L, 60L, 180L, 100L, 0L), bytes("")), Some(h - 10)))
       val settleIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.BondVault, None).contract, MinBox,
         Seq(tok(asset, 2L), tok("cc" * 32, 50L)), Seq(bytes("dd" * 32), byte(1)), Some(h - 5)))
       val pulled = ZcBatchTransactions.pull(ctx, wallet, read[ZcShareVault](nodeOf(vaultIn)), vaultIn,

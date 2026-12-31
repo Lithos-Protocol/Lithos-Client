@@ -106,7 +106,8 @@ object ZcFundedPurchase {
         var worthless = Vector.empty[String]
         val found = ZcCollateralArb.bestPlan(book, Seq.empty, usable, resolveScript, height, settings.maxErgIn,
           math.max(Math.addExact(settings.minProfitNanoErg, fees), ArbStage.MinProfitOutput), slots = 3, minLegProceeds, skip,
-          admit = admit, deadline = deadline, order = tried.order(_), priced = (id, paid) => if (!paid) worthless :+= id)
+          admit = admit, deadline = deadline, order = tried.order(_), priced = (id, paid) => if (!paid) worthless :+= id,
+          percent = math.max(settings.minReturnPercent, settings.minProfitPercent), fits = arb => planned(arb).exists(_.spent(minerFee) <= settings.maxErgIn))
         tried.note(worthless)
         found.flatMap(p => planned(p._1)) match {
           case None => None
@@ -120,13 +121,14 @@ object ZcFundedPurchase {
     if (settings.maxErgIn <= 0L || usable.size < 2) None else next(excluded, MaxPassedOver)
   }
 
-  /** The first height the purchase of `target` would no longer be good at. */
-  def until(target: ZcArbTarget): Long = target match {
+  /** The first height the purchase of `target`, signed at `height`, would no longer be good at. */
+  def until(target: ZcArbTarget, height: Int): Long = target match {
     case ZcLotTarget(lot, _, _) => lot.expiry
     case ZcSaleOrderTarget(ask, _, _, _) => ask.expiry
-    case ZcVaultTarget(v, _, _, _) if ZcRules.excessAuction(v) => Math.addExact(v.auction(6), v.auction(3))
-    case t: ZcBondTarget => t.sale.ends
-    case _ => Long.MaxValue
+    case ZcPartTarget(part, _) => part.sale.lastLanding(height.toLong) match {
+      case Long.MaxValue => Long.MaxValue
+      case last => last + 1L
+    }
   }
 
   /** A signed purchase and the collateral it leaves this wallet. */
@@ -143,9 +145,9 @@ object ZcFundedPurchase {
     require(venue.id.toString == plan.buy.pool.boxId, s"swap priced against ${plan.buy.pool.boxId}, not ${venue.id}")
     val (venueIn, venueOut) = plan.buy.pool.placed(venue, plan.buy, 0)
       .getOrElse(throw new IllegalStateException(s"${plan.buy.pool.kind.label} ${plan.buy.pool.nft} cannot stand first"))
-    val (targetIn, paid) = ZcCollateralArb.purchase(ctx, plan.arb.target, target, PaidAt)
+    val stamp = math.max(height, TxBuilder.newestInput(Seq(venueIn, target) ++ funding))
+    val (targetIn, paid, named) = ZcCollateralArb.purchase(ctx, plan.arb.target, target, PaidAt, stamp)
     val inputs = Seq(venueIn, targetIn) ++ funding
-    val stamp = math.max(height, TxBuilder.newestInput(inputs))
 
     val (has, uses, own) = (tally(inputs.flatMap(_.tokens)), tally((venueOut +: paid).flatMap(_.tokens)), tally(funding.flatMap(_.tokens)))
     val left = (has.keySet ++ uses.keySet).toVector.sorted.flatMap { id =>
@@ -171,7 +173,7 @@ object ZcFundedPurchase {
 
     val outputs = ((Seq(venueOut, change) ++ paid :+ collateral) ++ rest).map(_.setCreationHeight(stamp))
     ZcBatchTransactions.payable(ctx, outputs)
-    val unsigned = TxBuilder(ctx).setInputs(inputs: _*).setDataInputs(plan.buy.pool.dataInputs(ctx): _*).setOutputs(outputs: _*)
+    val unsigned = TxBuilder(ctx).setInputs(ZcUserTransactions.disclosedAll(inputs, outputs, named): _*).setDataInputs(plan.buy.pool.dataInputs(ctx): _*).setOutputs(outputs: _*)
       .setPreHeader(ctx.createPreHeader().height(stamp).build()).buildTx(minerFee, wallet.p2pk)
     val signed = Batcher.withNodeMinimums(ctx, wallet.sign(unsigned))
     val made = signed.getOutputsToSpend

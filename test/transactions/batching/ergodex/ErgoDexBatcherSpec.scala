@@ -814,19 +814,19 @@ class ErgoDexBatcherSpec extends TestKit(ActorSystem("ergodex-batcher-spec", Erg
 
   // ─── orders beside purchases of SigmaFi collateral ─────────────────────────
 
-  /** A matured ERG loan holding a tenth of the pool's token, repaying half of what that sells for, and who is owed the rest. */
-  private def maturedLoan(ctx: org.ergoplatform.appkit.BlockchainContext, h: Int, owed: work.lithos.mutations.Contract): NodeBox = {
+  /** A defaulted ERG loan holding a tenth of the pool's token, for sale at 75% of what that sells for, and who is owed the rest. */
+  private def defaultedLoan(ctx: org.ergoplatform.appkit.BlockchainContext, h: Int, owed: work.lithos.mutations.Contract): NodeBox = {
     import org.ergoplatform.sdk.ErgoId
-    import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket}
-    import transactions.batching.sigmafi.zc.{ZcBatchTransactions, ZcFixtures}
+    import sigmafi.zc.{ZcContracts, ZcKind, ZcMarket}
+    import transactions.batching.sigmafi.zc.{ZcBatchTransactions, ZcFixtures, ZcSaleFixtures, ZcSalePricing}
     import work.lithos.mutations.{Token, UTXO}
     val pool = ErgoDexPool.native(poolBox).get
-    val (asset, amount, maturity) = ("5a" * 32, pool.reservesY / 10, h - 1400L)
+    val (asset, amount) = ("5a" * 32, pool.reservesY / 10)
     val repayment = pool.outputAmount(amount, baseIsX = false) / 2
-    val in = UTXO(ZcContracts.script(ZcKind.Bond, Some(ZcMarket.Erg)).contract, 51000000L, Seq(Token(ErgoId.create(asset), 2L), Token(ErgoId.create(pool.yId), amount)),
-      Seq(ZcFixtures.bytes(asset), ZcFixtures.bytes(org.bouncycastle.util.encoders.Hex.toHexString(owed.hashedPropBytes)),
-        ZcFixtures.longs(repayment, 0L, repayment, maturity, maturity - 900L, 5000000L, 0L), ZcFixtures.tokens(),
-        ZcFixtures.bytes(ZcFixtures.expr(ZcExpression.AuctionLiquidation)), ZcFixtures.longs(50000000L, maturity - 1000L, maturity)), Some(h - 2000))
+    // 60 blocks into its sale, all of it costs 150% of the repayment
+    val in = UTXO(ZcContracts.script(ZcKind.BondVault, None).contract, 1000000L, Seq(Token(ErgoId.create(asset), 2L), Token(ErgoId.create(pool.yId), amount)),
+      Seq(ZcFixtures.bytes("5c" * 32), ZcFixtures.byte(1)) ++ ZcSaleFixtures.saleRegisters(ZcMarket.Erg, repayment, 30000L, h - 60L, ZcSalePricing.Whole, 1000000L,
+        org.bouncycastle.util.encoders.Hex.toHexString(owed.hashedPropBytes)), Some(h - 60))
       .toInput(ctx, ErgoId.create("5b" * 32), 0)
     ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
   }
@@ -838,7 +838,7 @@ class ErgoDexBatcherSpec extends TestKit(ActorSystem("ergodex-batcher-spec", Erg
     val wallet = f.nodeContext.getNodeWallet
     f.nodeContext.getClient.execute { ctx =>
       val h = basis.flatMap(b => ArbBasis.of(Seq(b)).created).map(_.box.creationHeight).max
-      val loan = maturedLoan(ctx, h, wallet.contract)
+      val loan = defaultedLoan(ctx, h, wallet.contract)
       val chain = new ScriptedChain
       when(chain.api.indexedTransactionById(anyString())).thenReturn(Success(Some(IndexedTransaction(loan.transactionId, Nil, Nil,
         Seq(IndexedBox(loan.copy(ergoTree = wallet.contract.ergoTreeHex), "", h - 10, 1L)), h - 10, 1, "", 0L, 0, 0L, 100))))
@@ -849,7 +849,7 @@ class ErgoDexBatcherSpec extends TestKit(ActorSystem("ergodex-batcher-spec", Erg
         System.nanoTime(), transactions = f.mempool), 1L, Map(poolNft -> poolBox), _ => Map.empty)
       ArbCycles.build(ctx, wallet, ArbDiscovery.index(h - 1, Seq(entry)).copy(parsed = Map(entry.nft -> entry)), ArbBasis.of(basis), None, Seq.empty,
         1000000L, h, 20, 0L, 1000000L, wallet.contract, 30.seconds.fromNow, 30.seconds.fromNow, _ => false, pending = pending,
-        zc = Some(ArbCycles.ZcArbContext(book, new ZcResolver(() => chain.api, tracker), 5, 0L, 1000000L, 100000L))) -> loan
+        zc = Some(ArbCycles.ZcArbContext(book, new ZcResolver(() => chain.api, tracker), 60, 0L, 1000000L, 100000L))) -> loan
     }
   }
 

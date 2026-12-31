@@ -28,8 +28,8 @@ class ZcSeriesReadsSpec extends AnyFlatSpec with Matchers with LoneElement {
     val Seq(good, bad) = Seq("81", "11").map(b => w.loan(b * 32))
     private val cash = w.pulled(bad)
     val onSale: NodeBox = w.seeded(UTXO(w.script(ZcKind.SeriesSlot), cash.value, Seq(w.tok(w.marker, 1L), w.tok(Junk, 5L)),
-      (4 to 9).map(i => ErgoValue.fromHex(cash.additionalRegisters.get(i).get).asInstanceOf[ErgoValue[_]]).updated(4,
-        longs(ZcBoxes.read(cash).collect { case s: ZcSeriesSlot => s }.get.terms.updated(9, H - 100L): _*))))
+      (4 to 9).map(i => ErgoValue.fromHex(cash.additionalRegisters.get(i).get).asInstanceOf[ErgoValue[_]])
+        .updated(0, ZcSaleFixtures.counted(ZcSalePricing.Whole / 2)).updated(1, ZcSaleFixtures.counted(1000000L)).updated(4, longs(ZcBoxes.read(cash).collect { case s: ZcSeriesSlot => s }.get.terms.updated(9, H - 40L): _*))))
     val pool: NodeBox = w.pool(if (lost) Seq(good, bad) else Seq(good))
     val order: NodeBox = w.seeded(ZcSeriesTransactions.restingOrder(ZcBoxes.read(pool).collect { case p: ZcSeriesPool => p }.get, 0L, 3 * Erg, 3 * Erg, 7L,
       5000000L, H + 50L, hashOf(party(1))))
@@ -70,8 +70,9 @@ class ZcSeriesReadsSpec extends AnyFlatSpec with Matchers with LoneElement {
     val positions = (one \ "positions").as[Seq[JsObject]].map(p => (p \ "state").as[String] -> p).toMap
     positions.keySet shouldBe Set("live", "atAuction")
     val slot = ZcBoxes.read(onSale).collect { case x: ZcSeriesSlot => x }.get
-    val (kept, surplus) = ZcSeriesMath.sale(slot, H).toOption.get
-    (positions("atAuction") \ "sale" \ "priceNow").as[String] shouldBe (BigInt(kept) + surplus - ZcSeriesMath.held(slot)).max(0).toString
+    // Half of the lot is left, at half of the price of all of it
+    slot.left shouldBe ZcSalePricing.Whole / 2
+    (positions("atAuction") \ "sale" \ "priceNow").as[String] shouldBe ZcPartSale.of(slot).get.last(H).get.pay.toString
     val order0 = (one \ "orders").as[Seq[JsObject]].loneElement
     ((order0 \ "action").as[String], (order0 \ "mine").as[Boolean], (order0 \ "minimum").as[String]) shouldBe (("deposit", true, "7"))
     (reads.seriesById(w.units, includeOwn = false) \ "series" \ "orders" \ 0 \ "mine").as[Boolean] shouldBe false

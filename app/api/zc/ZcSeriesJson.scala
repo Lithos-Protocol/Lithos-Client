@@ -30,8 +30,8 @@ final class ZcSeriesJson(matcher: ZcMatcher, known: ZcKnown) {
     "collateral" -> Json.obj("floorBps" -> t.floorBps, "oracleAge" -> t.oracleAge, "maxTokens" -> t.maxTokens),
     "reserveNanoErg" -> str(t.reserve), "loanCharge" -> str(t.loanCharge), "liquidationChargeBps" -> t.liquidationChargeBps,
     "fees" -> Json.obj("fillNanoErg" -> str(t.fillFee), "pullNanoErg" -> str(t.pullFee), "sweepNanoErg" -> str(t.sweepFee)),
-    "auction" -> Json.obj("openingBps" -> t.auctionOpeningBps, "floorBps" -> t.auctionFloorBps, "fall" -> t.auctionFall, "hold" -> t.auctionHold,
-      "fallback" -> t.auctionFallback),
+    "auction" -> Json.obj("openingBps" -> t.auctionOpeningBps, "floorBps" -> t.auctionFloorBps, "halving" -> t.auctionHalving,
+      "expiry" -> t.auctionExpiry, "fallback" -> t.auctionFallback),
     "refill" -> Json.obj("ergTargetNanoErg" -> str(t.ergTarget), "premiumBps" -> t.refillPremiumBps),
     "renews" -> t.renews, "cycle" -> t.cycle, "window" -> t.window, "windowEnd" -> (if (t.windowEnd > 0L) JsNumber(t.windowEnd) else JsNull),
     "longestLock" -> (if (t.renews) JsNumber(t.longestLock) else JsNull))
@@ -100,17 +100,13 @@ final class ZcSeriesJson(matcher: ZcMatcher, known: ZcKnown) {
   /** One loan in a series' custody, with its lot's price now while its collateral is for sale. */
   def position(s: ZcSeriesSlot): JsObject = {
     val state = ZcLoanState.of(book, s)
-    val sale = if (!s.auctioning) None else Some(ZcSeriesMath.sale(s, h) match {
-      case Left(why) => Json.obj("priceNow" -> JsNull, "reason" -> why)
-      case Right((kept, surplus)) =>
-        val total = BigInt(kept) + surplus
-        Json.obj("priceNow" -> str((total - ZcSeriesMath.held(s)).max(0)), "toSeries" -> str(kept), "toBorrower" -> str(surplus),
-          "cashOnly" -> ZcSeriesMath.cashLot(s), "ends" -> ZcSeriesMath.auctionEnd(s))
-    })
-    val lot = if (!s.auctioning) None else Some(json.collateral(
-      if (s.market.tokenId.isEmpty) 0L else math.max(0L, s.box.value - ZcBoxes.MinBox - s.sweepFee), ZcSeriesMath.lot(s)))
+    val auction = if (s.auctioning) Some(ZcSlotAuction(s)) else None
+    val sale = auction.map(a => ZcSeriesMath.saleRefusal(s, h).fold(json.saleJson(a))(why => Json.obj("priceNow" -> JsNull, "reason" -> why)))
+    val lot = auction.map(a => json.collateral(a.lotErg, a.lot))
+    // A loan's own sale comes before the series can collect what it left
+    val selling = state match { case ZcLoanState.Settled(v) => v.sale.map(ZcLoanSale(v, _)); case _ => None }
     Json.obj("boxId" -> s.boxId, "seriesId" -> s.unitId, "market" -> s.market.name, "state" -> stateName(state), "assetId" -> s.asset,
-      "price" -> str(s.price), "repays" -> str(s.face), "owedAfterDefault" -> str(s.owed),
+      "price" -> str(s.price), "repays" -> str(s.face), "owedAfterDefault" -> str(s.owed), "loanSale" -> selling.map(json.saleJson),
       "coverBps" -> (state match { case ZcLoanState.Live(b) => json.coverBps(ZcBondTerms.of(b)); case _ => None }),
       "auctionStart" -> (if (s.auctioning) Some(s.start) else None), "lot" -> lot, "sale" -> sale)
   }

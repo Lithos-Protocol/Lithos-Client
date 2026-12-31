@@ -23,8 +23,9 @@ object ZcSeriesMath {
 
   /** Blocks over which a lot no rule has sold falls to nothing, once its auction has run out. */
   final val LastResortBlocks = 2160L
-  /** The most blocks a series' auction and its fallback last together. */
-  final val MaxAuction = 2160L
+  /** The most blocks a series' auction and its fallback last together, and what a cycle keeps before it for a loan's own sale. */
+  final val MaxAuction = 180L
+  final val LoanSale = 180L
   /** The shortest withdrawal window, and what a cycle keeps to spare. */
   final val MinWindow = 720L
   final val CycleSlack = 720L
@@ -104,7 +105,7 @@ object ZcSeriesMath {
   def fixedCharge(p: ZcSeriesPool, rate: Long): BigInt =
     costOf(p, p.terms.fillFee + p.terms.pullFee + p.terms.sweepFee + (if (erg(p.market)) 0L else MinBox), rate) + p.terms.loanCharge
 
-  /** The most a default leaves with the pool: the repayment, the charge on it and the reserve a liquidation spends. */
+  /** What a default owes the pool: the repayment, the charge on it and the reserve a liquidation spends. */
   def owed(p: ZcSeriesPool, face: Long, counted: Long, rate: Long): BigInt =
     BigInt(face) + BigInt(face) * p.terms.liquidationChargeBps / 10000 + costOf(p, counted, rate)
 
@@ -170,7 +171,7 @@ object ZcSeriesMath {
     else if (last - oracle.get.box.creationHeight > t.oracleAge) Some(s"the oracle is older than the series' ${t.oracleAge} blocks")
     else if (!ZcRules.cover(bond, rate).exists(ZcPricing.atLeast(_, t.floorBps))) Some("the collateral is under the series' floor")
     else if (ZcRules.belowOwnRatio(bond, rate)) Some("the bond is under its own ratio: liquidate it instead")
-    else if (ZcPricing.reserveOverCharge(m, bond.feeReserve, face, rate)) Some("the bond's fee reserve is worth more than the 5% charge on its repayment")
+    else if (ZcPricing.reserveOverLimit(m, bond.feeReserve, face, rate)) Some("the bond's fee reserve is worth more than 5% of its repayment")
     else None
   }
 
@@ -186,61 +187,37 @@ object ZcSeriesMath {
   /** What the auction's buyer takes: every token but the slot's own and the currency. */
   def lot(s: ZcSeriesSlot): Seq[NodeAsset] = s.box.assets.drop(1).filterNot(a => s.market.tokenId.contains(a.tokenId))
 
-  /**
-   * Whether a default left `nano` nanoERG and `tokens` that are the pool's own currency already. Such a lot is divided
-   * instead of sold.
-   */
+  /** Whether a default left `nano` nanoERG and `tokens` that are the pool's own currency already, with nothing to sell. */
   def isCash(m: ZcMarket, nano: Long, tokens: Seq[NodeAsset]): Boolean =
     tokens.forall(t => m.tokenId.contains(t.tokenId)) && (erg(m) || nano <= ZcPricing.SpareLotErg)
 
-  /** A lot already in the currency that waited so long that it was pulled into an auction: it only divides. */
-  def cashLot(s: ZcSeriesSlot): Boolean = s.auctioning && isCash(s.market, s.box.value - base(s), s.box.assets.drop(1))
 
   def auctionEnd(s: ZcSeriesSlot): Long = s.start + s.terms(7) + s.terms(8)
 
-  /** Currency the slot and the borrower must hold together once the lot sells at `height`. It never rises with height. */
-  def target(s: ZcSeriesSlot, height: Long): Option[Long] = {
-    val has = held(s)
-    if (cashLot(s)) long(has)
-    else {
-      val elapsed = height - s.start
-      val Seq(opening, floor, fall, expiry, fallback) = s.terms.slice(4, 9)
-      val asked =
-        if (elapsed <= expiry) {
-          val excess = has * 10000 >= BigInt(s.face) * floor
-          val end = if (excess) 0L else floor
-          ceilDiv(BigInt(s.face) * (BigInt(opening) * fall - BigInt(opening - end) * math.min(elapsed, fall)), BigInt(10000) * fall) +
-            (if (excess) has else BigInt(0))
-        } else {
-          val left = expiry + fallback - elapsed
-          if (left <= 0L) BigInt(0) else ceilDiv(BigInt(s.face) * floor * left, BigInt(10000) * fallback)
-        }
-      long(asked.max(has + (if (elapsed > expiry + fallback) 0 else 1)))
-    }
-  }
-
-  /** How `total` recovered divides: (kept by the pool, returned to the borrower). Dust is not worth a box. */
-  def split(s: ZcSeriesSlot, total: Long): (Long, Long) =
-    if (total - s.owed < (if (erg(s.market)) MinBox else 1L)) (total, 0L) else (s.owed, total - s.owed)
+  /** What the whole original lot costs at `height` by the standard rule: nothing once its fallback has run out. */
+  def price(s: ZcSeriesSlot, height: Long): BigInt = ZcSalePricing.backupPrice(s.face, s.terms(4), s.terms(5), s.terms(6),
+    height - s.start, s.heldAtStart, Some(s.terms(7) -> s.terms(8)))
 
   /**
-   * Currency the slot must hold for anyone to buy its lot without the settlement rule once the whole auction has run out:
-   * what it holds, and an extra falling from the opening price to nothing. None before that.
+   * What everything left of the lot costs without the settlement rule, once the whole auction has run out: it falls from the
+   * opening price to nothing. None before that.
    */
-  def lastResort(s: ZcSeriesSlot, height: Long): Option[Long] = {
+  def lastResort(s: ZcSeriesSlot, height: Long): Option[BigInt] = {
     val late = height - auctionEnd(s)
     if (!s.auctioning || late <= 0L) None
-    else long(held(s) + ceilDiv(BigInt(s.face) * s.terms(4) * math.max(0L, LastResortBlocks - late), BigInt(10000) * LastResortBlocks))
+    else Some(ceilDiv(BigInt(s.face) * s.terms(4) * math.max(0L, LastResortBlocks - late), BigInt(10000) * LastResortBlocks))
   }
 
   def knownSettlement(s: ZcSeriesSlot): Boolean = s.settlement == ZcSeries.standardRules(s.market).settlement
 
-  /** What buying the lot leaves in the slot and with the borrower at `height`: (kept, returned), or why it cannot be bought. */
-  def sale(s: ZcSeriesSlot, height: Long): Either[String, (Long, Long)] =
-    if (!s.auctioning) Left("the position has no open auction")
-    else if (knownSettlement(s)) target(s, height).toRight("the auction's price is outside the supported amount range").map(split(s, _))
-    else lastResort(s, height).toRight("the series settles by a rule this client does not know; anyone may buy the lot without " +
-      s"it after height ${auctionEnd(s)}").map(_ -> 0L)
+  /** Why nothing of `s` can be bought at `height`, or None. */
+  def saleRefusal(s: ZcSeriesSlot, height: Long): Option[String] =
+    if (!s.auctioning) Some("the position has no open auction")
+    else if (s.left < 1L || s.left > ZcSalePricing.Whole) Some("the position's count of its lot is malformed: it cannot be bought")
+    else if (height < s.start) Some(s"the auction starts at height ${s.start}")
+    else if (!knownSettlement(s) && lastResort(s, height).isEmpty) Some("the series settles by a rule this client does not know; anyone may " +
+      s"buy the lot without it after height ${auctionEnd(s)}")
+    else None
 
   // ─── dates ─────────────────────────────────────────────────────────────────
 
@@ -283,11 +260,11 @@ object ZcSeriesMath {
   }
 
   /**
-   * Whether a series' mint takes an auction opening at `opening` and falling over `fall` blocks to `floor`, both in bps, held until
-   * `expiry` and gone `fallback` blocks later. Every genuine slot carries its series' own, so one with any other was made by hand.
+   * Whether a series' mint takes an auction opening at `opening` and halving every `halving` blocks down to `floor`, both in bps, held
+   * until `expiry` and gone `fallback` blocks later. Every genuine slot carries its series' own, so one with any other was made by hand.
    */
-  def auctionPossible(opening: Long, floor: Long, fall: Long, expiry: Long, fallback: Long): Boolean =
-    floor >= 0L && floor <= opening && opening <= 1000000L && fall >= 1L && expiry >= fall && fallback >= 1L &&
+  def auctionPossible(opening: Long, floor: Long, halving: Long, expiry: Long, fallback: Long): Boolean =
+    floor >= 0L && floor <= opening && opening <= 1000000L && halving >= 1L && expiry >= halving && fallback >= 1L &&
       BigInt(expiry) + fallback <= MaxAuction
 
   /** Why the mint refuses terms `t` in market `m` at `height`, or None. */
@@ -311,12 +288,12 @@ object ZcSeriesMath {
     else if (!within(t.loanCharge, 0L, 1000000000000L) || !within(t.liquidationChargeBps, 0L, 5000L)) Some("a charge is out of bounds")
     else if (!within(t.ergTarget, 0L, if (erg(m)) 0L else 100000000000L) || !within(t.refillPremiumBps, 0L, if (erg(m)) 0L else 1000L))
       Some("the ERG target or the refill premium is out of bounds")
-    else if (!auctionPossible(t.auctionOpeningBps, t.auctionFloorBps, t.auctionFall, t.values(19), t.auctionFallback))
+    else if (!auctionPossible(t.auctionOpeningBps, t.auctionFloorBps, t.auctionHalving, t.auctionExpiry, t.auctionFallback))
       Some("the auction's prices or times are out of bounds")
     else if (t.windowEnd != 0L) Some("a new series has no withdrawal window open")
     else if (t.cycle == 0L) { if (t.window == 0L) None else Some("a withdrawal window is for a series that renews") }
     else if (t.window < MinWindow || BigInt(t.cycle) > gap * 4 ||
-      BigInt(t.cycle) < gap + BigInt(t.window) * 2 + ZcPricing.AuctionBlocks + t.auctionFall + t.auctionHold + t.auctionFallback + CycleSlack)
+      BigInt(t.cycle) < gap + BigInt(t.window) * 2 + LoanSale + t.auctionExpiry + t.auctionFallback + CycleSlack)
       Some("the cycle or its withdrawal window is out of bounds")
     else None
   }

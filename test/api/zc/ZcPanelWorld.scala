@@ -29,6 +29,8 @@ object ZcPanelWorld {
   private val auctioned = id(45)
   private val wallet = Set(hashOf(party(1)))
   private val sig = ZcContracts.SigUsdId
+  /** The terms the shares of 1.1.1's answers were made on. */
+  private val OldAuction = Seq(10000L, 9000L, 720L, 2160L)
 
   private def tokenBoxes: Seq[NodeBox] = Seq(
     oracleOrder("c0ffee" + id(1).drop(6)),
@@ -38,17 +40,18 @@ object ZcPanelWorld {
     ergOffer(id(20)), ergOffer(id(21), value = 4 * Erg, shareBounds = Some((8000L, 3000L)), owner = 1),
     oracleBond(id(31), Bond),
     box(id(33), tree(ZcKind.BondVault), 2 * Erg, Seq(sold -> 2L), regs(bytes(id(34)), byte(0))),
-    shareVault(id(41), share, Bond), ask(id(42), share, 100000000L, 10L, 1L), ask(id(43), Bond, 1L, Erg, 1L),
+    shareVault(id(41), share, Bond, auction = OldAuction), ask(id(42), share, 100000000L, 10L, 1L), ask(id(43), Bond, 1L, Erg, 1L),
     lot(id(44), Seq(Bond -> 1L)).copy(additionalRegisters = regs(bytes(hashOf(party(3))),
       longs(2 * Erg, Erg, H - 10L, H + 100L, H + 500L, 2000000L))),
     box(id(46), tree(ZcKind.DutchAuctionVault), 3 * Erg, Seq(auctioned -> 1001L, id(700) -> 50L), regs(bytes(id(47)),
-      longs(1000L, 1000L, 5000000L), byte(1), longs(5 * Erg, 10000L, 9000L, 720L, 2160L, Long.MaxValue, H - 100L), bytes(""))),
+      longs(1000L, 1000L, 5000000L), byte(1), longs(5 * Erg, 10000L, 9000L, 720L, 2160L, Long.MaxValue, H - 100L, ZcSalePricing.Whole, 3 * Erg),
+      bytes(""))),
     wrapVault(id(48), id(49), id(701)))
 
   private def origins(token: String): Option[IndexedBox] = token match {
     case Bond => Some(IndexedBox(oracleOrder(Bond), "order", H - 1001, 1L, Some("aa" * 32), Some(H - 1000)))
     case `sold` => Some(IndexedBox(oracleOrder(sold), "order", H - 1001, 1L, Some("ac" * 32), Some(H - 1000)))
-    case `share` => Some(IndexedBox(shareRequest(share, Bond), "request", H - 901, 1L, Some("ab" * 32), Some(H - 900)))
+    case `share` => Some(IndexedBox(shareRequest(share, Bond, auction = OldAuction), "request", H - 901, 1L, Some("ab" * 32), Some(H - 900)))
     case _ => None
   }
 

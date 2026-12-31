@@ -3,7 +3,7 @@ package transactions.batching.sigmafi.zc
 import node.model.{NodeAsset, NodeBox}
 import org.bouncycastle.util.encoders.Hex
 import org.ergoplatform.appkit.{ErgoType, ErgoValue}
-import sigmafi.zc.{ZcContracts, ZcKind, ZcMarket, ZcScript}
+import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket, ZcScript}
 
 import scala.util.Try
 
@@ -53,11 +53,28 @@ final case class ZcBond(box: NodeBox, script: ZcScript, market: ZcMarket, terms:
   def collateralErg: Long = box.value - feeReserve
 }
 
-/** A `BondVault` holding a settlement: the asset's two units, then the proceeds. R4 names the bond box that settled. */
-final case class ZcSettlement(box: NodeBox, script: ZcScript, bondBoxId: String, liquidated: Boolean) extends ZcRecord {
+/**
+ * A `BondVault` holding a settlement: the asset's two units, then the proceeds. R4 names the bond box that settled. After a
+ * default it may first sell what it holds, which `state` says.
+ */
+final case class ZcSettlement(box: NodeBox, script: ZcScript, bondBoxId: String, liquidated: Boolean,
+                              state: ZcVaultState = ZcVaultState.Plain) extends ZcRecord {
+  /** The borrower does not own the box, so it is no party's: only what a sale leaves may have to be paid. */
   def namedHash: Option[String] = None
+  override def scriptHash: Option[String] = sale.map(_.borrowerHash)
   def asset: String = box.assets.head.tokenId
   def proceeds: Seq[NodeAsset] = box.assets.drop(1)
+  /** The sale it runs, by the rule and on terms this client can price. */
+  def sale: Option[ZcSaleTerms] = state match { case ZcVaultState.Selling(terms) => Some(terms); case _ => None }
+  /** The first height whoever holds the unit collects without the sale rule, whatever that says. */
+  def lastResort: Long = box.creationHeight.toLong + ZcSalePricing.LastResort + 1L
+  /** The first height whoever holds the unit may collect, or None when that is at once. */
+  def collectableFrom: Option[Long] = state match {
+    case ZcVaultState.Plain => None
+    case ZcVaultState.Selling(terms) => Some(math.min(terms.downAt, lastResort))
+    case ZcVaultState.Unknown => Some(lastResort)
+  }
+  def collectable(height: Long): Boolean = collectableFrom.forall(height >= _)
   /** The registers a successor keeps: R4 the bond box and R5 whether it was liquidated. Anything after is dropped. */
   def schemaRegisters: Int = 2
 }
@@ -117,7 +134,9 @@ final case class ZcShareRequest(box: NodeBox, script: ZcScript, dutch: Option[Zc
 
 /**
  * A `FractionalVault` or `DutchAuctionVault`, holding its shares' N+1 reserve first. `state` is a Dutch vault's
- * R6: 0 repaid, 1 floor auction, 2 sold or nothing to sell, 3 paid in kind, 4 excess auction.
+ * R6: 0 repaid, 1 floor auction, 2 sold or nothing to sell, 3 paid in kind, 4 excess auction. `auction` is its R7: 0 the
+ * repayment, 1 and 2 the opening and the floor in bps, 3 the blocks for the price to halve, 4 the expiry, 5 the in-kind threshold, 6 the
+ * start, and once an auction opened 7 what is left in billionths and 8 the currency held then.
  */
 final case class ZcShareVault(box: NodeBox, script: ZcScript, dutch: Boolean, bondAsset: String, shares: Long,
                               outstanding: Long, pullFee: Long, state: Option[Byte], auction: IndexedSeq[Long],
@@ -154,8 +173,8 @@ final case class ZcSeriesRules(policy: String, pricing: String, settlement: Stri
 /**
  * A series' terms, R5 of its pool: 1 the shortest loan and 2 the maturity, 6 the deposit cutoff, 25 the ERG a SigUSD
  * pool keeps and 26 the premium it pays for more, 27 the blocks of a cycle (0 for a series that closes). Its loans are
- * bought at a least reserve (4) and collateral floor (5), on an oracle of at most an age (8). A liquidated loan's auction
- * opens at 16 and falls over 18 blocks to 17, both in bps of the repayment, holds until 19, then reaches nothing over 20.
+ * bought at a least reserve (4) and collateral floor (5), on an oracle of at most an age (8). What a defaulted loan's own sale
+ * left is auctioned from 16 down to 17, both in bps of the repayment, halving every 18 blocks, holds until 19, then reaches nothing over 20.
  */
 final case class ZcSeriesTerms(values: IndexedSeq[Long]) {
   def baseBps: Long = values(0)
@@ -179,8 +198,10 @@ final case class ZcSeriesTerms(values: IndexedSeq[Long]) {
   def sweepFee: Long = values(15)
   def auctionOpeningBps: Long = values(16)
   def auctionFloorBps: Long = values(17)
-  def auctionFall: Long = values(18)
-  def auctionHold: Long = values(19) - values(18)
+  /** The blocks the auction's price takes to halve. */
+  def auctionHalving: Long = values(18)
+  /** The blocks after which its floor ends. */
+  def auctionExpiry: Long = values(19)
   def auctionFallback: Long = values(20)
   def maxTokens: Long = values(21)
   /** The first lending height, or 0 to lend at once. */
@@ -256,13 +277,14 @@ final case class ZcSeriesPool(box: NodeBox, script: ZcScript, market: ZcMarket, 
 /**
  * One loan in a series' custody. `state` is R9: 0 while it is `holding` the bond unit, which is first with the slot token
  * after it; once pulled, with the slot token first, 1 while its collateral is at auction and 2 once it is cash for a sweep.
- * `terms` is R8: 0 the repayment, 1 the price paid, 4 to 8 the auction's opening, floor, fall, expiry and fallback, 9 its
- * start, 10 the slope, 11 the reserve counted, 12 the most a default leaves with the series. `settlement` is the hash of the
- * rule that divides what a default recovered.
+ * `terms` is R8: 0 the repayment, 1 the price paid, 4 to 8 the auction's opening, floor, halving, expiry and fallback, 9 its
+ * start, 10 the slope, 11 the reserve counted, 12 what a default owes the series. `settlement` is the hash of the rule that prices what
+ * a default left. At auction `left` is what is unsold in billionths, and `heldAtStart` the currency it held when that opened.
  */
 final case class ZcSeriesSlot(box: NodeBox, script: ZcScript, market: ZcMarket, unitId: String, borrowerHash: String,
-                              settlement: String, terms: IndexedSeq[Long], state: Byte) extends ZcRecord {
-  /** The borrower does not own the box, so it is no party's: only its surplus may have to be paid. */
+                              settlement: String, terms: IndexedSeq[Long], state: Byte, left: Long = 0L, heldAtStart: Long = 0L)
+  extends ZcRecord {
+  /** The borrower does not own the box, so it is no party's. Whoever pulls the loan discloses their script again. */
   def namedHash: Option[String] = None
   override def scriptHash: Option[String] = Some(borrowerHash)
   def holding: Boolean = state == 0
@@ -404,11 +426,26 @@ object ZcBoxes {
     lender <- longs(box, 9) if lender.length == 3 && lender(0) >= 0L && lender(0) <= box.value - MinBox
   } yield ZcBond(box, script, m, terms, principal, hex(borrower), hex(liq), lender(0), lender(1), lender(2))
 
+  /** R6 means something only after a default: a repayment may carry anything there, and the earlier vault never sells. */
   private def settlement(box: NodeBox, script: ZcScript): Option[ZcSettlement] = for {
     first <- box.assets.headOption if first.amount == 2L
     bondId <- bytes(box, 4) if bondId.length == 32
     path <- byte(box, 5) if path == 0.toByte || path == 1.toByte
-  } yield ZcSettlement(box, script, hex(bondId), path == 1.toByte)
+  } yield ZcSettlement(box, script, hex(bondId), path == 1.toByte,
+    if (script.earlier || path == 0.toByte || box.additionalRegisters.get(6).isEmpty) ZcVaultState.Plain
+    else saleTerms(box).fold[ZcVaultState](ZcVaultState.Unknown)(ZcVaultState.Selling(_)))
+
+  /** The sale a bond vault runs, when it is by the pinned rule and on terms that rule can price. */
+  private def saleTerms(box: NodeBox): Option[ZcSaleTerms] = for {
+    rule <- bytes(box, 6) if hex(rule) == saleRuleHash
+    terms <- longs(box, 7) if terms.length == 5
+    owner <- bytes(box, 8) if owner.length == 32 || owner.length == 64
+    m <- ZcMarket.of(Some(owner.drop(32)).filter(_.nonEmpty).map(hex))
+    if terms(0) > 0L && ZcPricing.debtOf(terms(0)).isValidLong && terms(1) >= 0L && terms(1) <= ZcSalePricing.MaxStart &&
+      terms(2) >= 0L && terms(3) > 0L && terms(3) <= ZcSalePricing.Whole && terms(4) >= 0L && ZcPricing.debtOf(terms(0)) > terms(4)
+  } yield ZcSaleTerms(m, terms(0), terms(1), terms(2), terms(3), terms(4), hex(owner.take(32)))
+
+  private lazy val saleRuleHash: String = ZcContracts.expression(ZcExpression.VaultSale, None).hash
 
   /** Whether `box` holds only assets valid for a `LendOffer` of market `m`: none for ERG, at most the market token for token offers. */
   def offerAssetsValid(box: NodeBox, m: ZcMarket): Boolean = m.tokenId match {
@@ -470,6 +507,10 @@ object ZcBoxes {
       Some(ownerRecord.drop(32)).filter(_.length == 32).map(hex), terms, metadata)
   }
 
+  /** The terms a Dutch vault's R7 holds: before a pull, and once that opened an auction, which adds what is left and what it held. */
+  final val FixedAuction = 7
+  final val OpenAuction = 9
+
   /** The most shares a bond is split into, by both share mints and both vaults. */
   private final val MaxShares = 1000000000L
 
@@ -481,7 +522,7 @@ object ZcBoxes {
       // Both vaults' contracts refuse any other counts on every path. The last claim leaves no vault, so one always has a share out
       supply <- longs(box, 5) if supply.length == 3 && supply(0) >= 1L && supply(0) <= MaxShares && first.amount == supply(0) + 1L &&
         supply(1) >= 1L && supply(1) <= supply(0)
-      auction <- if (dutch) longs(box, 7).filter(_.length == 7) else Some(IndexedSeq.empty[Long])
+      auction <- if (dutch) longs(box, 7).filter(a => a.length == FixedAuction || a.length == OpenAuction) else Some(IndexedSeq.empty[Long])
       // Nobody can pay in a currency that is neither ERG, which is empty, nor a token's id
       currency <- if (dutch) bytes(box, 8).filter(c => c.isEmpty || c.length == 32).map(Some(_)) else Some(None)
     } yield ZcShareVault(box, script, dutch, hex(asset), supply(0), supply(1), supply(2), byte(box, 6), auction,
@@ -529,7 +570,10 @@ object ZcBoxes {
 
   private def seriesTermsShape(size: Int): Boolean = size >= ZcSeriesTerms.Count && size <= ZcSeriesTerms.Most
 
-  /** R7 names the series, the borrower and the settlement rule; R9 is 0 while the slot holds its bond unit. */
+  /**
+   * R7 names the series, the borrower and the settlement rule; R9 is 0 while the slot holds its bond unit. R4 and R5 count its lot
+   * only while that is at auction, each as 8 bytes.
+   */
   private def seriesSlot(box: NodeBox, script: ZcScript): Option[ZcSeriesSlot] = for {
     m <- market(script)
     ids <- bytes(box, 7).map(hex) if ids.length == 192
@@ -539,7 +583,11 @@ object ZcBoxes {
     if box.assets.size >= (if (state == 0) 2 else 1)
     // The slot's contract takes one slot token and no other count, whichever way it is spent
     if box.assets(if (state == 0) 1 else 0).amount == 1L
-  } yield ZcSeriesSlot(box, script, m, ids.take(64), ids.slice(64, 128), ids.drop(128), terms, state)
+  } yield {
+    def counted(r: Int): Long = if (state != 1) 0L
+      else bytes(box, r).filter(_.length == 8).fold(0L)(b => java.nio.ByteBuffer.wrap(b).getLong)
+    ZcSeriesSlot(box, script, m, ids.take(64), ids.slice(64, 128), ids.drop(128), terms, state, counted(4), counted(5))
+  }
 
   private final val SlotTerms = 14
 

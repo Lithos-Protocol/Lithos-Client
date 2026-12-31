@@ -25,17 +25,18 @@ import scala.util.{Failure, Success, Try}
 @Singleton
 class ZcWrites(node: NodeContext, engine: ActorRef, tracker: ZcTracker, resolver: ZcResolver, config: Configuration,
                system: ActorSystem, capability: Seq[String] => Set[String],
-               sells: (BlockchainContext, ZcBondTerms) => Option[Boolean] = (_, _) => Some(true)) {
+               sells: (BlockchainContext, ZcBondTerms) => Option[Boolean] = (_, _) => Some(true),
+               sigUsd: BlockchainContext => Option[ZcSigUsd] = _ => None) {
 
   @Inject def this(node: NodeContext, @Named("transaction-engine") engine: ActorRef, tracker: ZcTracker,
                    resolver: ZcResolver, config: Configuration, system: ActorSystem, pools: LDPoolsApi, auctions: ZcAuctionCheck) =
-    this(node, engine, tracker, resolver, config, system, ZcWrites.provisionNfts(pools) _, auctions.sells _)
+    this(node, engine, tracker, resolver, config, system, ZcWrites.provisionNfts(pools) _, auctions.sells _, auctions.sigUsd _)
 
   def this(node: NodeContext, engine: ActorRef, tracker: ZcTracker, resolver: ZcResolver, config: Configuration,
            system: ActorSystem) = this(node, engine, tracker, resolver, config, system, (_: Seq[String]) => Set.empty[String])
 
   private lazy val checks = new ZcWriteExecution(node, EngineFunding(engine, EngineFunding.AskTimeout, system.dispatcher),
-    tracker, resolver, capability = capability, sells = sells)
+    tracker, resolver, capability = capability, sells = sells, sigUsd = sigUsd)
 
   private def body(b: Option[JsValue]): JsObject =
     b.flatMap(_.asOpt[JsObject]).getOrElse(throw LithosBadRequest("the body must be a JSON object"))
@@ -59,7 +60,10 @@ class ZcWrites(node: NodeContext, engine: ActorRef, tracker: ZcTracker, resolver
   }
 
   def createOrder(b: Option[JsValue], send: Boolean): JsObject =
-    if (send) submit(ZcIntent.CreateOrder(body(b), tracker, resolver, capability)) else checks.createOrder(body(b), send = false)
+    if (send) {
+      checks.refuseUnbacked(body(b))
+      submit(ZcIntent.CreateOrder(body(b), tracker, resolver, capability))
+    } else checks.createOrder(body(b), send = false)
 
   def createOffer(b: Option[JsValue], send: Boolean): JsObject =
     if (send) submit(ZcIntent.CreateOffer(body(b), tracker, resolver)) else checks.createOffer(body(b), send = false)

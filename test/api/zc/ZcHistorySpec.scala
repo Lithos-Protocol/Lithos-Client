@@ -10,7 +10,7 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Millis, Seconds, Span}
 import sigmafi.zc.ZcMarket
 import support.LDNodeFixtures
-import transactions.batching.sigmafi.zc.{ZcPricing, ZcTracker}
+import transactions.batching.sigmafi.zc._
 import transactions.batching.tracking.ScriptedChain
 
 import scala.concurrent.ExecutionContext
@@ -139,27 +139,38 @@ class ZcHistorySpec extends AnyFlatSpec with Matchers with Eventually {
     val vault = tree(sigmafi.zc.ZcKind.BondVault)
     def bondWith(token: (String, Long)*) = bond(bond1, order1, value = 3 * Erg, borrower = 1, collateral = token)
     val borrower = Set(hashOf(party(1)))
-    // Split: 2.1 ERG to the lender, the rest and the token to the borrower
+    // Divided at once: the debt to the lender, the rest and the token to the borrower
     val split = indexedTx(id(130), Seq(bondWith(id(700) -> 5L)), Seq(
       box(id(131), vault, 2100000000L, Seq(order1 -> 2L), regs(bytes(bond1), byte(1))),
       box(id(132), party(1), 850000000L, Seq(id(700) -> 5L), regs(bytes(bond1))), mine(id(133), 50000000L)))
     val back = ZcHistory.classify(split, borrower).find(_.kind == "liquidated").get
     back.amount shouldBe BigInt(850000000L)
-    back.refs("sold") shouldBe "false"
+    back.refs("onSale") shouldBe "false"
     back.refs("returnedNanoErg") shouldBe "850000000"
     back.refs("returnedTokens") shouldBe s"${id(700)}:5"
     ZcHistory.classify(split, wallet).map(e => e.kind -> e.refs("role")) shouldBe Seq("liquidated" -> "runner")
-    // Sold: someone took the token for 4 ERG
-    val sale = indexedTx(id(134), Seq(bondWith(id(700) -> 5L), mine(id(135), 5 * Erg)), Seq(
-      box(id(136), vault, 2100000000L, Seq(order1 -> 2L), regs(bytes(bond1), byte(1))),
-      box(id(137), party(1), 1900000000L, Seq.empty, regs(bytes(bond1))), mine(id(138), 4 * Erg, Seq(id(700) -> 5L))))
-    val bought = ZcHistory.classify(sale, wallet).find(_.kind == "collateralBought").get
-    bought.amount shouldBe BigInt(4 * Erg)
-    bought.refs("assetId") shouldBe order1
-    ZcHistory.classify(sale, borrower).find(_.kind == "liquidated").map(e => e.amount -> e.refs("sold")) shouldBe
-      Some(BigInt(1900000000L) -> "true")
+    // On sale: a part of it goes to one buyer, and what ends the sale to the next
+    def selling(boxId: String, held: Long, left: Long, amount: Long) = box(boxId, vault, held, Seq(order1 -> 2L, id(700) -> amount),
+      regs(Seq(bytes(bond1), byte(1)) ++ ZcSaleFixtures.saleRegisters(sigmafi.zc.ZcMarket.Erg, 2 * Erg, 30000L, 1700000L, left, Erg / 2, hashOf(party(1))): _*))
+    val started = indexedTx(id(134), Seq(bondWith(id(700) -> 5L)), Seq(selling(id(135), Erg / 2, ZcSalePricing.Whole, 5L), mine(id(136), 50000000L)))
+    ZcHistory.classify(started, borrower).map(e => (e.kind, e.refs("onSale"), e.refs("returnedNanoErg"))) shouldBe Seq(("liquidated", "true", "0"))
+    ZcHistory.classify(started, wallet).map(e => e.kind -> e.refs("role")) shouldBe Seq("liquidated" -> "runner")
+
+    val part = indexedTx(id(137), Seq(selling(id(135), Erg / 2, ZcSalePricing.Whole, 5L), mine(id(138), 5 * Erg)), Seq(
+      selling(id(139), 3 * Erg / 2, 600000000L, 3L), mine(id(150), 4 * Erg, Seq(id(700) -> 2L))))
+    ZcHistory.classify(part, wallet).map(e => (e.kind, e.amount, e.refs("assetId"), e.refs("endsSale"))) shouldBe
+      Seq(("collateralBought", BigInt(Erg), order1, "false"))
+    // Nothing of the borrower's moved yet
+    ZcHistory.classify(part, borrower) shouldBe empty
+
+    val end = indexedTx(id(151), Seq(selling(id(139), 3 * Erg / 2, 600000000L, 3L), mine(id(152), 5 * Erg)), Seq(
+      box(id(153), vault, 2200000000L, Seq(order1 -> 2L), regs(bytes(bond1), byte(1))),
+      box(id(154), party(1), 1000000L, Seq(id(700) -> 1L), regs(bytes(id(139)))), mine(id(155), 4 * Erg, Seq(id(700) -> 2L))))
+    ZcHistory.classify(end, wallet).map(e => (e.kind, e.amount, e.refs("endsSale"))) shouldBe Seq(("collateralBought", BigInt(701000000L), "true"))
+    ZcHistory.classify(end, borrower).map(e => (e.kind, e.refs("returnedNanoErg"), e.refs("returnedTokens"))) shouldBe
+      Seq(("collateralReturned", "1000000", s"${id(700)}:1"))
     // Nobody else's sale is this wallet's business
-    ZcHistory.classify(sale, Set(hashOf(party(8)))) shouldBe empty
+    Seq(part, end).foreach(ZcHistory.classify(_, Set(hashOf(party(8)))) shouldBe empty)
   }
 
   "A claim" should "take its market from the bond, not from what a default happened to leave" in {

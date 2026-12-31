@@ -21,7 +21,7 @@ class ZcMetadataSpec extends AnyFlatSpec with Matchers {
   private val facts = BondFacts(ZcMarket.SigUsd, asset, 10000L, 10550L, 1712000L, 1749600L,
     Seq("rule" -> "\"oracle\"", "ratio" -> "150"))
   private val terms = """"principal":100,"repayment":105.5,"start":1712000,"maturity":1749600,"rule":"oracle","ratio":150"""
-  private val dutch = Auction(10000L, 9000L, 720L, 2160L, Long.MaxValue)
+  private val dutch = Auction(11000L, 8000L, 60L, 180L, Long.MaxValue)
   private val selective = dutch.copy(threshold = 100L)
 
   private def hex(s: String): String = Hex.toHexString(s.getBytes(UTF_8))
@@ -40,13 +40,13 @@ class ZcMetadataSpec extends AnyFlatSpec with Matchers {
     shares(ZcMarket.SigUsd, None, Some(facts)).tail shouldBe
       Seq(s"""{"zcs":1,"type":"shares","shares":100,"bond":"3fa2c1","market":"SigUSD",$terms,"note":"Verify on chain."}""", "6")
     shares(ZcMarket.SigUsd, Some(dutch), Some(facts)).tail shouldBe
-      Seq(s"""{"zcs":1,"type":"auction shares","shares":100,"bond":"3fa2c1","market":"SigUSD",$terms,"auction":{"from":100,"to":90,"blocks":720,"expiry":2160},"note":"Verify on chain."}""", "6")
+      Seq(s"""{"zcs":1,"type":"auction shares","shares":100,"bond":"3fa2c1","market":"SigUSD",$terms,"auction":{"from":110,"to":80,"blocks":60,"expiry":180},"note":"Verify on chain."}""", "6")
     shares(ZcMarket.SigUsd, Some(selective), Some(facts)).tail shouldBe
-      Seq(s"""{"zcs":1,"type":"selective shares","shares":100,"bond":"3fa2c1","market":"SigUSD",$terms,"auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}""", "6")
+      Seq(s"""{"zcs":1,"type":"selective shares","shares":100,"bond":"3fa2c1","market":"SigUSD",$terms,"auction":{"from":110,"to":80,"blocks":60,"expiry":180,"threshold":100},"note":"Verify on chain."}""", "6")
     shares(ZcMarket.SigUsd, None, None).tail shouldBe
       Seq("""{"zcs":1,"type":"shares","shares":100,"market":"SigUSD","via":"lend offer","note":"Verify on chain."}""", "6")
     shares(ZcMarket.Erg, Some(selective), None).tail shouldBe
-      Seq("""{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}""", "6")
+      Seq("""{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":110,"to":80,"blocks":60,"expiry":180,"threshold":100},"note":"Verify on chain."}""", "6")
     receipt(other, 7L).tail shouldBe
       Seq(s"""{"zcs":1,"type":"wrap receipt","token":"$other","amount":7,"note":"Verify on chain."}""", "0")
   }

@@ -145,13 +145,13 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     (s3.pool.loans, s3.pool.principal) shouldBe ((1L, money(w, 2 * Erg, 4000L)))
     s3.reads { case s: ZcSeriesSlot => s }.loneElement.holding shouldBe true
 
-    // Nobody repays. The bond is ERG alone: enough of it is the lender's in ERG, and in SigUSD it has to be sold.
+    // Nobody repays. The bond is ERG alone: enough of it is the lender's in ERG, and in SigUSD it goes on sale.
     val s4 = s3.at(w.maturity)
+    val split = clean(s4.build())
+    kinds(split) shouldBe Seq(KindPack)
+    val s5 = s4.after(split)
     if (w.erg) {
-      val split = clean(s4.build())
-      kinds(split) shouldBe Seq(KindPack)
-      val s5 = s4.after(split)
-      // The payout is divided at the pull, and swept and the window's worth of nothing left in one build
+      // Pulled and swept in one build
       val settled = clean(s5.build())
       kinds(settled) shouldBe Seq(KindSeriesPull, KindSeriesSweep)
       settled.txs(1)._2 shouldBe Seq(settled.txs.head._1.txId)
@@ -164,7 +164,20 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
       kinds(ended) shouldBe Seq(KindSeriesFill)
       ended.txs.loneElement._1.signed.getOutputsToSpend.size shouldBe 4
       s7.after(ended).reads { case p: ZcSeriesPool => p } shouldBe empty
-    } else clean(s4.build()).txs shouldBe empty
+    } else {
+      // Nobody buys. At 110% the pool takes what is left into its own auction, and after that for nothing.
+      clean(s5.build()).txs shouldBe empty
+      kinds(clean(s5.at(w.maturity + 91).build())) shouldBe empty
+      val down = clean(s5.at(w.maturity + 92).build())
+      kinds(down) shouldBe Seq(KindSeriesPull)
+      val s6 = s5.at(w.maturity + 92).after(down)
+      val slot = s6.reads { case s: ZcSeriesSlot => s }.loneElement
+      (slot.auctioning, slot.left, slot.heldAtStart, slot.start) shouldBe ((true, ZcSalePricing.Whole, 0L, w.maturity + 92L))
+      kinds(clean(s6.at(w.maturity + 92 + 179).build())) shouldBe empty
+      val cleared = clean(s6.at(w.maturity + 92 + 180).build())
+      kinds(cleared) shouldBe Seq(KindSeriesClear, KindSeriesSweep)
+      s6.after(cleared).pool.empty shouldBe true
+    }
   }
 
   private def seededUnits(w: ZcSeriesWorld, p: ZcSeriesPool, units: Long): NodeBox =
@@ -233,18 +246,17 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     w.seeded(UTXO(sigmafi.zc.ZcContracts.script(ZcKind.BondVault, None).contract, if (w.erg) currency else 50000000L * (if (liquidated) 0 else 1) + w.MinBox,
       Seq(w.tok(l.asset, 2L)) ++ w.money(currency) ++ more.map { case (t, n) => w.tok(t, n) }, Seq(bytes(l.bond.boxId), byte(if (liquidated) 1 else 0))))
 
-  "Loans that ended" should "be swept once repaid, pulled and divided once a default is cash, and sold once it is not" in world() { w =>
+  "Loans that ended" should "be swept once repaid, pulled once a default is cash, and sold once it is not" in world() { w =>
     val Seq(repaid, cash, tokens) = Seq("11", "22", "33").map(b => w.loan(b * 32))
     val s = scene(w, w.pool(Seq(repaid, cash, tokens)), repaid.slot, cash.slot, tokens.slot, settlement(w, repaid, liquidated = false, repaid.face),
-      settlement(w, cash, liquidated = true, cash.face * 12 / 10), settlement(w, tokens, liquidated = true, if (w.erg) w.MinBox else 0L, Seq(Junk -> 5L)))
+      settlement(w, cash, liquidated = true, cash.face * 11 / 10), settlement(w, tokens, liquidated = true, if (w.erg) w.MinBox else 0L, Seq(Junk -> 5L)))
     val built = clean(s.build())
     kinds(built) shouldBe Seq(KindSeriesPull, KindSeriesPull, KindSeriesSweep)
-    // What a default brings over what it owed goes back to the borrower
-    val pulls = built.txs.map(_._1).filter(_.kind == KindSeriesPull).map(_.signed.getOutputsToSpend)
-    pulls.count(o => o.size == 3 && o.get(1).getErgoTree.bytesHex == w.seller.ergoTreeHex) shouldBe 1
+    // All of what a default brings is the pool's
+    built.txs.map(_._1).filter(_.kind == KindSeriesPull).map(_.signed.getOutputsToSpend.size) shouldBe Seq(2, 2)
     val next = s.after(built)
     (next.pool.loans, next.reads { case x: ZcSeriesSlot => x.state }) shouldBe ((1L, Vector(1.toByte)))
-    next.pool.cash shouldBe w.seed + repaid.face + cash.face * 21 / 20 + (if (w.erg) 4 * w.MinBox else 0L)
+    next.pool.cash shouldBe w.seed + repaid.face + cash.face * 11 / 10 + (if (w.erg) 4 * w.MinBox else 0L)
   }
 
   it should "be left alone while the loan is live, and swept apart from one that cannot be" in world() { w =>
@@ -261,18 +273,62 @@ class ZcSeriesBatchSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
     built.txs.head._1.spentIds should contain(repaid.slot.boxId)
   }
 
-  it should "divide a cash lot that waited in the auction, unpaid, in this miner's own block alone" in world(markets = Seq(ZcMarket.Erg)) { w =>
+  it should "be pulled from a sale once its price is down to the debt, and by nobody before" in world() { w =>
     val loan = w.loan("11" * 32)
-    val held = loan.face * 12 / 10
-    val moved = ZcBoxes.read(loan.slot).collect { case x: ZcSeriesSlot => x }.get
-    val waiting = w.seeded(UTXO(w.script(ZcKind.SeriesSlot), 2 * w.MinBox + 2000000L + held, Seq(w.tok(w.marker, 1L)),
-      Seq(bytes(""), bytes(""), bytes(""), bytes(w.units + w.sellerHash + w.rules.settlement), longs(moved.terms.updated(9, H - 200L): _*), byte(1))))
-    val s = scene(w, w.pool(Seq(loan)), waiting)
+    def built(since: Long, wait: Boolean = false): ZcBatchBuild = {
+      val sale = new ZcSaleWorld(w.ctx, wallet, H).loan(w.market, loan.face, w.MinBox, Seq(Junk -> 500L) ++ w.market.tokenId.map(_ -> 100L), since,
+        asset = loan.asset)
+      scene(w, w.pool(Seq(loan)), loan.slot, sale.record.box).build(broadcast = wait)
+    }
+    kinds(clean(built(91L))) shouldBe empty
+    val pulled = clean(built(92L))
+    kinds(pulled) shouldBe Seq(KindSeriesPull)
+    kinds(clean(built(92L, wait = true))) shouldBe empty
+    kinds(clean(built(93L, wait = true))) shouldBe Seq(KindSeriesPull)
+  }
+
+  it should "clear a lot of nothing but ERG that waited in the auction, unpaid, in this miner's own block alone" in world(markets = Seq(ZcMarket.Erg)) { w =>
+    val loan = w.loan("11" * 32)
+    def lot(since: Long) = new ZcSaleWorld(w.ctx, wallet, H).slot(w.market, loan.face, loan.face * 9 / 10, Nil, since).record
+    // The slot of this series and loan, holding 90% of what it repays
+    def waiting(since: Long) = w.seeded(UTXO(w.script(ZcKind.SeriesSlot), lot(since).box.value, Seq(w.tok(w.marker, 1L)),
+      (4 to 9).map(i => org.ergoplatform.appkit.ErgoValue.fromHex(lot(since).box.additionalRegisters.get(i).get).asInstanceOf[org.ergoplatform.appkit.ErgoValue[_]])
+        .updated(3, bytes(w.units + w.sellerHash + w.rules.settlement))
+        .updated(4, longs(ZcBoxes.read(loan.slot).collect { case x: ZcSeriesSlot => x }.get.terms.updated(9, H - since): _*))))
+    clean(scene(w, w.pool(Seq(loan)), waiting(179L)).build()).txs shouldBe empty
+    val s = scene(w, w.pool(Seq(loan)), waiting(180L))
     val built = clean(s.build())
-    kinds(built) shouldBe Seq(KindSeriesDivide, KindSeriesSweep)
+    kinds(built) shouldBe Seq(KindSeriesClear, KindSeriesSweep)
     built.txs.head._1.feeBox shouldBe None
     s.after(built).pool.empty shouldBe true
     clean(s.build(broadcast = true)).txs shouldBe empty
+  }
+
+  it should "clear tokens nobody bought beside work that pays for their box, and by themselves where the lot's own ERG does" in world() { w =>
+    val loan = w.loan("11" * 32)
+    val sales = new ZcSaleWorld(w.ctx, wallet, H)
+    def free(erg: Long, since: Long = 180L): NodeBox = {
+      val made = sales.slot(w.market, loan.face, erg, Seq(Junk -> 5L), since).record.box
+      w.seeded(UTXO(w.script(ZcKind.SeriesSlot), made.value, Seq(w.tok(w.marker, 1L), w.tok(Junk, 5L)),
+        (4 to 9).map(i => org.ergoplatform.appkit.ErgoValue.fromHex(made.additionalRegisters.get(i).get).asInstanceOf[org.ergoplatform.appkit.ErgoValue[_]])
+          .updated(3, bytes(w.units + w.sellerHash + w.rules.settlement))
+          .updated(4, longs(ZcBoxes.read(loan.slot).collect { case x: ZcSeriesSlot => x }.get.terms.updated(9, H - since): _*))))
+    }
+    val expired = resting(w, 0L, money(w, Erg, 2000L), expiry = H.toLong)
+    val alone = scene(w, w.pool(Seq(loan)), free(w.MinBox))
+    // An ERG pool keeps the lot's ERG, so the box for its tokens is paid for by something else
+    kinds(clean(alone.build())) shouldBe (if (w.erg) Seq.empty else Seq(KindPack))
+    val beside = clean(alone.add(expired).build())
+    kinds(beside).head shouldBe KindPack
+    beside.txs.head._1.spentIds should contain(expired.boxId)
+    val next = alone.add(expired).after(beside)
+    next.reads { case x: ZcSeriesSlot => x }.forall(_.ready) shouldBe true
+    val kept = (0 until beside.txs.head._1.signed.getOutputsToSpend.size).map(beside.txs.head._1.signed.getOutputsToSpend.get)
+      .find(o => o.getTokens.size > 0 && o.getTokens.get(0).getId.toString == Junk).get
+    (kept.getErgoTree.bytesHex, kept.getTokens.get(0).getValue) shouldBe ((wallet.contract.ergoTreeHex, 5L))
+    // Not while anything is still asked for them
+    kinds(clean(scene(w, w.pool(Seq(loan)), free(w.MinBox, since = 179L), expired).build())) shouldBe Seq(KindPack)
+    clean(scene(w, w.pool(Seq(loan)), free(w.MinBox, since = 179L), expired).build()).txs.head._1.spentIds shouldBe Set(expired.boxId)
   }
 
   // ─── resting orders ──────────────────────────────────────────────────────

@@ -25,7 +25,7 @@ import work.lithos.mutations.{Contract, InputUTXO, Token, UTXO}
 class ZcTokenMarketSpec extends AnyFlatSpec with Matchers {
 
   import ZcFixtures.{Erg => _, _}
-  import ZcPricing.{AuctionBlocks, ShareCount, SpareLotErg, debtOf}
+  import ZcPricing.{ShareCount, SpareLotErg, debtOf}
 
   private val Erg = 1000000000L
   private val MinBox = ZcBoxes.MinBox
@@ -111,7 +111,7 @@ class ZcTokenMarketSpec extends AnyFlatSpec with Matchers {
         read[ZcSettlement](out(repaid, 0)).proceeds shouldBe Seq(NodeAsset(id, repayment))
 
         // Selective shares, whose vault auctions for the loan's own token
-        val shareDraft = ZcDrafts.shareRequestOf(Json.obj("vault" -> "selective", "openingBps" -> 10000, "floorBps" -> 9000))
+        val shareDraft = ZcDrafts.shareRequestOf(Json.obj("vault" -> "selective"))
         val req = read[ZcShareRequest](posted(ctx, ZcUserTransactions.shareRequestBox(b.asset, m, shareDraft.terms, auction = true,
           ZcMetadata.shares(m, shareDraft.auction, None), ownHash), funds(ctx, Erg, tok(b.asset, 1L))))
         req.dutch shouldBe Some(m)
@@ -119,14 +119,16 @@ class ZcTokenMarketSpec extends AnyFlatSpec with Matchers {
           Some((input(ctx, b.box), b.repayment, None)))), 1))
         ZcRules.vaultCurrency(vault) shouldBe Some(id)
 
-        // Defaulted: for sale at five times the repayment, then all of it to the lender 1,440 blocks on
-        val (due, dueIn) = maturing(ctx, b, h - AuctionBlocks)
-        ZcRules.liquidationOf(ZcBondTerms.of(due), h - AuctionBlocks, None) shouldBe
-          Right(ZcOnSale(5L * repayment, debtOf(repayment).toLong, h))
-        val liquidated = sign(ctx, ZcUserTransactions.liquidate(ctx, due, dueIn, settling(due, h), None, None), funds(ctx, Erg))
-        val settlement = read[ZcSettlement](out(liquidated, 0))
-        settlement.proceeds shouldBe Seq(NodeAsset(X, 500L))
-        val pulled = read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(vault, input(ctx, vault.box), settlement,
+        // Defaulted: for sale from five times the repayment, and once that is down to the debt the shares may collect it
+        val (due, dueIn) = maturing(ctx, b, h - 1L)
+        val does = ZcRules.liquidationOf(ZcBondTerms.of(due), h, None).toOption.get
+        does shouldBe ZcStartSale(50000L, h - 1L)
+        val started = read[ZcSettlement](out(sign(ctx, ZcUserTransactions.liquidate(ctx, due, dueIn, does, Some(me), None, h.toInt), funds(ctx, Erg)), 0))
+        (started.proceeds, started.sale.get.debt, started.collectableFrom) shouldBe
+          ((Seq(NodeAsset(X, 500L)), debtOf(repayment).toLong, Some(h + ZcSalePricing.blocksToDebt(repayment, 50000L))))
+        val settlement = new ZcSaleWorld(ctx, wallet, h.toInt).loan(m, repayment, started.box.value, Seq(X -> 500L),
+          since = ZcSalePricing.blocksToDebt(repayment, 50000L), start = 50000L, asset = b.asset).record
+        val pulled = read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(ctx, vault, input(ctx, vault.box), settlement,
           input(ctx, settlement.box), h)), 0))
         // The ERG beside the token is thin only under 100 nanoERG, and 500 units of it are not
         pulled.state shouldBe Some(2.toByte)
@@ -142,8 +144,8 @@ class ZcTokenMarketSpec extends AnyFlatSpec with Matchers {
     refused(body ++ Json.obj("rule" -> Json.obj("kind" -> "oracle", "ratioBps" -> 15000))) should include("no oracle prices LIT")
     refused(body ++ Json.obj("fillGuard" -> Json.obj("ratioBps" -> 15000))) should include("no fill guard")
     refused(body ++ Json.obj("pricing" -> "yield", "yield" -> Json.obj("startBps" -> 800))) should include("fixed repayment")
-    refused(body ++ Json.obj("auctionOpeningBps" -> 29999)) should include("30000 to 100000")
-    refused(body ++ Json.obj("auctionOpeningBps" -> 100001)) should include("30000 to 100000")
+    refused(body ++ Json.obj("auctionOpeningBps" -> 29999)) should include("30000 to 60000")
+    refused(body ++ Json.obj("auctionOpeningBps" -> 60001)) should include("30000 to 60000")
     // No guard by default either, as there is elsewhere
     ZcDrafts.orderOf(body, h).guardHash shouldBe None
     (the[LithosBadRequest] thrownBy ZcDrafts.offerOf(Json.obj("market" -> "LIT", "capital" -> "1000"), h)).reason should include("no lend offers")
@@ -169,7 +171,7 @@ class ZcTokenMarketSpec extends AnyFlatSpec with Matchers {
     val open = payload(Json.obj("auctionOpeningBps" -> 40000, "fillGuard" -> play.api.libs.json.JsNull))
     open.payload shouldBe Seq(15000L, 60L, 0L, 40000L)
     open.guardHash shouldBe None
-    ZcRules.auctionOpening(ZcBondTerms.prospect(open, h, h + 50000L, Erg)) shouldBe 40000L
+    ZcRules.saleStart(ZcBondTerms.prospect(open, h, h + 50000L, Erg)) shouldBe 40000L
   }
 
   // ─── settlements beside ERG ────────────────────────────────────────────────
@@ -184,12 +186,12 @@ class ZcTokenMarketSpec extends AnyFlatSpec with Matchers {
           val share = f"${seq + 99}%064x"
           read[ZcShareVault](nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, 2 * MinBox + 5000000L,
             Seq(tok(share, ShareCount + 1L), tok(asset, 1L)), Seq(bytes(asset), longs(ShareCount, ShareCount, 5000000L), byte(0),
-              longs(1000L, 10000L, 9000L, 720L, 2160L, Long.MaxValue, 0L), bytes(id)))))) }
+              longs(1000L, 11000L, 8000L, 60L, 180L, Long.MaxValue, 0L), bytes(id)))))) }
         def settlement(erg: Long) = read[ZcSettlement](nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.BondVault, None).contract, erg,
           Seq(tok(asset, 2L), tok(id, 1050L)), Seq(bytes("66" * 32), byte(1))))))
         def pull(erg: Long) = {
           val (v, s) = (vault(), settlement(erg))
-          read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(v, input(ctx, v.box), s, input(ctx, s.box), h)), 0))
+          read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(ctx, v, input(ctx, v.box), s, input(ctx, s.box), h)), 0))
         }
         // A sale leaves 0.001 ERG. Up to 0.01 ERG is no lot, though this vault auctions every lot it has
         Seq(MinBox, SpareLotErg).foreach(erg => pull(erg).state shouldBe Some(2.toByte))

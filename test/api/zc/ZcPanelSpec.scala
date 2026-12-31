@@ -13,7 +13,7 @@ import scala.io.Source
  * The web panel knows ERG and SigUSD alone and reads any other market as SigUSD with 2 decimals. So every answer it reads
  * keeps the fields client 1.1.1 gave, and holds nothing of a token market unless it is asked for with `markets=all`.
  */
-class ZcPanelSpec extends AnyFlatSpec with Matchers {
+class ZcPanelSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneElement {
 
   import ZcFixtures._
   import ZcMarketFixtures._
@@ -21,6 +21,8 @@ class ZcPanelSpec extends AnyFlatSpec with Matchers {
   private val lit = ZcMarket.Lit
   private val LitId = lit.tokenId.get
   private val (litBond, litSettled, litShare) = (id(830), id(832), id(840))
+  /** A LIT loan whose collateral is on sale. */
+  private val litOnSale = id(850)
 
   private def litOrder(boxId: String, borrower: Int = 1): NodeBox = box(boxId, tree(ZcKind.Order, lit), 9 * Erg, Seq(id(700) -> 5L),
     regs(longs(1100L, 0L, 1000000L, 1749600L, H + 5000L, 5000000L, 0L), tokens(LitId -> 1000L), bytes(hashOf(party(borrower))),
@@ -40,10 +42,12 @@ class ZcPanelSpec extends AnyFlatSpec with Matchers {
     ask(id(842), litBond, 1L, Erg, 1L, seller = 1),
     box(id(843), tree(ZcKind.SaleOrder, lit), 3000000L, Seq(litBond -> 1L), regs(bytes(hashOf(party(1))), longs(900L, 1L, 1L, H + 5000L))),
     box(id(846), tree(ZcKind.DutchAuctionVault), 3 * Erg, Seq(id(845) -> 1001L, LitId -> 5L, id(700) -> 50L), regs(bytes(id(847)),
-      longs(1000L, 1000L, 5000000L), byte(1), longs(1100L, 10000L, 9000L, 720L, 2160L, Long.MaxValue, H - 100L), bytes(LitId))))
+      longs(1000L, 1000L, 5000000L), byte(1), longs(1100L, 10000L, 9000L, 720L, 2160L, Long.MaxValue, H - 100L, ZcSalePricing.Whole, 5L), bytes(LitId))),
+    box(id(851), tree(ZcKind.BondVault), 9 * Erg, Seq(litOnSale -> 2L, id(700) -> 5L), regs(Seq(bytes(id(852)), byte(1)) ++
+      ZcSaleFixtures.saleRegisters(lit, 1100L, 30000L, H - 60L, ZcSalePricing.Whole, 0L, hashOf(party(1))): _*)))
 
   private def spent(b: NodeBox, tx: String) = IndexedBox(b, "", H - 1001, 1L, Some(tx * 32), Some(H - 1000))
-  private val litOrigins = Map(litBond -> spent(litOrder(litBond), "aa"), litSettled -> spent(litOrder(litSettled), "ac"),
+  private val litOrigins = Map(litBond -> spent(litOrder(litBond), "aa"), litSettled -> spent(litOrder(litSettled), "ac"), litOnSale -> spent(litOrder(litOnSale), "ad"),
     litShare -> spent(shareRequest(litShare, litBond).copy(ergoTree = tree(ZcKind.DutchAuctionMint, lit)), "ab"))
   private def mixed: ZcReads = ZcPanelWorld.reads(litBoxes, litOrigins,
     Seq(NodeAsset(litBond, 1L), NodeAsset(litSettled, 1L), NodeAsset(litShare, 1000L)))
@@ -66,11 +70,15 @@ class ZcPanelSpec extends AnyFlatSpec with Matchers {
     case (a, b) => if (a == b) Seq.empty else Seq(s"$path is $b, not $a")
   }
 
-  "Every answer the panel reads" should "keep all that client 1.1.1 answered, adding fields only" in {
+  "Every answer the panel reads" should "keep all that client 1.1.1 answered but the auction's price and defaults, adding fields only" in {
     val source = Source.fromInputStream(getClass.getClassLoader.getResourceAsStream("sigmafi/zc-panel-1.1.1.json"), "UTF-8")
     val before = try Json.parse(source.mkString).as[Map[String, JsObject]] finally source.close()
     before.keySet shouldBe plain.keySet
-    before.toSeq.sortBy(_._1).flatMap { case (call, was) => lost(call, was, plain(call)) } shouldBe empty
+    before.toSeq.sortBy(_._1).flatMap { case (call, was) => lost(call, was, plain(call)) }.map(_.split(" is ").head).toSet shouldBe Set("info.defaults.auctionLength", "info.defaults.auctionExpiry") ++
+      // The price halves where it fell in a straight line
+      Seq("auctions", "auctions ERG").flatMap(c => Seq("targetRaw", "payRaw", "bps").map(f => s"$c.vaults[0].quote.$f"))
+    (plain("info") \ "defaults").as[JsObject].value.collect { case (k, v) if k.startsWith("auction") => k -> v.as[Long] } shouldBe
+      Map("auctionOpeningBps" -> 11000L, "auctionFloorBps" -> 8000L, "auctionLength" -> 60L, "auctionExpiry" -> 180L)
   }
 
   it should "say the same with token markets in the book, but for what it hid" in {
@@ -85,7 +93,7 @@ class ZcPanelSpec extends AnyFlatSpec with Matchers {
     }}
     def hidden(call: String): Int = (now(call) \ "hiddenMarkets" \ "LIT").asOpt[Int].getOrElse(0)
     hidden("portfolio") should be > 0
-    hidden("auctions") shouldBe 2 // the bond for sale and the vault auction
+    hidden("auctions") shouldBe 3 // the loan on sale, the one due and the vault auction
     hidden("search") shouldBe 1
     (plain("portfolio") \ "hiddenMarkets").as[JsObject].keys shouldBe empty
     (now("portfolio") \ "wallet" \ "tokens").as[Seq[JsObject]].filter(t => litOrigins.contains((t \ "tokenId").as[String]))
@@ -101,19 +109,21 @@ class ZcPanelSpec extends AnyFlatSpec with Matchers {
     // Settled in LIT, valued in LIT, with no price for the ERG beside it
     (byToken(litSettled) \ "mark" \ "value").as[String] shouldBe "1100"
     (p \ "borrowing").as[Seq[JsObject]].map(b => (b \ "bond" \ "market").as[String]) should contain("LIT")
-    // Matured with nothing but another token: for sale, so nobody liquidates it yet
+    // Matured with nothing but another token: anyone can put it on sale
     val held = byToken(litBond)
-    (held \ "bond" \ "liquidation" \ "state").as[String] shouldBe "forSale"
+    ((held \ "bond" \ "liquidation" \ "state").as[String], (held \ "bond" \ "liquidation" \ "startsSale").as[Boolean]) shouldBe (("ready", true))
     (held \ "bond" \ "coverBps").asOpt[Long] shouldBe None
     def action(name: String) = (held \ "actions").as[Seq[JsObject]].find(a => (a \ "name").as[String] == name).get
-    (action("liquidate") \ "enabled").as[Boolean] shouldBe false
-    (action("liquidate") \ "reason").as[String] should include("for sale until height")
-    (action("buyCollateral") \ "enabled").as[Boolean] shouldBe true
+    (action("liquidate") \ "enabled").as[Boolean] shouldBe true
+    (action("buyCollateral") \ "enabled").as[Boolean] shouldBe false
     (z.lookup(litBond, all = true) \ "record" \ "market").as[String] shouldBe "LIT"
     (the[api.LithosApiErrors.LithosNotFound] thrownBy z.lookup(litBond)).reason should include("markets=all")
     (z.search("c0ffee", all = true) \ "hits").as[Seq[JsObject]] should have size 2
     val auctions = z.auctions(None, all = true)
-    (auctions \ "bonds").as[Seq[JsObject]].map(b => (b \ "assetId").as[String]) shouldBe Seq(litBond)
+    // On sale, and apart from it what anyone could put on sale for its fee reserve
+    (auctions \ "bonds").as[Seq[JsObject]].map(b => (b \ "assetId").as[String]) shouldBe Seq(litOnSale)
+    val due = (auctions \ "due").as[Seq[JsObject]].loneElement
+    ((due \ "assetId").as[String], (due \ "reserveNanoErg").as[String]) shouldBe ((litBond, "50000000"))
     (auctions \ "vaults").as[Seq[JsObject]] should have size 2
     ((z.assets(Seq(litShare), all = true) \ "tokens" \ litShare) \ "kind").as[String] shouldBe "shares"
     ((z.assets(Seq(litShare)) \ "tokens" \ litShare) \ "kind").as[String] shouldBe "token"

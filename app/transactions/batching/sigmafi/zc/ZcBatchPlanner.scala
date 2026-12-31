@@ -47,8 +47,7 @@ final case class ZcPrecomputedMatches(headerId: String, height: Int, resolverGen
 /**
  * Pure planner and builder for SigmaFi ZC Standard batching over a confirmed [[ZcBook]].
  *
- * Handles every zcs1 batchable action — bond liquidations that need no buyer (splits, and whole collateral after an unsold
- * auction), offer matches against orders
+ * Handles every zcs1 batchable action — bond liquidations, which start the sale of a loan's collateral or settle it, offer matches against orders
  * and asks (chaining through continuations), the work of series pools ([[ZcSeriesPlanner]]), share and wrap mints, vault pulls,
  * expiry refunds and paid storage-rent refreshes — with strict spam bounds: separate fee floors for liquidations and other actions, highest
  * reward first, bounded resolver reads, capped unbuildable failures, binary bisection of failing packs and exact
@@ -136,6 +135,9 @@ object ZcBatchPlanner {
     marketBook.bonds.valuesIterator.filter(b => resolver.knownDisclosed(b.record).isEmpty).toVector
       .sortBy(b => (b.record.maturity, b.boxId)).take(MaxWarmedBonds)
       .foreach(b => resolver.script(b.record, pending = false, budget))
+    // Whoever ends a sale has to pay its borrower the rest
+    marketBook.settlements.valuesIterator.filter(s => s.record.sale.isDefined && resolver.knownDisclosed(s.record).isEmpty)
+      .take(MaxWarmedBonds).foreach(s => resolver.script(s.record, pending = false, budget))
     if (settings.seriesEnabled) ZcSeriesPlanner.warm(marketBook, resolver, budget, seriesSettings(settings))
   }
 
@@ -247,22 +249,21 @@ object ZcBatchPlanner {
       book.boxes.valuesIterator.filterNot(e => claimed.contains(e.boxId)).foreach { entry =>
         entry.record match {
           case b: ZcBond =>
-            // What needs no buyer: a split or the whole collateral. Collateral up for sale is the arb's to buy, and a
-            // split owes the borrower, whose script must be disclosed.
-            val settles = if (b.feeReserve < minLiq) None
-              else Try(ZcRules.liquidationFor(ZcBondTerms.of(b), h, next, oracle)).toOption.flatMap(_.toOption).collect {
-                case (s: ZcSettleNow, reads) if s.back.isEmpty || !knownUndisclosed(b) => (s, reads)
-              }
-            if (settles.isDefined) {
-              val (settle, reads) = settles.get
-              val elig = reads.fold(settle.from)(o => math.max(entry.height.toLong, o.box.creationHeight.toLong))
+            // A sale names the borrower's script and a split pays it, so both wait until it is disclosed
+            def paysNobody(does: ZcLiquidation): Boolean = does match { case s: ZcSettleNow => s.back.isEmpty; case _ => false }
+            val due = if (b.feeReserve < minLiq) None
+              else Try(ZcRules.liquidationFor(ZcBondTerms.of(b), h, next, oracle)).toOption.flatMap(_.toOption)
+                .filter { case (does, _) => paysNobody(does) || !knownUndisclosed(b) }
+            if (due.isDefined) {
+              val (does, reads) = due.get
+              val elig = reads.fold(does.from)(o => math.max(entry.height.toLong, o.box.creationHeight.toLong))
               if (waitCleared(elig)) {
                 packable += PackItem(b.boxId, b.feeReserve, elig, aged = false, c =>
                   for {
                     in <- inputOf(b.box, c)
                     if reads.isEmpty || oracleIn.isDefined
-                    borrower <- if (settle.back.isEmpty) Some(None) else scriptFor(b).map(Some(_))
-                  } yield ZcBatchTransactions.liquidationPiece(c, b, in, settle, borrower, reads.flatMap(_ => oracleIn)))
+                    borrower <- if (paysNobody(does)) Some(None) else scriptFor(b).map(Some(_))
+                  } yield ZcBatchTransactions.liquidationPiece(c, b, in, does, borrower, reads.flatMap(_ => oracleIn), signingHeight))
               }
             } else if (!knownUndisclosed(b) && ZcBatchTransactions.refreshable(b.box.creationHeight.toLong, h) &&
               (h >= b.maturity || next < b.maturity - ZcPricing.RefreshMaturityGap)) {
@@ -326,6 +327,15 @@ object ZcBatchPlanner {
                 inputOf(v.box, c).map(ZcBatchTransactions.shareVaultRefreshPiece(c, v, _, signingHeight)))
             }
 
+          // What nobody bought of a series' lot holds up its sweep until someone takes it. That can cost a box for its tokens,
+          // which the rest of a pack pays for. A lot of ERG alone is left to the series' own chain.
+          case s: ZcSeriesSlot if settings.seriesEnabled && s.auctioning && ZcSeriesMath.lot(s).nonEmpty &&
+            ZcPricing.underRentAge(s.box.creationHeight.toLong, next) =>
+            ZcPartSale.of(s).flatMap(_.last(h)).filter(p => p.pay == 0L && p.after == 0L && waitCleared(ZcSeriesMath.auctionEnd(s))).foreach { part =>
+              packable += PackItem(s.boxId, 0L, ZcSeriesMath.auctionEnd(s), aged = false, c =>
+                for (in <- inputOf(s.box, c)) yield ZcBatchTransactions.unsoldPiece(c, part, in, scriptFor(s), wallet.contract, signingHeight))
+            }
+
           case _ => ()
         }
       }
@@ -358,7 +368,11 @@ object ZcBatchPlanner {
       def buildPackChunk(pieces: Vector[ZcPiece]): Unit = {
         if (pieces.isEmpty || usedSlots >= slots || overdue || unbuildable >= MaxUnbuildablePerRun) return
         val total = pieces.map(_.reward).sum
-        if (total - minerFee < ZcBoxes.MinBox) return
+        if (total - minerFee < ZcBoxes.MinBox) {
+          // What costs more than it pays waits for a pack that can carry it
+          if (pieces.exists(_.reward <= 0L)) buildPackChunk(pieces.filter(_.reward > 0L))
+          return
+        }
         packed(pieces) match {
           case Success(tx) if fits(tx) =>
             // Only a broadcast hears that the node refused it
@@ -409,13 +423,16 @@ object ZcBatchPlanner {
       if (!overdue && usedSlots < slots && unbuildable < MaxUnbuildablePerRun) {
         val standalone = Vector.newBuilder[StandaloneItem]
         val settlementsByAsset = book.boxes.valuesIterator
-          .collect { case e @ ZcEntry(s: ZcSettlement, _) if !claimed.contains(e.boxId) => s.asset -> (s, e.height) }.toMap
+          .collect { case e @ ZcEntry(s: ZcSettlement, _) if !claimed.contains(e.boxId) && s.collectable(h) && !s.script.earlier =>
+            // One on sale is there to collect only once its price is down to the debt
+            s.asset -> (s, math.max(e.height.toLong, s.collectableFrom.getOrElse(0L)))
+          }.toMap
 
         book.boxes.valuesIterator.filterNot(e => claimed.contains(e.boxId)).foreach { entry =>
           entry.record match {
             case v: ZcShareVault if v.holding && v.pullFee >= minAct && v.pullFee <= v.box.value =>
               settlementsByAsset.get(v.bondAsset).foreach { case (s, sHeight) =>
-                val elig = math.max(entry.height, sHeight).toLong
+                val elig = math.max(entry.height.toLong, sHeight)
                 if (waitCleared(elig)) {
                   standalone += StandaloneItem(Set(v.boxId, s.boxId), v.pullFee, elig, (c, to, mFee, sh) => Some(Try {
                     val vIn = inputOf(v.box, c).getOrElse(throw new IllegalStateException("share vault input invalid"))

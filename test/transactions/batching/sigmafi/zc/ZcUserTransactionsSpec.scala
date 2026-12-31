@@ -94,7 +94,7 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
     client.execute { ctx =>
       val body = Json.obj("market" -> "ERG", "capital" -> "1000000000", "minYieldBps" -> 500, "floorBps" -> 13000,
         "curve" -> (1 to 20).map(i => Json.obj("bps" -> (800 + i), "blocks" -> (10000 * i))),
-        "delivery" -> Json.obj("kind" -> "selective", "openingBps" -> 10000, "floorBps" -> 9000))
+        "delivery" -> Json.obj("kind" -> "selective"))
       val draft = ZcDrafts.offerOf(body, 1900000L)
       val raw = ZcUserTransactions.offerBox(draft, ownHash)
       val minBefore = ZcSizing.bytes(ctx, raw).toLong * 360L
@@ -122,11 +122,11 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
   }
 
   "A Dutch request's auction" should "be what zcs1 lets a request carry" in {
-    val terms = Seq(100000000L, 5000000L, 5000000L, 10000L, 9000L, 720L, 2160L, 100L)
+    val terms = Seq(100000000L, 5000000L, 5000000L, 11000L, 8000L, 60L, 180L, 100L)
     ZcRules.auctionTermsValid(terms) shouldBe true
-    ZcRules.auctionTermsValid(terms.updated(4, 10001L)) shouldBe false
+    ZcRules.auctionTermsValid(terms.updated(4, 11001L)) shouldBe false
     ZcRules.auctionTermsValid(terms.updated(5, 0L)) shouldBe false
-    ZcRules.auctionTermsValid(terms.updated(6, 719L)) shouldBe false
+    ZcRules.auctionTermsValid(terms.updated(6, 59L)) shouldBe false
     ZcRules.auctionTermsValid(terms.take(7)) shouldBe false
   }
 
@@ -150,7 +150,7 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
     client.execute { ctx =>
       val body = Json.obj("market" -> "ERG", "capital" -> "5000000000", "minYieldBps" -> 700, "floorBps" -> 15000,
         "curve" -> Json.arr(Json.obj("blocks" -> 21600, "bps" -> 820)),
-        "delivery" -> Json.obj("kind" -> "selective", "openingBps" -> 10000, "floorBps" -> 9000))
+        "delivery" -> Json.obj("kind" -> "selective"))
       val draft = ZcDrafts.offerOf(body, ctx.getHeight.toLong)
       val signed = sign(ctx, ZcUserTransactions.post(ctx, wallet, ZcUserTransactions.offerBox(draft, ownHash), wallet.contract),
         funds(ctx, 6 * Erg))
@@ -159,7 +159,7 @@ class ZcUserTransactionsSpec extends AnyFlatSpec with Matchers {
       read.curve shouldBe Seq(820L -> 21600L)
       read.fractional shouldBe draft.fractional
       read.metadata.map(new String(_, "UTF-8")) shouldBe Seq("ZC Bond Shares",
-        """{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":100,"to":90,"blocks":720,"expiry":2160,"threshold":100},"note":"Verify on chain."}""",
+        """{"zcs":1,"type":"selective shares","shares":100,"market":"ERG","via":"lend offer","auction":{"from":110,"to":80,"blocks":60,"expiry":180,"threshold":100},"note":"Verify on chain."}""",
         "6")
     }
   }

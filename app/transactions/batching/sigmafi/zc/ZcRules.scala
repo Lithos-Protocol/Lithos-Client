@@ -25,26 +25,25 @@ object ZcBondTerms {
       o.box.value - o.expiryFee, o.box.assets, start, maturity, feeReserve)
 }
 
-/** What a liquidation can do with a bond at one height. */
-sealed trait ZcLiquidation
+/**
+ * What a liquidation does with a bond's collateral. Anyone may send it, and keeps the bond's fee reserve. `from` is the first
+ * height it was allowed at from maturity on, or the bond's start when the oracle allows it early.
+ */
+sealed trait ZcLiquidation {
+  def from: Long
+}
 
 /**
- * Anyone may settle the bond now. The vault gets `vaultErg` and `proceeds`; `back` is what the borrower gets, None when
- * nothing is due. `whole`: all the collateral goes to the lender. `from` is the first height this was allowed at from
- * maturity on, or the bond's start when the oracle allows it early.
+ * No sale is needed. The vault gets `vaultErg` and `proceeds`, for the lender to collect at once; `back` is what the borrower
+ * gets, None when nothing is due. `whole`: all the collateral goes to the lender.
  */
 final case class ZcSettleNow(vaultErg: Long, proceeds: Seq[NodeAsset], back: Option[(Long, Seq[NodeAsset])],
                              whole: Boolean, from: Long) extends ZcLiquidation
 
-/**
- * The collateral is up for sale: `price` in the loan's currency buys all of it, of which `debt` goes to the lender and
- * the rest to the borrower. Unsold at height `ends`, all of it goes to the lender.
- */
-final case class ZcOnSale(price: Long, debt: Long, ends: Long) extends ZcLiquidation {
-  def due: Long = price - debt
-}
+/** All the collateral goes to the lender's vault, which sells it from `start`, in bps of the repayment, until the debt is raised. */
+final case class ZcStartSale(start: Long, from: Long) extends ZcLiquidation
 
-/** How a box's liquidation rule reads: the maturity auction alone, the oracle rule, or anything else. */
+/** How a box's liquidation rule reads: a sale from maturity alone, the oracle rule, or anything else. */
 sealed abstract class ZcRule(val name: String)
 
 object ZcRule {
@@ -123,38 +122,55 @@ object ZcRules {
 
   // ─── liquidations ──────────────────────────────────────────────────────────
 
-  /** The maturity auction's opening in bps of the repayment, as the bond's rule reads it: held to 300% to 1,000%. */
-  def auctionOpening(b: ZcBondTerms): Long = {
+  /** The start price of a sale at maturity in bps of the repayment, as the bond's rule reads it: held to 300% to 600%. */
+  def saleStart(b: ZcBondTerms): Long = {
     val asked = if (rule(b.liqHash) == ZcRule.Oracle) b.payload.lift(3) else b.payload.headOption
-    math.min(MaxAuctionOpening, math.max(MinAuctionOpening, asked.getOrElse(MinAuctionOpening)))
+    math.min(ZcSalePricing.MaxStart, math.max(ZcSalePricing.MinStart, asked.getOrElse(ZcSalePricing.MinStart)))
   }
 
+  /** Whether `collateral` of a loan in `m` holds a token no oracle prices, so that a sale before maturity starts at 300% at least. */
+  def unpriced(m: ZcMarket, collateral: Seq[NodeAsset]): Boolean =
+    collateral.exists(t => !m.tokenId.contains(t.tokenId) && t.tokenId != ZcContracts.SigUsdId)
+
+  /** What a loan's collateral holds of its own currency. */
+  def ownHeld(b: ZcBondTerms): BigInt = b.market.tokenId.fold(BigInt(b.collateralErg))(id =>
+    b.collateral.filter(_.tokenId == id).map(t => BigInt(t.amount)).sum)
+
   /**
-   * What the bond's own rule allows at `height`, computed exactly as the contract does, or why it allows nothing.
-   * `price` is the oracle's nanoERG per USD, which only an early liquidation reads; its freshness is the caller's.
+   * Whether a loan's collateral goes on sale after a default: not when it holds the debt in the loan's own currency, nor when it holds
+   * nothing else. 0.001 ERG beside a token is its box's own.
+   */
+  def needsBuyer(b: ZcBondTerms): Boolean = ownHeld(b) < debtOf(b.repayment) &&
+    (b.collateral.exists(t => !b.market.tokenId.contains(t.tokenId)) || (b.market.tokenId.isDefined && b.collateralErg > ZcBoxes.MinBox))
+
+  /**
+   * What the bond's own rule does with it at `height`, computed exactly as the contract does, or why it does nothing yet.
+   * `price` is the oracle's nanoERG per USD, which only opens a liquidation before maturity; its freshness is the caller's.
    */
   def liquidationOf(b: ZcBondTerms, height: Long, price: Option[Long]): Either[String, ZcLiquidation] = {
-    val erg = b.market.tokenId.isEmpty
-    val owed = debtOf(b.repayment)
-    val nano = BigInt(b.collateralErg)
-    val ends = b.maturity + AuctionBlocks
-    def whole(from: Long) = ZcSettleNow(b.collateralErg, b.collateral, None, whole = true, from)
-    def held(id: Option[String]): BigInt = b.collateral.filter(t => id.contains(t.tokenId)).map(t => BigInt(t.amount)).sum
-    // The vault's share: `units` of token `id` and `ergs`. The borrower gets the rest, unless it is ERG dust.
-    def split(id: Option[String], units: BigInt, ergs: BigInt, from: Long): ZcSettleNow = {
-      val rest = b.collateral.flatMap { t =>
-        if (!id.contains(t.tokenId)) Some(t)
-        else if (BigInt(t.amount) > units) Some(NodeAsset(t.tokenId, (BigInt(t.amount) - units).toLong)) else None
+    def settled(from: Long, start: => Long): ZcLiquidation = {
+      val owed = debtOf(b.repayment)
+      val nano = BigInt(b.collateralErg)
+      if (needsBuyer(b)) ZcStartSale(start, from)
+      else if (ownHeld(b) < owed) ZcSettleNow(b.collateralErg, b.collateral, None, whole = true, from)
+      else {
+        val id = b.market.tokenId
+        val rest = b.collateral.flatMap { t =>
+          if (!id.contains(t.tokenId)) Some(t)
+          else if (BigInt(t.amount) > owed) Some(NodeAsset(t.tokenId, (BigInt(t.amount) - owed).toLong)) else None
+        }
+        val proceeds = id.map(NodeAsset(_, owed.toLong)).toSeq
+        val ergs = if (id.isEmpty) owed else BigInt(ZcBoxes.MinBox)
+        // ERG under a box minimum and nothing else needs no output for the borrower: the vault keeps it
+        if (rest.isEmpty && nano - ergs < ZcBoxes.MinBox) ZcSettleNow(b.collateralErg, proceeds, None, whole = false, from)
+        else ZcSettleNow(ergs.toLong, proceeds, Some((nano - ergs).toLong -> rest), whole = false, from)
       }
-      val proceeds = id.filter(_ => units > 0).map(NodeAsset(_, units.toLong)).toSeq
-      if (rest.isEmpty && nano - ergs < ZcBoxes.MinBox) ZcSettleNow(b.collateralErg, proceeds, None, whole = false, from)
-      else ZcSettleNow(ergs.toLong, proceeds, Some((nano - ergs).toLong -> rest), whole = false, from)
     }
     rule(b.liqHash) match {
       case ZcRule.Other => Left("the bond names a liquidation expression this client does not know")
-      case ZcRule.Maturity if height < b.maturity =>
-        Left(s"the bond matures at height ${b.maturity}; it can be liquidated from then on")
-      case ZcRule.Oracle if height < b.maturity => price match {
+      case _ if height >= b.maturity => Right(settled(b.maturity, saleStart(b)))
+      case ZcRule.Maturity => Left(s"the bond matures at height ${b.maturity}; it can be liquidated from then on")
+      case ZcRule.Oracle => price match {
         case _ if !b.market.hasOracle =>
           Left(s"no oracle prices ${b.market}, so the bond's rule waits for maturity, height ${b.maturity}")
         case _ if oracleTerms(b.market, b.payload).isEmpty =>
@@ -163,38 +179,15 @@ object ZcRules {
         case Some(p) if !belowOwnRatio(b, p) =>
           Left(s"the bond is at ${cover(b, p).map(ratioBps).getOrElse(0L)} bps, not below its ${b.payload.head}; " +
             s"it can be liquidated at maturity, height ${b.maturity}")
-        case Some(p) =>
-          val usd = Some(ZcContracts.SigUsdId)
-          val have = held(usd)
-          if (nano * 100 + have * p < owed * (if (erg) BigInt(100) else BigInt(p))) Right(whole(b.start))
-          else if (erg) Right(split(usd, if (nano >= owed) 0 else ceilDiv((owed - nano) * 100, p), nano.min(owed), b.start))
-          else {
-            val units = have.min(owed)
-            Right(split(usd, units, ceilDiv((owed - units) * p, 100).max(ZcBoxes.MinBox), b.start))
-          }
+        case Some(_) => Right(settled(b.start, ZcSalePricing.earlyStart(b.payload.head, unpriced(b.market, b.collateral))))
       }
-      case _ =>
-        val have = if (erg) nano else held(b.market.tokenId)
-        val elapsed = height - b.maturity
-        val nothingToSell = b.collateral.forall(t => b.market.tokenId.contains(t.tokenId)) && (erg || nano <= ZcBoxes.MinBox)
-        if (have >= owed)
-          Right(split(b.market.tokenId, if (erg) 0 else owed, if (erg) owed else ZcBoxes.MinBox, b.maturity))
-        else if (nothingToSell) Right(whole(b.maturity))
-        else if (elapsed >= AuctionBlocks) Right(whole(ends))
-        else {
-          val opening = auctionOpening(b)
-          val fallen = BigInt(opening) * AuctionBlocks - BigInt(opening - 10000L - ChargeBps) * elapsed
-          val target = ceilDiv(BigInt(b.repayment) * fallen, BigInt(10000L) * AuctionBlocks).max(owed)
-          if (!target.isValidLong) Left("the auction price is outside the supported amount range")
-          else Right(ZcOnSale(target.toLong, owed.toLong, ends))
-        }
     }
   }
 
   /**
    * [[liquidationOf]] for a transaction signed at `height` and landing at `landing`, with the oracle it has to read, if
-   * any. An early liquidation needs an oracle fresh at `landing`, and `landing` still before maturity: at maturity the
-   * auction applies and the split would be refused.
+   * any. An early liquidation needs an oracle fresh at `landing`, and `landing` still before maturity: from then on a sale
+   * starts at another price.
    */
   def liquidationFor(b: ZcBondTerms, height: Long, landing: Long,
                      oracle: Option[ZcOracle]): Either[String, (ZcLiquidation, Option[ZcOracle])] =
@@ -362,8 +355,8 @@ object ZcRules {
   // ─── auctions ──────────────────────────────────────────────────────────────
 
   /**
-   * What to read before splitting a bond of `market` into shares with `auction`, or None. A token loan's collateral was already offered
-   * down to the debt when it matured, so a vault that auctions it again can sell it for less than its holders would get in kind.
+   * What to read before splitting a bond of `market` into shares with `auction`, or None. The loan's own sale already offers the
+   * collateral down to the debt, so a vault that auctions it again can sell it for less than its holders would get in kind.
    */
   def sharesWarning(market: ZcMarket, auction: Option[ZcMetadata.Auction]): Option[String] =
     if (market.hasOracle || auction.isEmpty) None else Some("Auctions on token loans may not clear effectively")
@@ -392,64 +385,22 @@ object ZcRules {
   def vaultCurrency(v: ZcShareVault): Option[String] =
     v.currency.filter(_.length == 32).map(org.bouncycastle.util.encoders.Hex.toHexString)
 
-  /** Whether the vault's auction is open: a pulled Dutch vault in state 1 (floor) or 4 (excess). */
+  /** Whether the vault's auction is open: a pulled Dutch vault in state 1 (floor) or 4 (excess), counting what it has left. */
   def auctionOpen(v: ZcShareVault): Boolean =
-    v.dutch && !v.holding && v.auction.size >= 7 && v.auction(3) >= 1L &&
-      (v.state.contains(1.toByte) || v.state.contains(4.toByte))
+    v.dutch && !v.holding && v.auction.size == ZcBoxes.OpenAuction && v.auction(3) >= 1L && v.auction(7) >= 1L &&
+      v.auction(7) <= ZcSalePricing.Whole && (v.state.contains(1.toByte) || v.state.contains(4.toByte))
 
   def excessAuction(v: ZcShareVault): Boolean = auctionOpen(v) && v.state.contains(4.toByte)
 
   def threshold(v: ZcShareVault): Long = v.auction(5)
 
-  /** The first height holders may claim an unsold lot in kind: a floor auction's expiry, or an excess fall's end. */
-  def claimableFrom(v: ZcShareVault): Long = {
-    val sum = BigInt(v.auction(6)) + BigInt(if (excessAuction(v)) v.auction(3) else v.auction(4))
-    sum.max(BigInt(0)).min(BigInt(Long.MaxValue)).toLong
-  }
+  /** The first height holders may claim an unsold lot in kind: the auction's expiry. */
+  def claimableFrom(v: ZcShareVault): Long =
+    (BigInt(v.auction(6)) + BigInt(v.auction(4))).max(BigInt(0)).min(BigInt(Long.MaxValue)).toLong
 
   /** What the vault holds of its currency now. */
   def currencyHeld(v: ZcShareVault): Long =
     vaultCurrency(v).fold(v.box.value)(id => v.box.assets.drop(1).filter(_.tokenId == id).map(_.amount).sum)
-
-  /**
-   * The least currency a floor auction's vault must hold after a sale at `at`, rounded up. None past a Long: no
-   * buyer could pay it.
-   */
-  def lotTarget(v: ZcShareVault, at: Long): Option[Long] = {
-    val Seq(repayment, opening, floor, length, _, _, began) = v.auction.take(7)
-    if (length < 1L || repayment <= 0L) Some(0L)
-    else {
-      val since = (BigInt(at) - BigInt(began)).max(BigInt(0)).min(BigInt(length))
-      val num = BigInt(repayment) * (BigInt(opening) * BigInt(length) - (BigInt(opening) - BigInt(floor)) * since)
-      val den = BigInt(10000) * BigInt(length)
-      Some((num + den - 1) / den).map(_.max(BigInt(0))).filter(_.isValidLong).map(_.toLong)
-    }
-  }
-
-  /** What an excess auction's buyer adds at `at`, rounded up; None once the fall has ended. */
-  def excessPrice(v: ZcShareVault, at: Long): Option[Long] = {
-    val Seq(repayment, opening, _, length, _, _, began) = v.auction.take(7)
-    if (length < 1L || repayment <= 0L || opening <= 0L) None
-    else {
-      val since = (BigInt(at) - BigInt(began)).max(BigInt(0))
-      if (since >= BigInt(length)) None
-      else {
-        val num = BigInt(repayment) * BigInt(opening) * (BigInt(length) - since)
-        val den = BigInt(10000) * BigInt(length)
-        val p = (num + den - 1) / den
-        if (p <= 0 || !p.isValidLong) None else Some(p.toLong)
-      }
-    }
-  }
-
-  /** The lot tokens an excess sale leaves for pro rata claims: those at or above the in-kind threshold. */
-  def keptBySale(v: ZcShareVault): Seq[NodeAsset] =
-    if (!excessAuction(v)) Seq.empty
-    else v.box.assets.drop(1).filter(t => !vaultCurrency(v).contains(t.tokenId) && t.amount >= threshold(v))
-
-  /** Whether a sale leaves a token currency's nanoERG in the vault: an excess sale does, unless it is thin. */
-  def saleKeepsErg(v: ZcShareVault): Boolean =
-    excessAuction(v) && vaultCurrency(v).isDefined && v.box.value - ZcBoxes.MinBox >= threshold(v)
 
   // ─── asks ──────────────────────────────────────────────────────────────────
 
@@ -538,13 +489,13 @@ object ZcRules {
   def delivers(o: ZcOffer): Boolean = o.fractional.nonEmpty
 
   /**
-   * Whether a Dutch share request's terms (shares, pull fee, mint fee, opening, floor, length, expiry, threshold) carry
-   * an auction zcs1 lets a request make: `0 <= floor <= opening <= 1,000,000` bps and `1 <= length <= expiry <=
+   * Whether a Dutch share request's terms (shares, pull fee, mint fee, opening, floor, halving, expiry, threshold) carry
+   * an auction zcs1 lets a request make: `0 <= floor <= opening <= 1,000,000` bps and `1 <= halving <= expiry <=
    * 1,000,000` blocks.
    */
   def auctionTermsValid(terms: Seq[Long]): Boolean = terms.size >= 8 && {
-    val Seq(opening, floor, length, expiry) = terms.slice(3, 7)
-    floor >= 0L && floor <= opening && opening <= 1000000L && length >= 1L && length <= expiry && expiry <= 1000000L
+    val Seq(opening, floor, halving, expiry) = terms.slice(3, 7)
+    floor >= 0L && floor <= opening && opening <= 1000000L && halving >= 1L && halving <= expiry && expiry <= 1000000L
   }
 
   /** Whether `o` delivers what it buys into a Dutch or Selective share mint, whose vault is a Dutch vault. */
@@ -645,8 +596,8 @@ object ZcRules {
       else if (!fresh(oracle.get, maxAge(o), height)) Some(s"the oracle is older than the offer's ${maxAge(o)} blocks")
       else if (!coverNow.exists(atLeast(_, floorBps(o)))) Some("the collateral is under the offer's floor")
       else if (belowOwnRatio(bond, oracle.get.price)) Some("the bond is under its own ratio: liquidate it instead")
-      else if (reserveOverCharge(bond.market, if (primary) feeReserve(o) else bond.feeReserve, bond.repayment, oracle.get.price))
-        Some("the bond's fee reserve is worth more than the 5% charge on its repayment")
+      else if (reserveOverLimit(bond.market, if (primary) feeReserve(o) else bond.feeReserve, bond.repayment, oracle.get.price))
+        Some("the bond's fee reserve is worth more than 5% of its repayment")
       else None
     }
   }

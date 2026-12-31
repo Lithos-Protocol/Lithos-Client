@@ -305,8 +305,8 @@ class ZcPooledUnitsSpec extends AnyFlatSpec with Matchers with org.scalatest.Lon
       // Each term at its limit and one step past: the offer asks a 0.05 ERG reserve, a 130% floor and a 30-block oracle,
       // and takes units that may stay in for 262,800 blocks, of which 20,000 are left to maturity
       val limits = Seq("reserve" -> (4, w.Reserve, -1), "floor" -> (5, 13000L, -1), "oracle age" -> (8, 30L, -1), "oldest price" -> (8, 720L, 1),
-        "opening" -> (16, 10500L, -1), "auction floor" -> (17, 8000L, -1), "fall" -> (18, 360L, -1), "hold" -> (19, 1080L, -1),
-        "fallback" -> (20, 360L, -1), "cycle" -> (27, 242800L, 1))
+        "opening, under" -> (16, 11000L, -1), "opening, over" -> (16, 11000L, 1), "auction floor" -> (17, 8000L, -1), "halving" -> (18, 60L, -1),
+        "expiry" -> (19, 90L, -1), "fallback" -> (20, 90L, -1), "cycle" -> (27, 242800L, 1))
       limits.foreach { case (name, (index, limit, step)) => withClue(s"$name: ") {
         val (at, past) = (onTerms(w, w.terms.updated(index, limit)), onTerms(w, w.terms.updated(index, limit + step)))
         at._1.sold() should have size 1

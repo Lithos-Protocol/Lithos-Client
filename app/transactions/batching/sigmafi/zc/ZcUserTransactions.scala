@@ -13,6 +13,7 @@ import transactions.batching.sigmafi.SFPlan
 import work.lithos.mutations.{Contract, InputUTXO, Token, TxBuilder, UTXO}
 
 import java.nio.charset.StandardCharsets.UTF_8
+import scala.collection.JavaConverters._
 
 /**
  * The ZC transactions this wallet makes, at the input and output positions and context variables of the reference
@@ -28,7 +29,8 @@ import java.nio.charset.StandardCharsets.UTF_8
  *   repay                            IN  bond, [auth], wallet...   OUT settlement, collateral back, [change], fee
  *   extinguish                       IN  bond, auth, [wallet...]   OUT one sweep, fee              (3 units burned)
  *   recollateralize                  IN  bond, auth, wallet...     OUT successor, [change], fee
- *   liquidate, buy collateral        IN  bond, [wallet...]         OUT settlement, [borrower], [change], fee
+ *   liquidate                        IN  bond, [wallet...]         OUT settlement, [borrower], [change], fee
+ *   buy part of a loan's sale        IN  settlement, wallet...     OUT settlement, [borrower], [change], fee
  *   claim a unit                     IN  settlement..., wallet...  OUT one sweep, fee              (3 units burned)
  *   claim shares                     IN  vault, wallet...          OUT payout, [vault], [change], fee
  *   mint shares                      IN  request, [wallet...]      OUT shares, vault, [change], fee
@@ -218,9 +220,24 @@ object ZcUserTransactions {
     val missing = named.foldLeft(Vector.empty[Contract]) { (acc, c) =>
       if (present.contains(c.ergoTreeHex) || acc.exists(_.ergoTreeHex == c.ergoTreeHex)) acc else acc :+ c
     }
-    if (missing.isEmpty || inputs.isEmpty) inputs
-    else inputs.head.withCtxVar(DisclosureVar, bytesList(missing.map(_.ergoTree.bytes))) +: inputs.tail
+    // Any input may carry it: a LithosDex pool reads the same variable
+    val at = inputs.indexWhere(!_.ctxVars.exists(_.getId == DisclosureVar))
+    if (missing.isEmpty || at < 0) inputs
+    else inputs.updated(at, wired(inputs(at).withCtxVar(DisclosureVar, bytesList(missing.map(_.ergoTree.bytes)))))
   }
+
+  /**
+   * `in` with its context variables in the order a transaction's JSON lists them. The node reads up to four in that order, and the
+   * transaction's id covers it.
+   */
+  private[zc] def wired(in: InputUTXO): InputUTXO =
+    if (in.ctxVars.size < 2) in
+    else {
+      val order = new java.util.HashMap[String, Integer](in.ctxVars.size)
+      in.ctxVars.foreach(v => order.put(v.getId.toString, 0))
+      val byId = in.ctxVars.map(v => v.getId.toString -> v).toMap
+      in.setCtxVars(order.keySet.asScala.toSeq.map(byId): _*)
+    }
 
   /** Takes `box` back: `auth`, a box at the creator's script, authorizes it, and both go to `refundTo` less the fee. */
   def cancel(ctx: BlockchainContext, wallet: NodeWallet, box: InputUTXO, auth: InputUTXO, refundTo: Contract): UnsignedTransaction = {
@@ -361,19 +378,26 @@ object ZcUserTransactions {
   }
 
   /**
-   * What a default pays: the bond vault with the asset's two units, `vaultErg` and `proceeds`, tagged R4 the bond and
-   * R5 1, then `back` to the borrower when anything is due, tagged with the bond. An output under its size minimum is
-   * raised to it, out of the fee reserve whoever runs the liquidation would keep.
+   * What a default pays at `height`: the bond vault with the asset's two units, tagged R4 the bond and R5 1. Either it gets the lender's
+   * part, and the borrower what is due to them, tagged with the bond, or all the collateral, with the sale rule and its terms in R6 to
+   * R8. An output under its size minimum is raised to it, out of the fee reserve whoever runs the liquidation would keep.
    */
-  def defaultOutputs(ctx: BlockchainContext, bond: ZcBond, vaultErg: Long, proceeds: Seq[NodeAsset],
-                     back: Option[(Long, Seq[NodeAsset])], borrower: Option[Contract]): Seq[UTXO] = {
+  def defaultOutputs(ctx: BlockchainContext, bond: ZcBond, does: ZcLiquidation, borrower: Option[Contract], height: Int): Seq[UTXO] = {
     def held(ts: Seq[NodeAsset]) = ts.map(t => token(t.tokenId, t.amount))
-    val vault = UTXO(script(ZcKind.BondVault, None), MinBox, token(bond.asset, 2L) +: held(proceeds),
-      Seq(bytes(bond.boxId), byte(1.toByte)))
-    ZcSizing.sized(ctx, vault, vaultErg) +: back.toSeq.map { case (erg, tokens) =>
-      val to = borrower.getOrElse(throw new IllegalArgumentException(
-        s"bond ${bond.boxId} owes its borrower the excess, and does not disclose their script"))
-      ZcSizing.sized(ctx, UTXO(to, MinBox, held(tokens), Seq(bytes(bond.boxId))), erg)
+    def vault(nano: Long, proceeds: Seq[NodeAsset], sale: Seq[ErgoValue[_]] = Seq.empty): UTXO = ZcSizing.sized(ctx,
+      UTXO(script(ZcKind.BondVault, None), MinBox, token(bond.asset, 2L) +: held(proceeds),
+        Seq(bytes(bond.boxId), byte(1.toByte)) ++ sale, Some(height)), nano)
+    does match {
+      case ZcStartSale(start, _) =>
+        val terms = ZcBondTerms.of(bond)
+        Seq(vault(bond.collateralErg, bond.collateral, Seq(bytes(ZcContracts.expression(sigmafi.zc.ZcExpression.VaultSale, None).hash),
+          longs(Seq(bond.repayment, start, height.toLong, ZcSalePricing.Whole, ZcRules.ownHeld(terms).toLong)),
+          bytes(bond.borrowerHash + bond.market.tokenId.getOrElse("")))))
+      case s: ZcSettleNow => vault(s.vaultErg, s.proceeds) +: s.back.toSeq.map { case (erg, tokens) =>
+        val to = borrower.getOrElse(throw new IllegalArgumentException(
+          s"bond ${bond.boxId} owes its borrower the excess, and does not disclose their script"))
+        ZcSizing.sized(ctx, UTXO(to, MinBox, held(tokens), Seq(bytes(bond.boxId)), Some(height)), erg)
+      }
     }
   }
 
@@ -386,48 +410,26 @@ object ZcUserTransactions {
   }
 
   /**
-   * Liquidates `bond` as `settle` divides it: the vault at OUTPUTS(0) and the borrower's part, when there is one, at
-   * OUTPUTS(1). What is left of the fee reserve pays whoever runs it. An early liquidation reads `oracle`.
+   * Liquidates `bond` at `height`: the vault at OUTPUTS(0) and the borrower's part, when one is due at once, at OUTPUTS(1). What is
+   * left of the fee reserve pays whoever runs it. An early liquidation reads `oracle`. A sale names the borrower's script, so it is
+   * disclosed to whoever buys.
    */
-  def liquidate(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, settle: ZcSettleNow, borrower: Option[Contract],
-                oracle: Option[InputUTXO]): ZcSpend =
-    ZcSpend(Seq(defaultInput(bond, input, 0, settle.back.isDefined)),
-      defaultOutputs(ctx, bond, settle.vaultErg, settle.proceeds, settle.back, borrower), dataInputs = oracle.toSeq)
-
-  /** Whether a sale at `sale`'s price leaves the borrower an output: ERG due under a box minimum goes to the vault. */
-  def saleBack(market: ZcMarket, sale: ZcOnSale): Boolean =
-    if (market.tokenId.isEmpty) sale.due >= MinBox else sale.due > 0L
-
-  /**
-   * Buys matured `bond`'s collateral at `sale`'s price, in the loan's currency: the vault gets the debt at OUTPUTS(0) and
-   * the borrower the rest at OUTPUTS(1). All the collateral and the fee reserve reach this wallet as change, any of the
-   * loan's currency among it paying part of the price.
-   */
-  def buyCollateral(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, sale: ZcOnSale,
-                    borrower: Option[Contract]): ZcSpend = {
-    val (in, outputs) = collateralPurchase(ctx, bond, input, sale, borrower, 0)
-    ZcSpend(Seq(in), outputs)
-  }
-
-  /** `bond` as a purchase at `sale`'s price spends it, and the outputs it requires, the vault at output `at`. */
-  def collateralPurchase(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, sale: ZcOnSale, borrower: Option[Contract],
-                         at: Int): (InputUTXO, Seq[UTXO]) = {
-    val hasBack = saleBack(bond.market, sale)
-    val outputs = bond.market.tokenId match {
-      case None => defaultOutputs(ctx, bond, if (hasBack) sale.debt else sale.price, Seq.empty,
-        if (hasBack) Some(sale.due -> Seq.empty) else None, borrower)
-      case Some(id) => defaultOutputs(ctx, bond, MinBox, Seq(NodeAsset(id, sale.debt)),
-        if (hasBack) Some(MinBox -> Seq(NodeAsset(id, sale.due))) else None, borrower)
-    }
-    (defaultInput(bond, input, at, hasBack), outputs)
+  def liquidate(ctx: BlockchainContext, bond: ZcBond, input: InputUTXO, does: ZcLiquidation, borrower: Option[Contract],
+                oracle: Option[InputUTXO], height: Int): ZcSpend = {
+    val outputs = defaultOutputs(ctx, bond, does, borrower, height)
+    ZcSpend(Seq(defaultInput(bond, input, 0, outputs.size > 1)), outputs, dataInputs = oracle.toSeq, named = borrower.toSeq)
   }
 
   // ─── claims ────────────────────────────────────────────────────────────────
 
-  /** Claims every settlement box of `asset` with the unit the wallet adds; all of the asset burns, everything else to `to`. */
-  def claimUnit(asset: String, settlements: Seq[InputUTXO], to: Contract): ZcSpend = {
-    val locked = settlements.flatMap(_.tokens).filter(_.id.toString == asset).map(_.amount).sum
-    ZcSpend(settlements, Seq.empty, burn = Seq(token(asset, locked + 1L)), sweep = Some(to))
+  /**
+   * Claims every settlement box of `asset` at `height` with the unit the wallet adds; all of the asset burns, everything else to `to`.
+   * One still on sale is taken as it is, once its price is down to the debt.
+   */
+  def claimUnit(asset: String, settlements: Seq[(ZcSettlement, InputUTXO)], to: Contract, height: Long): ZcSpend = {
+    val inputs = settlements.map { case (s, in) => ZcPartTransactions.collecting(s, in, height) }
+    val locked = inputs.flatMap(_.tokens).filter(_.id.toString == asset).map(_.amount).sum
+    ZcSpend(inputs, Seq.empty, burn = Seq(token(asset, locked + 1L)), sweep = Some(to))
   }
 
   /**
@@ -492,14 +494,21 @@ object ZcUserTransactions {
 
   /**
    * Pulls a settled bond into the share vault holding its unit, at `height`: the vault takes the settlement's proceeds,
-   * all 3 bond units burn, and the pull fee, less the miner fee, is change. A liquidated Dutch vault opens an auction
-   * when some lot item is thinner than its in-kind threshold: the floor auction (state 1) when it holds less currency
-   * than the floor, else an excess auction (state 4) when the opening is above zero.
+   * all 3 bond units burn, and the pull fee, less the miner fee, is change. A settlement still on sale can be pulled once its price is
+   * down to the debt. What a default left a Dutch vault opens an auction when some lot item is thinner than its in-kind
+   * threshold: the floor auction (state 1) when it holds less currency than the floor, else an excess auction (state 4) when the
+   * opening is above zero.
    */
-  def pull(v: ZcShareVault, input: InputUTXO, source: ZcSettlement, sourceInput: InputUTXO, height: Long): ZcSpend = {
-    val value = Math.addExact(v.box.value, source.box.value) - v.pullFee
+  def pull(ctx: BlockchainContext, v: ZcShareVault, input: InputUTXO, source: ZcSettlement, sourceInput: InputUTXO, height: Long): ZcSpend = {
     val proceeds = source.proceeds.map(t => token(t.tokenId, t.amount))
     val supply = Seq(bytes(v.bondAsset), longs(Seq(v.shares, v.outstanding, v.pullFee)))
+    val box = UTXO(contract(v), MinBox, token(v.shareId, v.shares + 1L) +: proceeds)
+    val fixed = v.auction.take(ZcBoxes.FixedAuction)
+    // The most registers a pull writes, as the currency an ERG vault holds is one of them and has to be known first
+    val largest = if (!v.dutch) supply :+ byte(1.toByte)
+      else supply ++ Seq(byte(1.toByte), longs(fixed.updated(6, height) ++ Seq(ZcSalePricing.Whole, Long.MaxValue)),
+        raw(v.currency.getOrElse(Array.emptyByteArray)))
+    val value = ZcSizing.sized(ctx, box.setRegs(largest: _*), Math.addExact(v.box.value, source.box.value) - v.pullFee).value
     val regs =
       if (!v.dutch) supply :+ byte((if (source.liquidated) 1 else 0).toByte)
       else {
@@ -514,42 +523,11 @@ object ZcUserTransactions {
         val thin = lotTokens.exists(_.amount < threshold) || (currency.isDefined && lotErg < threshold)
         val sells = source.liquidated && hasLot && thin
         val state: Byte = if (!source.liquidated) 0 else if (sells && short) 1 else if (sells && v.auction(1) > 0L) 4 else 2
-        val began = if (state == 1 || state == 4) height else 0L
-        supply ++ Seq(byte(state), longs(v.auction.updated(6, began)), raw(v.currency.getOrElse(Array.emptyByteArray)))
+        val auction = if (state == 1 || state == 4) fixed.updated(6, height) ++ Seq(ZcSalePricing.Whole, held) else fixed
+        supply ++ Seq(byte(state), longs(auction), raw(v.currency.getOrElse(Array.emptyByteArray)))
       }
-    val next = UTXO(contract(v), value, token(v.shareId, v.shares + 1L) +: proceeds, regs)
-    ZcSpend(Seq(input.withCtxVar(0.toByte, int(0)), sourceInput), Seq(next), burn = Seq(token(v.bondAsset, 3L)))
-  }
-
-  /**
-   * Buys a Dutch vault's lot at `height`, marking it sold (state 2). A floor auction: bring the currency up to the
-   * target, and take the whole lot. An excess auction: add its price, and take only the thin items. What the buyer
-   * takes reaches this wallet as change.
-   */
-  def buyFromVault(ctx: BlockchainContext, v: ZcShareVault, input: InputUTXO, height: Long): ZcSpend = {
-    val before = ZcRules.currencyHeld(v)
-    val after =
-      if (ZcRules.excessAuction(v)) Math.addExact(before, ZcRules.excessPrice(v, height).getOrElse(
-        throw new IllegalArgumentException("the excess auction's price reached zero")))
-      else math.max(ZcRules.lotTarget(v, height).getOrElse(
-        throw new IllegalArgumentException("the auction's target is past a Long")), before)
-    ZcSpend(Seq(input.withCtxVar(0.toByte, int(0))), Seq(soldVault(ctx, v, input, after)))
-  }
-
-  /**
-   * `v` marked sold (state 2) once its currency stands at `after`, keeping only its five registers. An ERG vault holds
-   * `after`; a token vault holds `after` of its currency and only its size minimum in ERG, unless the sale keeps the
-   * vault's ERG. What else it held goes to the buyer.
-   */
-  def soldVault(ctx: BlockchainContext, v: ZcShareVault, input: InputUTXO, after: Long): UTXO = {
-    val regs = input.registers.take(v.schemaRegisters).updated(2, byte(2.toByte))
-    val kept = ZcRules.keptBySale(v).map(t => token(t.tokenId, t.amount))
-    val reserve = token(v.shareId, v.shares + 1L)
-    ZcRules.vaultCurrency(v) match {
-      case None => ZcSizing.sized(ctx, UTXO(contract(v), MinBox, reserve +: kept, regs), after)
-      case Some(id) => ZcSizing.sized(ctx, UTXO(contract(v), MinBox, Seq(reserve, token(id, after)) ++ kept, regs),
-        if (ZcRules.saleKeepsErg(v)) v.box.value else MinBox)
-    }
+    ZcSpend(Seq(input.withCtxVar(0.toByte, int(0)), ZcPartTransactions.collecting(source, sourceInput, height)),
+      Seq(box.setRegs(regs: _*).setValue(value)), burn = Seq(token(v.bondAsset, 3L)))
   }
 
   // ─── wraps ─────────────────────────────────────────────────────────────────

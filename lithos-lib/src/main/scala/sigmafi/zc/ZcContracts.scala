@@ -105,6 +105,8 @@ sealed abstract class ZcExpression(val name: String, val perMarket: Boolean) {
 }
 
 object ZcExpression {
+  /** Sells a defaulted loan's collateral out of its lender's vault, which names it only while it sells. */
+  case object VaultSale extends ZcExpression("VaultSale", false)
   case object AuctionLiquidation extends ZcExpression("AuctionLiquidation", false)
   case object OracleLiquidation extends ZcExpression("ERG_SigUSD_Liquidation", false)
   case object CollateralPolicy extends ZcExpression("ERG_SigUSD_CollateralPolicy", true)
@@ -128,7 +130,7 @@ object ZcExpression {
   /** The unit rule a lend offer names to buy units of a series on those defaults, run in place of its collateral policy. */
   case object SeriesUnitClaim extends ZcExpression("UnitClaim", true)
 
-  val standard: Seq[ZcExpression] = Seq(AuctionLiquidation, OracleLiquidation, CollateralPolicy, FillGuard,
+  val standard: Seq[ZcExpression] = Seq(VaultSale, AuctionLiquidation, OracleLiquidation, CollateralPolicy, FillGuard,
     YieldOrderPricing, YieldAskPricing, GuardedYieldPricing, CurveOrderPricing)
   val series: Seq[ZcExpression] = Seq(SeriesFillPrimary, SeriesBuySecondary, SeriesDepositRedeem, SeriesSweepSlots,
     SeriesRefresh, SeriesRefillErg, SeriesRenew, SeriesCurvePricing, SeriesAuctionSettlement, SeriesUnitClaim)
@@ -137,8 +139,11 @@ object ZcExpression {
   def named(name: String): Option[ZcExpression] = all.find(_.name == name)
 }
 
-/** One pinned box contract: its kind, its market (None when shared) and its tree. */
-final case class ZcScript(kind: ZcKind, market: Option[ZcMarket], contract: Contract) {
+/**
+ * One pinned box contract: its kind, its market (None when shared) and its tree. `earlier` marks one this client reads and
+ * spends, but makes no box under.
+ */
+final case class ZcScript(kind: ZcKind, market: Option[ZcMarket], contract: Contract, earlier: Boolean = false) {
   val ergoTreeHex: String = contract.ergoTreeHex
   /** What another contract pins, and what a box's script-hash register holds for a script. */
   val treeHash: String = Hex.toHexString(Blake2b256.hash(contract.propBytes))
@@ -166,7 +171,7 @@ object ZcContracts {
   final val Resource = "sigmafi/zc/contracts.tsv"
   /** Copy of `src/main/resources/zc-series/contracts.tsv`. */
   final val SeriesResource = "sigmafi/zc/series-contracts.tsv"
-  final val PinnedCommit = "a9682e5"
+  final val PinnedCommit = "66ca678"
 
   /** The SigUSD token: the SigUSD market's repayment asset. */
   final val SigUsdId = "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04"
@@ -206,13 +211,28 @@ object ZcContracts {
   /** Every pinned box contract: six shared, eight in each market with an oracle, four in each other, then the series'. */
   lazy val scripts: Seq[ZcScript] = lines.flatMap(l => ZcKind.named(l.name).map(k => ZcScript(k, l.market, Contract(l.tree))))
 
-  /** Every pinned expression: two shared, then those of each market with an oracle. */
+  /**
+   * The bond vault of clients up to 1.1.1, where every loan they made settles. It sells nothing, so whoever holds the unit
+   * collects at any time.
+   */
+  lazy val earlierVault: ZcScript = ZcScript(ZcKind.BondVault, None, Contract(tree(EarlierVaultTree)), earlier = true)
+
+  private final val EarlierVaultTree =
+    "1bed020d0400040001000580dac4090580897a0580897a04c0944004d00f05000500050005000500d804d601e30904d602db6308a7d6" +
+    "03b27202730000d6048c72030195e67201d801d605e4720195ec8f72057301927205b1a5d17302d805d606b2a5720500d6078cc77206" +
+    "01d608c1a7d6099972087303d60a958f7208730472087305d1edededededededed8f8cc7a70199a3730691720799a37307907207a393" +
+    "c27206c2a792c1720695917209720a7209720a93db63087206720293e4c67206040ee4c6a7040e93e4c672060502e4c6a70502efe6c6" +
+    "7206060ed1ed91dad901050eb0a47308d9010741639a8c720701b0db63088c7207027309d90109414d0ed802d60b8c720902d60c8c72" +
+    "090195938c720b0172059a720c8c720b02720c0172048c72030293dad901050eb0a5730ad9010741639a8c720701b0db63088c720702" +
+    "730bd90109414d0ed802d60b8c720902d60c8c72090195938c720b0172059a720c8c720b02720c017204730c"
+
+  /** Every pinned expression: three shared, then those of each market with an oracle. */
   lazy val expressions: Seq[ZcExpr] = lines.flatMap { l =>
     ZcExpression.named(l.name).map(e => ZcExpr(e, l.market, Contract(l.tree).valueBytes))
   }
 
   private lazy val byTree: Map[String, ZcScript] = {
-    val all = scripts.map(s => s.ergoTreeHex -> s)
+    val all = (scripts :+ earlierVault).map(s => s.ergoTreeHex -> s)
     require(all.map(_._1).distinct.size == all.size, "two ZC pins share a tree")
     all.toMap
   }
@@ -249,7 +269,8 @@ object ZcContracts {
 
   /**
    * Each contract's template hash with its kind. Every market of one kind shares the template, so a scan by template
-   * takes one read per kind, and each box found is then told apart by its exact tree.
+   * takes one read per kind, and each box found is then told apart by its exact tree. The bond vault has two.
    */
-  lazy val templates: Seq[(ZcKind, String)] = ZcKind.all.map(k => k -> scripts.find(_.kind == k).get.templateHash)
+  lazy val templates: Seq[(ZcKind, String)] = ZcKind.all.map(k => k -> scripts.find(_.kind == k).get.templateHash) :+
+    (ZcKind.BondVault -> earlierVault.templateHash)
 }

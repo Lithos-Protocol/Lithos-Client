@@ -58,29 +58,47 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       (if (kind != ZcRule.Oracle) Json.obj()
        else oracleTerms(market, payload).fold(Json.obj()) { case (ratio, age) => Json.obj("ratioBps" -> ratio, "oracleAge" -> age) }) ++
       (if (kind == ZcRule.Other) Json.obj()
-       else Json.obj("auctionOpeningBps" -> auctionOpening(ZcBondTerms(market, 1L, 0L, payload, liqHash, 0L, Seq.empty, 0L, 0L))))
+       else Json.obj("auctionOpeningBps" -> saleStart(ZcBondTerms(market, 1L, 0L, payload, liqHash, 0L, Seq.empty, 0L, 0L))))
   }
 
   /**
-   * What the bond's rule allows in a transaction sent now: nothing yet (`notDue`), a buyer (`forSale`, with the price
-   * now), or a settlement anyone may send (`ready`). `debt` is what the lender is owed, `toBorrower` what comes back to
-   * the borrower, and `saleEnds` the last height the collateral can be bought at a price above the debt.
+   * What the bond's rule allows in a transaction sent now: nothing yet (`notDue`), or a liquidation anyone may send (`ready`). That
+   * puts the collateral on sale (`startsSale`, from `saleStartBps`), or when it needs no buyer divides it between `toLender` and
+   * `toBorrower`. `debt` is what the lender is owed.
    */
   def liquidationJson(b: ZcBondTerms): JsObject = {
     val h = height
-    val debt = Json.obj("debt" -> str(debtOf(b.repayment)), "from" -> b.maturity, "saleEnds" -> (b.maturity + AuctionBlocks - 1L))
+    val debt = Json.obj("debt" -> str(debtOf(b.repayment)), "from" -> b.maturity)
     liquidationFor(b, h, h + 1L, oracle) match {
       case Left(why) => Json.obj("state" -> "notDue", "reason" -> why) ++ debt
-      case Right((sale: ZcOnSale, _)) => Json.obj("state" -> "forSale", "market" -> b.market.name, "price" -> str(sale.price),
-        "toBorrower" -> (b.market.tokenId match {
-          case None => collateral(sale.due, Seq.empty)
-          case Some(id) => collateral(0L, Seq(NodeAsset(id, sale.due)).filter(_.amount > 0L))
-        })) ++ debt
-      case Right((s: ZcSettleNow, reads)) => Json.obj("state" -> "ready", "early" -> reads.isDefined, "whole" -> s.whole,
-        "toLender" -> collateral(s.vaultErg, s.proceeds),
-        "toBorrower" -> s.back.fold(collateral(0L, Seq.empty)) { case (erg, ts) => collateral(erg, ts) }) ++ debt
+      case Right((does, reads)) => Json.obj("state" -> "ready", "early" -> reads.isDefined) ++ (does match {
+        case s: ZcStartSale => Json.obj("startsSale" -> true, "saleStartBps" -> s.start, "whole" -> false,
+          "toLender" -> collateral(b.collateralErg, b.collateral), "toBorrower" -> collateral(0L, Seq.empty))
+        case s: ZcSettleNow => Json.obj("startsSale" -> false, "whole" -> s.whole, "toLender" -> collateral(s.vaultErg, s.proceeds),
+          "toBorrower" -> s.back.fold(collateral(0L, Seq.empty)) { case (erg, ts) => collateral(erg, ts) })
+      }) ++ debt
     }
   }
+
+  /** Whether anyone can put `b`'s collateral on sale in a transaction sent now. */
+  def startsSale(b: ZcBondTerms): Boolean = liquidationFor(b, height, height + 1L, oracle).toOption.exists { case (does, _) => does.isInstanceOf[ZcStartSale] }
+
+  /**
+   * Collateral on sale now. `priceNow` buys everything left of `lot`, and `needed` is what one purchase pays at most by default: it ends
+   * a loan's sale, or takes all of another. `left` counts what is unsold in billionths of the original lot. Prices are null when nothing can
+   * be bought at this height.
+   */
+  def saleJson(s: ZcPartSale): JsObject = Json.obj("market" -> s.market.name, "priceNow" -> s.all(height).map(p => str(p.pay)),
+    "needed" -> s.last(height).map(p => str(p.pay)), "left" -> s.left, "inParts" -> (s.open(height) && s.divides(height)),
+    "lot" -> collateral(s.lotErg, s.lot), "raised" -> str(s.held)) ++ (s match {
+      case l: ZcLoanSale => Json.obj("debt" -> str(l.terms.debt), "startBps" -> l.terms.start, "start" -> l.terms.began, "downAt" -> l.terms.downAt)
+      case v: ZcVaultAuction => Json.obj("start" -> v.record.auction(6), "ends" -> claimableFrom(v.record))
+      case p: ZcSlotAuction => Json.obj("start" -> p.record.start, "ends" -> ZcSeriesMath.auctionEnd(p.record))
+    })
+
+  /** Whether whoever holds the unit can collect `v` at this height: `ready`, `onSale` until then, or `atDebt` while a sale goes on. */
+  def vaultState(v: ZcSettlement): String =
+    if (v.state == ZcVaultState.Plain) "ready" else if (v.collectable(height)) "atDebt" else "onSale"
 
   private def yieldJson(l: YieldLine): JsObject = Json.obj("h0" -> l.start, "y0" -> l.startBps, "h1" -> l.end, "y1" -> l.endBps)
 
@@ -422,9 +440,13 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       val v = s.record
       Json.obj("assetId" -> asset, "stateBoxId" -> v.boxId, "state" -> (if (v.liquidated) "liquidated" else "repaid"),
         "settledBondBoxId" -> v.bondBoxId, "origin" -> originJson, "pending" -> s.pending,
-        "settlement" -> Json.obj("vaultBoxId" -> v.boxId, "kind" -> (if (v.liquidated) "liquidated" else "repaid"),
-          "nanoErg" -> str(v.box.value), "tokens" -> tokens(v.proceeds)),
-        "checks" -> Seq(originCheck).map(c => Json.obj("key" -> c.key, "ok" -> c.ok, "detail" -> c.detail)))
+        "settlement" -> (Json.obj("vaultBoxId" -> v.boxId, "kind" -> (if (v.liquidated) "liquidated" else "repaid"),
+          "nanoErg" -> str(v.box.value), "tokens" -> tokens(v.proceeds), "state" -> vaultState(v)) ++
+          v.collectableFrom.fold(Json.obj())(from => Json.obj("collectableFrom" -> from)) ++
+          v.sale.fold(Json.obj())(t => Json.obj("sale" -> saleJson(ZcLoanSale(v, t))))),
+        "checks" -> Seq(originCheck).map(c => Json.obj("key" -> c.key, "ok" -> c.ok, "detail" -> c.detail))) ++
+        v.sale.fold(Json.obj())(t => Json.obj("market" -> t.market.name, "repayment" -> str(t.repayment), "borrowerHash" -> t.borrowerHash,
+          "mine" -> known.mine(t.borrowerHash), "borrowedByMe" -> known.mine(t.borrowerHash)))
     })
   }
 
@@ -447,9 +469,10 @@ final class ZcJson(matcher: ZcMatcher, known: ZcKnown) {
       "borrowedByMe" -> book.bonds.get(v.bondAsset).exists(b => known.mine(b.record.borrowerHash)),
       "type" -> (if (!v.dutch) "plain" else if (v.auction.lift(5).contains(Long.MaxValue)) "dutch" else "selective"),
       "shareCount" -> str(v.shares), "decimals" -> 6, "auction" -> auction,
-      "vault" -> Json.obj("boxId" -> v.boxId, "contract" -> v.script.kind.name, "state" -> v.state.map(_.toInt),
+      "vault" -> (Json.obj("boxId" -> v.boxId, "contract" -> v.script.kind.name, "state" -> v.state.map(_.toInt),
         "pulled" -> !v.holding, "outstanding" -> str(v.outstanding), "nanoErg" -> str(v.box.value),
-        "tokens" -> tokens(v.box.assets.drop(1)), "auctionStart" -> v.auction.lift(6).filter(_ > 0L), "pending" -> open.pending),
+        "tokens" -> tokens(v.box.assets.drop(1)), "auctionStart" -> v.auction.lift(6).filter(_ > 0L), "pending" -> open.pending) ++
+        ZcPartSale.of(v).fold(Json.obj())(s => Json.obj("sale" -> saleJson(s)))),
       "minLot" -> repayment.filter(_ > 0L).map(r => ((BigInt(v.shares) + r - 1) / r).max(BigInt(1)).toString),
       "checks" -> (Seq(
         ZcCheck("origin", if (mint.isEmpty) None else Some(claim.isRight), claim.fold(identity, _ => "a standard share mint")),

@@ -200,7 +200,7 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
                      held: Option[Set[String]] = Some(Set.empty), pending: ArbPending = ArbPending.Empty, slots: Int = 10,
                      proven: Boolean = true, refused: String => Unit = _ => ()): Vector[CandidateBundle] = {
     val index = ArbDiscovery.index(H - 1, venues).copy(parsed = venues.map(v => v.nft -> v).toMap)
-    val zc = ArbCycles.ZcArbContext(w.book(H - 1, o, p), resolving(w, proven), maxBundles = 5, maxCost = 10 * Erg,
+    val zc = ArbCycles.ZcArbContext(w.book(H - 1, o, p), resolving(w, proven), maxTxs = 60, maxCost = 10 * Erg,
       minProfit = MinBox, minLegProceeds = 100000L, onRefuse = refused, heldSeries = held)
     ArbCycles.build(w.ctx, wallet, index, basis, None, Seq.empty, MinBox, H, slots, maxIn = 0L, minProfit = MinBox,
       profitTo = wallet.contract, selectUntil = Deadline.now + 10.seconds, buildUntil = Deadline.now + 10.seconds,
@@ -391,14 +391,15 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
   // ─── collateral bought with what it sells for ────────────────────────────
 
   private val (tokenA, tokenB) = ("aa" * 32, "bb" * 32)
-  /** A share vault auctioning `tokens` for 90 ERG at H, which nobody else has to be found for. */
+  /** A share vault auctioning `tokens` for 80 ERG at H, which nobody else has to be found for. */
   private def forSale(w: ZcSeriesWorld, n: Int, tokens: (String, Long)*): NodeBox = forSaleIn(w, n, "", 100 * Erg, tokens: _*)
   private def forSaleIn(w: ZcSeriesWorld, n: Int, currency: String, repayment: Long, tokens: (String, Long)*): NodeBox = {
     import ZcFixtures.{byte, bytes, longs}
     val shares = ZcPricing.ShareCount
     val in = UTXO(ZcContracts.script(sigmafi.zc.ZcKind.DutchAuctionVault, None).contract, 3000000L,
       (("5" + f"$n%063x") -> (shares + 1L)) +: tokens map { case (id, amount) => work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(id), amount) },
-      Seq(bytes("66" * 32), longs(shares, shares, 5000000L), byte(1), longs(repayment, 10000L, 9000L, 100L, 5000L, Long.MaxValue, H - 200L), bytes(currency)),
+      Seq(bytes("66" * 32), longs(shares, shares, 5000000L), byte(1), longs(repayment, 11000L, 8000L, 60L, 5000L, Long.MaxValue, H - 200L,
+        ZcSalePricing.Whole, if (currency.isEmpty) 3000000L else 0L), bytes(currency)),
       Some(H - 100)).toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create(f"d$n%063x"), 0)
     ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
   }
@@ -445,6 +446,25 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     // One whose later sale is refused has still been bought
     purchases(live, tx => if (tx.spentIds(b.box.boxId)) EngineBroadcast.Rejected else EngineBroadcast.Accepted)._2 shouldBe empty
     purchases(live, settings = s => s.copy(collateralArb = s.collateralArb.copy(broadcast = false)))._1 shouldBe empty
+  }
+
+  it should "sell one lot in parts through pools that cannot share a transaction, each part on the box the last one left" in world() { w =>
+    def pool(n: Int) = { val box = nativePool(w.ctx, arbId(n), tokenA, 1000 * Erg, 1000000L); ArbPoolEntry(ErgoDexArbPool(ErgoDexPool.parse(box).get), box) }
+    val pools = Seq(pool(11), pool(12), pool(13))
+    // 800 ERG for what a pool of 1,000 ERG a side would pay 600 for
+    val sale = forSaleIn(w, 1, "", 1000 * Erg, tokenA -> 1500000L)
+    val (sent, refused) = purchases(new Live(w, (pools.map(_.box) :+ sale).map(_ -> (H - 90)): _*))
+    refused shouldBe empty
+    sent should have size 3
+    sent.map(tx => pools.map(_.box.boxId).filter(tx.spentIds)).foreach(_ should have size 1)
+    sent.flatMap(tx => pools.map(_.box.boxId).filter(tx.spentIds)).toSet should have size 3
+    val vaults = sale.boxId +: sent.map(tx => ZcBatchTransactions.nodeBoxOf(tx.signed.getOutputsToSpend.get(2), tx.txId, 2)).map { b =>
+      ZcBoxes.read(b).collect { case v: ZcShareVault => v.state shouldBe Some(1.toByte) } shouldBe defined
+      b.boxId
+    }
+    sent.zip(vaults).foreach { case (tx, vault) => tx.spentIds should contain(vault) }
+    // No box of the wallet's in any of them, and each a gain of its own
+    sent.foreach { tx => tx.spentIds should have size 2; tx.feeBox.get.value should be > Erg }
   }
 
   it should "go through a pool's unconfirmed box, unless told to use confirmed ones alone" in world() { w =>
@@ -759,22 +779,22 @@ class ZcSeriesRefillSpec extends TestKit(ActorSystem("zc-refill-spec", ArbStageS
     try probe.expectMsgType[BlockTxsReady](30.seconds).bundles finally system.stop(stage)
   }
 
-  /** A box under the slot script that no series made, its auction falling over `fall` blocks. */
-  private def handMade(w: ZcSeriesWorld, fall: Long): NodeBox = {
+  /** A box under the slot script that no series made, its auction's price halving in `halving` blocks. */
+  private def handMade(w: ZcSeriesWorld, halving: Long): NodeBox = {
     import ZcFixtures.{byte, bytes, longs}
     val in = UTXO(ZcContracts.script(sigmafi.zc.ZcKind.SeriesSlot, Some(ZcMarket.Erg)).contract, 2 * MinBox + 2000000L,
       Seq("ad" * 32, "ae" * 32).map(id => work.lithos.mutations.Token(org.ergoplatform.sdk.ErgoId.create(id), 1L)),
-      Seq(bytes(""), bytes(""), bytes(""), bytes("be" * 32 + "ab" * 32 + ZcSeries.standardRules(ZcMarket.Erg).settlement),
-        longs(Erg, Erg, 2000000L, 2000000L, 30000L, 9000L, fall, 1080L, 360L, H - 300L, 0L, 50000000L, Erg, 0L), byte(1)), Some(H - 100))
+      Seq(ZcSaleFixtures.counted(ZcSalePricing.Whole), ZcSaleFixtures.counted(0L), bytes(""), bytes("be" * 32 + "ab" * 32 + ZcSeries.standardRules(ZcMarket.Erg).settlement),
+        longs(Erg, Erg, 2000000L, 2000000L, 11000L, 8000L, halving, 90L, 90L, H - 60L, 0L, 50000000L, Erg, 0L), byte(1)), Some(H - 100))
       .toInput(w.ctx, org.ergoplatform.sdk.ErgoId.create("d6" * 32), 0)
     ZcBatchTransactions.nodeBoxOf(in.input, in.input.getTransactionId, 0)
   }
 
-  "A hand-made slot whose auction falls over no blocks" should "stop neither the arb stage nor the broadcast pass" in world() { w =>
+  "A hand-made slot whose auction halves in no blocks" should "stop neither the arb stage nor the broadcast pass" in world() { w =>
     val a = dex(w, 11, tokenA)
     val sale = forSale(w, 1, tokenA -> 200000L)
-    Seq(360L -> true, 0L -> false).foreach { case (fall, tracked) => withClue(s"falling over $fall: ") {
-      val slot = handMade(w, fall)
+    Seq(60L -> true, 0L -> false).foreach { case (halving, tracked) => withClue(s"halving in $halving: ") {
+      val slot = handMade(w, halving)
       val live = new Live(w, Seq(a.box, sale, slot).map(_ -> (H - 90)): _*)
       live.tracker.book.get.boxes.contains(slot.boxId) shouldBe tracked
       stageOffers(live).loneElement.members.loneElement.inputIds.toSet shouldBe Set(a.box.boxId, sale.boxId)

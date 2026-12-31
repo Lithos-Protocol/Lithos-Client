@@ -208,7 +208,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       settlement.box.value shouldBe Reserve + b.repayment
       out(repaid, 1).value shouldBe b.collateralErg
       val unit = input(ctx, out(fill, 0))
-      val claimed = sign(ctx, ZcUserTransactions.claimUnit(b.asset, Seq(input(ctx, settlement.box)), me), unit)
+      val claimed = sign(ctx, ZcUserTransactions.claimUnit(b.asset, Seq(settlement -> input(ctx, settlement.box)), me, ctx.getHeight), unit)
       claimed.getOutputsToSpend.asScala.flatMap(_.getTokens.asScala).map(_.getId.toString) should not contain b.asset
       claimed.getOutputsToSpend.get(0).getValue.longValue shouldBe settlement.box.value + unit.value - ZcUserTransactions.TxFee
     }
@@ -306,16 +306,32 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val h = ctx.getHeight.toLong
       val due = bond(ctx, "c4" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.AuctionLiquidation, h - 1000, h - 1, h.toInt - 1000)
       val b = read[ZcBond](nodeOf(due))
-      val signed = sign(ctx, ZcUserTransactions.liquidate(ctx, b, due, settling(b, h), Some(me), None), funds(ctx, Erg))
+      val signed = sign(ctx, ZcUserTransactions.liquidate(ctx, b, due, settling(b, h), Some(me), None, h.toInt), funds(ctx, Erg))
       val settled = read[ZcSettlement](out(signed, 0))
       settled.liquidated shouldBe true
-      // The lender gets the repayment and 5%, and the borrower what is left of the 3 ERG
-      settled.box.value shouldBe 2 * Erg + Erg / 10
-      out(signed, 1).value shouldBe 9 * Erg / 10
+      // The lender gets the repayment and 10%, and the borrower what is left of the 3 ERG
+      settled.box.value shouldBe 22 * Erg / 10
+      out(signed, 1).value shouldBe 8 * Erg / 10
       out(signed, 1).additionalRegisters.get(4) shouldBe Some(bytes(b.boxId).toHex)
       val early = bond(ctx, "c5" * 32, 3 * Erg, Seq.empty, 2 * Erg, ZcExpression.AuctionLiquidation, h - 1000, h + 100, h.toInt - 1000)
       an[Exception] should be thrownBy sign(ctx, ZcUserTransactions.liquidate(ctx, read[ZcBond](nodeOf(early)), early,
-        settling(b, h), Some(me), None), funds(ctx, Erg))
+        settling(b, h), Some(me), None, h.toInt), funds(ctx, Erg))
+    }
+  }
+
+  it should "put on sale what needs a buyer, naming its borrower for whoever ends the sale" in {
+    client.execute { ctx =>
+      val h = ctx.getHeight
+      val due = bond(ctx, "b4" * 32, Erg, Seq(token("b5" * 32, 50L)), 2 * Erg, ZcExpression.AuctionLiquidation, h - 1000, h - 1, h - 1000)
+      val b = read[ZcBond](nodeOf(due))
+      val spend = ZcUserTransactions.liquidate(ctx, b, due, ZcRules.liquidationOf(ZcBondTerms.of(b), h, None).toOption.get, Some(seller), None, h)
+      val signed = sign(ctx, spend, funds(ctx, Erg))
+      val sale = ZcPartSale.of(read[ZcSettlement](out(signed, 0))).get
+      (sale.whole(h), sale.missing, sale.lot) shouldBe ((BigInt(5 * Erg), Some(BigInt(12 * Erg / 10)), Seq(NodeAsset("b5" * 32, 50L))))
+      val disclosed = signed.asInstanceOf[org.ergoplatform.appkit.impl.SignedTransactionImpl].getTx.inputs
+        .flatMap(_.spendingProof.extension.values.get(ZcUserTransactions.DisclosureVar))
+      disclosed.map(_.value.asInstanceOf[sigma.Coll[sigma.Coll[Byte]]].toArray.toSeq.map(t => Hex.toHexString(t.toArray))) shouldBe
+        Seq(Seq(seller.ergoTreeHex))
     }
   }
 
@@ -328,7 +344,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val o = oracle(ctx, 465116279L, h.toInt - 5)
       ZcRules.belowOwnRatio(ZcBondTerms.of(b), 465116279L) shouldBe true
       read[ZcSettlement](out(sign(ctx, ZcUserTransactions.liquidate(ctx, b, under, settling(b, h, Some(465116279L)), None,
-        Some(o)), funds(ctx, Erg)), 0))
+        Some(o), h.toInt), funds(ctx, Erg)), 0))
         .liquidated shouldBe true
     }
   }
@@ -354,7 +370,7 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val b = read[ZcBond](out(fill, 1))
       val settlement = read[ZcSettlement](out(sign(ctx, ZcUserTransactions.repay(b, input(ctx, b.box), me, 0L, None),
         funds(ctx, 2 * Erg)), 0))
-      val pulled = read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(vault, input(ctx, vault.box), settlement,
+      val pulled = read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(ctx, vault, input(ctx, vault.box), settlement,
         input(ctx, settlement.box), h)), 0))
       pulled.holding shouldBe false
       pulled.box.value shouldBe vault.box.value + settlement.box.value - vault.pullFee
@@ -380,14 +396,14 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  "A Dutch share vault" should "mint against its live bond, open a floor auction on a thin liquidation, and sell it" in {
+  "A Dutch share vault" should "mint against its live bond, take what the loan's sale left at its debt, and sell that in parts" in {
     client.execute { ctx =>
       val h = ctx.getHeight.toLong
       val asset = "c7" * 32
       val thin = "c8" * 32
       val live = bond(ctx, asset, Erg, Seq(token(thin, 50L)), 100 * Erg, ZcExpression.AuctionLiquidation, h - 3000,
-        h - ZcPricing.AuctionBlocks, h.toInt - 3000)
-      val draft = ZcDrafts.shareRequestOf(Json.obj("vault" -> "selective", "openingBps" -> 10000, "floorBps" -> 9000))
+        h - 100L, h.toInt - 3000)
+      val draft = ZcDrafts.shareRequestOf(Json.obj("vault" -> "selective", "openingBps" -> 11000, "floorBps" -> 8000))
       val reqBox = ZcUserTransactions.shareRequestBox(asset, ZcMarket.Erg, draft.terms, auction = true,
         ZcMetadata.shares(ZcMarket.Erg, draft.auction, None), ownHash)
       val req = read[ZcShareRequest](posted(ctx, reqBox, funds(ctx, Erg, token(asset, 1L))))
@@ -398,19 +414,25 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       vault.dutch shouldBe true
       vault.auction.head shouldBe b.repayment
 
-      // Unsold through its maturity auction, so the whole collateral settles
-      val settlement = read[ZcSettlement](out(sign(ctx, ZcUserTransactions.liquidate(ctx, b, live, settling(b, h), None, None),
-        funds(ctx, Erg)), 0))
-      val pulled = read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(vault, input(ctx, vault.box), settlement,
+      // Its sale is down to the debt after 92 blocks, and nobody bought any of it
+      val settlement = new ZcSaleWorld(ctx, wallet, ctx.getHeight).loan(ZcMarket.Erg, b.repayment, Erg, Seq(thin -> 50L), since = 92L, asset = asset).record
+      val pulled = read[ZcShareVault](out(sign(ctx, ZcUserTransactions.pull(ctx, vault, input(ctx, vault.box), settlement,
         input(ctx, settlement.box), h)), 0))
       pulled.state shouldBe Some(1.toByte)
       ZcRules.auctionOpen(pulled) shouldBe true
-      val target = ZcRules.lotTarget(pulled, h).get
-      val sold = sign(ctx, ZcUserTransactions.buyFromVault(ctx, pulled, input(ctx, pulled.box), h), funds(ctx, target + Erg))
+      (pulled.auction(6), pulled.auction(7), pulled.auction(8)) shouldBe ((h, ZcSalePricing.Whole, pulled.box.value))
+      def buy(p: ZcPart) = sign(ctx, ZcPartTransactions.spend(ctx, p, input(ctx, p.sale.record.box), None, h.toInt), funds(ctx, p.pay + Erg))
+      val lot = ZcPartSale.of(pulled).get
+      // What the holders are short of 110%
+      lot.whole(h) shouldBe BigInt(110 * Erg - pulled.box.value)
+      val half = buy(lot.part(h, ZcSalePricing.Whole / 2).get)
+      val between = read[ZcShareVault](out(half, 0))
+      (between.state, between.box.assets.last) shouldBe ((Some(1.toByte), NodeAsset(thin, 25L)))
+      val sold = buy(ZcPartSale.of(between).get.last(h).get)
       val after = read[ZcShareVault](out(sold, 0))
       after.state shouldBe Some(2.toByte)
-      after.box.value shouldBe target
-      sold.getOutputsToSpend.asScala.exists(_.getTokens.asScala.exists(_.getId.toString == thin)) shouldBe true
+      after.box.value should (be >= 110 * Erg and be <= 110 * Erg + 1L)
+      sold.getOutputsToSpend.asScala.flatMap(_.getTokens.asScala).filter(_.getId.toString == thin).map(_.getValue.longValue).sum shouldBe 25L
     }
   }
 
@@ -442,11 +464,11 @@ class ZcLifecycleSpec extends AnyFlatSpec with Matchers {
       val vaultIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, Erg,
         Seq(token(share, ShareCount + 1L), token(thin, 50L)),
         Seq(bytes("ce" * 32), longs(ShareCount, ShareCount, 5000000L), ErgoValue.of(1.toByte),
-          longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, h - 10L), bytes(""), bytes("ab" * 200)), Some(h.toInt - 10)))
+          longs(2 * Erg, 11000L, 8000L, 60L, 180L, 100L, h - 10L, ZcSalePricing.Whole, Erg), bytes(""), bytes("ab" * 200)), Some(h.toInt - 10)))
       val vault = read[ZcShareVault](nodeOf(vaultIn))
       ZcRules.auctionOpen(vault) shouldBe true
-      val target = ZcRules.lotTarget(vault, h).get
-      val sold = sign(ctx, ZcUserTransactions.buyFromVault(ctx, vault, vaultIn, h), funds(ctx, target + Erg))
+      val p = ZcPartSale.of(vault).get.last(h).get
+      val sold = sign(ctx, ZcPartTransactions.spend(ctx, p, vaultIn, None, h.toInt), funds(ctx, p.pay + Erg))
       out(sold, 0).additionalRegisters.values.size shouldBe 5
       read[ZcShareVault](out(sold, 0)).state shouldBe Some(2.toByte)
     }

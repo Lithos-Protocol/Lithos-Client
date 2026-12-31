@@ -22,6 +22,16 @@ final case class ZcMarketBook(view: ZcView, orders: Vector[ZcOpen[ZcOrder]], ask
                               slots: Map[String, Vector[ZcOpen[ZcSeriesSlot]]],
                               seriesRequests: Vector[ZcOpen[ZcSeriesRequest]], seriesOrders: Vector[ZcOpen[ZcSeriesIntent]],
                               protectedOrders: Vector[ZcOpen[ZcSeriesProtected]]) {
+  /**
+   * Where the loan `was` held is now, when `was` is spent: the only position of its series on the same terms. A purchase of part of
+   * its collateral makes a new box and changes nothing else about it.
+   */
+  def positionAfter(was: ZcSeriesSlot): Option[ZcOpen[ZcSeriesSlot]] = slots.getOrElse(was.marker.tokenId, Vector.empty)
+    .filter(o => o.record.terms == was.terms && o.record.borrowerHash == was.borrowerHash && o.record.unitId == was.unitId) match {
+      case Vector(only) => Some(only)
+      case _ => None
+    }
+
   def height: Int = view.book.height
   def revision: Long = view.revision
   def currentOracle: Option[ZcOracle] = view.oracle

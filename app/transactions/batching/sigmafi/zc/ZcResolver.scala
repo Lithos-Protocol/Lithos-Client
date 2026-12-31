@@ -186,7 +186,7 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
 
   /**
    * The script `record` names by hash: from the box's creating transaction (variable 64 on any input, then every
-   * input and output tree), for a bond, also the fill that minted its asset, which paid the borrower, and for a series' slot,
+   * input and output tree), for a bond or a vault on sale, also the fill that minted its asset, which paid the borrower, and for a series' slot,
    * also those of the slots it came from. None when none discloses it: zcs1 batchers then skip the box.
    */
   def script(record: ZcRecord, pending: Boolean, budget: ZcBudget): Option[String] =
@@ -199,6 +199,11 @@ final class ZcResolver(api: () => NodeApi, tracker: ZcTracker, maxEntries: Int =
             case b: ZcBond if !fromBox.contains(hash) =>
               knownOrigin(b.asset).flatMap(o => carried(o.txId, o.height.isEmpty, budget))
             case s: ZcSeriesSlot if !fromBox.contains(hash) && !pending => slotHistory(s, hash, budget)
+            // A vault on sale moves with every purchase, and not every buyer discloses the borrower again
+            case s: ZcSettlement if !fromBox.contains(hash) => origin(s.asset, budget) match {
+              case Some(o) => carried(o.txId, o.height.isEmpty, budget)
+              case None => if (tried("o:" + s.asset)) Some(Map.empty[String, String]) else None
+            }
             case _ => Some(Map.empty[String, String])
           }
           val found = fromBox.get(hash).orElse(fromFill.flatMap(_.get(hash)))

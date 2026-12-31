@@ -147,9 +147,10 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     def json: JsObject = if (all) Json.obj() else Json.obj("hiddenMarkets" -> JsObject(counts.toSeq.map { case (m, n) => m -> JsNumber(n) }))
   }
 
-  /** The market of the bond behind `asset`: its live bond's, or its origin's once it has settled. */
+  /** The market of the bond behind `asset`: its live bond's, or once it has settled that of its sale or its origin. */
   private def bondMarket(s: Snap, l: Lookups, asset: String): Option[ZcMarket] =
-    s.book.bonds.get(asset).map(_.record.market).orElse(l.origin(asset).flatMap(_.market))
+    s.book.bonds.get(asset).map(_.record.market).orElse(s.book.settlements.get(asset).flatMap(_.record.sale).map(_.market))
+      .orElse(l.origin(asset).flatMap(_.market))
 
   /** The market a share vault's bond repays in. */
   private def vaultMarket(s: Snap, l: Lookups, v: ZcShareVault): Option[ZcMarket] =
@@ -632,50 +633,40 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     }
     val vaults = s.book.shareVaults.values.toVector.flatMap { o =>
       val v = o.record
-      if (!v.dutch || v.holding || !(v.state.contains(1.toByte) || v.state.contains(4.toByte)) || v.auction.size < 7) None
-      else {
-        val currency = vaultCurrency(v)
-        val vm = ZcMarket.of(currency)
-        if (m.exists(x => !vm.contains(x)) || (m.isEmpty && !hidden.shows(vm))) None else Some((o, currency, vm))
-      }
-    }.sortBy(_._1.boxId).take(MaxPage).map { case (o, currency, vm) =>
+      ZcPartSale.of(v).collect { case a: ZcVaultAuction if m.forall(_ == a.market) && (m.isDefined || hidden.shows(Some(a.market))) => o -> a }
+    }.sortBy(_._1.boxId).take(MaxPage).map { case (o, a) =>
       val v = o.record
+      // `length` is the blocks the price takes to halve
       val Seq(repayment, opening, floor, length, expiry, threshold, began) = v.auction.take(7)
-      val held = currencyHeld(v)
-      val excess = v.state.contains(4.toByte)
-      val quote = if (length < 1L) Json.obj("done" -> true)
-        else if (excess) {
-          val done = BigInt(h) + 1 >= BigInt(began) + BigInt(length)
-          val priceOpt = if (done) None else excessPrice(v, h)
-          priceOpt match {
-            case None => Json.obj("priceRaw" -> JsNull, "done" -> true)
-            case Some(p) => Json.obj("priceRaw" -> p.toString, "done" -> false)
-          }
+      val price = a.all(h).map(p => BigInt(p.pay))
+      val quote = if (excessAuction(v)) {
+          val open = price.filter(_ => h + 1L < claimableFrom(v))
+          Json.obj("priceRaw" -> open.map(_.toString), "done" -> open.isEmpty)
         } else {
-          val since = (BigInt(h) - BigInt(began)).max(BigInt(0)).min(BigInt(length))
-          val target = lotTarget(v, h).fold(BigInt(Long.MaxValue))(BigInt(_)).max(BigInt(held))
-          val bps = (BigInt(opening) * BigInt(length) - (BigInt(opening) - BigInt(floor)) * since) / BigInt(length)
-          val done = BigInt(h) >= BigInt(began) + BigInt(expiry)
-          Json.obj("targetRaw" -> target.toString, "payRaw" -> (target - BigInt(held)).toString,
-            "bps" -> bps, "done" -> done)
+          val target = price.map(_ + a.held)
+          Json.obj("targetRaw" -> target.map(_.toString), "payRaw" -> price.map(_.toString),
+            "bps" -> target.map(_ * 10000 / math.max(1L, repayment)), "done" -> (h >= claimableFrom(v)))
         }
-      val items = v.box.assets.drop(1).filterNot(t => currency.contains(t.tokenId))
-        .filter(t => !excess || t.amount < threshold)
-      Json.obj("boxId" -> v.boxId, "shareTokenId" -> v.shareId, "bondId" -> v.bondAsset, "market" -> vm.map(_.name),
+      Json.obj("boxId" -> v.boxId, "shareTokenId" -> v.shareId, "bondId" -> v.bondAsset, "market" -> a.market.name,
         "type" -> (if (threshold == Long.MaxValue) "dutch" else "selective"), "state" -> v.state.map(_.toInt),
         "repayment" -> repayment.toString, "openingBps" -> opening, "floorBps" -> floor, "length" -> length,
-        "expiry" -> expiry, "auctionStart" -> began, "currencyHeld" -> held.toString, "items" -> l.json.tokens(items),
-        "quote" -> quote, "pending" -> o.pending)
+        "expiry" -> expiry, "auctionStart" -> began, "currencyHeld" -> a.held.toString, "items" -> l.json.tokens(a.lot),
+        "quote" -> quote, "sale" -> l.json.saleJson(a), "pending" -> o.pending)
     }
-    // Matured collateral anyone may buy whole, from the bonds' own rules
-    val bonds = s.book.bonds.values.toVector.filter(b => m.forall(_ == b.record.market) && onSale(s, b.record))
-      .filter(b => m.isDefined || hidden.shows(Some(b.record.market))).sortBy(b => (b.record.maturity, b.boxId)).take(MaxPage)
-      .map(b => l.json.bondJson(b.record.asset))
+    // Defaulted loans' collateral, on sale out of the lenders' vaults. Anyone can make such a vault, so those of proven bonds come first
+    val bonds = s.book.settlements.values.toVector.flatMap(o => o.record.sale.map(o -> _)).filter { case (_, t) =>
+      m.forall(_ == t.market) && (m.isDefined || hidden.shows(Some(t.market))) }
+      .sortBy { case (o, t) => (resolver.knownOrigin(o.record.asset).isEmpty, t.downAt, o.boxId) }.take(MaxPage)
+      .flatMap { case (o, _) => l.json.bondJson(o.record.asset) }
+    // Loans whose collateral anyone may put on sale now, for the fee reserve they carry. Nothing of them can be bought before that
+    val due = s.book.bonds.values.toVector.filter(o => m.forall(_ == o.record.market) && l.json.startsSale(ZcBondTerms.of(o.record)) &&
+      (m.isDefined || hidden.shows(Some(o.record.market))))
+      .sortBy(o => (resolver.knownOrigin(o.record.asset).isEmpty, o.record.maturity, o.boxId)).take(MaxPage).flatMap(o => l.json.bondJson(o.record.asset))
     // A series' defaulted loans, whose slots anyone but their own pool's could imitate: only those of a proven pool are listed
     val positions = s.book.slots.values.flatten.toVector.filter(o => o.record.auctioning && m.forall(_ == o.record.market) &&
       ownPool(l, o.record).isDefined)
       .filter(_ => hidden.showsSeries()).sortBy(_.boxId).take(MaxPage).map(o => l.series.position(o.record) ++ Json.obj("pending" -> o.pending))
-    withAt(s, Json.obj("lots" -> lots, "vaults" -> vaults, "bonds" -> bonds) ++
+    withAt(s, Json.obj("lots" -> lots, "vaults" -> vaults, "bonds" -> bonds, "due" -> due) ++
       (if (all) Json.obj("positions" -> positions) else Json.obj()) ++ hidden.json)
   }
 
@@ -770,7 +761,7 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
               answer("shares", l.json.sharesJson(id).get, s.book.shareVaults.get(id).map(_.boxId), None, None)
             else if (s.book.wrapVaults.contains(id))
               answer("wrap", wrapJson(s.book.wrapVaults(id).record), s.book.wrapVaults.get(id).map(_.boxId), None, None)
-            else followSpent(s, l, id, answer)
+            else followSpent(s, l, id, all, answer)
         }
     }
   }
@@ -799,12 +790,23 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
    * An id the book does not hold: read from the index, and when spent, followed forward through the transactions
    * that spent it to the box that continues it, at most [[MaxLookupHops]] hops within the request's reads.
    */
-  private def followSpent(s: Snap, l: Lookups, id: String,
+  private def followSpent(s: Snap, l: Lookups, id: String, all: Boolean,
                           answer: (String, JsObject, Option[String], Option[String], Option[String], Option[String]) => JsObject): JsObject = {
     val first = if (!l.budget.take()) throw LithosUnavailable("the lookup ran out of node reads")
       else Try(node().indexedBoxById(id).get).getOrElse(throw LithosUnavailable("the node's index could not be read"))
     val found = first.getOrElse(throw LithosNotFound(s"$id is not a ZC box, bond asset, share or receipt"))
     val record = ZcBoxes.read(found.box).getOrElse(throw LithosNotFound(s"$id is not a ZC box"))
+    // A purchase of part of a sale makes a new box, which the bond's asset, the share token or the loan's terms still name
+    val moved: Option[(String, JsObject, String)] = record match {
+      case b: ZcBond => s.book.settlements.get(b.asset).flatMap(o => l.json.bondJson(b.asset).map(j => ("bond", j, o.boxId)))
+      case v: ZcSettlement => s.book.settlements.get(v.asset).flatMap(o => l.json.bondJson(v.asset).map(j => ("bond", j, o.boxId)))
+      case v: ZcShareVault => s.book.shareVaults.get(v.shareId).flatMap(o => l.json.sharesJson(v.shareId).map(j => ("shares", j, o.boxId)))
+      case x: ZcSeriesSlot if all => s.book.positionAfter(x).filter(o => ownPool(l, o.record).isDefined)
+        .map(o => ("position", l.series.position(o.record), o.boxId))
+      case _ => None
+    }
+    if (found.spentTransactionId.isDefined) moved.foreach { case (kind, json, now) =>
+      return answer(kind, json, Some(now), found.spentTransactionId, Some(now), Some("moved to a new box")) }
     if (ofSeries(record)) throw LithosNotFound(s"$id was part of a series pool and is spent, which lookups do not follow")
     val kind = record match {
       case _: ZcOrder => "order"; case _: ZcAsk => "ask"; case _: ZcOffer => "offer"; case _: ZcBond => "bond"
@@ -871,8 +873,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
           "yieldBps" -> y, "borrowedByMe" -> borrowed)
     s.book.bonds.foreach { case (asset, b) => hit(asset, "bond", Some(b.record.market), "Bond", Some("live"), None,
       l.known.mine(b.record.borrowerHash)) }
-    s.book.settlements.foreach { case (asset, v) => hit(asset, "bond", None, "Bond", Some(if (v.record.liquidated) "liquidated" else "repaid"), None,
-      of = bondMarket(s, l, asset)) }
+    s.book.settlements.foreach { case (asset, v) => hit(asset, "bond", None, "Bond", Some(if (!v.record.liquidated) "repaid"
+      else if (v.record.sale.isDefined) "onSale" else "liquidated"), None, of = bondMarket(s, l, asset)) }
     s.book.shareVaults.foreach { case (t, v) => hit(t, "shares", None, "Shares", None, None, borrowedAsset(s, l, t).isDefined,
       of = vaultMarket(s, l, v.record)) }
     s.book.wrapVaults.keys.foreach(t => hit(t, "wrap", None, "Wrap receipt", None, None))
@@ -954,6 +956,8 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
           Some(position(s, l, hashes, t, t.tokenId, 1L, None, cost))
         case Some(ZcKind.FractionalMint) | Some(ZcKind.DutchAuctionMint) =>
           s.book.shareVaults.get(t.tokenId).filter(v => hidden.shows(vaultMarket(s, l, v.record))).map(v => position(s, l, hashes, t, v.record.bondAsset, v.record.shares, Some(v.record), cost))
+        // A loan made by clients up to 1.1.1: its order proves nothing here, and its vault still pays out
+        case None if s.book.settlements.get(t.tokenId).exists(_.record.script.earlier) => Some(position(s, l, hashes, t, t.tokenId, 1L, None, cost))
         case _ => None
       }
     }
@@ -974,8 +978,13 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
             action("recollateralize", h + 1L < r.maturity && h >= r.box.creationHeight + RecollateralizeWait,
               Some(if (h + 1L >= r.maturity) "the bond has reached maturity" else s"opens at #${r.box.creationHeight + RecollateralizeWait}")),
             action("extinguish", holdsUnit, Some("buy or hold the circulating bond unit first")),
-            action("buyCollateral", onSale(s, r), Some("the collateral is not for sale"))))
+            action("buyCollateral", enabled = false, Some("the collateral is not on sale"))))
       }
+    // This wallet's own defaulted loans. Buying what ends the sale brings all the collateral back
+    val borrowedOnSale = s.book.settlements.values.toVector.flatMap(o => o.record.sale.map(o -> _)).filter { case (_, t) => hashes.contains(t.borrowerHash) }
+      .filter { case (_, t) => hidden.shows(Some(t.market)) }.sortBy { case (o, t) => (t.downAt, o.boxId) }.take(MaxPage)
+      .flatMap { case (o, t) => l.json.bondJson(o.record.asset).map(j => Json.obj("bond" -> j, "status" -> "onSale", "actions" -> Seq(
+        action("buyCollateral", ZcLoanSale(o.record, t).open(h), Some("the collateral is not on sale"))))) }
     val named = s.book.view.open.filter { case (r, _) => r.namedHash.exists(hashes.contains) }
       .filter { case (r, _) => !listsOpen(r) || (if (sellsUnits(l, r) || ofSeries(r)) hidden.showsSeries() else hidden.shows(marketOf(s, l, r))) }.toVector
     // This wallet's units of open series, at what they are worth now, which counts every loan in full
@@ -997,14 +1006,14 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       "wrapRequests" -> openOf { case (o: ZcWrapRequest, p) => Json.obj("boxId" -> o.boxId, "token" -> o.wrapped.tokenId, "pending" -> p) }) ++
       (if (all) Json.obj("seriesOrders" -> openOf { case (o: ZcSeriesIntent, p) => l.series.order(ZcOpen(o, p)) }) else Json.obj())
     val wraps = held.flatMap(t => s.book.wrapVaults.get(t.tokenId).map(v => wrapJson(v.record) ++ Json.obj("inWallet" -> true)))
-    val attention = borrowing.count(j => (j \ "status").as[String] != "live" ||
+    val attention = borrowedOnSale.size + borrowing.count(j => (j \ "status").as[String] != "live" ||
       (j \ "bond" \ "maturity").asOpt[Long].exists(_ - h <= AttentionBlocks) ||
       (j \ "bond" \ "coverBps").asOpt[Long].exists(_ < AttentionCoverBps))
     withAt(s, Json.obj(
       "wallet" -> Json.obj("nanoErg" -> nanoErg.toString, "tokens" -> held.map(t => Json.obj("tokenId" -> t.tokenId,
         "amount" -> t.amount.toString, "kind" -> l.origin(t.tokenId).filter(o => all || heldMarket(s, l, o).forall(_.hasOracle))
           .fold("token")(o => kindName(o.kind))))),
-      "lending" -> lending, "borrowing" -> borrowing, "open" -> open, "wraps" -> wraps,
+      "lending" -> lending, "borrowing" -> borrowing, "borrowedOnSale" -> borrowedOnSale, "open" -> open, "wraps" -> wraps,
       "attention" -> Json.obj("borrowing" -> attention),
       "unrealized" -> unrealized,
       "realized" -> ledger.fold(Map.empty[String, String])(_.realized.collect {
@@ -1025,7 +1034,6 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
   private def due(s: Snap, b: ZcBond): Either[String, ZcLiquidation] =
     liquidationFor(ZcBondTerms.of(b), s.book.height, s.book.height + 1L, s.book.oracle).map(_._1)
 
-  private def onSale(s: Snap, b: ZcBond): Boolean = due(s, b).exists(_.isInstanceOf[ZcOnSale])
 
   /**
    * GET /sigmafi/zc/activity: this wallet's ZC events, newest first, `limit` a page. The first page leads with what the
@@ -1087,11 +1095,14 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
     val status = (live, settled, vault) match {
       case (Some(b), _, _) if h >= b.maturity => "maturedUnpaid"
       case (Some(_), _, _) => "live"
+      // The loan's own sale comes before anyone who holds a claim collects
+      case (None, Some(st), v) if v.forall(_.holding) && !st.collectable(h) => "onSale"
       case (None, Some(_), Some(v)) if v.holding => "pullNeeded"
       case (None, _, Some(v)) if auctionOpen(v) && h < claimableFrom(v) => "auction"
-      case (None, Some(st), None) => if (st.liquidated) "liquidated" else "repaid"
+      case (None, Some(st), None) => if (!st.liquidated) "repaid" else if (st.state == ZcVaultState.Plain) "liquidated" else "atDebt"
       case _ => "claimable"
     }
+    val sale = settled.filter(_ => vault.forall(_.holding)).flatMap(st => st.sale.map(ZcLoanSale(st, _)))
     val mark = live.map { b =>
       val left = b.maturity - (h + 1L)
       val entryTerm = cost.map(c => b.maturity - c.height).filter(_ > 0L).getOrElse(left)
@@ -1116,13 +1127,16 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
             "entryBps" -> paid.flatMap(p => yieldBps(face, p, entryTerm)))
       }
     }.orElse(settled.map { st =>
-      val m = l.origin(asset).flatMap(_.market).getOrElse(ZcMarket.Erg)
+      val m = st.sale.map(_.market).orElse(l.origin(asset).flatMap(_.market))
+        .orElse(st.proceeds.flatMap(t => ZcMarket.of(Some(t.tokenId))).headOption).getOrElse(ZcMarket.Erg)
       def held(id: String) = BigInt(st.proceeds.filter(_.tokenId == id).map(_.amount).sum)
       val sigUsd = held(ZcContracts.SigUsdId)
       // Its own currency, and a default's SigUSD or ERG beside it at the oracle price, past the box minimum it keeps
       val beside = s.book.currentOracle.map(_.price).filter(p => p > 0L && m.hasOracle).fold(BigInt(0))(p =>
         if (m.tokenId.isEmpty) sigUsd * p / 100 else (BigInt(st.box.value) - ZcBoxes.MinBox).max(BigInt(0)) * 100 / p)
-      val value = (m.tokenId.fold(BigInt(st.box.value))(held) + beside) * t.amount / whole
+      // A sale raises the debt for the lender and no more
+      val all = m.tokenId.fold(BigInt(st.box.value))(held) + beside
+      val value = st.sale.fold(all)(s => all.min(BigInt(s.debt))) * t.amount / whole
       Json.obj("basis" -> "settled", "nanoErg" -> st.box.value.toString, "tokens" -> l.json.tokens(st.proceeds),
         "value" -> value.toString, "pnl" -> pnl(value))
     })
@@ -1134,13 +1148,11 @@ class ZcReads(tracker: ZcTracker, resolver: ZcResolver, node: () => NodeApi, wal
       "mark" -> mark,
       "actions" -> Seq(
         action("sell", live.isDefined, Some("the bond is not live")),
-        action("claim", status == "claimable" || status == "repaid" || status == "liquidated" || canUnfrac, Some("not settled")),
-        action("pull", status == "pullNeeded", Some("nothing to pull")),
-        action("liquidate", live.exists(b => due(s, b).exists(_.isInstanceOf[ZcSettleNow])), Some(live.map(b => due(s, b)) match {
-          case Some(Right(sale: ZcOnSale)) => s"the collateral is for sale until height ${sale.ends - 1L}; unsold, it comes to the lender after"
-          case _ => "not due"
-        })),
-        action("buyCollateral", live.exists(b => onSale(s, b)), Some("the collateral is not for sale")),
+        action("claim", Set("claimable", "repaid", "liquidated", "atDebt")(status) || canUnfrac, Some(settled.filter(_ => status == "onSale")
+          .flatMap(_.collectableFrom).fold("not settled")(from => s"the collateral is on sale; it can be collected from height $from at the latest"))),
+        action("pull", status == "pullNeeded", Some(if (status == "onSale") "the collateral is on sale" else "nothing to pull")),
+        action("liquidate", live.exists(b => due(s, b).isRight), Some("not due")),
+        action("buyCollateral", sale.exists(_.open(h)), Some("the collateral is not on sale")),
         action("extinguish", borrowedByMe && whole == 1L && live.isDefined, Some(
           if (!borrowedByMe) "not your borrowed bond"
           else if (whole > 1L) "final-claim all shares first to recover the bond unit"
@@ -1216,12 +1228,17 @@ object ZcReads {
     "askRefundFeeNanoErg" -> "2000000", "tokenOfferErgFundingNanoErg" -> "500000000", "askMinFill" -> "1",
     "offerMinPrice" -> "1", "fillGuard" -> "on at the order's own ratio", "saleGuardOracleAge" -> 30,
     "shareCount" -> ShareCount.toString, "shareDecimals" -> 6, "shareVault" -> "selective", "selectiveThreshold" -> "100",
-    "auctionLength" -> 720, "auctionExpiry" -> 2160, "offerMaxAuctionExpiry" -> 0, "lotFallBlocks" -> 720,
+    "auctionOpeningBps" -> ZcDrafts.DefaultAuctionOpening, "auctionFloorBps" -> ZcDrafts.DefaultAuctionFloor,
+    "auctionLength" -> ZcDrafts.DefaultAuctionLength, "auctionExpiry" -> ZcDrafts.DefaultAuctionExpiry,
+    "offerMaxAuctionExpiry" -> 0, "lotFallBlocks" -> 720,
     "lotHoldBlocks" -> 2160, "lotRefundFeeNanoErg" -> "2000000", "wrapMintFeeNanoErg" -> "5000000",
     "wrapRefreshReserveNanoErg" -> "30000000", "refreshAgeBlocks" -> RefreshAge, "refreshBountyNanoErg" -> RefreshBounty.toString,
     "quoteBlocks" -> QuoteBlocks, "minBatchingFeeNanoErg" -> MinBatchingFee.toString,
-    "defaultChargeBps" -> ChargeBps, "maturityAuctionOpeningBps" -> MinAuctionOpening,
-    "maturityAuctionMaxOpeningBps" -> MaxAuctionOpening, "maturityAuctionBlocks" -> AuctionBlocks,
+    "defaultChargeBps" -> ChargeBps, "reserveLimitBps" -> ReserveLimitBps, "saleStartBps" -> ZcSalePricing.MinStart,
+    "saleMaxStartBps" -> ZcSalePricing.MaxStart, "saleHalvingBlocks" -> ZcSalePricing.Halving,
+    "saleSmallestPart" -> ZcSalePricing.SmallestPart, "saleWhole" -> ZcSalePricing.Whole, "maxRatioBps" -> MaxRatioBps,
+    "sigUsdSuggestedRatioBps" -> SigUsdComfortBps,
+    "tokenCollateralSuggestedNanoErg" -> transactions.engine.execution.ZcWriteExecution.SuggestedErg.toString,
     "maxCollateralTokens" -> ZcSizing.MaxCollateralTokens)
 
   /** The reads' own daemon thread for background lookups, so a slow node never holds a request or an actor. */

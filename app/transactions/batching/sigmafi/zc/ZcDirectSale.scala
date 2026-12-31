@@ -24,8 +24,11 @@ import scala.concurrent.duration.Deadline
  * receipt at output 1, which the gain is, and its oracle at data input 0, where V2 pools have theirs, so those two never share a
  * transaction.
  *
+ * Defaulted collateral is bought in the part that pays now ([[ZcPartBuyer]]). What is left goes on being sold by the box the purchase made, so
+ * the next one, through other pools or at a lower price, builds on that ([[Bought.left]]).
+ *
  * What the collateral held beside what paid for it is sold by later transactions, each on the one before ([[resale]]).
- * A purchase this cannot pay for whole stays with [[ZcCollateralArb]], on the arb stake.
+ * A purchase that needs two pools which both have to stand first stays with [[ZcCollateralArb]], on the arb stake.
  */
 object ZcDirectSale {
 
@@ -75,12 +78,13 @@ object ZcDirectSale {
    * the package transaction that made its box when `created` lists one. A purchase through pools that stand anywhere has to beat one
    * without. Buying the token owed and selling the collateral both take the route that pays most, which may need two pools that
    * cannot stand together, so each side is also tried on the others alone, and the sale in one swap. Only plans `admit` takes count.
-   * With `tried`, what earlier searches priced for nothing is priced last.
+   * With `tried`, what earlier searches priced for nothing is priced last. Defaulted collateral has to earn `percent` on what it costs.
    */
   def best(book: ZcBook, created: Seq[(String, ZcRecord)], venues: Map[String, ArbPool],
            resolveScript: ZcRecord => Option[Contract], height: Int, minGain: Long, minLegProceeds: Long, excluded: Set[String],
-           deadline: Option[Deadline] = None, tried: Option[ZcTried] = None, admit: ZcArbPlan => Boolean = _ => true): Option[(ZcArbPlan, Option[String])] =
-    search(book, created, venues, resolveScript, height, minGain, minLegProceeds, excluded, deadline, tried, admit).best
+           deadline: Option[Deadline] = None, tried: Option[ZcTried] = None, admit: ZcArbPlan => Boolean = _ => true,
+           percent: Int = 0): Option[(ZcArbPlan, Option[String])] =
+    search(book, created, venues, resolveScript, height, minGain, minLegProceeds, excluded, deadline, tried, admit, percent).best
 
   /** What a search found, and whether time ran out on any part of it, so that there may be more or better. */
   final case class Search(best: Option[(ZcArbPlan, Option[String])], cut: Boolean)
@@ -88,8 +92,12 @@ object ZcDirectSale {
   /** As [[best]], each set of pools having its share of the time left, so that a slow one leaves the others theirs. */
   def search(book: ZcBook, created: Seq[(String, ZcRecord)], venues: Map[String, ArbPool],
              resolveScript: ZcRecord => Option[Contract], height: Int, minGain: Long, minLegProceeds: Long, excluded: Set[String],
-             deadline: Option[Deadline] = None, tried: Option[ZcTried] = None, admit: ZcArbPlan => Boolean = _ => true): Search = {
+             deadline: Option[Deadline] = None, tried: Option[ZcTried] = None, admit: ZcArbPlan => Boolean = _ => true,
+             percent: Int = 0): Search = {
     val usable = venues.filter { case (_, p) => isVenue(p) }
+    // A token some pool buys is taken along with a part and sold later, though the pools a purchase goes through may not be those
+    lazy val everywhere = ZcPoolIndex.of(usable)
+    def traded(id: String): Boolean = everywhere.hasRoute(id) || everywhere.t2tByAsset.contains(ArbAsset.token(id))
     val (free, fixed) = usable.partition { case (_, p) => anywhere(p) }
     // Each with the number `tried` knows it by, which stays the same whatever else is for sale
     val beside = if (free.isEmpty) Seq.empty else Seq(free -> 1, usable -> 2) ++ currencies(book, created, height.toLong).flatMap { id =>
@@ -106,7 +114,8 @@ object ZcDirectSale {
       val until = deadline.map(d => Deadline.now + d.timeLeft / math.min(sets.size - i, if (i < FirstSets) 2 * FirstSets else sets.size))
       val plan = ZcCollateralArb.bestPlan(book, created, pools, resolveScript, height, AnyCost, math.max(minGain, ArbStage.MinProfitOutput),
         slots = 1 + swaps, minLegProceeds, excluded, admit = p => swapsOf(p).isDefined && admit(p), deadline = until, direct = true,
-        order = id => tried.fold(0L)(_.order(id, set)), priced = (id, paid) => if (!paid) worthless :+= id)
+        order = id => tried.fold(0L)(_.order(id, set)), priced = (id, paid) => if (!paid) worthless :+= id, percent = percent,
+        fits = p => swapsOf(p).isDefined, traded = Some(traded))
       tried.foreach(_.note(worthless, set))
       cut ||= until.exists(_.isOverdue())
       plan
@@ -119,27 +128,24 @@ object ZcDirectSale {
 
   /** Whether `r` can be for sale at `height`, going by its dates and state alone. */
   private def open(r: ZcRecord, height: Long): Boolean = r match {
-    case b: ZcBond => height >= b.maturity && height < b.maturity + ZcPricing.AuctionBlocks
-    case s: ZcSeriesSlot => s.auctioning && s.start <= height && !ZcSeriesMath.cashLot(s)
-    case v: ZcShareVault => ZcRules.auctionOpen(v)
     case l: ZcLot => height < l.expiry
     case a: ZcAsk => !a.priced && height < a.expiry
-    case _ => false
+    case _ => ZcPartSale.of(r).exists(_.open(height))
   }
 
   /** The tokens that what `book` and `created` have for sale at `height` is paid in: those of markets, as nothing else is bought. */
   private def currencies(book: ZcBook, created: Seq[(String, ZcRecord)], height: Long): Vector[String] =
     (book.boxes.valuesIterator.map(_.record) ++ created.iterator.map(_._2)).filter(open(_, height)).flatMap {
-      case b: ZcBond => b.market.tokenId
-      case s: ZcSeriesSlot => s.market.tokenId
       case l: ZcLot => l.market.tokenId
       case a: ZcAsk => a.market.tokenId
-      case v: ZcShareVault => ZcRules.vaultCurrency(v).filter(id => ZcMarket.of(Some(id)).isDefined)
-      case _ => None
+      case r => ZcPartSale.of(r).flatMap(_.market.tokenId)
     }.toSet.toVector.sorted
 
-  /** A signed purchase, and the box at this wallet holding what of the collateral is to be sold after it. */
-  final case class Bought(tx: ZcBatchTx, spare: Option[InputUTXO])
+  /**
+   * A signed purchase, the box at this wallet holding what of the collateral is to be sold after it, and the ZC box that goes on selling
+   * when it took only a part.
+   */
+  final case class Bought(tx: ZcBatchTx, spare: Option[InputUTXO], left: Option[ZcRecord] = None)
 
   /**
    * Signs `plan` against its venues' boxes, by NFT, and `target` as they stand, for `height`, `gainTo` taking what is left over
@@ -157,9 +163,10 @@ object ZcDirectSale {
       swap.pool.placed(box, swap, successorAt(i))
         .getOrElse(throw new IllegalStateException(s"${swap.pool.kind.label} ${swap.pool.nft} cannot stand at output ${successorAt(i)}"))
     }
-    val (targetIn, paid) = ZcCollateralArb.purchase(ctx, plan.target, target, GainAt + planned.size)
+    val stamp = math.max(height, TxBuilder.newestInput(venues.map(_._1) :+ target))
+    val paidAt = GainAt + planned.size
+    val (targetIn, paid, named) = ZcCollateralArb.purchase(ctx, plan.target, target, paidAt, stamp)
     val inputs = venues.map(_._1) :+ targetIn
-    val stamp = math.max(height, TxBuilder.newestInput(inputs))
     val others = venues.tail.map(_._2) ++ paid
 
     def tally(ts: Seq[Token]): Map[String, Long] =
@@ -191,8 +198,7 @@ object ZcDirectSale {
     // Every V2 pool reads the same boxes, at the same places
     val read = planned.flatMap(_.pool.dataInputs(signing)).foldLeft(Vector.empty[InputUTXO])((all, b) =>
       if (all.exists(_.id == b.id)) all else all :+ b)
-    // Nothing to disclose: whoever a box made here still has to pay is paid in this transaction
-    val builder = TxBuilder(signing).setInputs(inputs: _*)
+    val builder = TxBuilder(signing).setInputs(ZcUserTransactions.disclosedAll(inputs, outputs, named): _*)
       .setDataInputs(read: _*).setOutputs(outputs: _*)
     val unsigned = (if (signing eq ctx) builder.setPreHeader(ctx.createPreHeader().height(stamp).build()) else {
       require(stamp == signing.getHeight, s"a public V2 swap is for block ${signing.getHeight}, not $stamp")
@@ -204,8 +210,9 @@ object ZcDirectSale {
     val gainBox = InputUTXO(made.get(GainAt))
     require(gainBox.value == gain && gainBox.tokens.isEmpty && gainBox.contract.ergoTreeHex == gainTo.ergoTreeHex,
       s"the gain holds ${gainBox.value} nanoERG and ${gainBox.tokens.size} token(s), expected $gain")
-    Bought(ZcBatchTx(signed, ArbKind.ZcDirect, inputs.map(_.id.toString).toSet, Some(gainBox), reward),
-      if (split) Some(InputUTXO(made.get(outputs.size - spares.size))) else None)
+    val tx = ZcBatchTx(signed, ArbKind.ZcDirect, inputs.map(_.id.toString).toSet, Some(gainBox), reward)
+    Bought(tx, if (split) Some(InputUTXO(made.get(outputs.size - spares.size))) else None,
+      plan.part.filter(p => p.after > 0L && !p.ends).flatMap(_ => ZcBoxes.read(ZcBatchTransactions.nodeBoxOf(made.get(paidAt), tx.txId, paidAt))))
   }
 
   /** Sales of tokens a purchase leaves: the swaps in order, the last of each token's paying ERG, and the tokens they sell whole. */

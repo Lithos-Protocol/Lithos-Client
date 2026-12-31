@@ -93,44 +93,33 @@ class ZcSeriesUserSpec extends AnyFlatSpec with Matchers with org.scalatest.Lone
     Try(sent(w, ZcSeriesTransactions.close(poolOf(lent), in(w, lent), wallet.contract), Seq(lent), all)).isFailure shouldBe true
   }
 
-  "A position" should "sell its lot at the auction's price, no less, and send the borrower what is over the debt" in world() { w =>
-    val loan = w.loan("11" * 32)
+  "A position" should "sell its lot in parts at the auction's price, no less, and stand in the buyer's history each time" in world() { w =>
     val h = w.ctx.getHeight
-    // Repays about 1.1 ERG or $110, for sale for 200 blocks: 300% falling to 90% over 360
-    val slotOnly = ZcBoxes.read(loan.slot).collect { case s: ZcSeriesSlot => s }.get
-    val box = w.seeded(UTXO(w.script(ZcKind.SeriesSlot), 2 * w.MinBox + 2000000L + (if (w.erg) 1000000L else 30000000L),
-      Seq(w.tok(w.marker, 1L), w.tok(Junk, 9L)), Seq(bytes(""), bytes(""), bytes(""), bytes(w.units + w.sellerHash + w.rules.settlement),
-        longs(slotOnly.terms.updated(9, h - 200L): _*), byte(1))), h - 20)
-    val slot = ZcBoxes.read(box).collect { case s: ZcSeriesSlot => s }.get
-    val (kept, surplus) = ZcSeriesMath.sale(slot, h).toOption.get
-    kept shouldBe slot.owed
-    kept + surplus shouldBe ZcPricing.ceilDiv(BigInt(slot.face) * (30000L * 360L - 21000L * 200L), BigInt(10000L * 360L)).toLong
-    def buy(k: Long, s: Long) = sent(w, ZcSeriesTransactions.settleLot(w.ctx, slot, in(w, box), k, s, Some(w.seller)), Seq(box), w.money(k + s): _*)
-    val (tx, events) = buy(kept, surplus)
-    val next = ZcBoxes.read(out(tx, 0)).collect { case s: ZcSeriesSlot => s }.get
-    (next.ready, ZcSeriesMath.held(next)) shouldBe ((true, BigInt(kept)))
-    (out(tx, 1).ergoTree, if (w.erg) out(tx, 1).value else out(tx, 1).assets.head.amount) shouldBe ((w.seller.ergoTreeHex, surplus))
-    events.map(e => e.kind -> e.amount) shouldBe Seq("positionBought" -> (BigInt(kept) + surplus - ZcSeriesMath.held(slot)))
-    Try(buy(kept, surplus - 1L)).isFailure shouldBe true
-    Try(buy(kept + surplus, 0L)).isFailure shouldBe true
+    val sales = new ZcSaleWorld(w.ctx, wallet, h)
+    val s = sales.slot(w.market, w.face, if (w.erg) 1000000L else 30000000L, Seq(Junk -> 9L), since = 20L)
+    def buy(p: ZcPart) = sent(w, ZcPartTransactions.spend(w.ctx, p, in(w, p.sale.record.box), Some(w.seller), h), Seq(p.sale.record.box), w.money(p.pay): _*)
+    val half = s.part(h, ZcSalePricing.Whole / 2).get
+    val (tx, events) = buy(half)
+    val next = ZcBoxes.read(out(tx, 0)).collect { case x: ZcSeriesSlot => x }.get
+    // Nine units, rounded for the series
+    (next.auctioning, next.left, ZcSeriesMath.lot(next).map(_.amount)) shouldBe ((true, ZcSalePricing.Whole / 2, Seq(5L)))
+    events.map(e => e.kind -> e.amount) shouldBe Seq("positionBought" -> BigInt(half.pay))
+    val rest = ZcPartSale.of(next).get.last(h).get
+    val done = ZcBoxes.read(out(buy(rest)._1, 0)).collect { case x: ZcSeriesSlot => x }.get
+    (done.ready, ZcSeriesMath.held(done)) shouldBe ((true, s.held + half.pay + rest.pay))
+    Try(buy(half.copy(pay = half.pay - 1L))).isFailure shouldBe true
   }
 
-  it should "sell without its rule only after the whole auction, at the contract's last resort" in world() { w =>
-    val loan = w.loan("11" * 32)
-    val h = w.ctx.getHeight
-    val base = ZcBoxes.read(loan.slot).collect { case s: ZcSeriesSlot => s }.get
-    def at(since: Long): (NodeBox, ZcSeriesSlot) = {
-      val b = w.seeded(UTXO(w.script(ZcKind.SeriesSlot), 2 * w.MinBox + 2000000L + 1000000L, Seq(w.tok(w.marker, 1L), w.tok(Junk, 9L)),
-        Seq(bytes(""), bytes(""), bytes(""), bytes(w.units + w.sellerHash + "ab" * 32), longs(base.terms.updated(9, h - since): _*), byte(1))), h - 20)
-      b -> ZcBoxes.read(b).collect { case s: ZcSeriesSlot => s }.get
-    }
-    ZcSeriesMath.sale(at(1440L)._2, h).left.toOption.get should include("does not know")
-    val (box, slot) = at(1441L + 1080L)
-    val (kept, none) = ZcSeriesMath.sale(slot, h).toOption.get
-    none shouldBe 0L
-    def buy(k: Long) = sent(w, ZcSeriesTransactions.settleLot(w.ctx, slot, in(w, box), k, 0L, None), Seq(box), w.money(k): _*)
-    ZcSeriesMath.held(ZcBoxes.read(out(buy(kept)._1, 0)).collect { case s: ZcSeriesSlot => s }.get) shouldBe BigInt(kept)
-    Try(buy(kept - 1L)).isFailure shouldBe true
+  it should "say why it cannot be bought: no auction, not begun, or a rule this client does not know" in world() { w =>
+    val h = w.ctx.getHeight.toLong
+    val sales = new ZcSaleWorld(w.ctx, wallet, h.toInt)
+    def refused(since: Long, rule: Option[String] = None) =
+      ZcSeriesMath.saleRefusal(sales.slot(w.market, w.face, 30000000L, Seq(Junk -> 9L), since, rule = rule).record, h)
+    refused(0L) shouldBe None
+    refused(-1L).get should include("starts at height")
+    refused(180L, Some("ab" * 32)).get should include("does not know")
+    refused(181L, Some("ab" * 32)) shouldBe None
+    ZcSeriesMath.saleRefusal(ZcBoxes.read(w.loan("11" * 32).slot).collect { case s: ZcSeriesSlot => s }.get, h).get should include("no open auction")
   }
 
   "A resting order" should "come back whole to its owner, less the miner fee, and be named in the history" in world() { w =>

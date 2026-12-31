@@ -294,7 +294,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
       val held = (1 to 60).map(i => tok(f"${i + 100}%02x" * 32, 1000L))
       val vault = nodeOf(seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, 10 * Erg,
         tok("35" * 32, 100000001L) +: held, Seq(bytes("36" * 32), longs(100000000L, 100000000L, Fee), byte(2),
-          longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, h.toLong - 5000L), bytes("")), Some(old))))
+          longs(2 * Erg, 11000L, 8000L, 60L, 180L, 100L, h.toLong - 5000L), bytes("")), Some(old))))
       val chain = new ScriptedChain
       val tracker = new ZcTracker(() => chain.api, ExecutionContext.global, ZcConfig.Default)
       val resolver = new ZcResolver(() => chain.api, tracker)
@@ -798,7 +798,7 @@ class ZcBatcherSpec extends TestKit(ActorSystem("zc-batcher-spec", ZcBatcherSpec
         10 * Erg, Seq.empty,
         Seq(bytes(lenderHash), longs(500L, 720L, 262800L, Fee, Reserve, 13000L, h.toLong + 5000L, 1L, 30L, 8000L, 5000L),
           bytes(offerRules(ZcMarket.Erg)),
-          longs(ZcPricing.ShareCount, Fee, Fee, 10000L, 9000L, 720L, 2160L, 100L),
+          longs(ZcPricing.ShareCount, Fee, Fee, 11000L, 8000L, 60L, 180L, 100L),
           ZcUserTransactions.bytesList(Seq("ZCS-Bond-Shares", "{}", "6").map(_.getBytes("UTF-8"))),
           bytes(ZcContracts.script(ZcKind.DutchAuctionMint, Some(ZcMarket.Erg)).treeHash)),
         Some(h - 20)))

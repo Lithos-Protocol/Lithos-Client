@@ -11,18 +11,21 @@ import play.api.{ConfigLoader, Configuration}
  * @param minProfitNanoErg        the least profit a cycle must leave to be built
  * @param autoReserve             with nothing at the arb address, send a stake there from the wallet, given twice the
  *                                stake spendable. A stake already there is topped up under 90% either way
- * @param zcEnabled               whether the arb stage also evaluates and arbitrages SigmaFi ZC lots, Dutch/Selective
- *                                vault auctions and AMM-priced sale orders on the arb stake
- * @param zcMinProfitNanoErg      the least confirmed ERG profit a ZC collateral arb bundle must leave
- * @param zcMaxCostNanoErg        most ERG one ZC collateral arb may put in; 0 uses `stakeNanoErg`
- * @param zcMaxBundlesPerBlock    most ZC collateral arb bundles built in one block
+ * @param zcEnabled               whether the arb stage also buys SigmaFi ZC collateral for sale, with what it sells for or on the
+ *                                arb stake
+ * @param zcMinProfitNanoErg      the least confirmed ERG profit one purchase must leave
+ * @param zcMinProfitPercent      the least a purchase of defaulted collateral must earn, as a percentage of what it costs
+ * @param zcMaxCostNanoErg        most ERG one purchase may take from the stake; 0 uses all of it, with what earlier rounds of the
+ *                                block earned on it
+ * @param zcMaxTxsPerBlock        most transactions one block spends on collateral
+ * @param zcBuildBudgetMs         most ms one build spends on collateral, within the half of its search time it may use anyway
  * @param zcMinLegProceedsNanoErg least ERG an AMM swap of one collateral token must return to be worth a leg
  * @param pendingSwaps            whether cycles may back-run pending swaps on a pool, carrying them first
  */
 case class ArbConfig(enabled: Boolean, stakeNanoErg: Long, minProfitNanoErg: Long, autoReserve: Boolean = true,
                      zcEnabled: Boolean = true, zcMinProfitNanoErg: Long = 1000000L, zcMaxCostNanoErg: Long = 0L,
-                     zcMaxBundlesPerBlock: Int = 5, zcMinLegProceedsNanoErg: Long = 100000L,
-                     pendingSwaps: Boolean = true)
+                     zcMaxTxsPerBlock: Int = 60, zcMinLegProceedsNanoErg: Long = 100000L,
+                     pendingSwaps: Boolean = true, zcMinProfitPercent: Int = 1, zcBuildBudgetMs: Long = 1500L)
 
 object ArbConfig {
 
@@ -32,8 +35,8 @@ object ArbConfig {
   /** Mirrors `batching.arb` in application.conf; keep the two in step. */
   val Default: ArbConfig =
     ArbConfig(enabled = true, stakeNanoErg = 10000000000L, minProfitNanoErg = 1000000L, autoReserve = true,
-      zcEnabled = true, zcMinProfitNanoErg = 1000000L, zcMaxCostNanoErg = 0L, zcMaxBundlesPerBlock = 5,
-      zcMinLegProceedsNanoErg = 100000L, pendingSwaps = true)
+      zcEnabled = true, zcMinProfitNanoErg = 1000000L, zcMaxCostNanoErg = 0L, zcMaxTxsPerBlock = 60,
+      zcMinLegProceedsNanoErg = 100000L, pendingSwaps = true, zcMinProfitPercent = 1, zcBuildBudgetMs = 1500L)
 
   def apply(config: Configuration): ArbConfig = {
     def path(key: String): String = s"batching.$Name.$key"
@@ -48,12 +51,16 @@ object ArbConfig {
         config.getOptional(path("zcMinProfitNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.zcMinProfitNanoErg),
       zcMaxCostNanoErg =
         config.getOptional(path("zcMaxCostNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.zcMaxCostNanoErg),
-      zcMaxBundlesPerBlock =
-        config.getOptional(path("zcMaxBundlesPerBlock"))(ConfigLoader.intLoader).getOrElse(Default.zcMaxBundlesPerBlock),
+      zcMaxTxsPerBlock =
+        config.getOptional(path("zcMaxTxsPerBlock"))(ConfigLoader.intLoader).getOrElse(Default.zcMaxTxsPerBlock),
       zcMinLegProceedsNanoErg =
         config.getOptional(path("zcMinLegProceedsNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.zcMinLegProceedsNanoErg),
       pendingSwaps =
-        config.getOptional(path("pendingSwaps"))(ConfigLoader.booleanLoader).getOrElse(Default.pendingSwaps))
+        config.getOptional(path("pendingSwaps"))(ConfigLoader.booleanLoader).getOrElse(Default.pendingSwaps),
+      zcMinProfitPercent =
+        config.getOptional(path("zcMinProfitPercent"))(ConfigLoader.intLoader).getOrElse(Default.zcMinProfitPercent),
+      zcBuildBudgetMs =
+        config.getOptional(path("zcBuildBudgetMs"))(ConfigLoader.longLoader).getOrElse(Default.zcBuildBudgetMs))
   }
 
   /**

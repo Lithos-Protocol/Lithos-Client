@@ -11,7 +11,7 @@ import org.scalatest.matchers.should.Matchers
 import sigmafi.zc.{ZcContracts, ZcExpression, ZcKind, ZcMarket}
 import state.messages.{BlockInfo, BlockTx, InputSpendingProof, NodeSync, TxOutput}
 import support.FakeNodeContext
-import transactions.batching.arb.{ArbFixtures, ArbPoolEntry, ErgoDexArbPool}
+import transactions.batching.arb.{ArbPool, ArbFixtures, ArbPoolEntry, ErgoDexArbPool}
 import transactions.batching.ergodex.ErgoDexPool
 import transactions.batching.sigmafi.SigmaFiBoxes
 import transactions.batching.sigmafi.zc._
@@ -147,8 +147,8 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val inputs = Seq(maturedIn, earlyIn, expOrderIn, expOfferIn, expAskIn, expLotIn, oldVaultIn)
       val confirmed = inputs.map(nodeOf)
       val pieces = Seq(
-        ZcBatchTransactions.liquidationPiece(ctx, read[ZcBond](confirmed(0)), maturedIn, settling(read[ZcBond](confirmed(0)), h), None, None),
-        ZcBatchTransactions.liquidationPiece(ctx, read[ZcBond](confirmed(1)), earlyIn, settling(read[ZcBond](confirmed(1)), h, Some(500000000L)), None, Some(oracle)),
+        ZcBatchTransactions.liquidationPiece(ctx, read[ZcBond](confirmed(0)), maturedIn, settling(read[ZcBond](confirmed(0)), h), None, None, h),
+        ZcBatchTransactions.liquidationPiece(ctx, read[ZcBond](confirmed(1)), earlyIn, settling(read[ZcBond](confirmed(1)), h, Some(500000000L)), None, Some(oracle), h),
         ZcBatchTransactions.orderRefundPiece(expOrder, expOrderIn, borrower),
         ZcBatchTransactions.offerRefundPiece(read[ZcOffer](confirmed(3)), expOfferIn, lender),
         ZcBatchTransactions.askRefundPiece(read[ZcAsk](confirmed(4)), expAskIn, seller),
@@ -189,7 +189,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "count a default that pays the borrower, and leave a purchase of its collateral to arb" in {
+  it should "count a default that pays the borrower or starts a sale, and leave purchases of its collateral to arb, by part" in {
     client.execute { ctx =>
       val h = ctx.getHeight + 1
       def matured(asset: String, erg: Long, since: Long, tokens: Token*): InputUTXO = seeded(ctx, UTXO(
@@ -199,7 +199,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val splitIn = matured("21" * 32, 3 * Erg, 10L, tok(TokenA, 7L))
       val b = read[ZcBond](nodeOf(splitIn))
       val pack = ZcBatchTransactions.pack(ctx, wallet, Seq(ZcBatchTransactions.liquidationPiece(ctx, b, splitIn, settling(b, h),
-        Some(borrower), None)), wallet.contract, minerFee = Parameters.MinFee, height = h)
+        Some(borrower), None, h)), wallet.contract, minerFee = Parameters.MinFee, height = h)
       val tx = decoded(pack.signed)
       val fees = BatchingStatistics.read(blockOf(h, Seq(tx), Seq(nodeOf(splitIn))), tx, NetworkType.MAINNET, mine)
       fees.map(f => (f.protocol, f.orderId, f.grossNanoErg, f.transactionFeeNanoErg)) shouldBe
@@ -208,17 +208,35 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val short = tx.copy(outputs = tx.outputs.updated(1, tx.outputs(1).copy(assets = Seq.empty)))
       BatchingStatistics.read(blockOf(h, Seq(short), Seq(nodeOf(splitIn))), short, NetworkType.MAINNET, mine) shouldBe empty
 
+      // One that only starts a sale pays its sender the same reserve
+      val startIn = matured("22" * 32, Erg / 2, 10L, tok(TokenA, 5000L))
+      val started = read[ZcBond](nodeOf(startIn))
+      val opens = decoded(ZcBatchTransactions.pack(ctx, wallet, Seq(ZcBatchTransactions.liquidationPiece(ctx, started, startIn,
+        ZcStartSale(30000L, h - 10L), Some(borrower), None, h)), wallet.contract, minerFee = Parameters.MinFee, height = h).signed)
+      BatchingStatistics.read(blockOf(h, Seq(opens), Seq(nodeOf(startIn))), opens, NetworkType.MAINNET, mine).map(f => (f.orderId, f.grossNanoErg)) shouldBe
+        Vector((started.boxId, Reserve.toString))
+
+      // What it sells is bought in two rounds on the stake, paid out together: a part, and the purchase that ends the sale
       val pA = poolEntry(nativePool(ctx, arbId(1), TokenA, 1000 * Erg, 1000000L))
       val stakeBox = arbStakeBox(ctx, wallet, 10 * Erg)
-      val saleIn = matured("22" * 32, Erg / 2, 1000L, tok(TokenA, 5000L))
-      val plan = ZcCollateralArb.evaluateBond(read[ZcBond](nodeOf(saleIn)), Map(pA.nft -> pA.pool), _ => Some(borrower), h.toLong, 8 * Erg,
-        6, 100000L, ZcAssetPricer.Default).get
-      val (signedLegs, _, _, _) = ZcCollateralArb.sign(ctx, wallet, plan, _ => input(ctx, pA.box), input(ctx, stakeBox), h,
-        wallet.contract, MinBox).get
-      val legs = signedLegs.map(decoded)
-      val block = blockOf(h, legs, Seq(nodeOf(saleIn), pA.box, stakeBox))
-      BatchingStatistics.arbCycles(block, ctx.getNetworkType, mine) shouldBe Vector(BatchingStatistics.ArbCycle(
-        BatchingFee(legs.last.id, nodeOf(saleIn).boxId, "arb", plan.netProfit.toString, "0", local = true), legs.map(_.id)))
+      val w = new ZcSaleWorld(ctx, wallet, h)
+      val sale = w.loan(ZcMarket.Erg, 2 * Erg, Erg / 2, Seq(TokenA -> 5000L), since = 60L)
+      val pools = Map(pA.nft -> pA.pool)
+      def plan(s: ZcPartSale, most: Long, in: Map[String, ArbPool]) =
+        ZcCollateralArb.evaluatePart(s, in, _ => Some(w.borrower), h.toLong, ZcBuying(most, 6, 100000L, MinBox)).get
+      val first = plan(sale, Erg, pools)
+      first.part.get.ends shouldBe false
+      val (one, two) = ZcSaleFixtures.rounds(ctx, wallet, first, input(ctx, stakeBox), h, wallet.contract, _ => input(ctx, pA.box)) { (round, moved) =>
+        val rest = ZcPartSale.of(round.left.get._2).get
+        plan(rest, 8 * Erg, ArbPool.moved(pools, moved.after))
+      }
+      two.plan.part.get.ends shouldBe true
+      val legs = (one.legs ++ two.legs.init :+ two.closed(stakeBox.value).get.last).map(decoded)
+      val block = blockOf(h, legs, Seq(sale.record.box, pA.box, stakeBox))
+      val counted = BatchingStatistics.arbCycles(block, ctx.getNetworkType, mine)
+      counted.map(c => (c.fee.orderId, c.fee.grossNanoErg, c.fee.part, c.fee.local, c.legs)) shouldBe Vector(
+        (sale.record.boxId, first.netProfit.toString, true, true, legs.take(one.legs.size).map(_.id)),
+        (one.left.get._2.boxId, two.plan.netProfit.toString, false, true, legs.drop(one.legs.size).map(_.id)))
       legs.foreach(leg => BatchingStatistics.read(block, leg, ctx.getNetworkType, mine) shouldBe empty)
     }
   }
@@ -315,7 +333,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val vaultIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, MinBox + Fee,
         Seq(tok(share, ShareCount + 1L), tok(asset, 1L)),
         Seq(bytes(asset), longs(ShareCount, ShareCount, Fee), byte(0),
-          longs(2 * Erg, 10000L, 9000L, 720L, 2160L, 100L, 0L), bytes("")), Some(h - 10)))
+          longs(2 * Erg, 11000L, 8000L, 60L, 180L, 100L, 0L), bytes("")), Some(h - 10)))
       val settleIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.BondVault, None).contract, MinBox,
         Seq(tok(asset, 2L), tok("cc" * 32, 50L)), Seq(bytes("dd" * 32), byte(1)), Some(h - 5)))
       val pulled = ZcBatchTransactions.pull(ctx, wallet, read[ZcShareVault](nodeOf(vaultIn)), vaultIn,
@@ -362,8 +380,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
         Some(h - 10)))
       val lot = read[ZcLot](nodeOf(lotIn))
       val plan = ZcCollateralArb.evaluateLot(lot, pools, _ => Some(seller), h.toLong, 8 * Erg, 6, 100000L, ZcAssetPricer.Default).get
-      val (signedLegs, _, _, _) = ZcCollateralArb.sign(ctx, wallet, plan, poolBoxes, stake, h, wallet.contract, MinBox).get
-      val txs = signedLegs.map(decoded)
+      val txs = ZcSaleFixtures.staked(ctx, wallet, plan, poolBoxes, stake, h, wallet.contract).legs.map(decoded)
       val confirmed = Seq(nodeOf(lotIn), pA.box, stakeBox)
       val block = blockOf(h, txs, confirmed)
 
@@ -400,11 +417,10 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val vaultIn = seeded(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, 3 * Erg,
         Seq(tok("55" * 32, ShareCount + 1L)),
         Seq(bytes("66" * 32), longs(ShareCount, ShareCount, 5000000L), byte(1),
-          longs(200L, 10000L, 9000L, 100L, 500L, 100L, h.toLong - 100L), bytes(SigUsd)), Some(h - 100)))
+          longs(200L, 11000L, 8000L, 60L, 180L, Long.MaxValue, h.toLong - 100L, ZcSalePricing.Whole, 0L), bytes(SigUsd)), Some(h - 100)))
       val vault = read[ZcShareVault](nodeOf(vaultIn))
-      val plan = ZcCollateralArb.evaluateVault(vault, pools, h.toLong, 8 * Erg, 6, 100000L, ZcAssetPricer.Default).get
-      val (signedLegs, _, _, _) = ZcCollateralArb.sign(ctx, wallet, plan, poolBoxes, stake, h, Contract.SIGMA_TRUE, MinBox).get
-      val txs = signedLegs.map(decoded)
+      val plan = ZcCollateralArb.evaluatePart(ZcPartSale.of(vault).get, pools, _ => None, h.toLong, ZcBuying(8 * Erg, 6, 100000L, MinBox)).get
+      val txs = ZcSaleFixtures.staked(ctx, wallet, plan, poolBoxes, stake, h, Contract.SIGMA_TRUE).legs.map(decoded)
       val confirmed = Seq(nodeOf(vaultIn), pUsd.box, stakeBox)
       val block = blockOf(h, txs, confirmed)
 
@@ -430,8 +446,7 @@ class ZcStatisticsSpec extends AnyFlatSpec with Matchers {
       val ask = read[ZcAsk](nodeOf(askIn))
       val plan = ZcCollateralArb.evaluateSaleOrder(ask, pools, _ => Some(seller), h.toLong, 4 * Erg, 6, 100000L, ZcAssetPricer.Default).get
       plan.target.asInstanceOf[ZcSaleOrderTarget].full shouldBe false
-      val (signedLegs, _, _, _) = ZcCollateralArb.sign(ctx, wallet, plan, poolBoxes, stake, h, wallet.contract, MinBox).get
-      val txs = signedLegs.map(decoded)
+      val txs = ZcSaleFixtures.staked(ctx, wallet, plan, poolBoxes, stake, h, wallet.contract).legs.map(decoded)
       val confirmed = Seq(nodeOf(askIn), pA.box, stakeBox)
       val block = blockOf(h, txs, confirmed)
 

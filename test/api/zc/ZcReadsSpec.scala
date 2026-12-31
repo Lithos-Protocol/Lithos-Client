@@ -74,9 +74,11 @@ class ZcReadsSpec extends AnyFlatSpec with Matchers with Eventually with org.sca
     markets.map(m => (m \ "market").as[String]) shouldBe Seq("ERG", "SigUSD")
     markets.foreach { m =>
       (m \ "contracts").as[JsObject].keys should have size 14
-      (m \ "expressions").as[JsObject].keys should have size 8
+      (m \ "expressions").as[JsObject].keys should (have size 9 and contain("VaultSale"))
     }
     (j \ "defaults" \ "gridBlocks").as[Long] shouldBe 21600L
+    // What a front end fills in beside token collateral of a token loan
+    (j \ "defaults" \ "tokenCollateralSuggestedNanoErg").as[String] shouldBe "20000000"
   }
 
   "asks" should "list an open order with its quote at the default maturity, its status and its checks" in {

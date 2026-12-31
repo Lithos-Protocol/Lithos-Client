@@ -248,7 +248,8 @@ private[stats] object BatchingStatistics {
       case Seq(r: ZcSeriesRequest) => Some(r.boxId -> BigInt(r.mintFee))
       case Seq(o: ZcSeriesProtected) => Some(o.boxId -> BigInt(o.refundFee))
       case Seq(s: ZcSeriesSlot) if extInt(tx, 0, "9").isDefined => Some(s.boxId -> BigInt(ZcPricing.RefreshBounty))
-      case Seq(s: ZcSeriesSlot) if ZcSeriesMath.cashLot(s) => Some(s.boxId -> (BigInt(s.box.value) - s.sweepFee - ZcBoxes.MinBox))
+      // A lot with no tokens that nobody bought, taken for nothing
+      case Seq(s: ZcSeriesSlot) if s.auctioning && ZcSeriesMath.lot(s).isEmpty => Some(s.boxId -> (BigInt(s.box.value) - s.sweepFee - ZcBoxes.MinBox))
       case Seq(s: ZcSeriesSlot, v: ZcSettlement) if s.asset.contains(v.asset) => Some(s.boxId -> BigInt(s.pullFee))
       case _ => records.collect { case p: ZcSeriesPool => p } match {
         case Seq(p) => (records.filterNot(_ eq p) match {
@@ -525,7 +526,7 @@ private[stats] object BatchingStatistics {
    */
   private final case class ArbLegTx(tx: BlockTx, carryIn: TxOutput, refId: String,
                                     carryIndex: Int = 1, profitIndex: Option[Int] = None,
-                                    sweep: Option[TxOutput] = None, isZc: Boolean = false) {
+                                    sweep: Option[TxOutput] = None, isZc: Boolean = false, goesOn: Boolean = false) {
     def carryOut: TxOutput = tx.outputs(carryIndex)
     def profit: Option[TxOutput] = profitIndex.flatMap(tx.outputs.lift)
   }
@@ -600,8 +601,12 @@ private[stats] object BatchingStatistics {
       }
       carryOut = tx.outputs(carryIdx)
       if carryOut.ergoTree == carry.ergoTree && carryOut.ergoTree != zcBox.ergoTree
-    } yield ArbLegTx(tx, carry, rec.boxId, carryIndex = carryIdx, profitIndex = profitIdx, sweep = sweep, isZc = true)
+    } yield ArbLegTx(tx, carry, rec.boxId, carryIndex = carryIdx, profitIndex = profitIdx, sweep = sweep, isZc = true,
+      goesOn = tx.outputs.headOption.exists(onSale))
   }
+
+  /** Whether `out` still sells what a default left, as a purchase of part of it leaves its box. */
+  private def onSale(out: TxOutput): Boolean = ZcBoxes.read(box(out)).flatMap(ZcPartSale.of).isDefined
 
   private def zcArbProtoCount(rec: ZcRecord, zcBox: TxOutput, tx: BlockTx): Option[Int] = rec match {
     case l: ZcLot =>
@@ -617,23 +622,24 @@ private[stats] object BatchingStatistics {
     case v: ZcShareVault if ZcRules.auctionOpen(v) =>
       tx.outputs.headOption.flatMap(o => ZcBoxes.read(box(o))).collect {
         case next: ZcShareVault if next.box.ergoTree == v.box.ergoTree && next.shareId == v.shareId &&
-          next.bondAsset == v.bondAsset && next.state.contains(2.toByte) => 1
+          next.bondAsset == v.bondAsset && (next.state.contains(2.toByte) || (ZcRules.auctionOpen(next) && next.auction(7) < v.auction(7))) => 1
       }
 
-    // Matured collateral bought: the lender's vault with the debt, then the borrower's part of the price when there is one
-    case b: ZcBond =>
+    // A defaulted loan's collateral bought: the lender's vault, still selling or holding the debt, then what the borrower gets back
+    case v: ZcSettlement if v.sale.isDefined =>
+      val terms = v.sale.get
       tx.outputs.headOption.flatMap(o => ZcBoxes.read(box(o))).collect {
-        case s: ZcSettlement if s.liquidated && s.bondBoxId == b.boxId && s.asset == b.asset &&
-          BigInt(b.market.tokenId.fold(s.box.value)(id => s.proceeds.filter(_.tokenId == id).map(_.amount).sum)) >=
-            ZcPricing.debtOf(b.repayment) =>
-          if (tx.outputs.lift(1).exists(o => r4Id(o).contains(b.boxId) && treeHash(o.ergoTree).contains(b.borrowerHash))) 2 else 1
+        case next: ZcSettlement if next.liquidated && next.bondBoxId == v.bondBoxId && next.asset == v.asset &&
+          next.sale.fold(BigInt(terms.market.tokenId.fold(next.box.value)(id => next.proceeds.filter(_.tokenId == id).map(_.amount).sum)) >= terms.debt)(
+            _.left < terms.left) =>
+          if (tx.outputs.lift(1).exists(o => r4Id(o).contains(v.boxId) && treeHash(o.ergoTree).contains(terms.borrowerHash))) 2 else 1
       }
 
-    // A series' lot bought: its slot as cash for a sweep, then the borrower's surplus when there is one
-    case s: ZcSeriesSlot if s.auctioning && !ZcSeriesMath.cashLot(s) =>
+    // A series' lot bought: its slot, still selling or cash for a sweep
+    case s: ZcSeriesSlot if s.auctioning && (ZcSeriesMath.lot(s).nonEmpty || s.market.tokenId.isDefined) =>
       tx.outputs.headOption.flatMap(o => ZcBoxes.read(box(o))).collect {
-        case next: ZcSeriesSlot if next.ready && next.box.ergoTree == s.box.ergoTree && next.marker == s.marker && next.unitId == s.unitId =>
-          if (tx.outputs.lift(1).exists(o => r4Id(o).contains(s.boxId) && treeHash(o.ergoTree).contains(s.borrowerHash))) 2 else 1
+        case next: ZcSeriesSlot if (next.ready || (next.auctioning && next.left < s.left)) && next.box.ergoTree == s.box.ergoTree &&
+          next.marker == s.marker && next.unitId == s.unitId => 1
       }
 
     case a: ZcAsk if !a.priced =>
@@ -725,7 +731,7 @@ private[stats] object BatchingStatistics {
         if rest.drop(count).size <= 2 && rest.drop(count).forall(_.assets.nonEmpty)
         gross = BigInt(gain.value) + fee.fold(0L)(_.value) if gross.isValidLong
       } yield ArbCycle(BatchingFee(tx.id, rec.boxId, ArbProtocol, gross.toString, fee.fold(0L)(_.value).toString,
-        local = gain.ergoTree == minerTree), Seq(tx.id))
+        local = gain.ergoTree == minerTree, part = rest.headOption.exists(onSale)), Seq(tx.id))
     }
   }
 
@@ -753,7 +759,10 @@ private[stats] object BatchingStatistics {
     if (publicPoolTrees(network)(pool.ergoTree)) pool.assets.headOption.map(_.id.toString -> 0)
     else arbPoolNft(pool, network).filter(_ => !pool.ergoTree.equalsIgnoreCase(ErgoDexClContracts.PositionErgoTree))
 
-  /** `chain` cut after each leg with a profit output, keeping each piece that has the whole shape of a cycle. */
+  /**
+   * `chain` cut after each leg with a profit output, keeping each piece that has the whole shape of a cycle. Purchases of ZC collateral
+   * that went round on the stake, and paid out together at the end, count one by one.
+   */
   private def cycles(chain: Vector[ArbLegTx], minerTree: String): Vector[ArbCycle] = {
     val ends = chain.indices.filter(i => chain(i).profit.isDefined)
     ends.zip(-1 +: ends).flatMap { case (end, before) =>
@@ -771,10 +780,26 @@ private[stats] object BatchingStatistics {
         profit.assets.isEmpty && profit.value > 0L &&
         (profit.ergoTree == tree || owner.contains(profit.ergoTree) ||
           profit.ergoTree == Contract.SIGMA_TRUE.ergoTreeHex)
-      if (!shaped) None
-      else Some(ArbCycle(BatchingFee(piece.last.tx.id, piece.head.refId, ArbProtocol, profit.value.toString, "0",
-        local = tree == minerTree || owner.contains(minerTree)), piece.map(_.tx.id)))
+      if (!shaped) Vector.empty
+      else rounds(piece).map { case (legs, gross) =>
+        ArbCycle(BatchingFee(legs.last.tx.id, legs.head.refId, ArbProtocol, gross.toString, "0",
+          local = tree == minerTree || owner.contains(minerTree), part = legs.exists(_.goesOn)), legs.map(_.tx.id))
+      }
     }.toVector
+  }
+
+  /**
+   * The purchases of ZC collateral in `piece`, each with what the carry earned by it, or all of `piece` with its profit when it holds
+   * no more than one. A round is over once the carry holds no token.
+   */
+  private def rounds(piece: Vector[ArbLegTx]): Vector[(Vector[ArbLegTx], BigInt)] = {
+    val profit = BigInt(piece.last.profit.get.value)
+    val ends = piece.indices.filter(i => piece(i).carryOut.assets.isEmpty)
+    val each = ends.zip(-1 +: ends).map { case (end, before) =>
+      val legs = piece.slice(before + 1, end + 1)
+      legs -> (BigInt(legs.last.carryOut.value) - legs.head.carryIn.value + (if (end == piece.size - 1) profit else BigInt(0)))
+    }.toVector
+    if (each.size > 1 && each.forall { case (legs, gross) => legs.count(_.isZc) == 1 && gross > 0 }) each else Vector(piece -> profit)
   }
 
   /** The protocol name arb cycles are recorded under. */

@@ -168,12 +168,16 @@ object ZcPricing {
     collateral.filter(_.tokenId == ZcContracts.SigUsdId).map(t => BigInt(t.amount)).sum
 
   /** What a default adds to the repayment in bps: the lender is owed the repayment and this. */
-  final val ChargeBps = 500L
+  final val ChargeBps = 1000L
 
-  /** The maturity auction: its opening price's range in bps of the repayment, and the blocks it falls for. */
-  final val MinAuctionOpening = 30000L
-  final val MaxAuctionOpening = 100000L
-  final val AuctionBlocks = 1440L
+  /** The most a bond's fee reserve may be worth, in bps of its repayment, for a lend offer or a series to buy it. */
+  final val ReserveLimitBps = 500L
+
+  /** The highest liquidation ratio worth writing: an early sale starts at 1.2 times it, and never over 600%. */
+  final val MaxRatioBps = 50000L
+
+  /** The least cover, in bps, that suits a loan repaid in SigUSD, which often trades above a dollar. */
+  final val SigUsdComfortBps = 15000L
 
   /** ERG beside a settlement in the loan's currency alone, up to which neither a Dutch vault nor a series auctions it. */
   final val SpareLotErg = 10000000L
@@ -190,11 +194,11 @@ object ZcPricing {
   def debtOf(repayment: Long): BigInt = ceilDiv(BigInt(repayment) * (10000L + ChargeBps), 10000)
 
   /**
-   * Whether a fee reserve of `reserve` nanoERG is worth more than the charge on `repayment` at `price`. Whoever
-   * liquidates keeps the reserve, so its lender would lose the difference; the collateral policy refuses such a bond.
+   * Whether a fee reserve of `reserve` nanoERG is worth more than 5% of `repayment` at `price`. Whoever liquidates keeps
+   * the reserve, so it comes off what a default brings the lender; the collateral policy refuses such a bond.
    */
-  def reserveOverCharge(market: ZcMarket, reserve: Long, repayment: Long, price: Long): Boolean =
-    coverOf(market, 0L, Seq.empty, repayment, price).exists { case (_, d) => BigInt(reserve) * 100 * 10000 > d * ChargeBps }
+  def reserveOverLimit(market: ZcMarket, reserve: Long, repayment: Long, price: Long): Boolean =
+    coverOf(market, 0L, Seq.empty, repayment, price).exists { case (_, d) => BigInt(reserve) * 100 * 10000 > d * ReserveLimitBps }
 
   /**
    * Collateral value and debt in the oracle rule's common unit: C = 100 nanoERG + price SigUSD raw, L = 100 R for an

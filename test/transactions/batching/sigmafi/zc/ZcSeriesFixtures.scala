@@ -49,7 +49,7 @@ final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val ma
    * refill. A lend offer buys units of a pool on them.
    */
   val terms: Vector[Long] = change(Vector(400L, 30L, maturity.toLong, Fee, Reserve, 13000L, h.toLong, 1L, 30L, 8000L, 1000L, 5000L,
-    9800L, 1L, 2000000L, 2000000L, 30000L, 9000L, 360L, 1080L, 360L, 30L, 0L, if (erg) 100000L else 3L, 500L, 0L,
+    9800L, 1L, 2000000L, 2000000L, 11000L, 8000L, 60L, 90L, 90L, 30L, 0L, if (erg) 100000L else 3L, 500L, 0L,
     if (erg) 0L else 200L, 0L, 0L, 0L))
   val marker: String = "ad" * 32
   val rules: ZcSeriesRules = ZcSeries.standardRules(market)
@@ -84,7 +84,7 @@ final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val ma
 
   private def slotRegisters(face: Long, price: Long, slope: Long, reserve: Long, state: Byte, series: String): Seq[ErgoValue[_]] =
     Seq(bytes(""), bytes(""), bytes(""), bytes(series + sellerHash + rules.settlement),
-      longs(face, price, 2000000L, 2000000L, 30000L, 9000L, 360L, 1080L, 360L, 0L, slope, reserve, face * 21 / 20, 0L), byte(state))
+      longs(face, price, 2000000L, 2000000L, 11000L, 8000L, 60L, 90L, 90L, 0L, slope, reserve, face * 21 / 20, 0L), byte(state))
 
   /** `l`'s slot once pulled: its collateral at auction, its slot token first. */
   def pulled(l: SeriesLoan): NodeBox = seeded(UTXO(script(ZcKind.SeriesSlot), 10 * Erg, Seq(tok(marker, 1L)),
@@ -119,8 +119,8 @@ final class ZcSeriesWorld(val ctx: BlockchainContext, wallet: NodeWallet, val ma
    */
   def offer(capital: Long, rules: String = offerRules(market), floor: Long = 13000L, delivers: Boolean = false): NodeBox = {
     val (fractional, texts, mint) = if (!delivers) (Seq.empty[Long], Seq.empty[Array[Byte]], "")
-      else (Seq(100000000L, Fee, Fee, 10000L, 9000L, 720L, 2160L, 100L),
-        ZcMetadata.shares(market, Some(ZcMetadata.Auction(10000L, 9000L, 720L, 2160L, 100L)), None).map(_.getBytes("UTF-8")),
+      else (Seq(100000000L, Fee, Fee, 11000L, 8000L, 60L, 180L, 100L),
+        ZcMetadata.shares(market, Some(ZcMetadata.Auction(11000L, 8000L, 60L, 180L, 100L)), None).map(_.getBytes("UTF-8")),
         ZcContracts.script(ZcKind.DutchAuctionMint, Some(market)).treeHash)
     val terms = Seq(200L, 1L, 262800L, Fee, Reserve, floor, maturity.toLong + 5000L, 1L, 30L, 0L, 0L) ++
       (if (erg) Nil else Seq(capital, 10 * Erg - MinBox - Fee, 100L, 1000000000L))

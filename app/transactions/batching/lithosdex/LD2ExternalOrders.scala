@@ -13,6 +13,7 @@ import sigma.ast.ErgoTree
 import transactions.batching.arb._
 import transactions.batching.ergodex.{MachinaContracts, MachinaFill, MachinaKind, MachinaOrder}
 import transactions.batching.sigmafi.SigmaFiBoxes
+import sigmafi.zc.ZcMarket
 import transactions.batching.sigmafi.zc._
 import work.lithos.mutations.{Contract, InputUTXO, Token, UTXO}
 
@@ -589,31 +590,25 @@ object LD2ExternalOrders {
           }
 
         case vault: ZcShareVault if ZcRules.auctionOpen(vault) && ZcRules.vaultCurrency(vault).isEmpty =>
-          val excess = ZcRules.excessAuction(vault)
-          val threshold = ZcRules.threshold(vault)
-          val soldAssets = vault.box.assets.drop(1).filter(t => !excess || t.amount < threshold)
-          if (soldAssets.size == 1 && soldAssets.head.tokenId.equalsIgnoreCase(yHex)) {
+          val sale = ZcVaultAuction(vault, ZcMarket.Erg)
+          if (sale.lot.size == 1 && sale.lot.head.tokenId.equalsIgnoreCase(yHex)) {
             evaluated += 1
-            val priceOpt =
-              if (excess) {
-                if (BigInt(h) >= BigInt(vault.auction(6)) + BigInt(vault.auction(3))) None
-                else ZcRules.excessPrice(vault, h).filter(_ > 0L)
-              } else {
-                val before = ZcRules.currencyHeld(vault)
-                ZcRules.lotTarget(vault, h).map(t => math.max(t, before) - before)
-              }
-            val qty = soldAssets.head.amount
+            val amount = sale.lot.head.amount
+            // The least part that takes `units`. The vault holds what it raised, so its price is all a purchase puts in
+            def partFor(units: Long): Option[ZcPart] = (if (units >= amount) sale.all(h) else sale.part(h,
+              ZcSalePricing.leastFor(amount, sale.left, units).max(ZcSalePricing.SmallestPart).min(sale.left)))
+              .filter(p => p.pay > 0L && p.takes.nonEmpty && ZcPartTransactions.outputErg(p) == p.raised)
+            def net(p: ZcPart): Option[Long] =
+              eval.owed(extX = 0L, extY = p.takes.head.amount, headOnly = false).map { case (owedErg, _) => owedErg - p.pay }
+            val whole = partFor(amount)
+            val some = if (amount < 2L || !sale.divides(h) || !deadline.hasTimeLeft()) None
+              else maximize(1L, amount - 1L, deadline)(u => partFor(u).flatMap(net).getOrElse(Long.MinValue)).flatMap { case (u, _) => partFor(u) }
             for {
-              price <- priceOpt if price > 0L
-              afterCurrency <- Try(Math.addExact(ZcRules.currencyHeld(vault), price)).toOption
-              (owedErg, _) <- eval.owed(extX = 0L, extY = qty, headOnly = false)
-              if owedErg - price > 0L
+              (part, _) <- (whole.toSeq ++ some).flatMap(p => net(p).map(p -> _)).filter(_._2 > 0L).sortBy(-_._2).headOption
               zcIn <- SigmaFiBoxes.input(vault.box, ctx).filter(_.id.toString == vault.boxId)
-            } {
-              out += fixed("sigmafi-vault", vault.boxId, qty, price) { (_, firstOut, _) =>
-                val sold = ZcUserTransactions.soldVault(ctx, vault, zcIn, afterCurrency).setCreationHeight(height)
-                (Seq(zcIn.withCtxVar(0.toByte, int(firstOut))), Seq(sold))
-              }
+            } out += fixed("sigmafi-vault", vault.boxId, part.takes.head.amount, part.pay) { (_, firstOut, _) =>
+              val (spent, outputs) = ZcPartTransactions.purchase(ctx, part, zcIn, None, firstOut, height)
+              (Seq(spent), outputs.map(_.setCreationHeight(height)))
             }
           }
 

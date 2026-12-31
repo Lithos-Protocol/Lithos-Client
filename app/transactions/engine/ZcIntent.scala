@@ -99,7 +99,7 @@ object ZcIntent {
         case "repay" => e.repay(path, body, send)
         case "recollateralize" => e.recollateralize(path, body, send)
         case "liquidate" => e.liquidate(path, body, send)
-        case "buyCollateral" => e.buyCollateral(path, body, send)
+        case "buyCollateral" => e.buyCollateral(path, body, send, ownAware)
         case "extinguish" => e.extinguish(path, body, send)
         case "claim" => e.claim(path, body, send)
         case "mint" => e.mint(path, body, send, ownAware)

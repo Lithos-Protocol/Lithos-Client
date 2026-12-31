@@ -201,28 +201,27 @@ final class ZcSeriesPlanner(ctx: BlockchainContext, wallet: NodeWallet, book: Zc
       case _ => loans = loans.filterNot(_._1.boxId == slot.boxId)
     }
 
-    /** Pulls every liquidated loan into its slot, and divides what is already the pool's currency. */
+    /** Pulls every liquidated loan into its slot, once its own sale is over or its price is down to the debt, and clears lots nobody bought. */
     private def collect(): Unit = {
       loans.foreach {
-        case (s, Settled(v)) if v.liquidated && free(s) && free(v) && s.pullFee >= minAct && waitCleared(since(s.boxId, v.boxId)) &&
+        case (s, Settled(v)) if v.liquidated && v.collectable(h) && free(s) && free(v) && s.pullFee >= minAct &&
+          waitCleared(math.max(since(s.boxId, v.boxId), v.collectableFrom.getOrElse(0L))) &&
           ZcPricing.underRentAge(s.box.creationHeight.toLong, last) && (knownSettlement(s) || !isCash(s.market, v.box.value, v.proceeds) ||
           h - v.box.creationHeight > LastResortBlocks) =>
-          // A default owing its borrower nothing needs no script, but whoever buys the lot later may
           for (a <- input(s); b <- input(v)) attempt(ZcBatchTransactions.KindSeriesPull, Set(s.boxId))(
-            ZcSeriesTransactions.pull(ctx, s, a, v, b, script(s), height)).foreach(replace(s, _))
+            ZcSeriesTransactions.pull(s, a, v, b, script(s), height)).foreach(replace(s, _))
         case _ => ()
       }
-      // Nothing is for sale in such a lot. Dividing one can pay nothing, so only this miner's own block carries that, and its
-      // sweep then pays: left alone it would hold up the pool's renewal.
+      // A lot of nothing but ERG or cash is free in the end. Taking it can pay nothing, so only this miner's own block carries
+      // that, and its sweep then pays: left alone it would hold up the pool's renewal. A lot with tokens needs a box for them.
       loans.foreach {
-        case (s, Auction) if free(s) && cashLot(s) && knownSettlement(s) =>
-          sale(s, h).toOption.foreach { case (kept, surplus) => input(s).foreach(a =>
-            attempt(ZcBatchTransactions.KindSeriesDivide, Set(s.boxId), least = if (minerFee == 0L) 0L else minAct)(
-              ZcSeriesTransactions.settleLot(ctx, s, a, kept, surplus, script(s))).foreach(replace(s, _))) }
+        case (s, Auction) if free(s) && lot(s).isEmpty =>
+          for (part <- ZcPartSale.of(s).flatMap(_.last(h)) if part.pay == 0L; a <- input(s))
+            attempt(ZcBatchTransactions.KindSeriesClear, Set(s.boxId), least = if (minerFee == 0L) 0L else minAct)(
+              ZcPartTransactions.spend(ctx, part, a, script(s), height)).foreach(replace(s, _))
         case _ => ()
       }
     }
-
 
     private def finished(l: (ZcSeriesSlot, ZcLoanState)): Option[ZcFinishedLoan] = l match {
       case (s, _) if !free(s) || !ZcPricing.underRentAge(s.box.creationHeight.toLong, last) => None

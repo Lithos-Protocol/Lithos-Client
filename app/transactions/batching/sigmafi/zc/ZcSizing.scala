@@ -63,6 +63,11 @@ object ZcSizing {
     math.max(ZcBoxes.MinBox, (bytes(box) - r6 + OfferRestR6Bytes).toLong * DefaultPerByte)
   }
 
+  /** The least the successor of `box` may hold when it has no more in it, at [[DefaultPerByte]]. Its height and count may take a few bytes more. */
+  def restLeast(box: NodeBox): Long = (bytes(box) + CountBytes).toLong * DefaultPerByte
+
+  private final val CountBytes = 12
+
   /**
    * What a sale order's continuation has to hold, at [[DefaultPerByte]]: at least the order's own nanoERG, and its minimum with R6 naming
    * the order it continues. None when it would be larger than the node takes, so that only the whole order can be bought.

@@ -23,22 +23,24 @@ case class SigmaFiBatchingConfig(batching: BatchingConfig, broadcastAfterBlocks:
                                  maxSeriesTracked: Int = SigmaFiBatchingConfig.ShippedMaxSeriesTracked)
 
 /**
- * The `batching.sigmafi.collateralArb` block: buying a ZC lot, Dutch vault auction, sale order, matured bond or series lot with
- * what its collateral sells for, in one broadcast transaction that spends no wallet box. With `maxErgIn` over 0, token collateral of a
- * token loan that needs two swaps is bought with the wallet's ERG and sold by a second transaction. Only that reads the last two settings.
+ * The `batching.sigmafi.collateralArb` block: buying a defaulted loan's collateral, a Dutch vault's or a series' lot, a lot auction or a
+ * sale order with what it sells for, in broadcast transactions that spend no wallet box. With `maxErgIn` over 0, token collateral of a
+ * token loan that needs two swaps is bought with the wallet's ERG and sold by a second transaction. Only that reads `minReturnPercent`
+ * and `maxErgIn`.
  *
  * @param broadcast        whether the background tick sends these at all
  * @param minProfitNanoErg least net ERG profit one purchase must leave, after its miner fees
+ * @param minProfitPercent least a purchase of defaulted collateral must earn, as a percentage of what it costs
  * @param minReturnPercent least net ERG profit of a purchase paid from the wallet, as a percentage of what it spends
  * @param maxErgIn         most nanoERG one such purchase spends, its miner fee included; 0, the default, makes none and looks for none
  */
-case class ZcCollateralArbConfig(broadcast: Boolean, minProfitNanoErg: Long, minReturnPercent: Int, maxErgIn: Long)
+case class ZcCollateralArbConfig(broadcast: Boolean, minProfitNanoErg: Long, minReturnPercent: Int, maxErgIn: Long, minProfitPercent: Int = 1)
 
 object ZcCollateralArbConfig {
 
   /** Mirrors `batching.sigmafi.collateralArb` in application.conf; keep the two in step. */
   val Default: ZcCollateralArbConfig = ZcCollateralArbConfig(broadcast = true, minProfitNanoErg = 10000000L,
-    minReturnPercent = 10, maxErgIn = 0L)
+    minReturnPercent = 10, maxErgIn = 0L, minProfitPercent = 1)
 
   def apply(config: Configuration, path: String): ZcCollateralArbConfig = {
     def key(name: String) = s"$path.collateralArb.$name"
@@ -46,7 +48,8 @@ object ZcCollateralArbConfig {
       config.getOptional(key("broadcast"))(ConfigLoader.booleanLoader).getOrElse(Default.broadcast),
       config.getOptional(key("minProfitNanoErg"))(ConfigLoader.longLoader).getOrElse(Default.minProfitNanoErg),
       config.getOptional(key("minReturnPercent"))(ConfigLoader.intLoader).getOrElse(Default.minReturnPercent),
-      config.getOptional(key("maxErgIn"))(ConfigLoader.longLoader).getOrElse(Default.maxErgIn))
+      config.getOptional(key("maxErgIn"))(ConfigLoader.longLoader).getOrElse(Default.maxErgIn),
+      config.getOptional(key("minProfitPercent"))(ConfigLoader.intLoader).getOrElse(Default.minProfitPercent))
   }
 }
 

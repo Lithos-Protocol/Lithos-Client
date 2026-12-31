@@ -396,6 +396,8 @@ object Configs {
     v.bool("batching.sigmafi.collateralArb.broadcast")
     v.longRange("batching.sigmafi.collateralArb.minProfitNanoErg", v.long("batching.sigmafi.collateralArb.minProfitNanoErg"),
       1000000L, 1000000000000L, "least net profit one collateral arb leaves after its miner fee")
+    v.range("batching.sigmafi.collateralArb.minProfitPercent", v.int("batching.sigmafi.collateralArb.minProfitPercent"),
+      0, 100, "least profit of a purchase of defaulted collateral, as a percentage of what it costs")
     v.range("batching.sigmafi.collateralArb.minReturnPercent", v.int("batching.sigmafi.collateralArb.minReturnPercent"),
       0, 1000, "least net profit of a purchase paid from the wallet, as a percentage of the ERG it spends")
     v.longRange("batching.sigmafi.collateralArb.maxErgIn", v.long("batching.sigmafi.collateralArb.maxErgIn"),
@@ -413,11 +415,15 @@ object Configs {
     v.bool("batching.arb.autoReserve")
     v.bool("batching.arb.zcEnabled")
     v.longRange("batching.arb.zcMinProfitNanoErg", v.long("batching.arb.zcMinProfitNanoErg"), 0L, 1000000000000L,
-      "nanoERG of confirmed profit a ZC collateral arb bundle must leave")
+      "nanoERG of confirmed profit one ZC collateral purchase must leave")
+    v.range("batching.arb.zcMinProfitPercent", v.int("batching.arb.zcMinProfitPercent"), 0, 100,
+      "least profit of a purchase of defaulted collateral, as a percentage of what it costs")
     v.longRange("batching.arb.zcMaxCostNanoErg", v.long("batching.arb.zcMaxCostNanoErg"), 0L, 10000000000000L,
-      "nanoERG cap per ZC collateral arb bundle; 0 uses stakeNanoErg")
-    v.range("batching.arb.zcMaxBundlesPerBlock", v.int("batching.arb.zcMaxBundlesPerBlock"), 0, 100,
-      "ZC collateral arb bundles per block")
+      "nanoERG cap per ZC collateral purchase on the stake; 0 uses all of the stake")
+    v.range("batching.arb.zcMaxTxsPerBlock", v.int("batching.arb.zcMaxTxsPerBlock"), 0, 150,
+      "transactions one block spends on ZC collateral")
+    v.longRange("batching.arb.zcBuildBudgetMs", v.long("batching.arb.zcBuildBudgetMs"), 0L, 60000L,
+      "ms one build spends on ZC collateral")
     v.longRange("batching.arb.zcMinLegProceedsNanoErg", v.long("batching.arb.zcMinLegProceedsNanoErg"),
       0L, 1000000000000L, "nanoERG a single token AMM liquidation leg must return")
 

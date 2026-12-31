@@ -23,8 +23,8 @@ final case class ZcFinishedLoan(slot: ZcSeriesSlot, input: InputUTXO, repaid: Op
  *   mint                    IN  request                     OUT units, pool
  *   lend to an order        IN  order, pool                 OUT slot, bond, principal, pool
  *   buy a bond from an ask  IN  ask, pool                   OUT payout, slot, pool
- *   pull a liquidated loan  IN  slot, settlement            OUT slot, [borrower]                 (3 bond units burned)
- *   buy or divide a lot     IN  slot                        OUT slot, [borrower]
+ *   pull a liquidated loan  IN  slot, settlement            OUT slot                             (3 bond units burned)
+ *   buy part of a lot       IN  slot                        OUT slot
  *   sweep                   IN  pool, slots, settlements    OUT pool                             (3 of each repaid bond burned)
  *   fill resting orders     IN  pool, orders                OUT one for each order, pool
  *   fill, closing           IN  pool, orders                OUT one for each order               (units and slot tokens burned)
@@ -237,58 +237,33 @@ object ZcSeriesTransactions {
 
   // ─── settling loans ────────────────────────────────────────────────────────
 
-  /** The slot moved on to `state` with `tokens` after its own, its auction starting at `start`. */
-  private def movedSlot(s: ZcSeriesSlot, value: Long, tokens: Seq[NodeAsset], state: Byte, start: Long): UTXO =
-    UTXO(s.script.contract, value, (s.marker +: tokens).map(a => token(a.tokenId, a.amount)), Seq.fill(3)(empty) ++
-      Seq(bytes(s.unitId + s.borrowerHash + s.settlement), longs(s.terms.updated(9, start)), byte(state)))
-
-  /** The currency a default left over what it owed, back to `borrower`, tagged with the slot it came from. */
-  private def surplusOutput(ctx: BlockchainContext, s: ZcSeriesSlot, surplus: Long, borrower: Option[Contract]): UTXO = {
-    val to = borrower.getOrElse(throw new IllegalArgumentException(
-      s"position ${s.boxId} owes its borrower a surplus, and does not disclose their script"))
-    ZcSizing.sized(ctx, UTXO(to, MinBox, s.market.tokenId.map(token(_, surplus)).toSeq, Seq(bytes(s.boxId))),
-      if (erg(s.market)) surplus else MinBox)
+  /**
+   * The slot moved on to `state` with `tokens` after its own, its auction starting at `start`. `count` is what is left of a lot at
+   * auction, in billionths, and the currency held when it opened.
+   */
+  private[zc] def movedSlot(s: ZcSeriesSlot, value: Long, tokens: Seq[NodeAsset], state: Byte, start: Long,
+                            count: Option[(Long, Long)] = None): UTXO = {
+    def counted(n: Long): ErgoValue[_] = raw(java.nio.ByteBuffer.allocate(8).putLong(n).array)
+    UTXO(s.script.contract, value, (s.marker +: tokens).map(a => token(a.tokenId, a.amount)),
+      count.fold(Seq[ErgoValue[_]](empty, empty)) { case (left, held) => Seq(counted(left), counted(held)) } ++
+        Seq(empty, bytes(s.unitId + s.borrowerHash + s.settlement), longs(s.terms.updated(9, start)), byte(state)))
   }
 
-  /** The slot's successor at output `at`, with any refund after it, and the settlement rule when it `runs`. */
-  private def settlementVars(s: ZcSeriesSlot, runs: Boolean, returns: Boolean, at: Int = 0): Seq[(Int, ErgoValue[_])] = Seq(0 -> int(at)) ++
-    (if (runs) Seq(8 -> expression(ZcExpression.SeriesAuctionSettlement, s.market)) else Seq.empty) ++
-    (if (returns) Seq(2 -> int(at + 1)) else Seq.empty)
-
   /**
-   * Brings liquidated bond `v`'s payout into the slot holding its unit, at `height`. Collateral that is not all the pool's
-   * currency goes to auction at once. A payout in the currency is divided here between the pool and `borrower`; under a rule
-   * this client does not know it goes to auction instead once it has waited long enough.
+   * Brings liquidated bond `v`'s payout into the slot holding its unit, at `height`: all of it is the pool's, as the borrower got
+   * their part in the loan's own sale. That usually leaves the pool's currency alone, which is ready for a sweep. Collateral nobody
+   * bought goes to the pool's auction, and so does a payout under a rule this client does not know, once it has waited long enough.
    */
-  def pull(ctx: BlockchainContext, s: ZcSeriesSlot, in: InputUTXO, v: ZcSettlement, vaultIn: InputUTXO,
-           borrower: Option[Contract], height: Int): ZcSpend = {
+  def pull(s: ZcSeriesSlot, in: InputUTXO, v: ZcSettlement, vaultIn: InputUTXO, borrower: Option[Contract], height: Int): ZcSpend = {
     require(v.liquidated && s.asset.contains(v.asset), "the settlement is not this loan's liquidation")
-    val cash = isCash(s.market, v.box.value, v.proceeds)
-    val divides = cash && knownSettlement(s)
-    require(!cash || divides || height - v.box.creationHeight > LastResortBlocks,
+    val cash = isCash(s.market, v.box.value, v.proceeds) && knownSettlement(s)
+    require(cash || !isCash(s.market, v.box.value, v.proceeds) || height - v.box.creationHeight > LastResortBlocks,
       "the series settles by a rule this client does not know, and the payout has not waited long enough to go without it")
-    val total = if (erg(s.market)) v.box.value else v.proceeds.map(_.amount).foldLeft(0L)(Math.addExact)
-    val (kept, surplus) = if (divides) split(s, total) else (total, 0L)
-    val refund = if (surplus > 0L) Seq(surplusOutput(ctx, s, surplus, borrower)) else Seq.empty
-    // In a SigUSD series the box of a refund comes out of the ERG the settlement brought
-    val nano = if (divides && erg(s.market)) kept else v.box.value - (if (surplus > 0L) MinBox else 0L)
-    val tokens = if (divides) s.market.tokenId.filter(_ => kept > 0L).map(NodeAsset(_, kept)).toSeq else v.proceeds
-    val next = movedSlot(s, Math.addExact(s.box.value - s.pullFee, nano), tokens, if (divides) 2 else 1, if (divides) 0L else height.toLong)
-    ZcSpend(Seq(withVars(in, settlementVars(s, divides, refund.nonEmpty): _*), vaultIn), next +: refund,
-      burn = Seq(token(v.asset, 3L)), named = borrower.toSeq)
-  }
-
-  /**
-   * Buys the lot `s` is auctioning, leaving `kept` with the pool and `surplus` with `borrower`, or divides a lot that is all
-   * currency already, for which nobody pays. What the lot holds beside the currency is the sender's. The outputs go from `at` on.
-   */
-  def settleLot(ctx: BlockchainContext, s: ZcSeriesSlot, in: InputUTXO, kept: Long, surplus: Long, borrower: Option[Contract],
-                at: Int = 0): ZcSpend = {
-    val refund = if (surplus > 0L) Seq(surplusOutput(ctx, s, surplus, borrower)) else Seq.empty
-    val next = movedSlot(s, if (erg(s.market)) Math.addExact(base(s), kept) else MinBox + s.sweepFee,
-      s.market.tokenId.filter(_ => kept > 0L).map(NodeAsset(_, kept)).toSeq, 2, s.start)
-    ZcSpend(Seq(withVars(in, settlementVars(s, knownSettlement(s), refund.nonEmpty, at): _*)),
-      ZcSizing.sized(ctx, next, next.value) +: refund, named = borrower.toSeq)
+    val held = if (erg(s.market)) BigInt(v.box.value) else ZcPartSale.units(v.proceeds, s.market)
+    val next = movedSlot(s, Math.addExact(s.box.value - s.pullFee, v.box.value), v.proceeds, if (cash) 2 else 1,
+      if (cash) 0L else height.toLong, if (cash) None else Some(ZcSalePricing.Whole -> held.toLong))
+    ZcSpend(Seq(withVars(in, (0 -> int(0)) +: (if (cash) ZcPartTransactions.settlementRule(s) else Seq.empty): _*),
+      ZcPartTransactions.collecting(v, vaultIn, height)), Seq(next), burn = Seq(token(v.asset, 3L)), named = borrower.toSeq)
   }
 
   /** Returns up to [[BatchLimit]] finished loans to the pool, which counts them no more. */

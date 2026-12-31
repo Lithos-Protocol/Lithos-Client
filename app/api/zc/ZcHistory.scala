@@ -208,8 +208,9 @@ object ZcHistory {
   private def marketOfTokens(assets: Seq[NodeAsset]): ZcMarket =
     assets.flatMap(a => ZcMarket.of(Some(a.tokenId))).headOption.getOrElse(ZcMarket.Erg)
 
-  private def amounts(ts: Seq[NodeAsset]): Map[String, BigInt] =
-    ts.groupBy(_.tokenId).map { case (id, xs) => id -> xs.map(x => BigInt(x.amount)).sum }
+  /** What a borrower's box brought them back after a default, as an event names it. */
+  private def returned(back: Option[NodeBox]): Seq[(String, String)] = Seq("returnedNanoErg" -> back.fold(0L)(_.value).toString) ++
+    back.filter(_.assets.nonEmpty).map(o => "returnedTokens" -> o.assets.map(a => s"${a.tokenId}:${a.amount}").mkString(","))
 
   /** What `b` holds of `m`'s asset. */
   private def holds(b: NodeBox, m: ZcMarket): Long = holds(b, m.tokenId)
@@ -295,18 +296,21 @@ object ZcHistory {
           ev("repaid", Some(b.market), Some(b.asset), 0L, b.repayment, "assetId" -> b.asset)
         if (s.liquidated) {
           val back = outs.find(o => o.boxId != s.boxId && tag(o).contains(b.boxId) && treeHash(o) == b.borrowerHash)
-          // The vault and the borrower hold all the collateral, unless someone bought it for the loan's currency
-          val sold = amounts(s.proceeds ++ back.toSeq.flatMap(_.assets)) != amounts(b.collateral)
-          val price = BigInt(holds(s.box, b.market)) + back.fold(0L)(holds(_, b.market))
           if (wallet(b.borrowerHash))
             ev("liquidated", Some(b.market), Some(b.asset), 0L, back.fold(BigInt(0))(o => BigInt(holds(o, b.market))),
-              Seq("assetId" -> b.asset, "role" -> "borrower", "sold" -> sold.toString,
-                "returnedNanoErg" -> back.fold(0L)(_.value).toString) ++
-                back.filter(_.assets.nonEmpty).map(o => "returnedTokens" -> o.assets.map(a => s"${a.tokenId}:${a.amount}").mkString(",")): _*)
-          if (sold) { if (ins.exists(mine)) ev("collateralBought", Some(b.market), None, 0L, price, "assetId" -> b.asset, "bondBoxId" -> b.boxId) }
-          else if (!wallet(b.borrowerHash))
-            ev("liquidated", Some(b.market), Some(b.asset), 0L, net(None), "assetId" -> b.asset, "role" -> "runner")
+              Seq("assetId" -> b.asset, "role" -> "borrower", "onSale" -> s.sale.isDefined.toString) ++ returned(back): _*)
+          else ev("liquidated", Some(b.market), Some(b.asset), 0L, net(None), "assetId" -> b.asset, "role" -> "runner")
         }
+      }
+      // A purchase of what a default left on sale: the vault goes on selling, or keeps the debt while its borrower gets the rest
+      zin.flatten.collectFirst { case v: ZcSettlement if v.asset == s.asset && v.sale.isDefined => v }.foreach { v =>
+        val terms = v.sale.get
+        val back = outs.find(o => o.boxId != s.boxId && tag(o).contains(v.boxId) && treeHash(o) == terms.borrowerHash)
+        val paid = BigInt(holds(s.box, terms.market)) + back.fold(0L)(holds(_, terms.market)) - holds(v.box, terms.market)
+        val refs = Seq("assetId" -> v.asset, "vaultBoxId" -> v.boxId)
+        if (ins.exists(mine)) ev("collateralBought", Some(terms.market), None, 0L, paid, refs :+ ("endsSale" -> s.sale.isEmpty.toString): _*)
+        if (back.isDefined && wallet(terms.borrowerHash))
+          ev("collateralReturned", Some(terms.market), Some(v.asset), 0L, holds(back.get, terms.market), refs ++ returned(back): _*)
       }
     }
     // a bond recollateralized or extinguished (not settled into a vault)
@@ -376,13 +380,11 @@ object ZcHistory {
     zin.flatten.collect { case o: ZcSeriesProtected if wallet(o.ownerHash) => o }.foreach(o =>
       if (outs.exists(b => mine(b) && holds(b, o.market) >= holds(o.box, o.market) - o.refundFee))
         ev("returned", Some(o.market), None, 0L, 0, "boxId" -> o.boxId, "seriesId" -> o.unitId))
-    zin.flatten.collect { case s: ZcSeriesSlot => s }.foreach { s =>
-      // A default's surplus, whether its payout was divided at the pull or its collateral sold
-      if (wallet(s.borrowerHash)) outs.find(o => tag(o).contains(s.boxId)).foreach(o =>
-        ev("surplusReturned", Some(s.market), None, 0L, holds(o, s.market), "slotBoxId" -> s.boxId, "seriesId" -> s.unitId))
-      if (s.auctioning && !ZcSeriesMath.cashLot(s) && ins.exists(mine)) zout.flatten.collectFirst { case n: ZcSeriesSlot if n.ready && n.marker == s.marker => n }
-        .foreach(n => ev("positionBought", Some(s.market), None, 0L, ZcSeriesMath.held(n) - ZcSeriesMath.held(s) +
-          outs.find(o => tag(o).contains(s.boxId)).fold(0L)(holds(_, s.market)), "slotBoxId" -> s.boxId, "seriesId" -> s.unitId))
+    // what a series' own auction sold, in parts or whole. A refresh of its box sells nothing
+    zin.flatten.collect { case s: ZcSeriesSlot if s.auctioning && ins.exists(mine) => s }.foreach { s =>
+      zout.flatten.collectFirst { case n: ZcSeriesSlot if !n.holding && n.marker == s.marker && (n.ready || n.left < s.left) => n }
+        .foreach(n => ev("positionBought", Some(s.market), None, 0L, ZcSeriesMath.held(n) - ZcSeriesMath.held(s),
+          "slotBoxId" -> s.boxId, "seriesId" -> s.unitId))
     }
     // orders and offers returned to this wallet, unfilled
     zin.flatten.foreach {

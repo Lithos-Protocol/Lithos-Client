@@ -80,27 +80,26 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     boxOf(ctx, UTXO(ZcContracts.script(ZcKind.LotAuction, Some(market)).contract, value, tokens,
       Seq(bytes(owedHash), longs(price, price, h - 10L, h + 100L, h + 500L, 2000000L)), Some(h - 10)))
 
-  /** A loan of `market` that matured 1,000 blocks ago, holding `erg` and `tokens` beside its 0.05 ERG reserve. */
-  private def matured(ctx: BlockchainContext, h: Int, market: ZcMarket, repayment: Long, erg: Long, tokens: Token*): NodeBox = {
-    val (asset, maturity) = (f"${seq + 5000}%064x", h - 1000L)
-    boxOf(ctx, UTXO(ZcContracts.script(ZcKind.Bond, Some(market)).contract, erg + 50000000L, tok(asset, 2L) +: tokens,
-      Seq(bytes(asset), bytes(owedHash), longs(repayment, 0L, repayment, maturity, maturity - 900L, 5000000L, 0L),
-        ZcFixtures.tokens(market.tokenId.map(_ -> 1L).toSeq: _*), bytes(expr(ZcExpression.AuctionLiquidation)),
-        longs(50000000L, maturity - 1000L, maturity)), Some(h - 2000)))
+  /** A defaulted loan of `market` holding `erg` and `tokens`, 60 blocks into its sale: 150% of the repayment buys all of it. */
+  private def defaulted(ctx: BlockchainContext, h: Int, market: ZcMarket, repayment: Long, erg: Long, tokens: Token*): NodeBox = {
+    val own = market.tokenId.fold(erg)(id => tokens.filter(_.id.toString == id).map(_.amount).sum)
+    boxOf(ctx, UTXO(ZcContracts.script(ZcKind.BondVault, None).contract, erg, tok(f"${seq + 5000}%064x", 2L) +: tokens,
+      Seq(bytes("b0" * 32), byte(1)) ++ ZcSaleFixtures.saleRegisters(market, repayment, 30000L, h - 60L, ZcSalePricing.Whole, own, owedHash), Some(h - 20)))
   }
 
-  /** A pool's defaulted loan repaying `face`, 300 blocks into its auction, holding `erg` and `tokens`. */
+  /** What such a sale left a series of a loan repaying `face`: `erg` and `tokens`, 60 blocks into the pool's own auction, at its floor. */
   private def auctioned(ctx: BlockchainContext, h: Int, market: ZcMarket, face: Long, erg: Long, tokens: Token*): NodeBox =
     boxOf(ctx, UTXO(ZcContracts.script(ZcKind.SeriesSlot, Some(market)).contract, 2 * MinBox + 2000000L + erg, tok("ad" * 32, 1L) +: tokens,
-      Seq(bytes(""), bytes(""), bytes(""), bytes("be" * 32 + owedHash + ZcSeries.standardRules(market).settlement),
-        longs(face, face * 9 / 10, 2000000L, 2000000L, 30000L, 9000L, 360L, 1080L, 360L, h - 300L, 0L, 50000000L, face * 21 / 20, 0L), byte(1)),
+      Seq(ZcSaleFixtures.counted(ZcSalePricing.Whole), ZcSaleFixtures.counted(if (market.tokenId.isEmpty) erg else 0L), bytes(""),
+        bytes("be" * 32 + owedHash + ZcSeries.standardRules(market).settlement),
+        longs(face, face * 9 / 10, 2000000L, 2000000L, 11000L, 8000L, 60L, 90L, 90L, h - 60L, 0L, 50000000L, face * 11 / 10, 0L), byte(1)),
       Some(h - 20)))
 
-  /** A Dutch share vault at its floor auction, owed `repayment` of `currency`. */
+  /** A Dutch share vault at its floor auction, owed `repayment` of `currency`: 80% of that at most. */
   private def vault(ctx: BlockchainContext, h: Int, currency: String, repayment: Long, value: Long, tokens: Token*): NodeBox =
     boxOf(ctx, UTXO(ZcContracts.script(ZcKind.DutchAuctionVault, None).contract, value, tok("55" * 32, ShareCount + 1L) +: tokens,
-      Seq(bytes("66" * 32), longs(ShareCount, ShareCount, 5000000L), byte(1),
-        longs(repayment, 10000L, 9000L, 100L, 500L, Long.MaxValue, h - 100L), bytes(currency)), Some(h - 100)))
+      Seq(bytes("66" * 32), longs(ShareCount, ShareCount, 5000000L), byte(1), longs(repayment, 11000L, 8000L, 60L, 180L, Long.MaxValue, h - 100L,
+        ZcSalePricing.Whole, if (currency.isEmpty) value else 0L), bytes(currency)), Some(h - 100)))
 
   // ─── venues ────────────────────────────────────────────────────────────
 
@@ -177,44 +176,44 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   private def loan(tx: ZcBatchTx, at: Int): ZcSettlement = ZcBoxes.read(out(tx, at)).get.asInstanceOf[ZcSettlement]
   private def slot(tx: ZcBatchTx, at: Int): ZcSeriesSlot = ZcBoxes.read(out(tx, at)).get.asInstanceOf[ZcSeriesSlot]
 
-  "A matured loan of 500 ERG" should "be bought for the ERG its token sells for, with no box of this wallet's" in client.execute { ctx =>
+  "A defaulted loan of 500 ERG" should "be bought for the ERG its token sells for, with no box of this wallet's" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val target = matured(ctx, h, ZcMarket.Erg, 500 * Erg, Erg, tok(TokenA, 900000L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, 500 * Erg, Erg, tok(TokenA, 900000L), tok(Unpriced, 1L))
     val (plan, bought) = buy(ctx, h, target, Seq(poolA(ctx), poolUsd(ctx)))
-    plan.ergCost should be > 700 * Erg
-    val sale = plan.target.asInstanceOf[ZcBondTarget].sale
-    loan(bought.tx, 2).box.value shouldBe 525 * Erg
-    (out(bought.tx, 3).ergoTree, out(bought.tx, 3).value) shouldBe ((owed.ergoTreeHex, sale.due))
+    // What ends the sale and no more, though all of the lot would pay
+    plan.ergCost shouldBe 549 * Erg + MinBox
+    loan(bought.tx, 2).box.value shouldBe 550 * Erg
+    loan(bought.tx, 2).sale shouldBe None
+    val taken = plan.part.get.takes.loneElement.amount
+    taken shouldBe (900000L * 549 / 749) +- 1L
+    (out(bought.tx, 3).ergoTree, out(bought.tx, 3).assets) shouldBe ((owed.ergoTreeHex, Seq(NodeAsset(TokenA, 900000L - taken), NodeAsset(Unpriced, 1L))))
     outs(bought.tx).last.ergoTree shouldBe Contract.FEE.ergoTreeHex
-    bought.spare shouldBe None
+    (bought.spare, bought.left) shouldBe ((None, None))
   }
 
-  "A matured loan in SigUSD or LIT" should "be bought with the ERG it holds" in client.execute { ctx =>
+  "A defaulted loan in SigUSD or LIT" should "be bought with the ERG it holds" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val lit = ZcMarket.Lit.tokenId.get
     Seq(ZcMarket.SigUsd -> poolUsd(ctx), ZcMarket.Lit -> dex(ctx, 3, lit, 100000 * Erg, 20000000L)).foreach { case (m, pool) => withClue(s"$m: ") {
-      // Repays 100,000 units, 500 ERG, and sells for about 164,583 of them
-      val target = matured(ctx, h, m, 100000L, 900 * Erg)
+      // Repays 100,000 units, 500 ERG, and sells for 150,000 of them
+      val target = defaulted(ctx, h, m, 100000L, 900 * Erg)
       val (plan, bought) = buy(ctx, h, target, Seq(pool))
-      plan.acquireSwaps.head.amountIn should be > 800 * Erg
-      loan(bought.tx, 2).proceeds shouldBe Seq(NodeAsset(m.tokenId.get, 105000L))
-      out(bought.tx, 3).assets shouldBe Seq(NodeAsset(m.tokenId.get, plan.target.priceInMarket - 105000L))
-      out(bought.tx, 3).ergoTree shouldBe owed.ergoTreeHex
+      plan.acquireSwaps.head.amountIn should be > 550 * Erg
+      loan(bought.tx, 2).proceeds shouldBe Seq(NodeAsset(m.tokenId.get, 110000L))
+      (out(bought.tx, 3).ergoTree, out(bought.tx, 3).assets) shouldBe ((owed.ergoTreeHex, Seq.empty))
+      out(bought.tx, 3).value shouldBe (900 * Erg * 40 / 150) +- 2 * MinBox
     }}
   }
 
-  "A pool's lot" should "be bought the same way in both markets, the borrower keeping their part" in client.execute { ctx =>
+  "A pool's lot" should "be bought the same way in both markets, all of it, and nothing go to the borrower" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     Seq((ZcMarket.Erg, 500 * Erg, 0L, Seq(tok(TokenA, 900000L)), poolA(ctx)), (ZcMarket.SigUsd, 100000L, 900 * Erg, Seq.empty, poolUsd(ctx)))
       .foreach { case (m, face, erg, tokens, pool) => withClue(s"$m: ") {
         val target = auctioned(ctx, h, m, face, erg, tokens: _*)
-        val (plan, bought) = buy(ctx, h, target, Seq(pool))
-        val sold = plan.target.asInstanceOf[ZcSlotTarget]
+        val (_, bought) = buy(ctx, h, target, Seq(pool))
         val next = slot(bought.tx, 2)
-        (next.ready, ZcSeriesMath.held(next)) shouldBe ((true, BigInt(sold.kept)))
-        sold.surplus should be > 0L
-        val back = out(bought.tx, 3)
-        (back.ergoTree, if (m.tokenId.isEmpty) back.value else back.assets.loneElement.amount) shouldBe ((owed.ergoTreeHex, sold.surplus))
+        (next.ready, ZcSeriesMath.held(next)) shouldBe ((true, BigInt(face * 8 / 10)))
+        outs(bought.tx).map(_.ergoTree) should not contain owed.ergoTreeHex
       }}
   }
 
@@ -223,9 +222,11 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val a = Seq(tok(TokenA, 900000L))
     def state(b: NodeBox) = ZcBoxes.read(b).get.asInstanceOf[ZcShareVault]
     val inErg = buy(ctx, h, vault(ctx, h, "", 600 * Erg, 3000000L, a: _*), Seq(poolA(ctx)))._2
-    (state(out(inErg.tx, 2)).state, out(inErg.tx, 2).value) shouldBe ((Some(2.toByte), 540 * Erg))
+    state(out(inErg.tx, 2)).state shouldBe Some(2.toByte)
+    // What it held in ERG already comes off what is asked for the rest, at every price alike
+    out(inErg.tx, 2).value shouldBe 3000000L + ZcPricing.ceilDiv((BigInt(660 * Erg) - 3000000L) * 8, 11).toLong
     val inUsd = buy(ctx, h, vault(ctx, h, SigUsd, 100000L, 900 * Erg), Seq(poolUsd(ctx)))._2
-    state(out(inUsd.tx, 2)).box.assets.last shouldBe NodeAsset(SigUsd, 90000L)
+    state(out(inUsd.tx, 2)).box.assets.last shouldBe NodeAsset(SigUsd, 80000L)
 
     val lotErg = buy(ctx, h, lot(ctx, h, ZcMarket.Erg, 500 * Erg, 3000000L, a: _*), Seq(poolA(ctx)))._2
     (out(lotErg.tx, 2).ergoTree, out(lotErg.tx, 2).value) shouldBe ((owed.ergoTreeHex, 500 * Erg + 3000000L))
@@ -253,10 +254,11 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val h = ctx.getHeight + 1
     val rate = bank.head.pool.asInstanceOf[SigmaUsdArbPool].bank.scPrice
     val cheap = dex(ctx, 4, SigUsd, rate * 10000000L * 9 / 10, 10000000L)
-    val target = matured(ctx, h, ZcMarket.Erg, rate * 100000L * 5 / 10, MinBox, tok(SigUsd, 100000L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, rate * 100000L * 5 / 10, MinBox, tok(SigUsd, 100000L))
     val (plan, bought) = buy(ctx, h, target, bank :+ cheap)
     ZcDirectSale.swapsOf(plan).get.loneElement.pool.kind shouldBe ArbPoolKind.SigmaUsdBank
-    out(bought.tx, 1).registerValues.map(_.getValue) shouldBe Seq(-100000L, -plan.allSwaps.head.amountOut)
+    plan.allSwaps.head.amountIn shouldBe 73334L +- 1L
+    out(bought.tx, 1).registerValues.map(_.getValue) shouldBe Seq(-plan.allSwaps.head.amountIn, -plan.allSwaps.head.amountOut)
     // A pool that pays more is taken instead
     val dear = dex(ctx, 5, SigUsd, rate * 10000000L * 11 / 10, 10000000L)
     ZcDirectSale.swapsOf(buy(ctx, h, target, bank :+ dear)._1).get.loneElement.pool.nft shouldBe dear.nft
@@ -272,7 +274,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   "Collateral of several tokens" should "be paid for by one of them, the rest sold by transactions on top" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val (a, b) = (poolA(ctx), dex(ctx, 6, TokenB, 100000 * Erg, 100000000L))
-    val target = matured(ctx, h, ZcMarket.Erg, 300 * Erg, MinBox, tok(TokenA, 600000L), tok(TokenB, 50000L), tok(Unpriced, 7L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, 300 * Erg, MinBox, tok(TokenA, 600000L), tok(TokenB, 50000L), tok(Unpriced, 7L))
     val pools = Seq(a, b)
     val plan = best(h, target, pools, MinBox + Fee).get
     ZcDirectSale.swapsOf(plan).get.loneElement.pool.nft shouldBe a.nft
@@ -281,8 +283,10 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     sales.tokens shouldBe Set(TokenB)
     val (_, bought) = buy(ctx, h, target, pools, resell = sales.tokens)
     val spare = bought.spare.get
-    spare.tokens.map(t => t.id.toString -> t.amount) shouldBe Seq(TokenB -> 50000L)
-    out(bought.tx, 5).assets shouldBe Seq(NodeAsset(Unpriced, 7L))
+    spare.tokens.map(t => t.id.toString -> t.amount) shouldBe plan.part.get.takes.filter(_.tokenId == TokenB).map(t => t.tokenId -> t.amount)
+    // What nobody buys is not taken, and goes back to the borrower
+    plan.part.get.takes.map(_.tokenId) shouldBe Seq(TokenA, TokenB)
+    out(bought.tx, 3).assets.last shouldBe NodeAsset(Unpriced, 7L)
     val later = ZcDirectSale.signResale(ctx, wallet, spare, sales.swaps, nft => input(ctx, pools.find(_.nft == nft).get.box), wallet.contract, Fee, h).loneElement
     spentBy(later) shouldBe Vector(b.box.boxId, spare.id.toString)
     later.feeBox.get.value shouldBe spare.value + sales.swaps.head.amountOut - Fee
@@ -303,12 +307,12 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val h = ctx.getHeight + 1
     val direct = entry(ctx, tokenPool(ctx, arbId(7), TokenA, SigUsd, 100000000L, 20000000L))
     val a = poolA(ctx)
-    val target = matured(ctx, h, ZcMarket.SigUsd, 100000L, Erg, tok(TokenA, 900000L))
+    val target = defaulted(ctx, h, ZcMarket.SigUsd, 100000L, Erg, tok(TokenA, 900000L))
     val (plan, bought) = buy(ctx, h, target, Seq(direct, a), resell = Set(TokenA))
     val swap = ZcDirectSale.swapsOf(plan).get.loneElement
     (swap.pool.nft, swap.assetIn.tokenId) shouldBe ((direct.nft, Some(TokenA)))
-    loan(bought.tx, 2).proceeds shouldBe Seq(NodeAsset(SigUsd, 105000L))
-    bought.spare.get.tokens.map(_.amount) shouldBe Seq(900000L - swap.amountIn)
+    loan(bought.tx, 2).proceeds shouldBe Seq(NodeAsset(SigUsd, 110000L))
+    bought.spare.get.tokens.map(_.amount) shouldBe Seq(plan.part.get.takes.loneElement.amount - swap.amountIn)
     // The stake path cannot do this, and is never handed it
     ZcCollateralArb.bestPlan(bookOf(h - 1, target), Seq.empty, Map(direct.nft -> direct.pool), _ => Some(owed), h, 15 * Erg, MinBox, 6, 100000L,
       Set.empty) shouldBe None
@@ -319,23 +323,23 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   "A LithosDex V2 pool" should "pay for a purchase alone" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val a = v2(ctx, 1, "", 10000 * Erg, TokenA, 10000000L, h)
-    buy(ctx, h, matured(ctx, h, ZcMarket.Erg, 50 * Erg, MinBox, tok(TokenA, 100000L)), Seq(a))
+    buy(ctx, h, defaulted(ctx, h, ZcMarket.Erg, 50 * Erg, MinBox, tok(TokenA, 100000L)), Seq(a))
     val usd = v2(ctx, 2, "", 10000 * Erg, SigUsd, 2000000L, h)
-    val (plan, bought) = buy(ctx, h, matured(ctx, h, ZcMarket.SigUsd, 10000L, 100 * Erg), Seq(usd))
+    val (plan, bought) = buy(ctx, h, defaulted(ctx, h, ZcMarket.SigUsd, 10000L, 100 * Erg), Seq(usd))
     plan.acquireSwaps.last.amountOut should be >= plan.target.priceInMarket
-    loan(bought.tx, 2).proceeds shouldBe Seq(NodeAsset(SigUsd, 10500L))
+    loan(bought.tx, 2).proceeds shouldBe Seq(NodeAsset(SigUsd, 11000L))
   }
 
   it should "stand beside another pool, so a token pays a SigUSD loan in one transaction" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val target = matured(ctx, h, ZcMarket.SigUsd, 10000L, MinBox * 2, tok(TokenA, 120000L))
+    val target = defaulted(ctx, h, ZcMarket.SigUsd, 10000L, MinBox * 2, tok(TokenA, 120000L))
     val (a, usd) = (v2(ctx, 1, "", 10000 * Erg, TokenA, 10000000L, h), v2(ctx, 2, "", 10000 * Erg, SigUsd, 2000000L, h))
     // Two pools that both need the first place cannot
     best(h, target, Seq(poolA(ctx), poolUsd(ctx))) shouldBe None
     Seq(Seq(a, poolUsd(ctx)), Seq(poolA(ctx), usd), Seq(a, usd)).foreach { pools =>
       val (plan, bought) = buy(ctx, h, target, pools)
       ZcDirectSale.swapsOf(plan).get should have size 2
-      loan(bought.tx, 3).proceeds shouldBe Seq(NodeAsset(SigUsd, 10500L))
+      loan(bought.tx, 3).proceeds shouldBe Seq(NodeAsset(SigUsd, 11000L))
       out(bought.tx, 4).ergoTree shouldBe owed.ergoTreeHex
     }
     // Nor does it matter that a dearer V2 pool has to stand in for the cheaper of the two
@@ -361,21 +365,21 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val (m, n, a, usd) = (meow(ctx), hns(ctx), poolA(ctx), poolUsd(ctx))
     // Each about 10 ERG owed against 17 held, and the pools its purchase takes, whichever must stand first ahead
     Seq[(String, NodeBox, Seq[ArbPoolEntry])](
-      ("ERG against MEOW", matured(ctx, h, ZcMarket.Erg, 10 * Erg, MinBox, tok(Meow, 1700L)), Seq(m)),
-      ("ERG against HNS", matured(ctx, h, ZcMarket.Erg, 10 * Erg, MinBox, tok(Hns, 3400L)), Seq(n, m)),
-      ("MEOW against ERG", matured(ctx, h, ZcMarket.Meow, 1000L, 17 * Erg), Seq(m)),
-      ("MEOW against a token", matured(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L)), Seq(a, m)),
-      ("a token's loan against MEOW", matured(ctx, h, ZcMarket.SigUsd, 2000L, 2 * MinBox, tok(Meow, 1700L)), Seq(usd, m)),
-      ("HNS against ERG", matured(ctx, h, ZcMarket.Hns, 2000L, 17 * Erg), Seq(m, n)),
-      ("HNS against a token", matured(ctx, h, ZcMarket.Hns, 2000L, 2 * MinBox, tok(TokenA, 17000L)), Seq(a, m, n)),
-      ("a token's loan against HNS", matured(ctx, h, ZcMarket.SigUsd, 2000L, 2 * MinBox, tok(Hns, 3400L)), Seq(usd, n, m))
+      ("ERG against MEOW", defaulted(ctx, h, ZcMarket.Erg, 10 * Erg, MinBox, tok(Meow, 1700L)), Seq(m)),
+      ("ERG against HNS", defaulted(ctx, h, ZcMarket.Erg, 10 * Erg, MinBox, tok(Hns, 3400L)), Seq(n, m)),
+      ("MEOW against ERG", defaulted(ctx, h, ZcMarket.Meow, 1000L, 17 * Erg), Seq(m)),
+      ("MEOW against a token", defaulted(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L)), Seq(a, m)),
+      ("a token's loan against MEOW", defaulted(ctx, h, ZcMarket.SigUsd, 2000L, 2 * MinBox, tok(Meow, 1700L)), Seq(usd, m)),
+      ("HNS against ERG", defaulted(ctx, h, ZcMarket.Hns, 2000L, 17 * Erg), Seq(m, n)),
+      ("HNS against a token", defaulted(ctx, h, ZcMarket.Hns, 2000L, 2 * MinBox, tok(TokenA, 17000L)), Seq(a, m, n)),
+      ("a token's loan against HNS", defaulted(ctx, h, ZcMarket.SigUsd, 2000L, 2 * MinBox, tok(Hns, 3400L)), Seq(usd, n, m))
     ).foreach { case (what, target, through) => withClue(s"$what: ") {
       val (plan, bought) = buy(ctx, h, target, Seq(m, n, a, usd))
       ZcDirectSale.swapsOf(plan).get.map(_.pool.nft) shouldBe through.map(_.nft)
-      val market = ZcBoxes.read(target).get.asInstanceOf[ZcBond].market
+      val market = ZcBoxes.read(target).get.asInstanceOf[ZcSettlement].sale.get.market
       val paid = loan(bought.tx, 1 + through.size)
-      market.tokenId.fold(paid.box.value shouldBe 10500000000L)(id =>
-        paid.proceeds shouldBe Seq(NodeAsset(id, if (market == ZcMarket.Meow) 1050L else 2100L)))
+      market.tokenId.fold(paid.box.value shouldBe 11 * Erg)(id =>
+        paid.proceeds shouldBe Seq(NodeAsset(id, if (market == ZcMarket.Meow) 1100L else 2200L)))
       bought.spare shouldBe None
       // So the wallet never has to pay for one
       funded(h, target, Seq(m, n, a, usd)) shouldBe None
@@ -384,23 +388,25 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   it should "swap one straight for the other, where going through ERG would take the same pool twice" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val target = matured(ctx, h, ZcMarket.Hns, 2000L, 5 * MinBox, tok(Meow, 1700L))
-    val swap = ZcDirectSale.swapsOf(buy(ctx, h, target, Seq(meow(ctx), hns(ctx)), resell = Set(Meow))._1).get.loneElement
-    (swap.pool.nft, swap.assetIn.tokenId, swap.assetOut.tokenId) shouldBe ((arbId(32), Some(Meow), Some(Hns)))
+    val target = defaulted(ctx, h, ZcMarket.Hns, 2000L, 5 * MinBox, tok(Meow, 1700L))
+    val swaps = ZcDirectSale.swapsOf(buy(ctx, h, target, Seq(meow(ctx), hns(ctx)), resell = Set(Meow))._1).get
+    // What the swap leaves of MEOW goes for ERG beside it
+    swaps.map(s => (s.pool.nft, s.assetIn.tokenId, s.assetOut.tokenId)) shouldBe
+      Vector((arbId(32), Some(Meow), Some(Hns)), (arbId(31), Some(Meow), None))
   }
 
   it should "stand beside the bank, which reads its oracle first" in client.execute { ctx =>
     val h = bankBox.creationHeight + 1
     val rate = bank.head.pool.asInstanceOf[SigmaUsdArbPool].bank.scPrice
     // 100 SigUSD of collateral for a MEOW loan of half that
-    val target = matured(ctx, h, ZcMarket.Meow, rate * 10000L / 2 / 10000000L, 2 * MinBox, tok(SigUsd, 10000L))
+    val target = defaulted(ctx, h, ZcMarket.Meow, rate * 10000L / 2 / 10000000L, 2 * MinBox, tok(SigUsd, 10000L))
     val (plan, _) = buy(ctx, h, target, bank :+ meow(ctx))
     ZcDirectSale.swapsOf(plan).get.map(_.pool.kind) shouldBe Vector(ArbPoolKind.SigmaUsdBank, ArbPoolKind.MewNative)
   }
 
   it should "trade in this miner's own blocks, which V2 pools do not" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val target = matured(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L))
+    val target = defaulted(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L))
     val bundle = cycles(ctx, h, Seq(target), Seq(meow(ctx), poolA(ctx))).loneElement
     bundle.members.loneElement.inputIds.toSet shouldBe Set(meow(ctx).box.boxId, poolA(ctx).box.boxId, target.boxId)
   }
@@ -409,7 +415,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val h = ctx.getHeight + 1
     // HNS is sold only for TokenB here, and both of their pools and TokenA's are ErgoDEX's
     val pools = Seq(poolA(ctx), dex(ctx, 6, TokenB, 100000 * Erg, 10000000L), entry(ctx, tokenPool(ctx, arbId(35), TokenB, Hns, 10000000L, 20000000L)))
-    val target = matured(ctx, h, ZcMarket.Hns, 1000L, 2 * MinBox, tok(TokenA, 9000L))
+    val target = defaulted(ctx, h, ZcMarket.Hns, 1000L, 2 * MinBox, tok(TokenA, 9000L))
     best(h, target, pools) shouldBe None
     val bundle = cycles(ctx, h, Seq(target), pools, stake = Some(arbStakeBox(ctx, wallet, 12 * Erg))).loneElement
     bundle.members should have size 4
@@ -418,7 +424,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   it should "still be used when the collateral would sell for a little more through two pools that cannot stand together" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val target = matured(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L))
+    val target = defaulted(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L))
     // TokenA to TokenB to ERG pays 5% over TokenA to ERG
     val better = Seq(dex(ctx, 6, TokenB, 100000 * Erg, 100000000L), entry(ctx, tokenPool(ctx, arbId(36), TokenA, TokenB, 100000000L, 105000000L)))
     ZcDirectSale.swapsOf(best(h, target, Seq(meow(ctx), poolA(ctx)) ++ better).get).get.map(_.pool.nft) shouldBe Vector(arbId(1), arbId(31))
@@ -426,7 +432,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   it should "be found behind any number of emptier ones" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val target = matured(ctx, h, ZcMarket.Erg, 10 * Erg, MinBox, tok(Hns, 3400L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, 10 * Erg, MinBox, tok(Hns, 3400L))
     val dust = (1 to 60).map(i => entry(ctx, mewTokenPool(ctx, arbId(100 + i), Hns, f"d$i%063x", 5L, 5L)))
     ZcDirectSale.swapsOf(best(h, target, dust ++ Seq(hns(ctx), meow(ctx))).get).get should have size 2
   }
@@ -452,7 +458,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   "A box whose pricing throws" should "cost only itself, and only auctions a series could have are read" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val (a, bad, good) = (poolA(ctx), matured(ctx, h, ZcMarket.Erg, 500 * Erg, Erg, tok(TokenA, 900000L)), matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)))
+    val (a, bad, good) = (poolA(ctx), defaulted(ctx, h, ZcMarket.Erg, 500 * Erg, Erg, tok(TokenA, 900000L)), defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)))
     def script(r: ZcRecord): Option[Contract] = if (r.boxId == bad.boxId) throw new ArithmeticException("BigInteger divide by zero") else Some(owed)
     val states = Map(a.nft -> a.pool)
     ZcDirectSale.best(bookOf(h - 1, bad, good), Seq.empty, states, script, h, MinBox, 100000L, Set.empty).get._1.target.boxId shouldBe good.boxId
@@ -461,11 +467,11 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val impossible = slot.copy(terms = slot.terms.updated(6, 0L))
     val book = ZcBook.seeded(h - 1, "00" * 32, Seq(ZcEntry(impossible, h - 5), ZcEntry(ZcBoxes.read(good).get, h - 5)), Seq.empty, cut = false)
     ZcDirectSale.best(book, Seq.empty, states, _ => Some(owed), h, MinBox, 100000L, Set.empty).get._1.target.boxId shouldBe good.boxId
-    // Opening, floor, fall, expiry and fallback, at the edges the mint takes and one past each
+    // Opening, floor, halving, expiry and fallback, at the edges the mint takes and one past each
     def possible(t: Long*) = ZcSeriesMath.auctionPossible(t(0), t(1), t(2), t(3), t(4))
-    Seq(Seq(1000000L, 1000000L, 1L, 1L, 1L), Seq(0L, 0L, 1L, 2159L, 1L), Seq(30000L, 9000L, 360L, 1080L, 360L)).foreach(possible(_: _*) shouldBe true)
+    Seq(Seq(1000000L, 1000000L, 1L, 1L, 1L), Seq(0L, 0L, 1L, 179L, 1L), Seq(11000L, 8000L, 60L, 90L, 90L)).foreach(possible(_: _*) shouldBe true)
     Seq(Seq(1000001L, 0L, 1L, 1L, 1L), Seq(5L, 6L, 1L, 1L, 1L), Seq(5L, -1L, 1L, 1L, 1L), Seq(5L, 1L, 0L, 1L, 1L), Seq(5L, 1L, 2L, 1L, 1L),
-      Seq(5L, 1L, 1L, 1L, 0L), Seq(5L, 1L, 1L, 2160L, 1L), Seq(5L, 1L, 1L, Long.MaxValue, 1L)).foreach(possible(_: _*) shouldBe false)
+      Seq(5L, 1L, 1L, 1L, 0L), Seq(5L, 1L, 1L, 180L, 1L), Seq(5L, 1L, 1L, Long.MaxValue, 1L)).foreach(possible(_: _*) shouldBe false)
   }
 
   // ─── what the mempool leaves ─────────────────────────────────────────────
@@ -497,15 +503,15 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     at(Seq(mempoolTx(1, Seq(a.box.boxId), chain.head.copy(creationHeight = h + 1)))) shouldBe empty
     // A purchase builds on it, and the next on what that leaves
     val tip = ZcDirectSale.tips(ctx, Map(a.nft -> a), snapshotOf(linked(2): _*), Set.empty, h)
-    val (plan, bought) = buy(ctx, h, matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)), tip.values.toSeq)
+    val (plan, bought) = buy(ctx, h, defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)), tip.values.toSeq)
     val next = ZcDirectSale.moved(ctx, tip, plan.allSwaps.head, bought.tx, 0)
     next(a.nft).box.boxId shouldBe out(bought.tx, 0).boxId
-    buy(ctx, h, matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)), next.values.toSeq)
+    buy(ctx, h, defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)), next.values.toSeq)
   }
 
   "Collateral someone is buying from a wallet" should "be left to them, and what only batchers move should not" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val (a, target) = (poolA(ctx), matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)))
+    val (a, target) = (poolA(ctx), defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L)))
     val book = bookOf(h - 1, target)
     def taken(txs: MempoolTx*) = ZcDirectSale.taken(book, snapshotOf(txs: _*), Set(a.box.boxId))
     taken() shouldBe empty
@@ -533,8 +539,8 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val h = ctx.getHeight + 1
     def due(b: NodeBox*) = ZcDirectSale.forSale(bookOf(h - 1, b: _*), Iterator(poolA(ctx).pool), h.toLong)
     due() shouldBe false
-    due(matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))) shouldBe true
-    due(matured(ctx, h + 1001, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))) shouldBe false
+    due(defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))) shouldBe true
+    due(defaulted(ctx, h + 61, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))) shouldBe false
     due(auctioned(ctx, h, ZcMarket.Erg, 5 * Erg, 0L, tok(TokenA, 9000L))) shouldBe true
     due(vault(ctx, h, "", 5 * Erg, 3000000L, tok(TokenA, 9000L))) shouldBe true
     due(lot(ctx, h, ZcMarket.Erg, 5 * Erg, 3000000L, tok(TokenA, 9000L))) shouldBe true
@@ -557,7 +563,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
           node.model.IndexedBox(b.copy(ergoTree = owed.ergoTreeHex), "", h - 10, 1L)), h - 10, 1, "", 0L, 0, 0L, 100)))
       })
     val tracker = new ZcTracker(() => chain.api, scala.concurrent.ExecutionContext.global, configs.ZcConfig.Default)
-    val zc = ArbCycles.ZcArbContext(bookOf(h - 1, targets: _*), new ZcResolver(() => chain.api, tracker), maxBundles = 5, maxCost = 10 * Erg,
+    val zc = ArbCycles.ZcArbContext(bookOf(h - 1, targets: _*), new ZcResolver(() => chain.api, tracker), maxTxs = 60, maxCost = 10 * Erg,
       minProfit = MinBox, minLegProceeds = 100000L, refused = left, onRefuse = refused)
     ArbCycles.build(ctx, wallet, ArbDiscovery.index(h - 1, pools).copy(parsed = pools.map(p => p.nft -> p).toMap), basis, stake, Seq.empty, MinBox, h,
       slots, maxIn = 10 * Erg, minProfit = MinBox, profitTo = wallet.contract, selectUntil = Deadline.now + 30.seconds,
@@ -567,7 +573,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   "A block" should "buy collateral with no stake, each purchase and later sale on the pools the ones before it left" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val (a, b) = (poolA(ctx), dex(ctx, 6, TokenB, 100000 * Erg, 100000000L))
-    val both = matured(ctx, h, ZcMarket.Erg, 300 * Erg, MinBox, tok(TokenA, 600000L), tok(TokenB, 50000L))
+    val both = defaulted(ctx, h, ZcMarket.Erg, 300 * Erg, MinBox, tok(TokenA, 600000L), tok(TokenB, 50000L))
     val other = auctioned(ctx, h, ZcMarket.Erg, 200 * Erg, 0L, tok(TokenA, 400000L))
     val bundles = cycles(ctx, h, Seq(both, other), Seq(a, b))
     bundles should have size 2
@@ -587,7 +593,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   it should "leave the stake to what needs it, and buy nothing twice" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val a = poolA(ctx)
-    val target = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     val stake = arbStakeBox(ctx, wallet, 12 * Erg)
     val bundle = cycles(ctx, h, Seq(target), Seq(a), stake = Some(stake)).loneElement
     bundle.members.flatMap(_.inputIds) should not contain stake.boxId
@@ -598,7 +604,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   it should "sell only what it has room for, and leave out collateral it cannot sign for" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val (a, b) = (poolA(ctx), dex(ctx, 6, TokenB, 100000 * Erg, 100000000L))
-    val both = matured(ctx, h, ZcMarket.Erg, 300 * Erg, MinBox, tok(TokenA, 600000L), tok(TokenB, 50000L))
+    val both = defaulted(ctx, h, ZcMarket.Erg, 300 * Erg, MinBox, tok(TokenA, 600000L), tok(TokenB, 50000L))
     cycles(ctx, h, Seq(both), Seq(a, b), slots = 1).loneElement.members should have size 1
     var refused = Vector.empty[String]
     val broken = both.copy(boxId = "ee" * 32)
@@ -609,7 +615,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   it should "go through a pool or the bank as a V2 settlement leaves it, and never through one it spent for good" in client.execute { ctx =>
     val h = bankBox.creationHeight + 1
     val rate = bank.head.pool.asInstanceOf[SigmaUsdArbPool].bank.scPrice
-    val target = matured(ctx, h, ZcMarket.Erg, rate * 100000L * 5 / 10, MinBox, tok(SigUsd, 100000L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, rate * 100000L * 5 / 10, MinBox, tok(SigUsd, 100000L))
     // A settlement redeemed 5,000 cents at the bank first
     val side = bank.find(_.nft.endsWith("sigusd")).get
     val redeemed = side.pool.swap(5000L, xIn = false).get
@@ -630,7 +636,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   it should "displace another batcher's purchase of the same collateral" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val a = poolA(ctx)
-    val target = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     val theirs = "e7" * 32
     cycles(ctx, h, Seq(target), Seq(a), pending = ArbPending.Empty.copy(spenders = Map(target.boxId -> Vector(theirs))))
       .loneElement.interactions should contain(Supersede(Set(theirs)))
@@ -641,7 +647,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   it should "use no V2 pool" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val v = v2(ctx, 1, "", 10000 * Erg, TokenA, 10000000L, h)
-    cycles(ctx, h, Seq(matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))), Seq(v)) shouldBe empty
+    cycles(ctx, h, Seq(defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))), Seq(v)) shouldBe empty
   }
 
   // ─── boxes made to be in the way ─────────────────────────────────────────
@@ -652,7 +658,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   "Sale orders of a token whose pool their maker owns" should "hide no collateral, however many there are" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val honest = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val honest = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     // Each worth all of the pool at its first price, half of it when sold, and asked at 60%
     val asks = (1 to 300).map(_ => boxOf(ctx, UTXO(ZcContracts.script(ZcKind.SaleOrder, Some(ZcMarket.Erg)).contract, MinBox, Seq(tok(Junk, 1000000L)),
       Seq(bytes(owedHash), longs(60 * Erg, 1000000L, 1000000L, h + 500L)), Some(h - 5))))
@@ -663,7 +669,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   "Collateral that prices well and cannot be bought" should "go behind the rest at the next search" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val honest = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val honest = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     // Worth far more than the honest loan, to a seller nobody disclosed
     val lots = (1 to 450).map(_ => lot(ctx, h, ZcMarket.Erg, Erg, MinBox * 2, tok(Junk, 500000L)))
     val hidden = lots.map(_.boxId).toSet
@@ -677,9 +683,9 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   "Collateral listing a token twice" should "use up none of a block's failures, as nothing this client signs with takes it" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val honest = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val honest = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     val twice = (1 to ZcCollateralArb.MaxUnbuildablePerBuild).map { _ =>
-      val b = matured(ctx, h, ZcMarket.Erg, Erg, MinBox, tok(Junk, 1000000L))
+      val b = defaulted(ctx, h, ZcMarket.Erg, Erg, MinBox, tok(Junk, 1000000L))
       b.copy(assets = b.assets.init ++ Seq.fill(2)(b.assets.last.copy(amount = 500000L)))
     }
     var refused = Vector.empty[String]
@@ -691,7 +697,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   "A slow set of pools" should "leave the others their share of a search's time" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     // Bought only where a MewFinance pool stands beside an ErgoDEX one, which is not the first set tried
-    val honest = matured(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L))
+    val honest = defaulted(ctx, h, ZcMarket.Meow, 1000L, 2 * MinBox, tok(TokenA, 17000L))
     val lots = (1 to 150).map(_ => lot(ctx, h, ZcMarket.Erg, Erg / 100, MinBox * 2, tok(Junk, 20000L)))
     val slow = lots.map(_.boxId).toSet
     val found = ZcDirectSale.search(bookOf(h - 1, honest +: lots: _*), Seq.empty, states(poolA(ctx), meow(ctx), junkPool(ctx, 10 * Erg)),
@@ -749,7 +755,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
       val erg = 2 * MinBox + (if (market.tokenId.isDefined && r.nextBoolean()) (worth * Erg / 3).toLong else 0L)
       val box = r.nextInt(5) match {
         case 0 if market.hasOracle => lot(ctx, h, market, price, erg, tokens: _*)
-        case 1 => matured(ctx, h, market, math.max(1L, (price / 1.65).toLong), erg, tokens: _*)
+        case 1 => defaulted(ctx, h, market, math.max(1L, (price / 1.65).toLong), erg, tokens: _*)
         case 2 if market.hasOracle => auctioned(ctx, h, market, math.max(1L, price / 2), erg, tokens: _*)
         case 3 => vault(ctx, h, market.tokenId.getOrElse(""), price, erg, tokens: _*)
         case _ => boxOf(ctx, UTXO(ZcContracts.script(ZcKind.SaleOrder, Some(market)).contract, MinBox, Seq(tokens.head),
@@ -760,13 +766,12 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
         val admit: ZcArbPlan => Boolean = p => !direct || ZcDirectSale.swapsOf(p).isDefined
         val alone = (rec match {
           case l: ZcLot => ZcCollateralArb.evaluateLot(l, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx)
-          case v: ZcShareVault => ZcCollateralArb.evaluateVault(v, pools, h, most, legs, 100000L, ZcAssetPricer.Default, idx)
           case a: ZcAsk => ZcCollateralArb.evaluateSaleOrder(a, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx)
-          case b: ZcBond => ZcCollateralArb.evaluateBond(b, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx, direct, admit)
-          case s: ZcSeriesSlot => ZcCollateralArb.evaluateSlot(s, pools, seller, h, most, legs, 100000L, ZcAssetPricer.Default, idx, direct, admit)
-          case _ => None
+          case other => ZcPartSale.of(other).flatMap(ZcCollateralArb.evaluatePart(_, pools, seller, h,
+            ZcBuying(most, legs, 100000L, MinBox, direct = direct, fits = admit), poolIdx = idx))
         }).filter(p => p.netProfit >= MinBox && p.legs <= legs && admit(p))
-        val found = ZcCollateralArb.bestPlan(bookOf(h - 1, box), Seq.empty, pools, seller, h, most, MinBox, legs, 100000L, Set.empty, admit = admit, direct = direct)
+        val found = ZcCollateralArb.bestPlan(bookOf(h - 1, box), Seq.empty, pools, seller, h, most, MinBox, legs, 100000L, Set.empty, admit = admit, direct = direct,
+          fits = admit)
         found.map(_._1.netProfit) shouldBe alone.map(_.netProfit)
         if (alone.isDefined) bought += 1
       } }
@@ -798,9 +803,9 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val stake = input(ctx, arbStakeBox(ctx, wallet, 100 * Erg))
     val onStake = ZcCollateralArb.bestPlan(bookOf(h - 1, order), Seq.empty, states(pool), _ => Some(owed), h, 90 * Erg, MinBox, 6, 100000L, Set.empty).get._1
     onStake.target.asInstanceOf[ZcSaleOrderTarget].full shouldBe false
-    ZcCollateralArb.sign(ctx, wallet, onStake, _ => input(ctx, pool.box), stake, h, wallet.contract, MinBox).get._4.value shouldBe onStake.netProfit
+    ZcSaleFixtures.staked(ctx, wallet, onStake, _ => input(ctx, pool.box), stake, h, wallet.contract).profit.value shouldBe onStake.netProfit
     // None use up a block's failures, however many there are
-    val honest = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val honest = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     var refused = Vector.empty[String]
     val bundles = cycles(ctx, h, honest +: (1 to 16).map(_ => tight(ctx, h)), Seq(poolA(ctx), pool), refused = refused :+= _)
     bundles.flatMap(_.members).flatMap(_.inputIds) should contain(honest.boxId)
@@ -811,14 +816,14 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val h = ctx.getHeight + 1
     // Boxes that do not hash to the ids they are listed under
     def broken(market: ZcMarket, repayment: Long) = (1 to 12).map(i =>
-      matured(ctx, h, market, repayment, 2 * MinBox, tok(Junk, 1000000L), tok(TokenA, 1L)).copy(boxId = f"ee$i%062x"))
+      defaulted(ctx, h, market, repayment, 2 * MinBox, tok(Junk, 1000000L), tok(TokenA, 1L)).copy(boxId = f"ee$i%062x"))
     var refused = Vector.empty[String]
-    val honest = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val honest = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     cycles(ctx, h, honest +: broken(ZcMarket.Erg, Erg), Seq(poolA(ctx), junkPool(ctx, 200 * Erg)), refused = refused :+= _).loneElement
       .members.loneElement.inputIds should contain(honest.boxId)
     refused should have size 2
     // The same on the stake, where both go through the pool of what they owe
-    val (stake, two) = (arbStakeBox(ctx, wallet, 12 * Erg), matured(ctx, h, ZcMarket.SigUsd, 1000L, 2 * MinBox, tok(TokenA, 12000L)))
+    val (stake, two) = (arbStakeBox(ctx, wallet, 12 * Erg), defaulted(ctx, h, ZcMarket.SigUsd, 1000L, 2 * MinBox, tok(TokenA, 12000L)))
     refused = Vector.empty
     val bundle = cycles(ctx, h, two +: broken(ZcMarket.SigUsd, 100L), Seq(poolA(ctx), poolUsd(ctx), junkPool(ctx, 200 * Erg)), stake = Some(stake),
       refused = refused :+= _).loneElement
@@ -852,12 +857,12 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     def vaultOf(shares: Long, circulating: Long, currency: String, kind: ZcKind = ZcKind.DutchAuctionVault, state: Byte = 1): NodeBox =
       boxOf(ctx, UTXO(ZcContracts.script(kind, None).contract, 3 * MinBox, Seq(tok("55" * 32, shares + 1L), tok(TokenA, 9000L)),
         Seq(bytes("66" * 32), longs(shares, circulating, 5000000L), byte(state)) ++ (if (kind == ZcKind.FractionalVault) Nil
-          else Seq(longs(5 * Erg, 10000L, 9000L, 100L, 500L, Long.MaxValue, h - 100L), bytes(currency))), Some(h - 100)))
+          else Seq(longs(5 * Erg, 11000L, 8000L, 60L, 180L, Long.MaxValue, h - 100L, ZcSalePricing.Whole, if (currency.isEmpty) 3 * MinBox else 0L), bytes(currency))), Some(h - 100)))
     // As a reader without these checks would have it, signed against the contract
     def sells(b: NodeBox, shares: Long, circulating: Long, currency: String): Boolean = Try {
       val v = ZcBoxes.read(vaultOf(ShareCount, ShareCount, "")).get.asInstanceOf[ZcShareVault]
         .copy(box = b, shares = shares, outstanding = circulating, currency = Some(Hex.decode(currency)))
-      val plan = ZcCollateralArb.evaluateVault(v, states(pool), h, ZcDirectSale.AnyCost, 2, 100000L, ZcAssetPricer.Default).get
+      val plan = ZcCollateralArb.evaluatePart(ZcPartSale.of(v).get, states(pool), _ => Some(owed), h, ZcBuying(ZcDirectSale.AnyCost, 2, 100000L, MinBox)).get
       ZcDirectSale.sign(ctx, wallet, plan, _ => input(ctx, pool.box), input(ctx, b), wallet.contract, 0L, h, MinBox)
     }.isSuccess
     Seq[(Long, Long, String, Boolean)]((ShareCount, ShareCount, "", true), (ShareCount, 1L, "", true), (1L, 1L, "", true), (most, most, "", true), (most, 1L, "", true),
@@ -888,8 +893,8 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     val markets = Seq(ZcMarket.SigUsd, ZcMarket.Hns, ZcMarket.Meow, ZcMarket.Lit).sortBy(_.tokenId.get)
     val lastId = markets.last.tokenId.get
     // The cheapest pools for each side cannot stand together, so only the sets of the last market pair one with the V2 pool
-    val honest = matured(ctx, h, markets.last, 1000L, MinBox * 2, tok(TokenA, 12000L))
-    val others = markets.init.map(m => matured(ctx, h, m, 1000L, MinBox, tok(Unpriced, 5L)))
+    val honest = defaulted(ctx, h, markets.last, 1000L, MinBox * 2, tok(TokenA, 12000L))
+    val others = markets.init.map(m => defaulted(ctx, h, m, 1000L, MinBox, tok(Unpriced, 5L)))
     val pools = states(Seq(poolA(ctx), v2(ctx, 2, "", 10000 * Erg, lastId, 2000000L, h), dex(ctx, 60, lastId, 100000 * Erg, 20000000L),
       entry(ctx, mewPool(ctx, arbId(77), Junk, 100 * Erg, 1000000L))) ++
       markets.init.zipWithIndex.map { case (m, i) => dex(ctx, 61 + i, m.tokenId.get, 190 * Erg, 38000L) }: _*)
@@ -921,7 +926,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   "Purchases with the wallet's ERG" should "reach collateral behind any number of worthless boxes, and none a look cut short left open" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val honest = matured(ctx, h, ZcMarket.SigUsd, 1000L, MinBox * 2, tok(TokenA, 12000L))
+    val honest = defaulted(ctx, h, ZcMarket.SigUsd, 1000L, MinBox * 2, tok(TokenA, 12000L))
     val lots = (1 to 450).map(_ => lot(ctx, h, ZcMarket.Erg, Erg, MinBox * 2, tok(Junk, 500000L)))
     val hidden = lots.map(_.boxId).toSet
     val (pools, tried) = (states(poolA(ctx), poolUsd(ctx), junkPool(ctx, 100 * Erg)), new ZcTried)
@@ -937,7 +942,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   "A search that fails" should "leave the block its cycles" in client.execute { ctx =>
     val h = ctx.getHeight + 1
-    val honest = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val honest = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     val pools = Seq(poolA(ctx), dex(ctx, 70, TokenA, 90000 * Erg, 100000000L))
     val failing = new Set[String] {
       override def contains(id: String): Boolean = throw new IllegalStateException("in the test")
@@ -989,7 +994,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
 
   /** What is for sale in SigUSD against TokenA alone, worth about 12 ERG for 5 to 9. */
   private def tokenBacked(ctx: BlockchainContext, h: Int): Seq[(String, NodeBox)] = Seq(
-    "a matured bond" -> matured(ctx, h, ZcMarket.SigUsd, 1000L, MinBox, tok(TokenA, 12000L)),
+    "a defaulted loan" -> defaulted(ctx, h, ZcMarket.SigUsd, 1000L, MinBox, tok(TokenA, 12000L)),
     "a share vault" -> vault(ctx, h, SigUsd, 1500L, 3000000L, tok(TokenA, 12000L), tok(Unpriced, 4L)),
     "a lot" -> lot(ctx, h, ZcMarket.SigUsd, 1500L, 3000000L, tok(TokenA, 12000L)),
     "a pool's lot" -> auctioned(ctx, h, ZcMarket.SigUsd, 800L, 0L, tok(TokenA, 12000L)),
@@ -1003,8 +1008,8 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
       best(h, target, Seq(poolA(ctx), poolUsd(ctx))) shouldBe None
       pair(ctx, h, target, Seq(poolA(ctx), poolUsd(ctx)))
     }}
-    val inLit = matured(ctx, h, ZcMarket.Lit, 1000L, MinBox, tok(TokenA, 12000L))
-    loan(pair(ctx, h, inLit, Seq(poolA(ctx), dex(ctx, 3, lit, 100000 * Erg, 20000000L)))._1.tx, 2).proceeds shouldBe Seq(NodeAsset(lit, 1050L))
+    val inLit = defaulted(ctx, h, ZcMarket.Lit, 1000L, MinBox, tok(TokenA, 12000L))
+    loan(pair(ctx, h, inLit, Seq(poolA(ctx), dex(ctx, 3, lit, 100000 * Erg, 20000000L)))._1.tx, 2).proceeds shouldBe Seq(NodeAsset(lit, 1100L))
   }
 
   it should "be paid for with SigUSD the bank mints, its receipt the change" in client.execute { ctx =>
@@ -1026,7 +1031,8 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
     funded(h, target, pools, arb.copy(minReturnPercent = pct)) shouldBe defined
     funded(h, target, pools, arb.copy(minReturnPercent = pct + 1)) shouldBe None
     funded(h, target, pools, arb.copy(maxErgIn = spent)) shouldBe defined
-    funded(h, target, pools, arb.copy(maxErgIn = spent - 1L)) shouldBe None
+    // A nanoERG under what all of it takes, a smaller part of it does
+    funded(h, target, pools, arb.copy(maxErgIn = spent - 1L)).map(_.spent(Fee)).get should be < spent
     funded(h, target, pools, arb.copy(minProfitNanoErg = net)) shouldBe defined
     funded(h, target, pools, arb.copy(minProfitNanoErg = net + 1L)) shouldBe None
     funded(h, target, pools, arb.copy(maxErgIn = 0L)) shouldBe None
@@ -1042,7 +1048,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   it should "wait for the pool one transaction could use, even while that pool is busy" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val pools = Seq(poolA(ctx), poolUsd(ctx))
-    val target = matured(ctx, h, ZcMarket.SigUsd, 1000L, Erg, tok(TokenA, 12000L))
+    val target = defaulted(ctx, h, ZcMarket.SigUsd, 1000L, Erg, tok(TokenA, 12000L))
     funded(h, target, pools) shouldBe defined
     val direct = entry(ctx, tokenPool(ctx, arbId(7), TokenA, SigUsd, 100000000L, 20000000L))
     val public = v2(ctx, 2, "", 10000 * Erg, SigUsd, 2000000L, h)
@@ -1052,7 +1058,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
       funded(h, target, pools, others = Seq(p)) shouldBe None
     }
     // An ERG loan never needs it
-    funded(h, matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 12000L)), pools) shouldBe None
+    funded(h, defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 12000L)), pools) shouldBe None
   }
 
   "Collateral waiting to be sold" should "be told from any other box of the wallet's, and priced at the pools' prices now" in client.execute { ctx =>
@@ -1073,7 +1079,7 @@ class ZcDirectSaleSpec extends AnyFlatSpec with Matchers with MockitoSugar with 
   "A purchase" should "not be made for less than the least gain, through a pool that moved, or past the tokens a box holds" in client.execute { ctx =>
     val h = ctx.getHeight + 1
     val a = poolA(ctx)
-    val target = matured(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
+    val target = defaulted(ctx, h, ZcMarket.Erg, 5 * Erg, MinBox, tok(TokenA, 9000L))
     val plan = best(h, target, Seq(a)).get
     val gain = plan.netProfit
     best(h, target, Seq(a), gain) shouldBe defined

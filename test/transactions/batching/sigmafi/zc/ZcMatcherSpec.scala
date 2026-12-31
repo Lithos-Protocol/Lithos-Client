@@ -56,8 +56,8 @@ class ZcMatcherSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneEle
     refusal(bond.copy(feeReserve = 0L), primary = true) shouldBe None
     // The reserve is worth at most the 5% charge: 0.05 ERG on a repayment of 1 ERG, not on one a nanoERG less
     refusal(bond.copy(repayment = Erg), price = 900000000L) shouldBe None
-    refusal(bond.copy(repayment = Erg - 1L), price = 900000000L).get should include("5% charge")
-    refusal(bond.copy(repayment = Erg - 1L), primary = true, price = 900000000L).get should include("5% charge")
+    refusal(bond.copy(repayment = Erg - 1L), price = 900000000L).get should include("5% of its repayment")
+    refusal(bond.copy(repayment = Erg - 1L), primary = true, price = 900000000L).get should include("5% of its repayment")
     // Thirty tokens, each once
     val tokens = (1 to 31).map(i => node.model.NodeAsset(id(600 + i), 10L))
     refusal(bond.copy(collateral = tokens.take(30))) shouldBe None
@@ -297,10 +297,12 @@ class ZcMatcherSpec extends AnyFlatSpec with Matchers with org.scalatest.LoneEle
     units should be < 100000000L
   }
 
-  "A floor auction's target" should "be no target at all past a Long, so nothing is built to pay it" in {
+  "A lot's price" should "be no price at all past a Long, so nothing is built to pay it" in {
     val vault = ZcBoxes.read(box(id(90), tree(ZcKind.DutchAuctionVault), 10000000L, Seq(id(91) -> 100000001L),
       regs(bytes(id(92)), longs(100000000L, 100000000L, 5000000L), byte(1),
-        longs(Long.MaxValue / 2, 1000000L, 9000L, 720L, 2160L, 100L, H - 10L), bytes("")))).get.asInstanceOf[ZcShareVault]
-    ZcRules.lotTarget(vault, H) shouldBe None
+        longs(Long.MaxValue / 2, 1000000L, 9000L, 720L, 2160L, 100L, H - 10L, ZcSalePricing.Whole, 0L), bytes("")))).get.asInstanceOf[ZcShareVault]
+    val sale = ZcPartSale.of(vault).get
+    (sale.last(H), sale.all(H), sale.part(H, ZcSalePricing.Whole / 2)) shouldBe ((None, None, None))
+    sale.part(H, ZcSalePricing.SmallestPart) shouldBe defined
   }
 }
